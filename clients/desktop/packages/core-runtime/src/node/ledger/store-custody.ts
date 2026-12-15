@@ -15,13 +15,16 @@ import {
   runLedgerStorageCall,
   toLedgerStorageError,
 } from './storage-dispatch';
-import { toLedgerStorageJson } from './storage-worker-contract';
+import {
+  ledgerStoreSizeError,
+  toLedgerStorageJson,
+} from './storage-worker-contract';
 
 /*
  * The Agent Ledger store's custody (CAN-9905 LG-2a): the only writer of
  * `<data>/ledger/ledger.sqlite` and the intent journals beside it. core-daemon
- * holds one; Electron main reaches it only through the daemon's
- * `core.ledger.store.call` and journal operations.
+ * holds one, and since LG-3b runs the whole Ledger engine over it in process;
+ * Electron main only probes for the database.
  *
  * The database opens on the first valid store call, never before: a probe,
  * a refused call or a journal read creates nothing. Once open, the
@@ -183,15 +186,21 @@ export function openLedgerStoreCustody({
       return { ok: false, error: toLedgerStorageError(error) };
     }
     const outcome = runLedgerStorageCall(open, method, args);
-    if (!outcome.ok) return outcome;
+    if (!outcome.ok) {
+      if (outcome.error.details === undefined) return outcome;
+      const error = ledgerStoreSizeError('details', outcome.error.details);
+      return error === null ? outcome : { ok: false, error };
+    }
     const result =
       outcome.result === undefined ? null : toLedgerStorageJson(outcome.result);
-    return result === undefined
-      ? {
-          ok: false,
-          error: ledgerStorageInternalError(UNSENDABLE_RESULT_MESSAGE),
-        }
-      : { ok: true, result };
+    if (result === undefined) {
+      return {
+        ok: false,
+        error: ledgerStorageInternalError(UNSENDABLE_RESULT_MESSAGE),
+      };
+    }
+    const error = ledgerStoreSizeError('result', result);
+    return error === null ? { ok: true, result } : { ok: false, error };
   }
 
   return {

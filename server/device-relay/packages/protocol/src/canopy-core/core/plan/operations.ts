@@ -35,6 +35,8 @@ import {
   PlanImportResultSchema,
   PlanListParamsSchema,
   PlanListResultSchema,
+  PlanRecordWriteParamsSchema,
+  PlanRecordWriteResultSchema,
   PlanUpdateParamsSchema,
   PlanWriteResultSchema,
 } from './schemas';
@@ -155,11 +157,11 @@ const plan = {
   placement: 'core-only',
 } as const;
 
-// Served by the desktop dispatcher only: list, get, create, update, delete and
-// import (CAN-4165, import in PR 5a) in process over the plan engine, the
-// detected-plan operations (PR 5b) over the detected-plans writer, and
-// diagram.generate (CAN-4167). No binding serves core.plan.events yet; it
-// answers `capability_unavailable`.
+// The desktop dispatcher serves list, get, import (CAN-4165 PR 5a) and
+// diagram.generate (CAN-4167); the daemon, the tracked-plans file's only
+// writer, serves create, update and delete, and import creates its plan there
+// (CAN-9910). The detected-plan operations (PR 5b) are the daemon's too. No
+// binding serves core.plan.events yet; it answers `capability_unavailable`.
 export const CORE_PLAN_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.plan.list': defineCanopyQuery({
     ...plan,
@@ -242,6 +244,23 @@ export const CORE_PLAN_INSTRUCTION_DEFINITIONS =
       params: PlanDiagramGenerateParamsSchema,
       result: PlanDiagramGenerateResultSchema,
       error: PlanDiagramGenerateErrorSchema,
+      idempotency: 'keyed',
+      requiredGrants: [PLAN_GRANTS.write],
+    }),
+  });
+
+/**
+ * The tracked-plans file's writes beside the lifecycle (CAN-9910). The daemon
+ * is the file's only writer and grants `core.plan.write` only to the
+ * launching desktop's proven peer, whose plan persistence sends these.
+ */
+export const CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.plan.record.write': defineCanopyInstruction({
+      ...plan,
+      params: PlanRecordWriteParamsSchema,
+      result: PlanRecordWriteResultSchema,
+      error: PlanInstructionErrorSchema,
       idempotency: 'keyed',
       requiredGrants: [PLAN_GRANTS.write],
     }),

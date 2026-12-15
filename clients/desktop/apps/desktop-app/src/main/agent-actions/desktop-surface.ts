@@ -179,8 +179,20 @@ export async function desktopAgentActionCall(
       action.type === 'shared_run.comment.create' ||
       action.type === 'shared_run.comment.reply' ||
       action.type === 'shared_run.comment.update');
-  if (!keyedByTurn(key, rawArgs) && !keyedByCall) return call;
-  const turnKey = await resolveDesktopTurnKey(call);
+  // A worktree chat asks for it in its own session, whose Deny and stop
+  // ends the calling turn: the call names that turn.
+  const stopsCallingTurn =
+    runtime.worktreeActionRuntime !== undefined &&
+    typeof action === 'object' &&
+    action !== null &&
+    'type' in action &&
+    action.type === 'installed_items.force_mcp_removal';
+  const keyed = keyedByTurn(key, rawArgs) || keyedByCall;
+  if (!keyed && !stopsCallingTurn) return call;
+  // Only Deny and stop needs this turn: a failed lookup never refuses it.
+  const turnKey = await (keyed
+    ? resolveDesktopTurnKey(call)
+    : resolveDesktopTurnKey(call).catch(() => undefined));
   return turnKey ? { ...call, turnKey } : call;
 }
 

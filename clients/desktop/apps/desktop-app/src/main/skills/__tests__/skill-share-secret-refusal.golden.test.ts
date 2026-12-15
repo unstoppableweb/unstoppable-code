@@ -1778,7 +1778,11 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     jest.isolateModules(() => {
       started = {
         skills: jest.requireActual<Started['skills']>('../skill-service'),
-        lock: jest.requireActual<Started['lock']>('../lock-file'),
+        // The service calls the core lock module directly (CAN-10017 B'
+        // PR2), so a spy on a lock export goes on that module, not main's shim.
+        lock: jest.requireActual<Started['lock']>(
+          '@canopy/core-runtime/node/catalog/skill-store/lock-file',
+        ),
         paths: jest.requireActual<Started['paths']>('../paths'),
         mutations:
           jest.requireActual<Started['mutations']>('../skill-mutations'),

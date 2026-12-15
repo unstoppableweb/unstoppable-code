@@ -96,6 +96,11 @@ export const RETIRED_FLAG_KEYS: ReadonlySet<string> = new Set([
   'canopy-shared-claude-model-fable5',
   // Retired with the old Slack tables (CAN-9015).
   'canopy-web-slack-channel-tables',
+  // Several AI gateways per owner ship without a gate (CAN-10010).
+  'canopy-shared-multiple-ai-gateways',
+  // Retired with whole-workspace sharing (CAN-10121).
+  'canopy-desktop-shared-containers',
+  'canopy-shared-container-external-sharing',
 ]);
 
 export class FlagsFileError extends Error {

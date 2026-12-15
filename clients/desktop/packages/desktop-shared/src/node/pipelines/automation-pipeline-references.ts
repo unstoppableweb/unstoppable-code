@@ -248,7 +248,7 @@ export function createAutomationPipelineReferenceCollector(
       pushBlocker({
         code: 'MISSING_DEPENDENCY_SOURCE',
         subject: request.pipelineId,
-        message: `A ${request.source} pipeline this automation depends on (${request.pipelineId}) no longer exists. Remove it from the automation's pipelines or restore it.`,
+        message: `A ${request.source} pipeline this schedule depends on (${request.pipelineId}) no longer exists. Remove it from the schedule's pipelines or restore it.`,
       });
       continue;
     }
@@ -277,7 +277,7 @@ export function createAutomationPipelineReferenceCollector(
             code: 'AMBIGUOUS_PIPELINE_REFERENCE',
             subject: token.text,
             origin: 'direct',
-            message: `The prompt mentions "${token.text}", which matches ${decision.candidates.length} pipelines. Add the one it means to the automation's pipelines, or dismiss this to share without them.`,
+            message: `The prompt mentions "${token.text}", which matches ${decision.candidates.length} pipelines. Add the one it means to the schedule's pipelines, or dismiss this to share without them.`,
             ...location,
             referenceDismissal: {
               kind: 'pipeline_reference',
@@ -333,7 +333,7 @@ export function createAutomationPipelineReferenceCollector(
           pushBlocker({
             code: 'DEPENDENCY_HAS_INSTALLED_PACKAGE',
             subject: pipeline.name,
-            message: `"${pipeline.name}" was installed with its own included files, which can't be shared again from here. Share it from its original author, or remove it from this automation.`,
+            message: `"${pipeline.name}" was installed with its own included files, which can't be shared again from here. Share it from its original author, or remove it from this workflow.`,
           });
         }
       }

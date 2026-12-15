@@ -230,7 +230,7 @@ const EVENT_TYPE_FILTER_LABELS: Record<AgentAuditEventType, string> = {
   commit_message_generation: 'Commit message',
   branch_naming: 'Branch naming',
   cron_generation: 'Cron generation',
-  automation_if_command_generation: 'Automation condition',
+  automation_if_command_generation: 'Workflow condition',
   worktree_summary: `${WORKTREE_UNIT_LABEL} summary`,
   chat_summary: `${CHAT_UNIT_LABEL} summary`,
   chat_handoff_summary: `${CHAT_UNIT_LABEL} handoff summary`,

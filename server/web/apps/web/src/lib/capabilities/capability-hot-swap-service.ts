@@ -6,6 +6,7 @@ import {
 } from '@canopy/protocol/capability-bundle';
 import { measureCloudLatency } from '@/lib/cloud/cloud-latency';
 import { cloudWorktreeCombining } from '@/lib/cloud/cloud-worktree-errors';
+import { CloudWorkspaceDefaultsConflictError } from '@/lib/cloud/cloud-errors';
 import { loggerFor } from '@/lib/logger';
 import {
   CloudCapabilityStateConflictError,
@@ -54,6 +55,7 @@ import {
   isEmptyPluginSelection,
   NO_PLUGIN_SELECTION_OVERRIDES,
   organizationDefaultsRevisionOf,
+  pluginDefaultsRevision,
   type PluginSelectionOverrides,
   samePluginSelectionOverrides,
   samePluginSelections,
@@ -68,6 +70,7 @@ import { resolveChatOwnerCapabilityProducerContext } from '@/lib/capabilities/cl
 import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
 import type { Prisma } from '../../../generated/client';
 import type { ManagedCasResult } from '@/lib/cloud/managed-setters';
+import { withoutRefs } from './capability-run-variant';
 
 const logger = loggerFor('capability-hot-swap');
 
@@ -115,6 +118,8 @@ export type ChatCapabilityHotSwapResult =
   | {
       readonly kind: 'unchanged-empty';
       readonly capabilityBundleStateVersion: number;
+      /** The stamp of the defaults the empty selection was saved against. */
+      readonly defaultsRevision: string;
     }
   /** The producer-context thunk answered with its own `Response` (e.g. 404). */
   | { readonly kind: 'producer-response'; readonly response: Response }
@@ -124,6 +129,11 @@ export type ChatCapabilityHotSwapResult =
   | { readonly kind: 'bundle-too-large'; readonly message: string }
   /** Every bounded transition attempt lost its version race: retryable. */
   | { readonly kind: 'conflict'; readonly message: string }
+  /**
+   * The save named defaults other than the ones stored (CAN-9977): nothing
+   * was written, and the picker shows the chat again before a new save.
+   */
+  | { readonly kind: 'defaults-changed' }
   /** The swap committed; `details` describe the RESULTING bundle. */
   | {
       readonly kind: 'staged';
@@ -135,6 +145,11 @@ export type ChatCapabilityHotSwapResult =
        * own bundle.
        */
       readonly inheritedSelections?: RemoteControlChatTabPluginSelections;
+      /**
+       * The stamp of the defaults the resulting selection inherits, when
+       * `details` describe this swap's own bundle (CAN-9977).
+       */
+      readonly defaultsRevision?: string;
       /**
        * Capabilities confirmed gone that this swap removed from the chat's
        * selection (REG-3042). Absent when it removed nothing.
@@ -149,6 +164,7 @@ export interface CapabilitySaveAnswer {
   readonly outcome: StagedCapabilityBundle['outcome'];
   readonly capabilitySelections?: CloudChatCapabilityDetails['selections'];
   readonly inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections;
+  readonly capabilityDefaultsRevision?: string;
   readonly capabilityUnavailable?: CloudChatCapabilityDetails['unavailable'];
   readonly capabilityPruned?: readonly PrunedCapability[];
   readonly warnings: readonly string[];
@@ -176,9 +192,11 @@ export function hotSwapAnswer(
       capabilityBundles: {},
       capabilityBundleStateVersion: result.capabilityBundleStateVersion,
       outcome: 'unchanged' as const,
+      capabilityDefaultsRevision: result.defaultsRevision,
       warnings: [],
     };
-  const { staged, details, inheritedSelections, pruned } = result;
+  const { staged, details, inheritedSelections, defaultsRevision, pruned } =
+    result;
   return {
     capabilityBundles: staged.capabilityBundles,
     capabilityBundleStateVersion: staged.capabilityBundleStateVersion,
@@ -189,6 +207,9 @@ export function hotSwapAnswer(
     ...(inheritedSelections === undefined
       ? {}
       : { inheritedCapabilitySelections: inheritedSelections }),
+    ...(defaultsRevision === undefined
+      ? {}
+      : { capabilityDefaultsRevision: defaultsRevision }),
     ...(details?.unavailable === undefined
       ? {}
       : { capabilityUnavailable: details.unavailable }),
@@ -215,15 +236,32 @@ export interface SwapChatCapabilitiesOptions {
    * carry it, and the owner's next turn or save prunes it.
    */
   readonly recipientTurn?: boolean;
+  /**
+   * A picker's save that named the defaults it showed (CAN-9977): commit only
+   * while the workspace still holds the defaults the selection was split
+   * against.
+   */
+  readonly holdDefaultsRevision?: true;
+  /**
+   * A scheduled run's turn (CAN-10104): the default server refs an "All
+   * projects" fill added, which its bundle is built without.
+   */
+  readonly excluded?: Parameters<typeof withoutRefs>[1];
 }
 
-/** What the chat-row writes take from the options: the version guard. */
-function expectedVersionOf(
-  options: SwapChatCapabilitiesOptions | undefined,
-): { readonly expectedVersion: number } | undefined {
-  return options?.expectedVersion === undefined
-    ? undefined
-    : { expectedVersion: options.expectedVersion };
+/** What the chat-row writes take from the options: their guards. */
+function writeGuardsOf(options: SwapChatCapabilitiesOptions | undefined): {
+  readonly expectedVersion?: number;
+  readonly holdDefaultsRevision?: true;
+} {
+  return {
+    ...(options?.expectedVersion === undefined
+      ? {}
+      : { expectedVersion: options.expectedVersion }),
+    ...(options?.holdDefaultsRevision === true
+      ? { holdDefaultsRevision: true as const }
+      : {}),
+  };
 }
 
 /**
@@ -250,10 +288,26 @@ export async function hotSwapChatCapabilities(
   chat: OwnedChat,
   requested: RemoteControlChatTabPluginSelections,
   resolveProducerContext: () => Promise<ChatCapabilityCaller | Response | null>,
+  /**
+   * The stamp of the defaults the picker showed ({@link pluginDefaultsRevision},
+   * CAN-9977). The selection is split against this read's defaults, so a save
+   * that names others is refused here, and the write is then held to this
+   * read's revision. Absent (an older client): split against these defaults.
+   */
+  basedOnDefaultsRevision?: string,
 ): Promise<ChatCapabilityHotSwapResult> {
   // Add repository: a staged bundle would hold a combine's COMMIT
   // (`active-work`) with no turn to deliver it; the save waits instead.
   if (chat.worktree?.combining === true) throw cloudWorktreeCombining();
+  if (
+    basedOnDefaultsRevision !== undefined &&
+    basedOnDefaultsRevision !==
+      pluginDefaultsRevision(
+        chat.workspaceDefaultPluginSelectionsRevision ?? 0,
+        chat.organizationDefaults,
+      )
+  )
+    return { kind: 'defaults-changed' };
   // A picker keys items by their two fields: a resent organization default
   // stays the organization's, never a personal copy (CAN-6237).
   const selections = await withChatSelectionOwners(chat, requested);
@@ -284,6 +338,9 @@ export async function hotSwapChatCapabilities(
       appliedOrganizationDefaultsRevision: organizationDefaultsRevisionOf(chat),
     },
     resolveProducerContext,
+    basedOnDefaultsRevision === undefined
+      ? undefined
+      : { holdDefaultsRevision: true },
   );
 }
 
@@ -369,7 +426,8 @@ export async function swapChatCapabilities(
   resolveProducerContext: () => Promise<ChatCapabilityCaller | Response | null>,
   options?: SwapChatCapabilitiesOptions,
 ): Promise<ChatCapabilityHotSwapResult> {
-  const defaults = chat.workspaceDefaultPluginSelections;
+  const excluded = options?.excluded ?? [];
+  const defaults = withoutRefs(chat.workspaceDefaultPluginSelections, excluded);
   const selections = effectivePluginSelections(defaults, selection.overrides);
   // The workspace's CURRENT default instructions (REG-2847), resolved BEFORE
   // the empty-state guard: they are bundle content in their own right, so a
@@ -401,15 +459,22 @@ export async function swapChatCapabilities(
       const committed = await recordChatPluginSelectionState(
         chat,
         selection,
-        expectedVersionOf(options),
+        writeGuardsOf(options),
       );
       return {
         kind: 'unchanged-empty',
         capabilityBundleStateVersion: committed.capabilityBundleStateVersion,
+        defaultsRevision: pluginDefaultsRevision(
+          selection.appliedDefaultsRevision,
+          chat.organizationDefaults,
+        ),
       };
     } catch (error) {
       if (error instanceof CloudCapabilityStateConflictError) {
         return { kind: 'conflict', message: error.message };
+      }
+      if (error instanceof CloudWorkspaceDefaultsConflictError) {
+        return { kind: 'defaults-changed' };
       }
       throw error;
     }
@@ -472,6 +537,7 @@ export async function swapChatCapabilities(
         defaults,
         first,
         resolve,
+        excluded,
       );
       resolved = outcome.resolved;
       committedSelection = outcome.selection;
@@ -494,7 +560,10 @@ export async function swapChatCapabilities(
             committedSelection.appliedOrganizationDefaultsRevision,
         }),
   };
-  const stagedDefaults = committedSelection.defaults ?? defaults;
+  const stagedDefaults = withoutRefs(
+    committedSelection.defaults ?? defaults,
+    excluded,
+  );
   // Synchronize before the digest becomes visible on the chat row. During a
   // rolling deploy, an older sender can consume pending state but cannot
   // perform the new blob handshake; pre-staging sync guarantees any tree it
@@ -524,7 +593,7 @@ export async function swapChatCapabilities(
         chat,
         synchronized.digest,
         synchronized.digest,
-        { selection: stagedSelection, ...expectedVersionOf(options) },
+        { selection: stagedSelection, ...writeGuardsOf(options) },
       ),
     );
   } catch (error) {
@@ -533,6 +602,9 @@ export async function swapChatCapabilities(
     // this is the caller's 409, not a 500.
     if (error instanceof CloudCapabilityStateConflictError) {
       return { kind: 'conflict', message: error.message };
+    }
+    if (error instanceof CloudWorkspaceDefaultsConflictError) {
+      return { kind: 'defaults-changed' };
     }
     throw error;
   }
@@ -566,6 +638,14 @@ export async function swapChatCapabilities(
           ),
         }
       : {}),
+    ...(namedDigest === synchronized.digest
+      ? {
+          defaultsRevision: pluginDefaultsRevision(
+            stagedSelection.appliedDefaultsRevision,
+            chat.organizationDefaults,
+          ),
+        }
+      : {}),
     ...(pruned.length === 0 ? {} : { pruned }),
   };
 }
@@ -587,6 +667,7 @@ async function pruneGoneSelections(
   resolve: (
     next: RemoteControlChatTabPluginSelections,
   ) => Promise<ResolvedCapabilityBundle>,
+  excluded: Parameters<typeof withoutRefs>[1],
 ): Promise<{
   readonly resolved: ResolvedCapabilityBundle;
   readonly selection: PrunedSelectionState;
@@ -635,7 +716,8 @@ async function pruneGoneSelections(
     resolved = await resolve(
       subtractPluginSelections(
         effectivePluginSelections(
-          committed.defaults ?? defaults,
+          // A prune reads the defaults back whole.
+          withoutRefs(committed.defaults ?? defaults, excluded),
           committed.overrides,
         ),
         dropped,

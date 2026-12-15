@@ -9,58 +9,41 @@ import type {
 } from './daemon-pipeline-route';
 
 /**
- * The daemon route a renderer workflow start opened (CAN-5086). Only the
- * `pipelines:execute` IPC handler opens one, around its start, so agent
- * tools, hooks, automations, App Advisor tools, Portal and the bridge keep
- * running workflows in process. A route serves one start: work the start
- * schedules later inherits the async context, never the route.
+ * Every local workflow start goes to the daemon's pipeline host (CAN-9910
+ * P1): the renderer, agent tools, hooks, automations, App Advisor and
+ * recovery. Only a Remote Control start stays in process, a named residual
+ * of CAN-8398: the `pipelines:execute` IPC handler marks one from the
+ * remote-control bridge, and Portal starts name their own source. A mark
+ * serves one start: work the start schedules later inherits the async
+ * context, never the mark.
  */
 
 /** Set only by the `pipelines:execute` IPC handler, from the trusted event. */
 export interface DaemonPipelineRouteContext {
-  /** The sender is this app's main or App Advisor window, not the remote-control bridge. */
-  readonly localWindow: boolean;
+  /** The sender is the remote-control bridge (CAN-8398), not a local surface. */
+  readonly remoteControl: boolean;
 }
 
-interface OpenRoute {
+interface RemoteControlStart {
   claimed: boolean;
 }
 
-const routes = new AsyncLocalStorage<OpenRoute>();
+const remoteControlStarts = new AsyncLocalStorage<RemoteControlStart>();
 
-/** A renderer page main can match a caller against: a window, or the view it hosts. */
-export interface DaemonPipelineSenderSurface {
-  isDestroyed(): boolean;
-  readonly webContents: unknown;
-}
-
-/** Whether `sender` is the live renderer of one of this app's own surfaces. */
-export function isOwnRendererSender(
-  sender: unknown,
-  surfaces: readonly (DaemonPipelineSenderSurface | null)[],
-): boolean {
-  return surfaces.some(
-    (surface) =>
-      surface !== null &&
-      surface.webContents === sender &&
-      !surface.isDestroyed(),
-  );
-}
-
-/** Runs `work` with a one-start daemon route open when `selected`. */
+/** Runs `work` with a one-start Remote Control mark when `context` names one. */
 export function withDaemonPipelineRoute<T>(
-  selected: boolean,
+  context: DaemonPipelineRouteContext,
   work: () => Promise<T>,
 ): Promise<T> {
-  if (!selected) return work();
-  return routes.run({ claimed: false }, work);
+  if (!context.remoteControl) return work();
+  return remoteControlStarts.run({ claimed: false }, work);
 }
 
-/** Takes the open route for this start; false outside one or once taken. */
-export function claimDaemonPipelineRoute(): boolean {
-  const route = routes.getStore();
-  if (route === undefined || route.claimed) return false;
-  route.claimed = true;
+/** Takes the Remote Control mark for this start; false outside one or once taken. */
+export function claimRemoteControlPipelineStart(): boolean {
+  const mark = remoteControlStarts.getStore();
+  if (mark === undefined || mark.claimed) return false;
+  mark.claimed = true;
   return true;
 }
 

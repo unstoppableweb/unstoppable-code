@@ -68,6 +68,7 @@ export const SETTING_GROUPS = {
   slack: 'Slack',
   discord: 'Discord',
   telegram: 'Telegram',
+  linear: 'Linear app',
   github: 'GitHub App',
   observability: 'Logging and observability',
   marketing: 'Marketing site',
@@ -570,7 +571,7 @@ export const ENV_SETTINGS = {
   ),
   GCS_SHARED_CONTAINERS_BUCKET: setting(
     'storage',
-    'Bucket for shared-container artifacts on the `gcs` backend.',
+    'Bucket of the `shared-containers` object store, which holds shared artifacts, on the `gcs` backend.',
   ),
   GCS_SHARED_CONTAINERS_SIGNED_URL_TTL_SECONDS: intSetting(
     'storage',
@@ -588,13 +589,9 @@ export const ENV_SETTINGS = {
     'storage',
     'Local Google Cloud service-account key for storage and Cloud Vision on the `gcs` backend.',
   ),
-  CANOPY_SHARED_CONTAINER_PUBLICATION_DISABLED: flagSetting(
-    'storage',
-    'Disables shared-container publication.',
-  ),
   CANOPY_SHARED_CONTAINER_GC_DISABLED: flagSetting(
     'storage',
-    'Disables shared-container artifact garbage collection.',
+    'Disables shared-container and shared artifact garbage collection, including retirement of legacy worktree and Cowork shares.',
   ),
   CANOPY_SHARED_ARTIFACT_PUBLICATION_DISABLED: flagSetting(
     'storage',
@@ -876,6 +873,16 @@ export const ENV_SETTINGS = {
   DISCORD_WORKER_SHUTDOWN_CLEANUP_MS: intSetting(
     'discord',
     'Discord worker shutdown cleanup, in milliseconds.',
+  ),
+  // Linear app (CAN-10220) -------------------------------------------------
+  // The "Unstoppable" Linear OAuth app: a member links their Linear account
+  // and a Linear admin installs the app for the workspace. Both unset → the
+  // Linear flows are unavailable.
+  LINEAR_APP_CLIENT_ID: setting('linear', 'Linear OAuth app client ID.'),
+  LINEAR_APP_CLIENT_SECRET: secret(
+    'linear',
+    'Linear OAuth app client secret, for linking and installing the app.',
+    { secretFile: true },
   ),
   // Telegram (CAN-9005) ----------------------------------------------------
   // The hosted Telegram bot. Telegram is offered only where the token, the
@@ -1397,18 +1404,6 @@ export const ENV_SETTINGS = {
   WORKSPACE_FILES_ENABLED: flagSetting(
     'cloud',
     'Enables cloud workspace files on the server.',
-  ),
-  ROUTING_BACKTEST_WORKER_POLL_MS: intSetting(
-    'cloud',
-    'Routing backtest worker poll interval.',
-  ),
-  ROUTING_BACKTEST_WORKER_SHUTDOWN_DRAIN_MS: intSetting(
-    'cloud',
-    'Routing backtest worker shutdown drain.',
-  ),
-  ROUTING_BACKTEST_WORKER_SHUTDOWN_CLEANUP_MS: intSetting(
-    'cloud',
-    'Routing backtest worker shutdown cleanup.',
   ),
 
   // Internal jobs ----------------------------------------------------------

@@ -429,6 +429,8 @@ export async function prepareCliOpenCodeCapabilities(
           request.permissionPreset === 'dangerous_all'
             ? approval.check(target, display)
             : Promise.resolve({ decision: 'deny' }),
+        // Pipelines never carry a Bot chat (CAN-10173).
+        botModeToolRefusal: (): null => null,
       },
       mcpServers,
       mcpSnapshot: snapshot,

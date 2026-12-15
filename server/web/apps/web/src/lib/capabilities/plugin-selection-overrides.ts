@@ -4,6 +4,7 @@ import {
 } from '@canopy/protocol/try-it';
 import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
 import type { CapabilityUnavailable } from '@canopy/protocol/capability-bundle';
+import { keepMcpServerChoice } from '@canopy/protocol/mcp-servers';
 import {
   selectionRefOwnerKey,
   withSelectionRefOwner,
@@ -251,6 +252,33 @@ export function splitPluginSelections(
       difference(previous?.removed, desired),
     ),
   };
+}
+
+/**
+ * {@link keepMcpServerChoice} for a chat's overrides, when "All projects"
+ * moves its project's defaults from `previous` to `next` (CAN-7661).
+ */
+export function keepOverridesMcpServerChoice(
+  overrides: PluginSelectionOverrides,
+  serverId: string,
+  previous: RemoteControlChatTabPluginSelections | null,
+  next: RemoteControlChatTabPluginSelections,
+): PluginSelectionOverrides {
+  const kept = keepMcpServerChoice(
+    {
+      added: overrides.added.mcpServerRefs ?? [],
+      removed: overrides.removed.mcpServerRefs ?? [],
+    },
+    serverId,
+    effectivePluginSelections(previous, overrides).mcpServerRefs ?? [],
+    next.mcpServerRefs ?? [],
+  );
+  return kept === null
+    ? overrides
+    : {
+        added: { ...overrides.added, mcpServerRefs: [...kept.added] },
+        removed: { ...overrides.removed, mcpServerRefs: [...kept.removed] },
+      };
 }
 
 /**
@@ -503,6 +531,21 @@ export function withOnlyAllowedOrganizationOverrides(
   if (overrides === null) return null;
   const added = withOnlyAllowedOrganizationRefs(overrides.added, layer);
   return added === overrides.added ? overrides : { ...overrides, added };
+}
+
+/**
+ * The stamp of the defaults a chat's selection was worked out from, which a
+ * picker names when it saves (CAN-9977): the workspace's defaults revision,
+ * then the organization's when the chat has that layer. Stored versions, so it
+ * means the same after a restart and on every server.
+ */
+export function pluginDefaultsRevision(
+  workspaceRevision: number,
+  organizationDefaults: OrganizationDefaultsLayer | null | undefined,
+): string {
+  return organizationDefaults == null
+    ? String(workspaceRevision)
+    : `${String(workspaceRevision)}.${String(organizationDefaults.revision)}`;
 }
 
 /** The organization defaults revision a chat reads now; null = no layer. */

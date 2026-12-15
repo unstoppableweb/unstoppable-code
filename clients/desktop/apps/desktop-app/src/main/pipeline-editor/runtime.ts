@@ -282,8 +282,7 @@ function stoppedTurnResponse(): AppAdvisorActionResponse {
     ok: false,
     error: {
       code: 'execution_failed',
-      message:
-        'The turn was stopped, so the automation was not read or changed.',
+      message: 'The turn was stopped, so the schedule was not read or changed.',
     },
   };
 }

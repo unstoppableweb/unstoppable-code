@@ -26,6 +26,10 @@ import {
   type HelperAgentPluginRuntime,
 } from '@canopy/desktop-shared/lib/helper-agent-plugins';
 import type { HelperUsage } from '@canopy/execution-engine/lib/helper-usage';
+import {
+  isIsolatedHelperOmittedEnv,
+  isolatedHelperClaudeModAdmission,
+} from '@canopy/execution-engine/node/lib/isolated-helper-launch';
 import { readPreferencesFile } from '../lib/preferences-store';
 import {
   getClaudeWorkerSessionService,
@@ -84,6 +88,12 @@ export interface StructuredHelperDispatchOptions<
   /** Local terminal-worker validation only; generation still uses schema. */
   resultValidationSchema?: Record<string, unknown>;
   onResultRejected?: (payload: unknown) => void;
+  /**
+   * Launch as the daemon's Claude helper does (isolated-helper-launch.ts): no
+   * settings file, plugin, MCP server or tool, and never a terminal worker,
+   * which reads the person's settings. Codex helpers don't read it.
+   */
+  isolated?: boolean;
 }
 
 function reportToolAllowName(): string {
@@ -408,6 +418,20 @@ export async function runStructuredHelper<T>(
     (options.executionHarness ?? getExecutionHarnessForModel(options.model)) ===
       'claude' &&
     !hasLocalClaudeRuntime(pluginRuntime);
+
+  if (options.isolated)
+    return runClaudeStructuredHelperQuery({
+      ...options,
+      // Whatever the caller passed, no plugin or MCP server loads.
+      pluginRuntime: emptyHelperAgentPluginRuntime(),
+      spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
+      tools: [],
+      allowedTools: [],
+      settingSources: [],
+      strictMcpConfig: true,
+      omitEnv: isIsolatedHelperOmittedEnv,
+      claudeModAdmission: isolatedHelperClaudeModAdmission(options.repoPath),
+    });
 
   if (!shouldUseWorker) {
     return runClaudeStructuredHelperQuery({

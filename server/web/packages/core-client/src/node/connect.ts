@@ -34,6 +34,12 @@ export interface CanopyConnectOptions {
   readonly timeoutMs?: number;
   /** Cancels setup. After `connectCanopyClient` succeeds, aborting closes the client. */
   readonly signal?: AbortSignal;
+  /**
+   * Sees each authenticated connection as soon as it opens, before
+   * initialize: a caller budgeting sockets can follow one that setup then
+   * closes (its `transportClosed`) and never hands back.
+   */
+  readonly onConnection?: (connection: CanopyFramedConnection) => void;
 }
 
 const ignore = (): void => {};
@@ -171,6 +177,11 @@ export function connectCanopyClient<
     options,
     async (scope) => {
       const connection = await openFramed(options.endpoint, scope);
+      try {
+        options.onConnection?.(connection);
+      } catch {
+        // An observer never fails the connection it observes.
+      }
       const initializing = createCanopyClient<Q, I, S>({
         ...options,
         connection,

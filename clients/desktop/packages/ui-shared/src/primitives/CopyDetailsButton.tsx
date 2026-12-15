@@ -1,4 +1,4 @@
-import { useCallback, type JSX } from 'react';
+import { useCallback, type JSX, type MouseEvent } from 'react';
 import { Button, type ButtonSize } from './Button';
 import { NoticeButton } from './Notice';
 import { CopyStatusRegion, useAnnouncedCopy } from './copy-feedback';
@@ -39,9 +39,13 @@ export function CopyDetailsButton({
     failureAnnouncement: "Couldn't copy to the clipboard",
     ...(write !== undefined ? { write } : {}),
   });
-  const onClick = useCallback((): void => {
-    void copy(details);
-  }, [copy, details]);
+  const onClick = useCallback(
+    (event: MouseEvent<HTMLButtonElement>): void => {
+      // Write through the window the button is in; see CopyButton.
+      void copy(details, event.currentTarget.ownerDocument);
+    },
+    [copy, details],
+  );
   // Copy details intentionally shrinks to fit Copied (#13811, reverting
   // #13439). Other copy controls reserve their width per docs/design/motion.md.
   const content = copied ? 'Copied' : label;

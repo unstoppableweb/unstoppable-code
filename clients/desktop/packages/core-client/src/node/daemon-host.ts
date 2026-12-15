@@ -441,7 +441,12 @@ export function createCanopyDaemonHostLaunch(
             }
           : {}),
       };
-      for (const name of ['CANOPY_DATA_DIR', 'CANOPY_SECURE_DATA_DIR']) {
+      for (const name of [
+        'CANOPY_DATA_DIR',
+        'CANOPY_SECURE_DATA_DIR',
+        // The daemon honours it only in dev and test builds (CAN-7524).
+        'CANOPY_BUNDLED_RESOURCES_DIR',
+      ]) {
         const values = Object.entries(options.environmentSource)
           .filter(
             ([key, value]) =>
@@ -455,13 +460,16 @@ export function createCanopyDaemonHostLaunch(
         // Owned children need not inherit the launcher's working directory.
         if (value) env[name] = paths.resolve(value);
       }
-      // CAN-9911 / CAN-9912: forward optional provider config directories so
-      // core-daemon reads the same Codex/Claude homes as its launcher. Omit
-      // conflicting case variants or control characters rather than blocking
-      // daemon startup.
+      // CAN-9911 / CAN-9912: forward optional provider config locations so
+      // core-daemon reads the same Codex, Claude, T3 Code and OpenCode stores
+      // as its launcher (the external project presence probe reads all four).
+      // Omit conflicting case variants or control characters rather than
+      // blocking daemon startup.
       for (const providerDirKey of [
         'CODEX_HOME',
         'CLAUDE_CONFIG_DIR',
+        'T3CODE_HOME',
+        'OPENCODE_DB',
       ] as const) {
         const values = Object.entries(options.environmentSource)
           .filter(
@@ -556,6 +564,9 @@ export function createCanopyDaemonHostLaunch(
         const launchDetails = canopyLaunchDetails({
           nativeStage: field(error, 'reason'),
           errno: field(error, 'spawnErrno'),
+          win32Error: field(error, 'spawnWin32'),
+          // Tells the process start's own refusal from another step's errno.
+          operation: 'spawn',
         });
         const details = Object.keys(launchDetails).length
           ? launchDetails

@@ -95,22 +95,59 @@ export function refreshCloudChatFiles(
       }[]
     | undefined,
   chatId: string,
-  client?: { refreshChatFiles(chatId: string): void } | null,
+  client?: {
+    refreshChatFiles(chatId: string): void;
+    refreshWorkspaceFiles(workspaceLocalId: string): boolean;
+  } | null,
 ): void {
-  client?.refreshChatFiles(chatId);
   const workspaceLocalId = chatSummaries?.find(
     (summary) => summary.chatId === chatId,
   )?.workspaceLocalId;
-  if (workspaceLocalId === undefined) return;
+  if (workspaceLocalId === undefined) {
+    // The client may still find the chat's workspace from its file roots.
+    client?.refreshChatFiles(chatId);
+    return;
+  }
+  const key = normalizeWorkspaceId(workspaceLocalId);
   // Mid-turn, every tab following the chat hears its own files items, so a
   // broadcast would refresh the others twice per window; others catch up at
   // the turn's end, as with the removed stream.
-  if (client === undefined)
+  if (client === undefined) {
+    // A turn's end refreshes the whole workspace: a waiting refresh is moot.
+    if (midTurnWindows.has(key)) midTurnWindows.set(key, null);
     publishCloudWorkspaceFilesMutation(workspaceLocalId);
-  // shortcut: the 2 s files window is per chat stream, so N turns running in
-  // one workspace can refresh it up to N times per window; coalesce per
-  // workspace if concurrent turns supersede reads.
-  else notify(workspaceLocalId);
+  } else
+    // By the workspace named now: the chat may be archived when this runs.
+    coalesceMidTurnRefresh(key, () => {
+      // A client disposed meanwhile (a sign-out) refreshes nothing.
+      if (client === null || client.refreshWorkspaceFiles(workspaceLocalId))
+        notify(workspaceLocalId);
+    });
+}
+/**
+ * The web core sends a chat's `files` item at most once per 2 s
+ * (`LIVE_FILES_MS`), but per chat: several turns in one workspace would each
+ * refresh it. Mid-turn, a workspace refreshes at once, then at most once more
+ * per window, with the latest signal (CAN-9502). A turn's end is not held.
+ */
+const MID_TURN_FILES_MS = 2_000;
+const midTurnWindows = new Map<string, (() => void) | null>();
+function coalesceMidTurnRefresh(
+  workspaceId: string,
+  refresh: () => void,
+): void {
+  if (midTurnWindows.has(workspaceId)) {
+    midTurnWindows.set(workspaceId, refresh);
+    return;
+  }
+  midTurnWindows.set(workspaceId, null);
+  // Armed first, so a refresh that throws cannot hold the window open.
+  setTimeout(() => {
+    const pending = midTurnWindows.get(workspaceId);
+    midTurnWindows.delete(workspaceId);
+    if (pending) coalesceMidTurnRefresh(workspaceId, pending);
+  }, MID_TURN_FILES_MS);
+  refresh();
 }
 export class CloudWorkspaceFileRequestError extends Error {
   constructor(

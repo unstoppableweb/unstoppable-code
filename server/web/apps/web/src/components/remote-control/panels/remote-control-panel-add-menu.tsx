@@ -204,7 +204,7 @@ export function RemoteControlPanelAddTabMenu({
       : [
           {
             testId: 'panel-add-menu-item-file-explorer',
-            label: 'File Explorer',
+            label: 'File explorer',
             icon: <FolderIcon />,
             onActivate: (): void => {
               onSelect('file-explorer');

@@ -127,7 +127,7 @@ export function useCustomizeWorkflowActions({
           .getState()
           .updateActivity({ id: entry.ref.activityId, enabled });
         if (!response.ok) {
-          throw new Error(response.error ?? 'Could not update the automation.');
+          throw new Error(response.error ?? 'Could not update the workflow.');
         }
       },
       onRunNow: async (entry): Promise<void> => {
@@ -144,7 +144,7 @@ export function useCustomizeWorkflowActions({
           .getState()
           .runNow(activity.id);
         if (!response.ok) {
-          throw new Error(response.error ?? 'Could not start the automation.');
+          throw new Error(response.error ?? 'Could not start the workflow.');
         }
       },
       onEdit: (entry): void => {

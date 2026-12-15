@@ -10,7 +10,7 @@ interface GitHubCloudSettingsProps {
 }
 
 /**
- * The Integrations tab's client body. It mounts the one "GitHub for cloud"
+ * The Git page's GitHub card. It mounts the one "GitHub for cloud"
  * controller for the page and hands it to the Settings card: the controller
  * owns loading, the live check, Connect and Disconnect, so nothing below it
  * mounts a second one (a second controller would double the callback

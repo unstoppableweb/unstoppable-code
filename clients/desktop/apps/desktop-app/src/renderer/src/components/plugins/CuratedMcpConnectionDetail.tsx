@@ -43,8 +43,15 @@ import {
   ErrorBanner,
   Notice,
 } from '@canopy/ui-shared/components';
-import { McpAccountProjectsSection } from '@canopy/ui-app';
-import { hasMcpServerRef } from '@canopy/ui-app/capability';
+import {
+  McpAccountProjectsSection,
+  McpSignInPlacementPicker,
+  type McpSignInPlacementOffer,
+} from '@canopy/ui-app';
+import {
+  hasMcpServerRef,
+  mcpSignInPlacementBesideConnect,
+} from '@canopy/ui-app/capability';
 import {
   MCP_SHARED_ACROSS_HARNESSES,
   MCP_WORKSPACE_SETTINGS_HINT,
@@ -169,6 +176,15 @@ type CuratedMcpConnectionDetailProps = McpConnectionSource & {
    */
   renderAccounts?: (accountDetails: ReactNode) => ReactNode;
   /**
+   * Where the first account goes once signed in (CAN-8552): offered beside
+   * Connect while the person has no account, recorded as Connect starts it.
+   */
+  signInPlacement?: {
+    readonly offer: McpSignInPlacementOffer;
+    /** Returns the attempt the sign-in carries, if it records one. */
+    readonly begin: (configId: string) => string | null;
+  } | null;
+  /**
    * Host-owned primary, such as the shared Try it / Install CTA (CAN-4359).
    * When present it replaces the internal Add/Connect primary; the move to
    * the account joins the secondary actions so nothing is lost.
@@ -206,6 +222,8 @@ interface AccountSetupRequest {
   endpointUrl?: string;
   /** The device server the connection replaces once it connects. */
   replaces?: DeviceReplacement;
+  /** The "All projects" choice the sign-in carries (CAN-8552). */
+  placementAttemptId?: string;
   /**
    * The account signed in when the dialog opened. Credentials typed into the
    * dialog are bound to it: a sign-in change closes the dialog, and the start
@@ -252,6 +270,20 @@ function connectionCopyState(input: {
     ? 'account-not-connected'
     : 'device-not-connected';
 }
+
+/** How a device server goes to the account (see `deviceAccountRoute`). */
+type DeviceAccountRoute =
+  | {
+      readonly kind: 'reuse';
+      readonly replaces: DeviceReplacement;
+      readonly connection: AccountMcpConnection;
+    }
+  | {
+      readonly kind: 'sign-in';
+      readonly entry: CuratedMcpServerEntry;
+      readonly configId: string;
+      readonly replaces: DeviceReplacement;
+    };
 
 /** The device server to replace, as it was when the move started. */
 interface DeviceReplacement extends CuratedMcpReplacedDeviceServer {
@@ -440,6 +472,7 @@ function AppMcpConnectionDetail({
   otherVersions,
   identity,
   renderAccounts,
+  signInPlacement = null,
 }: CuratedMcpConnectionDetailProps): JSX.Element {
   // The cloud account never connects a desktop-only server (REG-3035), so an
   // account connection made before it was marked never backs this card: no
@@ -853,6 +886,12 @@ function AppMcpConnectionDetail({
       (handler === 'canopy' && !pairedWindow
         ? loginOutcome === 'usable'
         : auth?.authStatus === 'connected');
+  // The choice beside Connect, while it shows (Rule P, CAN-8552): the picker
+  // renders from it, and only Connect beside it begins an attempt.
+  const shownPlacement = mcpSignInPlacementBesideConnect(signInPlacement, {
+    connected: connected === true,
+    accountConnection: accountConnection !== undefined,
+  });
   useEffect(() => {
     if (
       !waiting ||
@@ -1027,19 +1066,26 @@ function AppMcpConnectionDetail({
     async (
       catalogEntry: CuratedMcpServerEntry,
       configId: string,
-      replaces?: DeviceReplacement,
+      replaces: DeviceReplacement | undefined,
+      // Begun only by the Connect beside the shown choice (Rule P, CAN-8552);
+      // its setup dialogs carry it on.
+      placementAttemptId: string | null,
     ): Promise<void> => {
+      const placement =
+        placementAttemptId === null ? {} : { placementAttemptId };
       const step = accountMcpCatalogConnectStep(catalogEntry, configId);
       if (step.kind === 'setup') {
         await openAccountSetup({
           entry: step.entry,
           configId: step.configId,
           ...(replaces ? { replaces } : {}),
+          ...placement,
         });
         return;
       }
       await accountActions.connect(step.serverKey, step.configId, {
         ...(accountFlowKey ? { pendingKey: accountFlowKey } : {}),
+        ...placement,
         onStarted: () => installFoldedPlugin(),
         onOAuthClientRequired: (clientSetup): void =>
           void openAccountSetup({
@@ -1047,6 +1093,7 @@ function AppMcpConnectionDetail({
             configId,
             clientSetup,
             ...(replaces ? { replaces } : {}),
+            ...placement,
           }),
         ...(replaces
           ? {
@@ -1067,13 +1114,13 @@ function AppMcpConnectionDetail({
     ],
   );
   /**
-   * Where a device server signs in next, under the shared Add rule. True
-   * when the account took it: the account signs in (or an existing account
-   * connection is reused) and the device server is replaced once connected.
+   * Where a device server signs in next, under the shared Add rule: null
+   * when the account doesn't take it, else the account connection reused or
+   * the account sign-in, replacing the device server once connected.
    */
-  const signInThroughAccount = useCallback(
-    async (current: McpServerDataView): Promise<boolean> => {
-      if (!entry) return false;
+  const deviceAccountRoute = useCallback(
+    (current: McpServerDataView): DeviceAccountRoute | null => {
+      if (!entry) return null;
       const target = curatedMcpAddTarget(entry, {
         accountConnectionsEnabled,
         accountConnectionsAvailable,
@@ -1083,24 +1130,39 @@ function AppMcpConnectionDetail({
           : {}),
       });
       if (target.kind !== 'account' || !target.replacesDeviceServer)
-        return false;
+        return null;
       const replaces: DeviceReplacement = {
         ...target.replacesDeviceServer,
         fingerprint: stableStringify(current),
       };
-      if (accountConnectionBehindDevice?.status === 'CONNECTED')
-        await replaceDeviceServer(replaces, accountConnectionBehindDevice);
-      else await connectAccount(entry, target.configId, replaces);
-      return true;
+      return accountConnectionBehindDevice?.status === 'CONNECTED'
+        ? { kind: 'reuse', replaces, connection: accountConnectionBehindDevice }
+        : { kind: 'sign-in', entry, configId: target.configId, replaces };
     },
     [
       accountConnectionBehindDevice,
       accountConnectionsAvailable,
       accountConnectionsEnabled,
-      connectAccount,
       entry,
-      replaceDeviceServer,
     ],
+  );
+  /** Takes a device server to the account along its route. */
+  const signInThroughAccount = useCallback(
+    async (
+      route: DeviceAccountRoute,
+      placementAttemptId: string | null,
+    ): Promise<void> => {
+      if (route.kind === 'reuse')
+        await replaceDeviceServer(route.replaces, route.connection);
+      else
+        await connectAccount(
+          route.entry,
+          route.configId,
+          route.replaces,
+          placementAttemptId,
+        );
+    },
+    [connectAccount, replaceDeviceServer],
   );
 
   const connect = useCallback(async (): Promise<void> => {
@@ -1130,14 +1192,29 @@ function AppMcpConnectionDetail({
       // the account rather than creating anything.
       if (!current && entry && accountConnection) {
         if (accountConnection.status !== 'CONNECTED')
-          await connectAccount(entry, accountConnection.configId);
+          await connectAccount(
+            entry,
+            accountConnection.configId,
+            undefined,
+            null,
+          );
         return;
       }
       if (deviceId && (!current || !definitionIsCurrent())) {
         void refresh(true, true);
         return;
       }
-      if (current && (await signInThroughAccount(current))) return;
+      const route = current ? deviceAccountRoute(current) : null;
+      if (route) {
+        // A device copy that isn't connected signs in beside the choice.
+        await signInThroughAccount(
+          route,
+          route.kind === 'sign-in'
+            ? (shownPlacement?.begin(route.configId) ?? null)
+            : null,
+        );
+        return;
+      }
       if (!current) {
         if (!entry)
           throw new Error(
@@ -1149,7 +1226,12 @@ function AppMcpConnectionDetail({
           accountConnectionsAvailable,
         });
         if (target.kind === 'account') {
-          await connectAccount(entry, target.configId);
+          await connectAccount(
+            entry,
+            target.configId,
+            undefined,
+            shownPlacement?.begin(target.configId) ?? null,
+          );
           return;
         }
         if (pairedWindow) return;
@@ -1296,6 +1378,8 @@ function AppMcpConnectionDetail({
     pairedWindow,
     startProvider,
     pageOwnedSignIn,
+    deviceAccountRoute,
+    shownPlacement,
     signInThroughAccount,
     refresh,
     reportDetailPending,
@@ -1309,7 +1393,9 @@ function AppMcpConnectionDetail({
     setSaving(true);
     clearErrors();
     try {
-      await signInThroughAccount(current);
+      // The choice isn't shown beside this move, so it places nothing.
+      const route = deviceAccountRoute(current);
+      if (route) await signInThroughAccount(route, null);
     } catch (cause) {
       if (mounted.current)
         setError(cause instanceof Error ? cause.message : String(cause));
@@ -1325,6 +1411,7 @@ function AppMcpConnectionDetail({
     accountFlowKey,
     accountSignIn,
     clearErrors,
+    deviceAccountRoute,
     reportDetailPending,
     signInThroughAccount,
   ]);
@@ -1764,6 +1851,13 @@ function AppMcpConnectionDetail({
                   foldedPlugin={foldedPlugin}
                   pluginInstall={pluginInstall}
                 />
+                {shownPlacement ? (
+                  <McpSignInPlacementPicker
+                    offer={shownPlacement.offer}
+                    disabled={saving || accountPending}
+                    testId="mcp-browse-detail-placement"
+                  />
+                ) : null}
                 {showWorkspaces &&
                   projectsTarget &&
                   (projectInputs.length > 0 ? (
@@ -1920,12 +2014,16 @@ function AppMcpConnectionDetail({
               configId,
               accountId,
               replaces,
+              placementAttemptId,
             } = accountSetup;
+            const placement =
+              placementAttemptId === undefined ? {} : { placementAttemptId };
             setAccountSetup(null);
             void (async (): Promise<void> => {
               await accountActions.connect(catalogEntry.key, configId, {
                 ...options,
                 ...(accountFlowKey ? { pendingKey: accountFlowKey } : {}),
+                ...placement,
                 // Bound to the account the dialog opened under; a change in
                 // between is refused before any secret leaves the renderer.
                 expectedAccountId: accountId,
@@ -1941,6 +2039,7 @@ function AppMcpConnectionDetail({
                       ? { endpointUrl: options.endpointUrl }
                       : {}),
                     ...(replaces ? { replaces } : {}),
+                    ...placement,
                   }),
                 ...(replaces
                   ? {

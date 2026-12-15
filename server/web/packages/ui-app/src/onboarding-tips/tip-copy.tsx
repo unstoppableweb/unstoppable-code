@@ -83,13 +83,14 @@ export const ONBOARDING_TIP_COPY: Readonly<
     title: () => 'Your connectors stay out of organization projects',
     body: () => 'Add one to a project to use it there.',
   },
-  // Shown only behind the Steer by default Labs experiment (CAN-7349); no
-  // surface lists it yet.
+  // Shown by `SteerByDefaultTip` behind the Steer by default Labs
+  // experiment (CAN-7355), followed by the "When a turn is running" picker.
+  // Copy approved Nov 20.
   'steer-by-default': {
     placement: 'composer',
     icon: <SteerIcon size={20} />,
-    title: () => 'Send during a reply',
-    body: () => 'Your message guides the current reply instead of waiting.',
+    title: () => 'Messages you send while a turn is running now steer it.',
+    body: () => 'Prefer to queue them instead?',
   },
   // Shown by `RecommendedConnectorsHint`, which names the organization and
   // its tools (CAN-8460); this copy is the fallback for a slot that lists it.

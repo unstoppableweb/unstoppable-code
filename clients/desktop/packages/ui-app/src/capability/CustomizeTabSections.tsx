@@ -1,6 +1,7 @@
 import { recordedErrorOf } from '@canopy/ui-shared';
 import { McpNeedsYouSection, type McpNeedsYouHost } from './McpNeedsYouSection';
 import { RecommendedConnectorsSection } from './RecommendedConnectorsSection';
+import type { RecommendedConnectorEntryFor } from './RecommendedConnectorTile';
 export type { McpNeedsYouHost } from './McpNeedsYouSection';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { MARKETPLACE_SHARE_BLOCKED_REASONS } from '@canopy/protocol/sharing';
@@ -3185,14 +3186,6 @@ function CustomizeTabSectionsBody(
     );
   }
 
-  // New Customize shows one centered spinner while the first reads are
-  // pending, so the page appears whole; past the deadline it renders what has
-  // arrived, never the skeleton.
-  if (holdForSettle) return <CustomizeFirstLoadSpinner />;
-
-  if (loading && !(readsPending && deadlinePassed))
-    return <PluginsDiscoveryListLoading />;
-
   const remainingBrowseActions =
     tab === 'workflow' &&
     !model.sections.some((section) => section.id === 'browse')
@@ -3208,6 +3201,20 @@ function CustomizeTabSectionsBody(
       customizeDiscoveryFilterCount(
         customizeDiscoveryFiltersForTab(discoveryFilters, tab),
       ) > 0);
+  // The connector's own catalog entry, whose page a recommendation card opens.
+  const recommendedEntryFor: RecommendedConnectorEntryFor = (serverKey) => {
+    const value = entries.find(
+      ({ ref }) => ref.type === 'curated-mcp' && ref.key === serverKey,
+    );
+    return (
+      value && {
+        value,
+        open: (): void => onSelectEntry(value),
+        href: hrefForEntry?.(value),
+      }
+    );
+  };
+  // Both draw the same cards in the same grid (CAN-10195).
   const needsYou =
     tab === 'app' && props.mcpNeedsYou ? (
       <McpNeedsYouSection
@@ -3215,6 +3222,8 @@ function CustomizeTabSectionsBody(
         host={props.mcpNeedsYou}
         hidden={needsYouHidden}
         onVisibleChange={setNeedsYouVisible}
+        McpServerLogoComponent={McpServerLogoComponent}
+        entryFor={recommendedEntryFor}
       />
     ) : tab === 'all' ? (
       // What the sidebar's Customize dot counts, for every member (CAN-9875).
@@ -3225,18 +3234,7 @@ function CustomizeTabSectionsBody(
         reveal={focusSection === 'recommended'}
         onRevealSettled={onFocusSectionSettled}
         McpServerLogoComponent={McpServerLogoComponent}
-        entryFor={(serverKey) => {
-          const value = entries.find(
-            ({ ref }) => ref.type === 'curated-mcp' && ref.key === serverKey,
-          );
-          return (
-            value && {
-              value,
-              open: (): void => onSelectEntry(value),
-              href: hrefForEntry?.(value),
-            }
-          );
-        }}
+        entryFor={recommendedEntryFor}
       />
     ) : null;
   // One stable place in every branch: a search or filter that empties the
@@ -3250,6 +3248,15 @@ function CustomizeTabSectionsBody(
     ) : (
       body
     );
+  // New Customize shows one centered spinner while the first reads are
+  // pending, so the page appears whole; past the deadline it renders what has
+  // arrived, never the skeleton. Recommendations don't wait for the list:
+  // they read and show on their own above it (CAN-10195).
+  if (holdForSettle) return wrapNeedsYou(<CustomizeFirstLoadSpinner />);
+
+  if (loading && !(readsPending && deadlinePassed))
+    return wrapNeedsYou(<PluginsDiscoveryListLoading />);
+
   if (model.sections.length === 0) {
     const discoveryFiltered =
       discoveryFilters !== undefined &&

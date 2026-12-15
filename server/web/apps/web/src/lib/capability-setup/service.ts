@@ -44,6 +44,7 @@ import {
   type CapabilitySetupItem,
   type CapabilitySetupItemRef,
   type CatalogOrganizationDefaultsGetResult,
+  type CatalogSuggestedBotsHideResult,
   type CatalogProjectConnectorSetup,
   type CatalogProjectSetupGetResult,
   type ResolvedProjectConnector,
@@ -206,6 +207,25 @@ export interface CapabilitySetupStore {
     viewer: OrganizationBotViewer,
     refs?: readonly CapabilitySetupSuggestedBotRef[],
   ): Promise<OrganizationBotRecord[]>;
+  /**
+   * The Bots among `botIds` (external ids) `userId` hid among
+   * `organizationId`'s suggestions (CAN-9818); others are left out.
+   */
+  suggestedBotHides(
+    userId: number,
+    organizationId: number,
+    botIds: readonly string[],
+  ): Promise<string[]>;
+  /**
+   * Sets or clears `userId`'s hide of one suggested Bot. Setting it twice
+   * keeps one (unique key); an id no Bot has sets nothing.
+   */
+  setSuggestedBotHide(
+    userId: number,
+    organizationId: number,
+    botId: string,
+    hidden: boolean,
+  ): Promise<void>;
   writeDefaults(
     organizationId: number,
     defaults: {
@@ -262,6 +282,31 @@ export class CapabilitySetupError extends Error {
     super(message);
     this.name = 'CapabilitySetupError';
   }
+}
+
+/**
+ * A project setup's item list as stored (CAN-10044): de-duplicated, and
+ * refused when a marketplace plugin names a commit. Released desktops read
+ * the setup with a schema that refuses a pin, so a stored one would fail
+ * their whole organization layer read. Checked before de-duplication, whose
+ * key ignores the pin.
+ */
+function storedSetupItemRefs(
+  refs: readonly CapabilitySetupItemRef[],
+): CapabilitySetupItemRef[] {
+  if (
+    refs.some(
+      (ref) =>
+        ref.kind === 'marketplacePlugin' &&
+        (ref.ref.type === 'plugin' || ref.ref.type === 'claude_plugin') &&
+        ref.ref.revision !== undefined,
+    )
+  )
+    throw new CapabilitySetupError(
+      'invalidItem',
+      'A project’s setup can’t pin a plugin to a commit.',
+    );
+  return uniqueCapabilitySetupItemRefs(refs);
 }
 
 const notFound = (what: string) =>
@@ -675,19 +720,26 @@ export async function getOrganizationCapabilityDefaults(
       ? store.organizationBots(organization.id, { userId, editor: true })
       : Promise.resolve<OrganizationBotRecord[]>([]),
   ]);
+  const suggested = await describeSuggestedBots(
+    store,
+    organization.id,
+    { userId },
+    storedSuggestedBots(stored.suggestedBotItems),
+  );
   return {
     organizationId: organization.externalId,
     revision: stored.revision,
     suggestedBots: suggestedBotsBlock(
-      await describeSuggestedBots(
-        store,
-        organization.id,
-        { userId },
-        storedSuggestedBots(stored.suggestedBotItems),
-      ),
+      suggested,
       sharedBots
         .slice(0, CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT)
         .map(suggestedBotItem),
+      // Rule R (CAN-9818): only the reader's own hides of Bots listed now.
+      await store.suggestedBotHides(
+        userId,
+        organization.id,
+        suggested.map((item) => item.ref.botId),
+      ),
     ),
     items: await describe(store, organization.id, storedDefaults(stored.items)),
     candidates: owned.slice(0, CAPABILITY_SETUP_ITEM_LIMIT * 4).map(
@@ -714,6 +766,51 @@ export async function getOrganizationCapabilityDefaults(
       candidates: connectorCandidates(ownedConnections),
     },
   };
+}
+
+/**
+ * Sets or clears the caller's own Hide of one suggested Bot (CAN-9818).
+ * Setting it needs the caller to be a member and the Bot to be suggested to
+ * them now (rule W); clearing touches only the caller's own row, so it always
+ * succeeds. The refusal never repeats the request.
+ */
+export async function hideSuggestedBot(
+  store: CapabilitySetupStore,
+  userId: number,
+  params: {
+    readonly organizationId: string;
+    readonly botId: string;
+    readonly hidden: boolean;
+  },
+): Promise<CatalogSuggestedBotsHideResult> {
+  const botId = params.botId.toLowerCase();
+  const answer = {
+    organizationId: params.organizationId,
+    botId,
+    hidden: params.hidden,
+  };
+  if (!params.hidden) {
+    const organization = await store.organization(params.organizationId);
+    if (organization)
+      await store.setSuggestedBotHide(userId, organization.id, botId, false);
+    return answer;
+  }
+  const { organization } = await organizationForMember(
+    store,
+    userId,
+    params.organizationId,
+  );
+  const stored = await store.readDefaults(organization.id);
+  const suggested = await describeSuggestedBots(
+    store,
+    organization.id,
+    { userId },
+    storedSuggestedBots(stored.suggestedBotItems),
+  );
+  if (!suggested.some((item) => item.ref.botId === botId))
+    throw notFound('suggested Bot');
+  await store.setSuggestedBotHide(userId, organization.id, botId, true);
+  return answer;
 }
 
 export async function updateOrganizationCapabilityDefaults(
@@ -1031,7 +1128,8 @@ export async function updateProjectCapabilitySetup(
       'permissionDenied',
       'Only someone who may administer the project changes its setup.',
     );
-  const added = uniqueCapabilitySetupItemRefs(input.added);
+  const added = storedSetupItemRefs(input.added);
+  const removed = storedSetupItemRefs(input.removed);
   await assertOwnedItems(store, access.organization.id, added, true);
   const connectors = await projectConnectorsToWrite(
     store,
@@ -1042,7 +1140,7 @@ export async function updateProjectCapabilitySetup(
   const setup: StoredProjectCapabilitySetup = {
     version: 1,
     added,
-    removed: uniqueCapabilitySetupItemRefs(input.removed),
+    removed,
     dismissedRecommendations: [...new Set(input.dismissedRecommendations)],
     ...(connectors === undefined ? {} : { connectors }),
   };

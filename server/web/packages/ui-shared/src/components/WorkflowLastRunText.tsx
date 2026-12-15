@@ -86,7 +86,6 @@ export function WorkflowLastRunText({
       <StatusGlyph
         state={WORKFLOW_LAST_RUN_GLYPHS[lastRun.state]}
         dataTestId={dataTestId}
-        tone="state"
       />
       <span className="truncate">
         <span className="fg-primary">

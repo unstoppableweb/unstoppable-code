@@ -13,6 +13,7 @@ import {
   ChoiceListContext,
   type ChoiceListContextValue,
 } from './choice-list-context';
+import { OverlayScrollArea } from './OverlayScrollArea';
 
 /**
  * A short list of choices the person ticks in place (projects to index,
@@ -20,7 +21,8 @@ import {
  * web.
  *
  * - Box: a hairline inset edge on the 8px radius, with hairline dividers
- *   between rows. It scrolls when the caller caps its height.
+ *   between rows. It scrolls when the caller caps its height, in an overlay
+ *   scroller, so the rows keep one width whether or not it scrolls.
  * - Row: `ChoiceField layout="row"`, a label around a native checkbox or
  *   radio, so a click anywhere on the row toggles it and the input keeps its
  *   role and checked state. Selection is the mark alone; the row takes no
@@ -71,14 +73,24 @@ export const ChoiceList = forwardRef<HTMLDivElement, ChoiceListProps>(
     return (
       <ChoiceListContext.Provider value={context}>
         <div
-          ref={ref}
-          role={radio ? 'radiogroup' : 'group'}
-          aria-label={ariaLabel}
-          onKeyDown={onKeyDown}
-          data-testid={dataTestId}
-          className={`flex flex-col divide-y overflow-y-auto rounded-lg ${HAIRLINE_INSET_RING_CLASS} ring-line-base ${height === 'bounded' ? 'max-h-72' : ''} ${className}`}
+          className={`flex flex-col overflow-hidden rounded-lg ${HAIRLINE_INSET_RING_CLASS} ring-line-base ${height === 'bounded' ? 'max-h-72' : ''} ${className}`}
         >
-          {children}
+          <OverlayScrollArea
+            viewportRef={ref}
+            viewportProps={{
+              role: radio ? 'radiogroup' : 'group',
+              'aria-label': ariaLabel,
+              onKeyDown,
+              ...(dataTestId === undefined
+                ? {}
+                : { 'data-testid': dataTestId }),
+            }}
+            viewportClassName="overflow-x-hidden"
+            // Clear of the box's 12px corners.
+            thumbEndInset={12}
+          >
+            <div className="flex flex-col divide-y">{children}</div>
+          </OverlayScrollArea>
         </div>
       </ChoiceListContext.Provider>
     );

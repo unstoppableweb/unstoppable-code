@@ -89,6 +89,13 @@ export type SharedCollectionExternalPluginItem = (
   | ShareableCodexPluginRef
 ) & {
   required?: boolean;
+  /**
+   * The commit the sharer reviewed (CAN-10044 rule C6): only on a GitHub
+   * `claude_plugin` member of a public snapshot read as plugin reader 2.
+   * Every parser drops it; the install passes it to main, which installs
+   * that commit or refuses the member.
+   */
+  revision?: string;
 };
 
 /**
@@ -216,6 +223,12 @@ export interface SharedCollectionDetail extends SharedCollectionSummary {
   collection: SharedCollectionDocument;
   /** Resolved inline custom skills referenced by `collection.items`. */
   customSkills: SharedSkillDetail[];
+  /**
+   * Set only on a desktop read too large to hold whole: `customSkills` is
+   * absent (its texts were left out), while `collection` and `rawCollection`
+   * are complete. Enough to open or update the share; never to import it.
+   */
+  customSkillsOmitted?: true;
   distributionMode?: PipelineDistributionMode;
   package?: PipelinePackageSummary;
 }

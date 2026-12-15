@@ -129,6 +129,8 @@ export async function openAntigravityAppTools(input: {
       projectId: options.projectId,
       worktreeId: options.worktreeId,
       chatId: options.chatId,
+      // A chat tab's own turns: the Bot mode gate reads them (CAN-10162 C4).
+      chatTurn: true,
       // CAN-8019: the automation turn's republish context.
       ...artifactRepublishRuntimeFields(options),
       interfaceTools: options.interfaceTools ?? [],

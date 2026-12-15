@@ -38,6 +38,10 @@ import {
   BOT_QUERY_DEFINITIONS,
   BOT_STREAM_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
+  CORE_HOOK_QUEUE_GRANTS,
+  CORE_HOOK_QUEUE_INSTRUCTION_DEFINITIONS,
+  CORE_HOOK_QUEUE_QUERY_DEFINITIONS,
+  CORE_HOOK_QUEUE_STREAM_DEFINITIONS,
   CORE_MANAGED_DELEGATION_HOST_INSTRUCTION_DEFINITIONS,
   CORE_MANAGED_DELEGATION_HOST_STREAM_DEFINITIONS,
   CORE_MEMORY_INSTRUCTION_DEFINITIONS,
@@ -57,8 +61,10 @@ import {
   MUTATION_FENCE_GRANTS,
   OPERATION_LEDGER_GRANTS,
   PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+  PIPELINE_DEFINITION_QUERY_DEFINITIONS,
   SESSION_EVENTS_OWNER,
   WORKER_AGENT_GRANTS,
+  WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS,
   WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS,
@@ -99,6 +105,12 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
     // Only over the owner connection (CAN-6986 L3): the ledger's internal
     // reads and writes, where the daemon holds it, until E1 (CAN-4729).
     ...CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
+    // Only over the owner connection (CAN-9910): receipt ops require the
+    // ownerImport grant that the owner session holds.
+    'core.pipeline.definition.receipt.get':
+      PIPELINE_DEFINITION_QUERY_DEFINITIONS[
+        'core.pipeline.definition.receipt.get'
+      ],
     // CAN-9910: Bot home settings, proposal, and legacy migration reads over the proven owner connection.
     'core.bots.settings.get': BOT_QUERY_DEFINITIONS['core.bots.settings.get'],
     'core.bots.proposals.get': BOT_QUERY_DEFINITIONS['core.bots.proposals.get'],
@@ -114,6 +126,8 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
       BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS['core.bots.legacyMigration.list'],
     // CAN-10157: Bot-mode approvals, owner only (the daemon serves them).
     ...BOT_APPROVAL_QUERY_DEFINITIONS,
+    // CAN-9909 H2 A: the hook queue and hook chat claims, owner only.
+    ...CORE_HOOK_QUEUE_QUERY_DEFINITIONS,
   },
   instructions: {
     ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
@@ -132,11 +146,23 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
       ],
     // CAN-9909 B1: the agent worker's helper requests, owner only.
     ...WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS,
+    // CAN-9909 H: listed helper kinds, sent as portable requests, owner only.
+    ...WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS,
     // Only over the owner connection (CAN-7523): the daemon serves the
     // import to its proven owner alone, until E1 (CAN-4729).
     'core.pipeline.definition.import':
       PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
         'core.pipeline.definition.import'
+      ],
+    // Only over the owner connection (CAN-9910): receipt ops require the
+    // ownerImport grant that the owner session holds.
+    'core.pipeline.definition.receipt.unpin':
+      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
+        'core.pipeline.definition.receipt.unpin'
+      ],
+    'core.pipeline.definition.receipt.recordRecovered':
+      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
+        'core.pipeline.definition.receipt.recordRecovered'
       ],
     // CAN-7991: typing only. The preferences document's owner writes
     // (`core.config.document.own`); no daemon serves them until the
@@ -195,6 +221,7 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
       CORE_MEMORY_INSTRUCTION_DEFINITIONS['core.memory.chats.learn'],
     // CAN-9912: repository shadow pins for Code Graph builds, owner only.
     ...CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
+    ...CORE_HOOK_QUEUE_INSTRUCTION_DEFINITIONS,
   },
   streams: {
     'worker.pipeline.hostRequests':
@@ -207,6 +234,7 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
     ...CORE_OPERATION_LEDGER_STREAM_DEFINITIONS,
     // CAN-9910: Bot change notifications streamed from core-daemon.
     'core.bots.events': BOT_STREAM_DEFINITIONS['core.bots.events'],
+    ...CORE_HOOK_QUEUE_STREAM_DEFINITIONS,
   },
 };
 type D = typeof ELECTRON_DAEMON_OWNER_DEFINITIONS;
@@ -413,6 +441,46 @@ let disposed = false;
 // renderer document owns it, so it lives until quit.
 const owner = new AbortController();
 
+type DaemonIdentity = ElectronDaemonOwnerClient['identity'];
+let ownerSession: ElectronDaemonSession<ElectronDaemonOwnerClient> | undefined;
+const handoffs = new Set<DaemonIdentity>();
+
+function handingOff(identity: DaemonIdentity): boolean {
+  for (const old of handoffs) {
+    if (
+      old.runtimeId === identity.runtimeId &&
+      old.daemonEpoch === identity.daemonEpoch
+    )
+      return true;
+  }
+  return false;
+}
+
+/**
+ * A taken-over daemon can have an owner lease even before the first definition
+ * call. Retire only that daemon's session and fence subscription retries until
+ * it stops publishing. Each waiter owns its hold, including on cancellation.
+ */
+export async function withDaemonOwnerLeaseReleased(
+  identity: DaemonIdentity,
+  wait: () => Promise<void>,
+): Promise<void> {
+  const hold = { ...identity };
+  handoffs.add(hold);
+  try {
+    const session = ownerSession;
+    if (
+      session &&
+      !session.signal.aborted &&
+      handingOff(session.client.identity)
+    )
+      await session.close();
+    await wait();
+  } finally {
+    handoffs.delete(hold);
+  }
+}
+
 function ownerService(): ElectronDaemonConnectionService<ElectronDaemonOwnerClient> {
   service ??= createElectronDaemonConnectionService<ElectronDaemonOwnerClient>({
     enabled: !disposed,
@@ -452,6 +520,10 @@ function ownerService(): ElectronDaemonConnectionService<ElectronDaemonOwnerClie
           dispose: (late) => late.close(),
         });
         if (found.kind !== 'live') throw ownerUnavailable();
+        if (handingOff(found.value.identity)) {
+          await found.value.close();
+          throw ownerUnavailable();
+        }
         return found.value;
       } catch (error) {
         // The daemon refused the proof: this app is not its owner.
@@ -516,11 +588,18 @@ export async function getDaemonOwnerSession(
         BOT_GRANTS.sharedUpdatesWrite,
         MEMORY_GRANTS.learn,
         REPO_SHADOW_PIN_GRANTS.pin,
+        CORE_HOOK_QUEUE_GRANTS.owner,
       ],
     },
     owner.signal,
     options,
   );
+  // The handshake may have completed just before the handoff began.
+  if (handingOff(session.client.identity)) {
+    await session.close();
+    throw ownerUnavailable();
+  }
+  ownerSession = session;
   // CAN-9909 B1: whoever opens the owner session also opens the agent
   // worker's helper owner channel, so the daemon always has an owner to ask.
   const warn = (error: unknown): void => {
@@ -567,7 +646,8 @@ export async function disposeDaemonPipelineOwner(): Promise<void> {
  *   daemon releases them, its subscription ends, or the app quits. An
  *   account-proxy, model-gateway or AI Credits route is released at once and
  *   answered `unavailable` with no env: its loopback proxy env never leaves
- *   main (CAN-9909 QR-4);
+ *   main (CAN-9909 QR-4), and main runs a helper on such a route itself
+ *   (daemon-helper-request-route.ts);
  * - `helper.route.release`: drop a lease's routes;
  * - `owner.app.isPackaged`: `app.isPackaged`;
  * - `owner.wakeLock.acquire` / `owner.wakeLock.release`: scoped holders on

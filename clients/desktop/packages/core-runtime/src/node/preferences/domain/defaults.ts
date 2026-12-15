@@ -91,13 +91,6 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   claudeModAdmissions: [],
   claudeModsDisabled: false,
   globalApprovalRules: [],
-  // Full Access is the product default, so a fresh profile is exactly the
-  // population that has never been told agents act without asking. Default the
-  // notice to NOT dismissed so a new install sees the one-time explainer once
-  // and can opt down from it; dismissing persists `true`. The approval-defaults
-  // migration separately re-arms it for an upgrading profile whose persisted
-  // posture it overwrites (CAN-3055).
-  approvalsUpgradeNoticeDismissed: false,
   // Every onboarding tip shows once on a fresh profile (CAN-4904).
   onboardingTipsDismissed: {},
   summaryModel: DEFAULT_SUMMARY_MODEL,

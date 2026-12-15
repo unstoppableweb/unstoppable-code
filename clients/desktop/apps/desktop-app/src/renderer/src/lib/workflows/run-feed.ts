@@ -8,7 +8,10 @@ import type {
   ScheduledActivityRun,
 } from '@canopy/desktop-shared/types';
 import type { ExecutionSummary } from '@canopy/execution-engine/types/pipeline';
-import type { WorkerPipelineExecutionView } from '@canopy/protocol/canopy-core';
+import {
+  AUTOMATION_HOST_UNAVAILABLE_SKIP_MESSAGE,
+  type WorkerPipelineExecutionView,
+} from '@canopy/protocol/canopy-core';
 import { compactPipelineStatusReasonLabel } from '@canopy/ui-shared/lib';
 import {
   NO_PROJECT_LABEL,
@@ -274,7 +277,7 @@ function deletedAutomationPhrases(run: ScheduledActivityRun): ActionPhrases {
   if (run.result?.appAdvisorChatId) return askPhrases(ORCHESTRATOR_LABEL);
   return {
     running: 'Running',
-    done: 'Ran an automation that was deleted',
+    done: 'Ran a workflow that was deleted',
     failed: 'The run failed',
   };
 }
@@ -355,6 +358,8 @@ function describeSkip(run: ScheduledActivityRun): string {
       return 'If command reported a result already handled, so nothing ran';
     case 'already_running':
       return 'The previous run was still going, so this one was skipped';
+    case 'host_unavailable':
+      return AUTOMATION_HOST_UNAVAILABLE_SKIP_MESSAGE.replace(/\.$/u, '');
     case undefined:
       // CAN-5782: a schedule the workflow refused records why as its error.
       return run.error ?? 'Skipped, so nothing ran';
@@ -512,7 +517,7 @@ function buildAutomationRow(
     key: automationRunKey(run.id),
     runId: run.id,
     activityId: run.activityId,
-    name: run.activityName || activity?.name || 'Automation',
+    name: run.activityName || activity?.name || 'Workflow',
     status,
     starter: automationRunStarter(run),
     where: automationRunWhere(activity?.action, run, input.names),

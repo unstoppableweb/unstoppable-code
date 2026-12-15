@@ -6,11 +6,14 @@ import {
 } from '@canopy/core-runtime/node/operations';
 import {
   BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+  BACKGROUND_SERVICE_SECURITY_POLICY_LIKELY_MESSAGE,
+  BACKGROUND_SERVICE_SECURITY_POLICY_MESSAGE,
   BackgroundServiceRefusedBeforeSaveError,
   assertBackgroundServiceReachable,
   isBackgroundServiceNotRunning,
   isRefusedBeforeSave,
 } from '../background-service-refusal';
+import type { currentSecurityPolicy } from '../background-service-refusal';
 import { TurnWorkerUnavailableError } from '../turn-runs';
 
 /*
@@ -170,6 +173,77 @@ describe('a send checks the background service before saving (CAN-6986)', () => 
       }>('../background-service-refusal').assertBackgroundServiceReachable;
       await expect(assertReachable()).resolves.toBeUndefined();
       expect(admitting).toHaveBeenCalledWith({ live });
+    },
+  );
+
+  it.each([
+    ['blocked', BACKGROUND_SERVICE_SECURITY_POLICY_MESSAGE],
+    ['likely', BACKGROUND_SERVICE_SECURITY_POLICY_LIKELY_MESSAGE],
+  ] as const)(
+    'says why when health reports a security policy block (%s), still before save',
+    async (securityPolicy, message) => {
+      const late = await lateAdmission();
+      const refused: unknown = await assertBackgroundServiceReachable({
+        securityPolicy: () => Promise.resolve(securityPolicy),
+        admitting: () => Promise.reject(late as Error),
+      }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(isRefusedBeforeSave(refused)).toBe(true);
+      expect(refused).toHaveProperty('message', message);
+    },
+  );
+
+  it('still refuses before save when the security policy read fails', async () => {
+    const late = await lateAdmission();
+    const refused: unknown = await assertBackgroundServiceReachable({
+      securityPolicy: () => Promise.reject(new Error('health unreadable')),
+      admitting: () => Promise.reject(late as Error),
+    }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(isRefusedBeforeSave(refused)).toBe(true);
+    expect(refused).toHaveProperty(
+      'message',
+      BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+    );
+  });
+
+  it.each([
+    [{ reason: 'security_policy_blocked' }, 'blocked'],
+    [
+      { reason: 'security_policy_blocked', securityPolicyLikely: true },
+      'likely',
+    ],
+    [
+      {
+        reason: 'security_policy_blocked',
+        securityPolicyLikely: true,
+        securityTools: ['crowdstrike_falcon'],
+      },
+      'blocked',
+    ],
+    [{ reason: 'start_failed' }, 'none'],
+  ] as const)(
+    "reads a security policy block from main's health (%j)",
+    async (fields, expected) => {
+      jest.resetModules();
+      jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): { getStatus: () => unknown } => ({
+          getStatus: (): unknown => ({
+            state: 'unavailable',
+            retry: 'idle',
+            sequence: 1,
+            ...fields,
+          }),
+        }),
+      }));
+      const { currentSecurityPolicy: read } = jest.requireActual<{
+        currentSecurityPolicy: typeof currentSecurityPolicy;
+      }>('../background-service-refusal');
+      await expect(read()).resolves.toBe(expected);
     },
   );
 

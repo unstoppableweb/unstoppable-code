@@ -1,11 +1,11 @@
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { AgentModelSelectionError } from '@canopy/execution-engine/lib/agent-model-selection';
 import { parseAgentRouteModelId } from '@canopy/protocol/agents';
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type { AgentDelegationResult } from '@canopy/protocol/delegation';
 import type {
   ChatTabPluginSelections,
   ModelHarness,
-  ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import {
   EMPTY_AGENT_CAPABILITIES,
@@ -68,7 +68,7 @@ export interface PreparedDelegationModel {
 /** Host-only composition. Never accept route, artifact, or auth fields from a tool. */
 export async function resolveDelegationModel(
   modelId: string,
-  thinkingLevel: ThinkingLevel | undefined,
+  thinkingLevel: StandardThinkingLevel | undefined,
   host: DelegationModelRuntimeHost,
   /** Parent workspace; an inheriting Agent runs on its default. */
   parentProjectId?: string,

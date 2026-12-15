@@ -1,4 +1,5 @@
 export {
+  GIT_ATTRIBUTE_SOURCE_MIN_VERSION,
   LINUX_SYSTEM_GIT_PATH,
   MAC_COMMAND_LINE_TOOLS_GIT_PATH,
   MAC_HOMEBREW_GIT_PATHS,
@@ -8,8 +9,10 @@ export {
   getLinuxGitCandidates,
   getMacGitCandidates,
   getWindowsGitCandidates,
+  gitVersionSupportsAttributeSource,
   isMacGitShim,
   parseGitVersion,
+  parseGitVersionNumbers,
   parseWhereExeOutput,
   selectLinuxExplicitGitChoice,
   shapeGitExecutableStatus,

@@ -25,6 +25,10 @@ import {
 } from '@canopy/desktop-shared/lib/workflow-target';
 import { portablePipelineTriggerTypes } from '@canopy/protocol/pipelines';
 import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
+import {
+  routedSendBotModeFields,
+  type RoutedBotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
 import { findActiveCustomBot } from '@canopy/app-state/bots';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
@@ -6167,6 +6171,7 @@ async function sendPipelineAssistantMessage(
   target: PipelineAssistantTarget & { chatId: string },
   text: string,
   checkTarget: () => AppAdvisorActionError | null,
+  botModeOrigins: RoutedBotModeOrigins | undefined,
 ): Promise<AppAdvisorActionError | null> {
   const worktreeChat =
     useChatStore.getState().worktreeChats[
@@ -6187,6 +6192,8 @@ async function sendPipelineAssistantMessage(
       .sendMessage(text, undefined, target, undefined, {
         throwOnDispatchFailure: true,
         initiationSource: 'app_advisor',
+        // CAN-10162 C1c: the Bots main put on the call, passed as they came.
+        ...routedSendBotModeFields(botModeOrigins),
         composerAttachmentsReserved: true,
         onDispatchRejected: (refusal) => {
           if (refusal)
@@ -6239,6 +6246,7 @@ async function createPipelineAssistantChatTabResult(
   >,
   signal?: AbortSignal,
   expectedRoute?: AppAdvisorWorkflowAssistantRoute,
+  botModeOrigins?: RoutedBotModeOrigins,
 ): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
@@ -6377,6 +6385,7 @@ async function createPipelineAssistantChatTabResult(
         { ...target, chatId },
         initialMessage,
         loaded.checkTarget,
+        botModeOrigins,
       ).catch((error: unknown): AppAdvisorActionError => {
         reportClientAppError(error);
         return {
@@ -6459,6 +6468,7 @@ async function sendPipelineAssistantChatMessageResult(
     { type: 'pipeline-assistant-chat.send_message' }
   >,
   signal?: AbortSignal,
+  botModeOrigins?: RoutedBotModeOrigins,
 ): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
@@ -6486,6 +6496,7 @@ async function sendPipelineAssistantChatMessageResult(
       { ...scope, chatId: action.chatId },
       action.text,
       loaded.checkTarget,
+      botModeOrigins,
     );
     if (refused) return { ok: false, error: refused };
   } catch (error: unknown) {
@@ -7031,6 +7042,7 @@ function worktreeTabsResultForTarget(
 
 async function runWorktreeChatActionResult(
   action: Extract<AppAdvisorAction, { type: 'worktree-chat.run_chat_action' }>,
+  botModeOrigins?: RoutedBotModeOrigins,
 ): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
@@ -7058,7 +7070,13 @@ async function runWorktreeChatActionResult(
   });
 
   if (action.action === 'hand_off') {
-    await useChatStore.getState().handleStaleSessionHandOff();
+    // CAN-10162 C1c: a Bot's hand-off carries the Bots main put on the call.
+    await useChatStore
+      .getState()
+      .handleStaleSessionHandOff(
+        undefined,
+        routedSendBotModeFields(botModeOrigins),
+      );
     return {
       ok: true,
       result: {
@@ -7973,7 +7991,7 @@ async function updateSharedPipelineResult(
       ? {
           ...result.data,
           message:
-            'People using this pipeline in their automations will need to approve your changes before they run again.',
+            'People using this pipeline in their schedules will need to approve your changes before they run again.',
         }
       : result.data;
     return attachAgentArtifacts(
@@ -13714,7 +13732,7 @@ async function routeAction(
         },
       };
     case 'worktree-chat.run_chat_action':
-      return runWorktreeChatActionResult(action);
+      return runWorktreeChatActionResult(action, request.botModeOrigins);
     case 'worktree-chat.set_plan_mode': {
       const target = await resolveChatHistoryTarget(action);
       if ('error' in target) {
@@ -13929,11 +13947,16 @@ async function routeAction(
         action,
         signal,
         request.expectedWorkflowAssistantRoute,
+        request.botModeOrigins,
       );
     case 'pipeline-assistant-chat.switch_tab':
       return pipelineAssistantChatSwitchTabResult(action, signal);
     case 'pipeline-assistant-chat.send_message':
-      return sendPipelineAssistantChatMessageResult(action, signal);
+      return sendPipelineAssistantChatMessageResult(
+        action,
+        signal,
+        request.botModeOrigins,
+      );
     case 'pipeline-assistant-chat.set_model': {
       if (getProviderForModel(action.model) === 'cursor') {
         return {
@@ -15495,7 +15518,7 @@ async function routeAction(
             message:
               error instanceof Error
                 ? error.message
-                : 'Failed to load automations.',
+                : 'Failed to load workflows.',
           },
         };
       }

@@ -27,6 +27,10 @@ import {
   type ElectronDaemonOwnerClient,
 } from '../canopy-runtime/electron-daemon-owner';
 import { daemonUnreachableReason } from '../canopy-runtime/electron-daemon-connection';
+import {
+  DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID,
+  DESKTOP_PIPELINE_DEFINITIONS_CLIENT_INSTANCE_ID,
+} from '../canopy-runtime/daemon-owner-identity';
 import { logMainProcessError } from '../lib/main-process-logging';
 import {
   getDaemonPipelineExecutionHandle,
@@ -242,6 +246,15 @@ const SERVES = Object.entries(WORKER_PIPELINE_OWNER_SERVED_REVISIONS).map(
   ([kind, revision]) => ({ kind, revision }),
 );
 
+/**
+ * The clients whose keyed definition writes this app registers (CAN-7524):
+ * its definitions route and the owner session its imports ride.
+ */
+const WRITER_CLIENTS = [
+  DESKTOP_PIPELINE_DEFINITIONS_CLIENT_INSTANCE_ID,
+  DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID,
+];
+
 /** Opens the owner session and its host request subscription once; resolves when it is open. */
 export function ensureDaemonPipelineOwnerSettlement(): Promise<void> {
   if (disposed)
@@ -263,6 +276,7 @@ async function open(): Promise<void> {
   generation += 1;
   const openWith = (params: {
     serves?: typeof SERVES;
+    writerClients?: typeof WRITER_CLIENTS;
   }): Promise<
     CanopyClientStreamHandle<WorkerPipelineHostRequestsItem, object>
   > =>
@@ -273,20 +287,34 @@ async function open(): Promise<void> {
         else receive(opened.client, frame.item);
       },
     });
-  try {
+  // Each later open drops what an older daemon refuses as invalid.
+  const openWithFallbacks = async (
+    params: Parameters<typeof openWith>[0],
+    ...older: Parameters<typeof openWith>[0][]
+  ): ReturnType<typeof openWith> => {
     try {
-      opened.stream = await openWith({ serves: SERVES });
+      return await openWith(params);
     } catch (error) {
-      // A daemon from before CAN-7522 refuses `serves`, the open's only
-      // parameter, as invalid: it then opens without it, and never raises
-      // the requests this app would have said it serves.
+      const [next, ...oldest] = older;
       if (
+        next === undefined ||
         toCanopyClientError(error).payload.kind !== 'invalid_argument' ||
         subscription !== opened
       )
         throw error;
-      opened.stream = await openWith({});
+      return openWithFallbacks(next, ...oldest);
     }
+  };
+  try {
+    opened.stream = await openWithFallbacks(
+      { serves: SERVES, writerClients: WRITER_CLIENTS },
+      // A daemon from before CAN-7524's writerClients marks every keyed
+      // write as this app's, as before.
+      { serves: SERVES },
+      // A daemon from before CAN-7522 refuses `serves` as invalid: it never
+      // raises the requests this app would have said it serves.
+      {},
+    );
   } catch (error) {
     if (subscription === opened) subscription = null;
     throw error;

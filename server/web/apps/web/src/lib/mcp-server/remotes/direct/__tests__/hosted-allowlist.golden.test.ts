@@ -24,6 +24,8 @@ import {
   type HostedInvocationProfile,
 } from '@canopy/protocol/remote-control/channels';
 import {
+  HOSTED_FIRST_PARTY_CLIENTS,
+  isHostedMessagingFirstPartyClient,
   RemoteTransportDisconnectedError,
   type RemoteIpcTransport,
 } from '@canopy/protocol/remote-control';
@@ -3319,6 +3321,33 @@ describe('Slack Orchestrator session (CAN-7604)', () => {
         firstPartyClient: 'telegram',
       }),
     ).toBe(false);
+  });
+
+  it('never lets a Linear link session call anything, nor counts it a messaging channel (CAN-10227)', () => {
+    // Only the reviewed messaging channels reach the Orchestrator: an
+    // allow-list, so a first-party client added later is never one.
+    expect(
+      HOSTED_FIRST_PARTY_CLIENTS.filter(isHostedMessagingFirstPartyClient),
+    ).toEqual(['slack', 'telegram', 'discord', 'webhook']);
+    const linear = { firstPartyClient: 'linear' as const };
+    const send = {
+      schemaVersion: 1,
+      commandId: 'c',
+      projectId: 'app-advisor',
+      worktreeId: 'webhook-conversations',
+      command: { type: 'chat.send_message', ...thread, text: 'Hi' },
+    };
+    for (const [channel, arg] of [
+      ['chat:command', send],
+      ['chat:command', { ...send, worktreeId: 'linear-conversations' }],
+      ['app-advisor:messaging-turn-status', thread],
+      ['desktop:session-snapshot', {}],
+    ] as const) {
+      expect(hostedInvocationAllowed(channel, [arg], linear)).toBe(false);
+    }
+    for (const channel of HOSTED_DIRECT_CHANNELS) {
+      expect(hostedInvocationAllowed(channel, [{}], linear)).toBe(false);
+    }
   });
 
   it('pools Slack sessions apart from agents sessions, each opened with its own claim', async () => {

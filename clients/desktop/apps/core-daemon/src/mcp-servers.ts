@@ -13,8 +13,10 @@ import {
   createCoreMcpServerHandlers,
   McpServerDiskRepository,
   McpServerProbeService,
+  SAFE_MCP_SERVER_ID_RE,
   type FindMcpAccountConnection,
 } from '@canopy/core-runtime/node/catalog/mcp-servers';
+import type { McpServerData } from '@canopy/protocol/mcp-servers';
 import {
   CATALOG_GRANTS,
   CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
@@ -37,25 +39,55 @@ export const DAEMON_MCP_SERVER_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS),
 ];
 
+function daemonProcessFileLock(
+  dataRoot: string,
+): <T>(paths: readonly string[], work: () => Promise<T>) => Promise<T> {
+  return async (paths, work) => {
+    await mkdir(dataRoot, { recursive: true });
+    return withW5ProcessFileLocks(paths, { dataRoot, timeoutMs: 15_000 }, work);
+  };
+}
+
+/** The daemon's one MCP server store for a data root (CAN-3166 S11a). */
+export function createDaemonMcpServerRepository(
+  dataRoot: string,
+): McpServerDiskRepository {
+  return new McpServerDiskRepository(dataRoot, {
+    withProcessFileLock: daemonProcessFileLock(dataRoot),
+    rename: renameWithRetry,
+  });
+}
+
+/**
+ * A device server as the daemon stores it, secret values included, read
+ * strictly inside its server lease, for copying it to the cloud account
+ * (CAN-10237). Null when it is not stored; a malformed file, another
+ * server's identity or duplicate configuration ids throw, as main's reader
+ * did. Never answered to any caller.
+ */
+export function readDaemonMcpServerForCopy(
+  repository: McpServerDiskRepository,
+): (serverId: string) => Promise<McpServerData | null> {
+  return async (serverId) => {
+    // Not an id the store can hold, as main's reader answered (CAN-6176).
+    if (!SAFE_MCP_SERVER_ID_RE.test(serverId)) return null;
+    return repository.withServerMutation(
+      serverId,
+      async () =>
+        (await repository.readServerForMutation(serverId))?.server ?? null,
+    );
+  };
+}
+
 export function createDaemonMcpServersModule(options: {
   dataRoot: string;
   findAccountConnection?: FindMcpAccountConnection;
+  /** Shared with the account copy's reader, so both use one server lease. */
+  repository?: McpServerDiskRepository;
 }): RuntimeModule {
-  const withProcessFileLock = async <T>(
-    paths: readonly string[],
-    work: () => Promise<T>,
-  ): Promise<T> => {
-    await mkdir(options.dataRoot, { recursive: true });
-    return withW5ProcessFileLocks(
-      paths,
-      { dataRoot: options.dataRoot, timeoutMs: 15_000 },
-      work,
-    );
-  };
-  const repository = new McpServerDiskRepository(options.dataRoot, {
-    withProcessFileLock,
-    rename: renameWithRetry,
-  });
+  const withProcessFileLock = daemonProcessFileLock(options.dataRoot);
+  const repository =
+    options.repository ?? createDaemonMcpServerRepository(options.dataRoot);
   const os = hostPlatformOperatingSystem();
   // CAN-9905 (CAN-5920 q-27): the daemon's own PATH is system-only, so
   // probes miss Homebrew/nvm/asdf npx, node and uvx. This module owns the

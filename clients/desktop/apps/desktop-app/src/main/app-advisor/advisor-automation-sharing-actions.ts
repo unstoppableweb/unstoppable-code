@@ -162,11 +162,11 @@ async function share(
     );
   if (activity.installedFrom?.capabilityPackage)
     return refused(
-      'This automation includes packaged capabilities. Open Workflows → Automations and use Share so its dependencies can be verified and included.',
+      'This workflow includes packaged capabilities. Open Workflows → Library and use Share so its dependencies can be verified and included.',
     );
   if (automationMayUsePipelines(activity))
     return refused(
-      'This automation may run local pipelines. Open Workflows → Automations and use Share so its pipelines can be included.',
+      'This workflow may run local pipelines. Open Workflows → Library and use Share so its pipelines can be included.',
     );
   // Ownership must never be silently downgraded: a target id without a scope
   // infers the matching scope, and contradictory combinations fail loudly.
@@ -190,7 +190,7 @@ async function share(
     );
   if (!activity.remote && inferredScope === undefined)
     return refused(
-      'A first automation share requires shareScope team with teamId or organization with organizationId.',
+      'A first schedule share requires shareScope team with teamId or organization with organizationId.',
     );
   // A re-share carries the server's current contentHash and keeps the
   // existing description when the action supplies none.
@@ -207,7 +207,7 @@ async function share(
       !existing.publicShare
     )
       return refused(
-        'This automation is not shared with anyone yet. Provide shareScope team with teamId or organization with organizationId.',
+        'This schedule is not shared with anyone yet. Provide shareScope team with teamId or organization with organizationId.',
       );
     expectedContentHash = existing.contentHash;
     if (!activity.targetRequirementCleared)
@@ -329,7 +329,7 @@ async function share(
     )
   )
     return refused(
-      'The sharing server must be updated before publishing narrowed automation requirements.',
+      'The sharing server must be updated before publishing narrowed schedule requirements.',
     );
   // An existing share with no explicit ownership keeps its current owner.
   const ownerFields =

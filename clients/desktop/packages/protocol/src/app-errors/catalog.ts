@@ -115,7 +115,7 @@ export const APP_ERROR_CATALOG = {
     kind: 'input',
     recovery: 'fix_first',
     copy: {
-      title: 'An agent or automation on that computer sent this message.',
+      title: 'An agent or workflow on that computer sent this message.',
       description: 'Change or resend it on that computer.',
     },
     summary: "Remote change to a message this computer's agent sent refused",

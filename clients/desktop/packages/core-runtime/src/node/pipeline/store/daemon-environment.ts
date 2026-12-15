@@ -2,6 +2,7 @@ import { mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { pruneDamagedCopiesSync } from '../../damaged-copies';
 import { ownerFlipRecordFile } from '../../storage-records';
+import type { StorageHostPlatform } from '../../../storage';
 import { createDurableAtomicInstall } from './atomic-install';
 import type {
   PipelineDefinitionStoreEnvironment,
@@ -21,6 +22,8 @@ export interface DaemonPipelineDefinitionStoreEnvironmentOptions {
   readonly lock: StoredPipelineLock;
   /** core-platform's directory flush. */
   readonly flushDirectorySync: (directory: string) => void;
+  /** The daemon's own OS, which its writes claim (CAN-7524). */
+  readonly platform: StorageHostPlatform;
 }
 
 /**
@@ -68,6 +71,10 @@ export function createDaemonPipelineDefinitionStoreEnvironment(
       pruneDamagedCopiesSync(join(userDir(), 'index.json'));
     },
     defaultWriter: () => 'daemon',
+    // The daemon owns the definitions (CAN-9910): its index format keeps
+    // earlier builds from writing beside it.
+    claimsIndexVersion: true,
+    defaultPlatform: () => options.platform,
     writerModule: DAEMON_PIPELINE_DEFINITION_STORE_MODULE,
     ownerFlipRecordPath: () =>
       ownerFlipRecordFile(options.dataRoot, 'pipeline_definitions'),

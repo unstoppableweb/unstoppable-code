@@ -60,7 +60,6 @@ import { categoryBarChartHeight } from '../../../charts/chart-layout';
 import { memberProfileHref } from '../profile-links';
 import { formatProviderLabel } from './run-display';
 import { HeadlineCards } from './HeadlineCards';
-import { RoutingBacktestCard } from './RoutingBacktestCard';
 import {
   ACTIVITY_COLUMNS,
   DEFAULT_GRANULARITY,
@@ -70,7 +69,6 @@ import {
   DimToggle,
   MS_PER_DAY,
   PIPELINE_USAGE_COLUMNS,
-  RANGE_OPTIONS,
   StatisticsPanel,
   StatisticsToolbar,
   parseGranularity,
@@ -444,24 +442,6 @@ export function TeamStatisticsSection({
           peopleDetailed={peopleDetailed}
           onPeopleDetailedChange={setPeopleDetailed}
           peopleSharingHint={peopleSharingHint}
-          routingBacktest={(variant) => (
-            <RoutingBacktestCard
-              variant={variant}
-              subject={{
-                kind: 'organization',
-                orgId,
-                scope,
-                ...(effectiveTeamId ? { teamId: effectiveTeamId } : {}),
-                ...(userId ? { userId } : {}),
-              }}
-              rangeMs={rangeMs}
-              rangeLabel={
-                RANGE_OPTIONS.find((option) => option.ms === rangeMs)?.label ??
-                ''
-              }
-              billingHref={`/organization/${encodeURIComponent(orgId)}/settings?tab=billing`}
-            />
-          )}
         />
       )}
     </section>
@@ -483,12 +463,6 @@ interface TabContentProps {
   onPeopleDetailedChange: (detailed: boolean) => void;
   /** Data-sharing hint rendered directly above the Impact leaderboard. */
   peopleSharingHint?: JSX.Element | null;
-  /**
-   * Automatic model routing estimate for the Overview tab. It nests inside
-   * the "Auto model routing" panel when that panel shows, and stands alone
-   * otherwise.
-   */
-  routingBacktest?: (variant: 'card' | 'inset') => JSX.Element;
 }
 
 function TabContent({
@@ -503,7 +477,6 @@ function TabContent({
   peopleDetailed,
   onPeopleDetailedChange,
   peopleSharingHint = null,
-  routingBacktest,
 }: TabContentProps): JSX.Element {
   const granularity = usage.range.granularity;
   const bucketGrid = useMemo(
@@ -650,14 +623,9 @@ function TabContent({
                 subtitle="Saved by picking a model for each message, apart from subscription savings."
                 testId="auto-routing-panel"
               >
-                <div className="flex flex-col gap-4">
-                  <AutoRoutingSavingsPanel savings={usage.autoRoutingSavings} />
-                  {routingBacktest?.('inset') ?? null}
-                </div>
+                <AutoRoutingSavingsPanel savings={usage.autoRoutingSavings} />
               </StatisticsPanel>
-            ) : (
-              (routingBacktest?.('card') ?? null)
-            )}
+            ) : null}
           </section>
         </div>
       );

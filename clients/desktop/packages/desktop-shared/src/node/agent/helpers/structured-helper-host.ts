@@ -8,6 +8,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   HELPER_ON_DEVICE_UNAVAILABLE_REASON,
+  HelperPolicyBlockedError,
   HelperWorkerUnavailableError,
   helperLaunchUnavailableError,
   type CoreHelperRunResult,
@@ -198,7 +199,7 @@ export function createStructuredHelperHost(
           ...ownerFields(request),
         })
       )
-        throw new Error(request.policyRefusalMessage);
+        throw new HelperPolicyBlockedError(request.policyRefusalMessage);
       // A caller that already gave up prepares nothing.
       if (request.signal?.aborted) throw abortReason(request.signal);
       await request.prepareCwd?.();

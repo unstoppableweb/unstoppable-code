@@ -31,7 +31,6 @@ This glossary defines the words Unstoppable Code uses in the app and in these he
 - **Plan mode**: A chat setting that has the agent draft a plan for your review before it changes code. Turn it on from the composer's **+** menu in a Code chat.
 - **Project**: The folder or repository your agents work in. A Code project holds one or more git repositories, and a Work project holds files with no git features.
 - **[Remote Control](/products/remote-control)**: Follow your agents and answer their questions from a browser or the mobile app while the desktop app runs on your computer.
-- **Shared with you**: The sidebar section that lists worktrees and Work tasks other people shared with you. Open a share read-only, or make your own copy. Shares you removed are under **Past shares**, where you can restore them.
 - **Watcher**: Waits for one event, such as a chat finishing its turn or a workflow run ending, then sends a message to a chat so it can continue. Agents usually create watchers.
 - **Work**: The side of Unstoppable Code for work without code: chats, notes, and connected tools. Parts of the app label it **Cowork**.
 - **Workflow**: A job that runs on your behalf. The app names each kind by how it starts. A **Scheduled** workflow runs a chat or another workflow on a schedule, or once at a set time. An **On demand** workflow is a saved series of steps, such as agents, scripts, and checks, that you, a plan, or a hook starts. A **Watcher** waits for one event, then sends a message to a chat.

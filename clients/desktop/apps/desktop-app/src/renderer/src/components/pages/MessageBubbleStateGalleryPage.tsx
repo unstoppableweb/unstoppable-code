@@ -298,8 +298,8 @@ function MessageBubbleStateGalleryContent(): JSX.Element {
           </GallerySection>
 
           <GallerySection
-            title="Recurring automations"
-            description="Recurring automations that target a chat render as one composer notice instead of a transcript bubble."
+            title="Recurring workflows"
+            description="Recurring workflows that target a chat render as one composer notice instead of a transcript bubble."
           >
             {RECURRING_NOTICE_STATES.map((state) => (
               <RecurringNoticeRow key={state.id} state={state} />

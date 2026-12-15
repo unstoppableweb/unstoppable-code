@@ -5,6 +5,7 @@ import { useSuggestionsClaimApi } from '../suggestions/SuggestionsProvider';
 
 import {
   Button,
+  ComposerSendButton,
   ComposerTipArbiterProvider,
 } from '@canopy/ui-shared/components';
 import {
@@ -115,6 +116,11 @@ export interface ChatComposerProps {
    * Restore, is appended to the draft. Omit to take none.
    */
   readonly insertChatId?: string;
+  /**
+   * `arrow`: the standard composer's circular send (`ComposerSendButton`),
+   * as desktop's own composer draws it. Defaults to the labelled button.
+   */
+  readonly sendButton?: 'label' | 'arrow';
 }
 
 // The editable owns the composer's min/max height, overflow, and padding, so
@@ -178,6 +184,7 @@ function ChatComposerContent({
   chrome = 'divider',
   restoreDraftOnReject = false,
   insertChatId,
+  sendButton = 'label',
 }: ChatComposerProps): JSX.Element {
   // Remounting the editor (bumping the key + recreating the instance) is the
   // reliable way to clear an uncontrolled Slate editor after a send.
@@ -420,6 +427,14 @@ function ChatComposerContent({
               >
                 Stop
               </Button>
+            ) : sendButton === 'arrow' ? (
+              <ComposerSendButton
+                kind="send"
+                onSend={send}
+                disabled={!canSend}
+                pending={false}
+                dataTestId="chat-composer-send"
+              />
             ) : (
               <Button
                 variant="primary"

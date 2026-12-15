@@ -1,5 +1,6 @@
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { reconcileStoredPipelineIndex } from '@canopy/execution-engine/pipelines/store';
-import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline/daemon';
+import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline';
 import { logMainProcessWarn } from './main-process-logging';
 import { join } from 'node:path';
 import { forkHelperProcess } from './helper-process';
@@ -107,7 +108,7 @@ export async function recoverInterruptedWorkAtStartup(): Promise<void> {
   const mainChatQueueAdmitted = isMainChatQueueAdmitted();
   if (mainChatQueueAdmitted) getChatQueueService().holdDrainsForStartup();
   // Once the daemon keeps the definitions, its store reconciles the index.
-  if (!isDaemonPipelineDefinitionOwner()) {
+  if (!isDaemonPipelineDefinitionOwner(hostOperatingSystem())) {
     const reconciled = reconcileStoredPipelineIndex();
     if (!reconciled.ok)
       logMainProcessWarn(

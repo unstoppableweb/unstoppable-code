@@ -35,6 +35,10 @@ import {
   useItemStateMarks,
   type DetailMoreMenuItem,
   DetailFactError,
+  RefreshSpinner,
+  UsageRefreshButton,
+  useAccountRowSlots,
+  useInAccountRow,
 } from '@canopy/ui-shared/components';
 import { TrashIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -49,6 +53,7 @@ import {
   type McpConnectionStatusSource,
   type McpServerPlacement,
 } from '@canopy/ui-shared/lib/mcp-card-display';
+import { formatRelativeTime } from '@canopy/ui-shared/lib/format-relative-time';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import type { HostAction } from '@canopy/ui-shared/lib/host-action';
 
@@ -223,6 +228,8 @@ function McpServerHealthSectionForTarget({
   // New Customize: auth states as a colored icon and plain text, and the
   // Health row on one or two lines.
   const newCustomize = useItemStateMarks();
+  const rowSlots = useAccountRowSlots();
+  const inAccountRow = rowSlots !== null;
   const badge = resolveMcpConnectionBadge(status, accountConnectionStatus);
   const lastCheckedAt = validTimestamp(status?.lastCheckedAt);
   const testable = configs.filter(
@@ -267,6 +274,23 @@ function McpServerHealthSectionForTarget({
 
   const shownResult =
     result !== null && result.key === resultKey ? result.outcome : null;
+  // For an account's status line: this page's test, else the last recorded
+  // check, as relative time; nothing before any check.
+  const checkFailed = shownResult !== null && !shownResult.success;
+  const checkNote = checkFailed
+    ? 'Test failed just now'
+    : shownResult !== null
+      ? ' · tested just now'
+      : lastCheckedAt !== undefined
+        ? ` · tested ${formatRelativeTime(lastCheckedAt)}`
+        : null;
+  // In an account's row, a failed test turns its status dot red.
+  const setRowCheckFailed = rowSlots?.setCheckFailed;
+  useEffect(() => {
+    if (setRowCheckFailed === undefined) return undefined;
+    setRowCheckFailed(checkFailed);
+    return (): void => setRowCheckFailed(false);
+  }, [checkFailed, setRowCheckFailed]);
   const pending = pendingKey !== null;
 
   const handleTest = useCallback(async (): Promise<void> => {
@@ -372,22 +396,24 @@ function McpServerHealthSectionForTarget({
         ))}
       </Stack>
     );
+  const configSelect =
+    testable.length > 1 ? (
+      <SettingsSelect
+        aria-label="Configuration to test"
+        data-testid="mcp-health-config-select"
+        width="fit"
+        value={effectiveConfigId ?? null}
+        disabled={pending}
+        onValueChange={setSelectedConfigId}
+        options={testable.map((config) => ({
+          value: config.id,
+          label: config.name,
+        }))}
+      />
+    ) : null;
   const testButtons = (
     <div className="flex flex-wrap items-center gap-2">
-      {testable.length > 1 && (
-        <SettingsSelect
-          aria-label="Configuration to test"
-          data-testid="mcp-health-config-select"
-          width="fit"
-          value={effectiveConfigId ?? null}
-          disabled={pending}
-          onValueChange={setSelectedConfigId}
-          options={testable.map((config) => ({
-            value: config.id,
-            label: config.name,
-          }))}
-        />
-      )}
+      {configSelect}
       <UnavailableTooltip reason={testReason}>
         <Button
           variant="secondary"
@@ -401,6 +427,38 @@ function McpServerHealthSectionForTarget({
         >
           {pending ? 'Testing…' : 'Test connection'}
         </Button>
+      </UnavailableTooltip>
+    </div>
+  );
+  // In an account's row, the test is an icon after the status, as usage's
+  // "Updated 4 min ago" and its refresh button (CAN-8552).
+  const rowTestButton = (
+    <div className="flex items-center gap-2">
+      {configSelect}
+      <UnavailableTooltip reason={testReason}>
+        {testReason === undefined ? (
+          <UsageRefreshButton
+            label="Test connection"
+            testId="mcp-health-test"
+            refreshing={pending}
+            disabled={busy}
+            onRefresh={(): void => {
+              void handleTest();
+            }}
+          />
+        ) : (
+          <Button
+            variant="ghost"
+            size="compact"
+            iconOnly
+            aria-label="Test connection"
+            aria-describedby={reasonId}
+            disabled
+            data-testid="mcp-health-test"
+          >
+            <RefreshSpinner spinning={false} size="sm" />
+          </Button>
+        )}
       </UnavailableTooltip>
     </div>
   );
@@ -423,6 +481,44 @@ function McpServerHealthSectionForTarget({
     const repeatsBadge =
       onlyRow?.authStatus === 'not_configured' ||
       (onlyRow?.authStatus === 'connected' && badge.status === 'connected');
+    if (inAccountRow)
+      // In an account's row: one line, no label; the row already says
+      // Connected, so only another status shows (CAN-8552).
+      // The last check joins the row's status ("Connected · tested 4h ago")
+      // and Test connection is an icon after it; only a status the row
+      // doesn't say, and the test's result, stay here.
+      return (
+        <>
+          {rowSlots.status &&
+            checkNote !== null &&
+            createPortal(checkNote, rowSlots.status)}
+          {testConnection !== undefined &&
+            (rowSlots.actions
+              ? createPortal(rowTestButton, rowSlots.actions)
+              : rowTestButton)}
+          <Stack
+            as="section"
+            gap="inline"
+            className="min-w-0 empty:hidden"
+            data-testid="mcp-health-section"
+            aria-label={label}
+          >
+            {badge.status === 'connected' ? null : badgeNode}
+            {!repeatsBadge && authListOf(authRows)}
+            {testReason !== undefined && (
+              <span className="sr-only">
+                <UnavailableReason
+                  id={reasonId}
+                  testId="mcp-health-test-reason"
+                >
+                  {testReason}
+                </UnavailableReason>
+              </span>
+            )}
+            {shownResult !== null && <TestResultPanel outcome={shownResult} />}
+          </Stack>
+        </>
+      );
     return (
       <section
         data-testid="mcp-health-section"
@@ -649,6 +745,10 @@ function McpServerManagementActionsForTarget({
 }: McpServerManagementActionsProps): JSX.Element {
   const idPrefix = useId();
   const inlineError = useItemStateMarks();
+  // In an account's row the list says it is a cloud account: its actions go
+  // in the row's menu (CAN-8552).
+  const rowSlots = useAccountRowSlots();
+  const inAccountRow = rowSlots !== null;
   const [pending, setPending] = useState<ManagementActionId | null>(null);
   const pendingRef = useRef<ManagementActionId | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -779,6 +879,44 @@ function McpServerManagementActionsForTarget({
       action: moveToDevice,
     });
 
+  // In an account's row these are its menu's items; a blocked one says why
+  // in the menu. Republished only when what they show changes.
+  const runLatest = useRef(runAction);
+  runLatest.current = runAction;
+  const menuRows = rows.map((row) => ({
+    id: row.id,
+    label: pending === row.id ? row.pendingLabel : row.label,
+    enabled: row.action.available && pending === null && !busy,
+    reason: row.action.available ? undefined : row.action.reason,
+    run: row.action.available ? row.action.run : undefined,
+  }));
+  const menuRowsLatest = useRef(menuRows);
+  menuRowsLatest.current = menuRows;
+  const menuShape = JSON.stringify(
+    menuRows.map(({ id, label, enabled, reason }) => [
+      id,
+      label,
+      enabled,
+      reason,
+    ]),
+  );
+  useEffect(() => {
+    if (rowSlots === null) return undefined;
+    return rowSlots.contributeMenuItems(
+      `mcp-management-${idPrefix}`,
+      menuRowsLatest.current.map(({ id, label, enabled, reason }) => ({
+        id: `mcp-management-${id}`,
+        label,
+        disabled: !enabled,
+        ...(reason === undefined ? {} : { disabledReason: reason }),
+        onSelect: (): void => {
+          const run = menuRowsLatest.current.find((row) => row.id === id)?.run;
+          if (run) void runLatest.current(id, run);
+        },
+      })),
+    );
+  }, [idPrefix, menuShape, rowSlots]);
+
   // Controls blocked for the same reason share one line, read by each of them.
   const reasonIds = new Map<string, string>();
   const reasonLines = rows.flatMap((row) => {
@@ -826,59 +964,65 @@ function McpServerManagementActionsForTarget({
     deleteItems,
   );
 
+  const actionButtonItems =
+    rows.length > 0 ? (
+      <>
+        {rows.map((row) => {
+          const reasonId = row.action.available
+            ? undefined
+            : reasonIds.get(row.action.reason);
+          return (
+            <UnavailableTooltip
+              key={row.id}
+              reason={row.action.available ? undefined : row.action.reason}
+            >
+              <Button
+                variant="secondary"
+                size="compact"
+                data-testid={`mcp-management-${row.id}`}
+                disabled={!row.action.available || pending !== null || busy}
+                aria-describedby={reasonId}
+                onClick={(): void => {
+                  if (!row.action.available) return;
+                  void runAction(row.id, row.action.run);
+                }}
+              >
+                {pending === row.id ? row.pendingLabel : row.label}
+              </Button>
+            </UnavailableTooltip>
+          );
+        })}
+      </>
+    ) : null;
+  const actionButtons = actionButtonItems ? (
+    <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
+      {actionButtonItems}
+    </span>
+  ) : null;
+
   return (
     <section
       data-testid="mcp-management-section"
       aria-label="Placement"
-      className="flex flex-col gap-1"
+      className={inAccountRow ? 'contents' : 'flex flex-col gap-1'}
     >
-      <DetailFactList>
-        <DetailFact label="Placement">
-          <span
-            data-testid="mcp-management-placement"
-            data-placement={placement}
-          >
-            {mcpPlacementLabel(placement)}
-          </span>
-          {rows.length > 0 && (
-            <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
-              {rows.map((row) => {
-                const reasonId = row.action.available
-                  ? undefined
-                  : reasonIds.get(row.action.reason);
-                return (
-                  <UnavailableTooltip
-                    key={row.id}
-                    reason={
-                      row.action.available ? undefined : row.action.reason
-                    }
-                  >
-                    <Button
-                      variant="secondary"
-                      size="compact"
-                      data-testid={`mcp-management-${row.id}`}
-                      disabled={
-                        !row.action.available || pending !== null || busy
-                      }
-                      aria-describedby={reasonId}
-                      onClick={(): void => {
-                        if (!row.action.available) return;
-                        void runAction(row.id, row.action.run);
-                      }}
-                    >
-                      {pending === row.id ? row.pendingLabel : row.label}
-                    </Button>
-                  </UnavailableTooltip>
-                );
-              })}
+      {inAccountRow ? null : (
+        <DetailFactList>
+          <DetailFact label="Placement">
+            <span
+              data-testid="mcp-management-placement"
+              data-placement={placement}
+            >
+              {mcpPlacementLabel(placement)}
             </span>
-          )}
-        </DetailFact>
-      </DetailFactList>
+            {actionButtons}
+          </DetailFact>
+        </DetailFactList>
+      )}
       <div
-        className={`${DETAIL_FACT_VALUE_OFFSET_CLASS} flex flex-col gap-2 empty:hidden`}
+        className={`${inAccountRow ? '' : `${DETAIL_FACT_VALUE_OFFSET_CLASS} `}flex flex-col gap-2 empty:hidden`}
       >
-        {reasonLines}
+        {inAccountRow ? null : reasonLines}
         {/* New Customize: the failure on this row, not a banner. */}
         {inlineError ? (
           error && (
@@ -967,6 +1111,22 @@ export function McpServerManagementCard({
   management,
 }: McpServerManagementCardProps): JSX.Element {
   const placementSlot = useContext(McpPlacementSlotContext);
+  const inAccountRow = useInAccountRow();
+  // In an account's row: Health, then the actions' errors and dialogs;
+  // their buttons are in the row (CAN-8552).
+  if (inAccountRow)
+    return (
+      <Stack
+        gap="inline"
+        role="group"
+        data-testid="mcp-management-card"
+        aria-label="Server management"
+        className="min-w-0"
+      >
+        <McpServerHealthSection {...health} presentation="row" />
+        <McpServerManagementActions {...management} />
+      </Stack>
+    );
   return (
     <div
       role="group"

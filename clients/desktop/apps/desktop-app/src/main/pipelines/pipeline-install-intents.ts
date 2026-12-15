@@ -7,6 +7,7 @@
  * Each port looks its function up when called, as the journal's calls did
  * before it moved.
  */
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { mkdir, rename, rm, rmdir } from 'node:fs/promises';
 import {
   isInstallReceipt,
@@ -20,7 +21,7 @@ import {
   writeStoredPipeline,
 } from '@canopy/execution-engine/pipelines/store';
 import { inspectStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store-read';
-import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline/daemon';
+import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline';
 import type {
   CapabilityPackageInstallRecordV1,
   PipelinePackageInstallRecordV1,
@@ -60,6 +61,7 @@ import {
 } from '../lib/atomic-file';
 import { writeStoreFileDurably } from '../lib/durable-store-write';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import type * as Dispatch from '../canopy-runtime/pipeline-definition-dispatch';
 import {
   getDataDir,
   getPipelineAssetsDir,
@@ -83,6 +85,11 @@ import {
   upsertCapabilityPackageInstall,
 } from './pipeline-package-install-store';
 import * as localPipelineService from './pipeline-service';
+
+// Loaded on use: the dispatch imports this module and the definition
+// sources, so a static import would load them with it (CAN-7524).
+const dispatch = (): Promise<typeof Dispatch> =>
+  import('../canopy-runtime/pipeline-definition-dispatch');
 
 export {
   PIPELINE_DEFINITION_REMOVED_MESSAGE,
@@ -230,7 +237,13 @@ export interface CommittedImportReceiptRecoveryDependencies {
 }
 
 const defaultReceiptDependencies: CommittedImportReceiptRecoveryDependencies = {
-  replays: () => peekDesktopCanopyRuntime()?.pipelineDefinitionReplays ?? null,
+  // Main keeps no durable receipts where the daemon holds the definitions
+  // (CAN-7524), so a recovered import receipt can't be published there: the
+  // intent stays for a later recovery rather than recording one that is lost.
+  replays: () =>
+    isDaemonPipelineDefinitionOwner(hostOperatingSystem())
+      ? null
+      : (peekDesktopCanopyRuntime()?.pipelineDefinitionReplays ?? null),
   registry: () => getWorkflowChatRegistry(),
   storage: () => getWorkflowSealedStorage(),
 };
@@ -247,6 +260,22 @@ export function setCommittedImportReceiptRecoveryDependencies(
     : defaultReceiptDependencies;
 }
 
+/**
+ * A committed import kept for a later recovery where the daemon holds the
+ * definitions (CAN-7524): main keeps no write receipts there to publish its
+ * receipt into, so the record stays and the journal reports it once a start.
+ */
+class CommittedImportReplayUnavailableError extends Error {
+  public readonly reason = 'replay_unavailable';
+
+  public constructor(intentId: string) {
+    super(
+      `Kept the committed import ${intentId} for the next recovery (replay_unavailable): this app keeps no workflow write receipts where the daemon holds the definitions.`,
+    );
+    this.name = 'CommittedImportReplayUnavailableError';
+  }
+}
+
 async function finalizeDesktopCommittedImportReceipt(
   commitReceiptCiphertext: string,
   context: {
@@ -255,6 +284,11 @@ async function finalizeDesktopCommittedImportReceipt(
     readonly skipReplayReceiptPublication?: boolean;
   },
 ): Promise<void> {
+  if (
+    context.skipReplayReceiptPublication !== true &&
+    isDaemonPipelineDefinitionOwner(hostOperatingSystem())
+  )
+    throw new CommittedImportReplayUnavailableError(context.intentId);
   const payload = await openCommittedImportReceipt(
     context.intentId,
     commitReceiptCiphertext,
@@ -357,17 +391,55 @@ export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironmen
     writeStoreFileDurably(targetPath, data, options),
   definitions: {
     inspectStoredPipelineDocument: (id) => inspectStoredPipelineDocument(id),
-    removeUnlistedStoredPipelineDocument: (id, expectedSha256) =>
-      isDaemonPipelineDefinitionOwner()
-        ? {
-            ok: false,
-            reason: 'owner_moved',
-            message: 'The core service keeps the workflows now.',
-          }
+    // The daemon removes it once it owns the definitions (CAN-7524); a
+    // refusal or an unknown outcome leaves the record for the next retry.
+    removeUnlistedStoredPipelineDocument: (id, expectedSha256, undoKey) =>
+      isDaemonPipelineDefinitionOwner(hostOperatingSystem())
+        ? dispatch().then((loaded) =>
+            loaded.removeUnlistedInstalledDefinition(
+              id,
+              expectedSha256,
+              undoKey,
+            ),
+          )
         : removeUnlistedStoredPipelineDocument(id, expectedSha256),
-    removeStoredPipeline: (id, options) => removeStoredPipeline(id, options),
-    writeStoredPipeline: (input, options) =>
-      writeStoredPipeline(input, options),
+    removeStoredPipeline: (id, options, undoKey) => {
+      const expectedRevision = options?.expectedRevision;
+      return typeof expectedRevision === 'number'
+        ? dispatch().then((loaded) =>
+            loaded.removeInstalledPipelineDefinition(
+              id,
+              expectedRevision,
+              undoKey,
+            ),
+          )
+        : removeStoredPipeline(id, options);
+    },
+    writeStoredPipeline: (input, options = {}, undoKey) => {
+      const { id, rawContent } = input;
+      const { expectedRevision } = options;
+      return id !== undefined &&
+        rawContent !== undefined &&
+        typeof expectedRevision === 'number' &&
+        options.requireExisting === true &&
+        !options.prepare &&
+        !options.finalize &&
+        options.createId === undefined
+        ? dispatch().then((loaded) =>
+            loaded.restoreInstalledPipelineDefinition(
+              id,
+              {
+                name: input.name,
+                description: input.description,
+                icon: input.icon,
+                rawContent,
+              },
+              expectedRevision,
+              undoKey,
+            ),
+          )
+        : writeStoredPipeline(input, options);
+    },
   },
   pipelineService: {
     getPipeline: (id) => localPipelineService.getPipeline(id),
@@ -448,6 +520,7 @@ const journal = createPipelineInstallJournal<
 export const recoverInterruptedPipelineInstalls =
   journal.recoverInterruptedPipelineInstalls;
 export const isPipelineDefinitionClaimed = journal.isPipelineDefinitionClaimed;
+export const openInstallDefinitionIds = journal.openInstallDefinitionIds;
 export const whenPipelineInstallsRecovered =
   journal.whenPipelineInstallsRecovered;
 export const whenPipelineDefinitionRecovered =
@@ -537,7 +610,10 @@ export async function beginPipelineInstallIntent(
     ): Promise<void> {
       // The definition and index can both be visible after an unconfirmed
       // directory flush. Keep the install reversible until they are confirmed.
-      if (markerClears?.length && !isDaemonPipelineDefinitionOwner())
+      if (
+        markerClears?.length &&
+        !isDaemonPipelineDefinitionOwner(hostOperatingSystem())
+      )
         await confirmStoredPipelineDirectoryDurability();
       await intent.finish(
         markerClears,

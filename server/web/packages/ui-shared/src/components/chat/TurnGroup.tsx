@@ -140,6 +140,11 @@ export function TurnGroup({
               })
             }
             outcomes={intermediateOutcomes}
+            // Counted from the same marks the card shows, so the header's
+            // "N recovered" and the step badges always agree.
+            recoveredFailed={
+              intermediateOutcomeSteps?.filter((step) => step.recovered).length
+            }
             outcomeSteps={intermediateOutcomeSteps}
             isExpanded={!isCollapsed}
             onToggle={(): void => setIsCollapsed((prev) => !prev)}

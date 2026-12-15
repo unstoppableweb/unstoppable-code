@@ -1,4 +1,6 @@
 import { openCodeNativeOperations } from '@canopy/desktop-shared/node/opencode/tool-input';
+import type { CopilotNativeOperation } from '../copilot/tool-input';
+import { withBotModeCheck } from '../approvals/bot-mode-call';
 import type { OpenCodeToolInput } from '@canopy/desktop-shared/node/opencode/runtime';
 import type {
   ApprovalCheck,
@@ -26,6 +28,11 @@ export interface OpenCodeApprovalPort {
       toolUseId?: string;
     },
   ): Promise<OpenCodeApprovalOutcome>;
+  /** The Bot mode refusal for one Claude-shaped call (CAN-10173), or null. */
+  botModeToolRefusal(
+    tool: string,
+    input: unknown,
+  ): Promise<string | null> | null;
 }
 
 /**
@@ -48,19 +55,27 @@ function openCodeRawPaths(
   return path === undefined ? [] : [path];
 }
 
+interface OpenCodeNativeToolContext {
+  cwd: string;
+  approval: OpenCodeApprovalPort;
+  planMode: boolean;
+  signal: AbortSignal;
+  toolUseId: string;
+}
+
 export async function authorizeOpenCodeNativeTool(
   input: OpenCodeToolInput,
-  context: {
-    cwd: string;
-    approval: OpenCodeApprovalPort;
-    planMode: boolean;
-    signal: AbortSignal;
-    toolUseId: string;
-  },
+  context: OpenCodeNativeToolContext,
 ): Promise<OpenCodeApprovalOutcome> {
   if (context.signal.aborted) return { decision: 'deny' };
+  // Allowed before mapping, but still under the Bot mode gate by a fixed
+  // Claude name (CAN-10173 R10).
   if (input.toolName === 'todowrite' || input.toolName === 'todoread')
-    return { decision: 'allow' };
+    return withBotModeCheck(
+      context.approval,
+      [{ tool: 'TodoWrite', input: input.toolArgs }],
+      () => Promise.resolve({ decision: 'allow' }),
+    );
   const operations = openCodeNativeOperations(
     input.toolName,
     input.toolArgs,
@@ -72,6 +87,20 @@ export async function authorizeOpenCodeNativeTool(
       message:
         'This OpenCode tool is not supported. Use the supplied app tools.',
     };
+  // Every op of the call (a patch may name several files) passes the Bot
+  // mode gate before plan mode and any card, and again after an allow
+  // (CAN-10173 R9). The gate classes writes against the session's own
+  // folder, never the model's `workdir`.
+  return withBotModeCheck(context.approval, operations, () =>
+    authorizeOpenCodeOperations(input, operations, context),
+  );
+}
+
+async function authorizeOpenCodeOperations(
+  input: OpenCodeToolInput,
+  operations: readonly CopilotNativeOperation[],
+  context: OpenCodeNativeToolContext,
+): Promise<OpenCodeApprovalOutcome> {
   for (const operation of operations) {
     if (context.planMode && operation.mutates)
       return { decision: 'deny', message: 'Plan mode allows read-only tools.' };

@@ -23,16 +23,19 @@ export const NO_REFERRER_PATH_PREFIXES: readonly string[] = [
   // links opened from its content must not carry it to the destination.
   '/share/artifacts',
   // Shared Bot pages (CAN-9526): an "Anyone with the link" Bot's id is the
-  // link, so no request from its page may carry the page URL.
+  // link, so no request from its page may carry the page URL. The old path
+  // (before CAN-10095) only redirects here; its rule stays in case a page is
+  // ever served there again.
+  '/portal/bots',
   '/portal/plugins/bots',
 ];
 
 /**
  * Sign-in bounces that carry where to go next in `callbackURL`. When that
  * callback is one of the pages above, the bounce URL names the capability too
- * (`/login?callbackURL=/portal/plugins/bots/<id>`), so it gets the same header
- * (CAN-9526). Mirrors the `/login` and `/two-factor` bounces `isCapabilityUrl`
- * in `src/lib/sensitive-url.ts` reads; the golden pins the two together.
+ * (`/login?callbackURL=/portal/bots/<id>`), so it gets the same header
+ * (CAN-9526). `isSecretUrl` in `src/lib/sensitive-url.ts` reads the same
+ * bounces; the golden pins the two together.
  */
 export const NO_REFERRER_AUTH_BOUNCE_PATHS: readonly string[] = [
   '/login',
@@ -52,13 +55,26 @@ function escapeRegExp(text: string): string {
 }
 
 /**
- * The `callbackURL` values that name a {@link NO_REFERRER_PATH_PREFIXES} page,
- * relative or absolute. Deliberately broad: a match only withholds the
- * referrer.
+ * A path separator inside a `callbackURL` value at any nesting depth. Next
+ * decodes the value once, so a bounce nested inside another bounce
+ * (`/login?callbackURL=%2Ftwo-factor%3FcallbackURL%3D%252Fportal%252Fbots…`)
+ * still has its inner separators percent-encoded, once more per hop (CAN-9647).
+ * A backslash counts too: the URL parser reads it as `/`.
  */
-export const NO_REFERRER_CALLBACK_PATTERN = `.*(?:${NO_REFERRER_PATH_PREFIXES.map(
-  escapeRegExp,
-).join('|')})(?:[/?#].*)?`;
+const NESTED_SEPARATOR = '(?:[/\\\\]|%(?:25)*(?:2[fF]|5[cC]))';
+/** What may end a capability prefix, at any nesting depth: a separator, `?` or `#`. */
+const NESTED_PREFIX_END = `(?:${NESTED_SEPARATOR}|\\?|%(?:25)*3[fF]|#|%(?:25)*23)`;
+/** Any characters, line breaks included (Next compiles the value without flags). */
+const ANY_TEXT = '[\\s\\S]*';
+
+/**
+ * The `callbackURL` values that name a {@link NO_REFERRER_PATH_PREFIXES} page,
+ * relative or absolute, directly or through further sign-in bounces nested at
+ * any depth. Deliberately broad: a match only withholds the referrer.
+ */
+export const NO_REFERRER_CALLBACK_PATTERN = `${ANY_TEXT}(?:${NO_REFERRER_PATH_PREFIXES.map(
+  (prefix) => prefix.split('/').map(escapeRegExp).join(NESTED_SEPARATOR),
+).join('|')})(?:${NESTED_PREFIX_END}${ANY_TEXT})?`;
 
 /**
  * The `headers()` rules `next.config.ts` returns: one per

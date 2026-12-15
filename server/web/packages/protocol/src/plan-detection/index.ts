@@ -153,3 +153,57 @@ export function normalizeWorkspacePlanDetection(
     ...(customRules?.length ? { customRules } : {}),
   };
 }
+
+export interface ResolvePlanDetectionRulesInput {
+  /** The preferences tier: built-in ids it disables and its own rules. */
+  global: {
+    disabledBuiltinRuleIds: string[];
+    customRules: PlanDetectionRule[];
+  };
+  workspaceLocal?: WorkspacePlanDetectionConfig;
+  canopyJson?: { rules?: PlanDetectionRule[] };
+}
+
+export interface ResolvedPlanDetectionRules {
+  includes: PlanDetectionRule[];
+  excludes: PlanDetectionRule[];
+}
+
+/**
+ * Union the rules from every tier, apply workspace-local per-id disables, keep
+ * enabled rules, and split into include/exclude. Exclude always wins at match
+ * time (the detected-plan matcher enforces that).
+ */
+export function resolvePlanDetectionRules(
+  input: ResolvePlanDetectionRulesInput,
+): ResolvedPlanDetectionRules {
+  const { global, workspaceLocal, canopyJson } = input;
+  const disabledBuiltins = new Set(global.disabledBuiltinRuleIds);
+
+  const merged = new Map<string, PlanDetectionRule>();
+  for (const rule of BUILTIN_PLAN_DETECTION_RULES) {
+    if (!disabledBuiltins.has(rule.id)) {
+      merged.set(rule.id, rule);
+    }
+  }
+  for (const rule of global.customRules) {
+    merged.set(rule.id, rule);
+  }
+  for (const rule of canopyJson?.rules ?? []) {
+    merged.set(rule.id, rule);
+  }
+  for (const rule of workspaceLocal?.customRules ?? []) {
+    merged.set(rule.id, rule);
+  }
+
+  const disabledByWorkspace = new Set(workspaceLocal?.disabledRuleIds ?? []);
+  const includes: PlanDetectionRule[] = [];
+  const excludes: PlanDetectionRule[] = [];
+  for (const rule of Array.from(merged.values())) {
+    if (!rule.enabled || disabledByWorkspace.has(rule.id)) {
+      continue;
+    }
+    (rule.kind === 'exclude' ? excludes : includes).push(rule);
+  }
+  return { includes, excludes };
+}

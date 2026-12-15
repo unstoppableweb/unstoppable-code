@@ -1,7 +1,7 @@
 import { v1Route } from '@/lib/observability/api-route';
 import type { ListSharedContainersResponse } from '@canopy/protocol/shared-containers';
 import { listSharedByMe } from '@/lib/shared-containers/container-service';
-import { parseSharedContainerOwnerList } from '@/lib/shared-containers/shared-container-errors';
+import { parseSharedContainerList } from '@/lib/shared-containers/shared-container-errors';
 import {
   authenticateSharedContainerV1,
   sharedContainerErrorResponse,
@@ -14,7 +14,7 @@ export const GET = v1Route(
     if (user instanceof Response) return user;
     try {
       const { organizationId, ...pageOptions } =
-        parseSharedContainerOwnerList(request);
+        parseSharedContainerList(request);
       const page = await listSharedByMe(user, organizationId, {
         ...pageOptions,
         surface: 'desktop',

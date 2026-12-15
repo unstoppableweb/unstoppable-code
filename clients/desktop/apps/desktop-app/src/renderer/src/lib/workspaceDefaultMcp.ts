@@ -7,8 +7,8 @@ import {
   McpAccountScopeRefusal,
   mcpAccountProjectsInScope,
   mcpAccountProjectsScopeLabel,
-  mcpAccountScopeClaimRequest,
   mcpAccountScopeReleaseRequest,
+  useMcpSignInPlacements,
   withMcpServerRef,
   type McpAccountProjectEffect,
   type McpAccountProjectInput,
@@ -18,6 +18,11 @@ import {
   type McpServerSelectionRef,
 } from '@canopy/ui-app/capability';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import {
+  claimDesktopMcpScope,
+  desktopMcpSignInPlacements,
+  webCoreRequest,
+} from './mcpSignInPlacement';
 import { flattenMcpServerRows } from '@canopy/desktop-shared/lib/mcp-server-rows';
 import { useChatStore } from '@/stores/chatStore';
 import { useProjectsStore } from '@/stores/projectsStore';
@@ -233,21 +238,6 @@ export function useOtherAccountConfigIds(
   return found?.key === key ? found.ids : null;
 }
 
-/** One web core request over main's relay, refused by throwing. */
-async function webCoreRequest(request: {
-  readonly method: string;
-  readonly params: Record<string, unknown>;
-}): Promise<void> {
-  const reply = await window.canopyCore.invoke({
-    kind: 'request',
-    method: request.method,
-    params: request.params,
-    authority: 'web-core',
-  });
-  if (!reply.ok)
-    throw new McpAccountScopeRefusal(reply.error.kind, reply.error.code);
-}
-
 type ProjectInput = McpAccountProjectInput<ChatTabPluginSelections>;
 
 export interface DesktopMcpAccountProjectsScope {
@@ -281,7 +271,17 @@ export function useDesktopMcpAccountProjectsScope(
   const serverKey = target?.ref.serverId ?? null;
   const projectIds = inputs.map((input) => input.id).join('\n');
   const [generation, setGeneration] = useState(0);
-  const readKey = `${serverKey ?? ''}\n${scopeKey}\n${String(generation)}\n${projectIds}`;
+  // A sign-in's claim of this connector landed: read again (CAN-8552).
+  const placed = useMcpSignInPlacements(desktopMcpSignInPlacements)
+    .filter(
+      (record) =>
+        record.serverKey === serverKey &&
+        typeof record.state !== 'string' &&
+        record.state.outcome === 'placed',
+    )
+    .map((record) => record.attemptId)
+    .join(',');
+  const readKey = `${serverKey ?? ''}\n${scopeKey}\n${String(generation)}\n${placed}\n${projectIds}`;
   const [read, setRead] = useState<{
     readonly key: string;
     readonly value: McpScopeProjectsRead | null;
@@ -349,21 +349,8 @@ export function useDesktopMcpAccountProjectsScope(
       ): Promise<void> => {
         if (serverKey === null || accountId === null)
           throw new McpAccountScopeRefusal('unavailable', undefined);
-        const left = effect.excludedProjectIds.map((projectId) => ({
-          projectId,
-          storedFill: effect.excludedFills[projectId],
-        }));
-        await window.mcpServers.excludeScopeClaimProjects({
-          accountId,
-          scopeKey: effect.scopeKey,
-          serverKey,
-          claimId: effect.claimId,
-          expectedClaimId: effect.expectedClaimId,
-          projects: left,
-        });
         try {
-          // This computer's projects are never the cloud's.
-          await webCoreRequest(mcpAccountScopeClaimRequest(effect, false));
+          await claimDesktopMcpScope(accountId, serverKey, effect);
         } catch (error) {
           nextRead.current = {
             fresh: true,

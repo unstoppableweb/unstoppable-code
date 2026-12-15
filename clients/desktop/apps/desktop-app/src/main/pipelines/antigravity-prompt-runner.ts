@@ -27,6 +27,8 @@ export async function runDesktopAntigravityPipelinePrompt(
     projectId: request.projectId ?? 'pipeline',
     worktreeId: request.executionId,
     chatId: sessionKey,
+    // A pipeline step: its step port decides it (CAN-10162 C4).
+    chatTurn: false,
     provider: 'antigravity',
     workspaceRoot: request.cwd,
     mode: request.permissionPreset === 'dangerous_all' ? 'full-access' : 'ask',

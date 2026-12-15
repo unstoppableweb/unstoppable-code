@@ -8,6 +8,7 @@ import {
   updateSharedAutomation,
 } from '@/lib/automations/automation-service';
 import { readBoundedAutomationRequestText } from '@/lib/automations/automation-request-limits';
+import { automationReaderVersion } from '@/lib/automations/automation-parser';
 
 interface AutomationRouteContext {
   params: Promise<{ brandNamespace: string; automationId: string }>;
@@ -34,7 +35,12 @@ export const GET = v1Route(
     const { automationId } = await params;
     try {
       return Response.json(
-        await getSharedAutomation(authResult.user, automationId),
+        await getSharedAutomation(
+          authResult.user,
+          automationId,
+          'standard',
+          automationReaderVersion(request),
+        ),
       );
     } catch (error) {
       const response = serializeAutomationError(error);
@@ -68,7 +74,13 @@ export const PUT = v1Route(
     const { automationId } = await params;
     try {
       return Response.json(
-        await updateSharedAutomation(authResult.user, automationId, body.text),
+        await updateSharedAutomation(
+          authResult.user,
+          automationId,
+          body.text,
+          'standard',
+          { keepPluginPins: true },
+        ),
       );
     } catch (error) {
       const response = serializeAutomationError(error);

@@ -1,3 +1,4 @@
+import { agentReaderVersion } from '@/lib/agents/agent-parser';
 import { getPublicAgentShare } from '@/lib/agents/agent-service';
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
@@ -18,6 +19,7 @@ export const GET = v1Route(
     const { externalId } = await params;
     const share = await getPublicAgentShare(externalId, {
       clientPackageVersion: readPipelinePackageClientVersion(request),
+      readerVersion: agentReaderVersion(request),
     });
     if (!share) {
       return Response.json(

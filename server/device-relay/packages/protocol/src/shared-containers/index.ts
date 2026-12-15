@@ -324,9 +324,7 @@ export interface SharedContainerRevisionRunConfig {
 /**
  * Authenticated `container.json` payload for a recipient revision.
  *
- * Artifact paths are fixed by `docs/shared-container-revision-layout.md`; all
- * arbitrary user paths remain data in this object and are validated again at
- * the materialization boundary.
+ * All arbitrary user paths remain data in this object.
  */
 export interface SharedContainerRevisionLayout {
   schemaVersion: 1;

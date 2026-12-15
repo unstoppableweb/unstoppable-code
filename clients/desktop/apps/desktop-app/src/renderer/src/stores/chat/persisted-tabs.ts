@@ -1,3 +1,4 @@
+import { normalizePersistedChatThinkingLevel } from '@canopy/protocol/thinking';
 import { isFileDiffContext } from '@canopy/desktop-shared/types/code-review';
 // Serialization between runtime ChatTab state and persisted chat-tab shapes.
 import type {
@@ -19,7 +20,6 @@ import {
   inferLegacyExecutionHarness,
   hasAnySelections,
   normalizeAgentModelConfig,
-  normalizePersistedThinkingLevel,
   resolveKnownModel,
   resolveProviderModelConfig,
   type AgentModelConfig,
@@ -597,7 +597,10 @@ export function fromPersistedTab(
 
   // Migrate any legacy persisted thinking level (e.g. 'auto') through the
   // shared normalizer; fall back to 'high' when the field is missing.
-  const persistedModelConfig = normalizeAgentModelConfig(pt.modelConfig);
+  const persistedModelConfig = normalizeAgentModelConfig(
+    pt.modelConfig,
+    'chat',
+  );
   // An authoritative record is read speed-first, never merged as a command
   // patch: the tab's own record (speed, then its boolean, then the legacy
   // `codexFastModeEnabled` alias) wins over the default record, so a persisted
@@ -615,7 +618,7 @@ export function fromPersistedTab(
     ...(requestedSpeed === undefined ? {} : codexSpeedFields(requestedSpeed)),
   };
   const fastModeExplicit = persistedSpeed !== undefined;
-  const thinkingLevel: ThinkingLevel = normalizePersistedThinkingLevel(
+  const thinkingLevel: ThinkingLevel = normalizePersistedChatThinkingLevel(
     persistedModelConfig?.thinkingLevel ?? pt.thinkingLevel,
     modelConfigInput.thinkingLevel ?? defaults?.thinkingLevel ?? 'high',
   );

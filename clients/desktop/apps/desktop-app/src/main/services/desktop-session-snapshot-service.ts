@@ -6,10 +6,17 @@ import { projectSidebarItemGroups } from './sidebar-item-groups-service';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { getOrgProjectCatalogService } from './org-project-catalog-service';
 import { appendOrgProjectPlaceholderRows } from './org-project-placeholder-rows';
+import { resolveModelAlias } from '@canopy/desktop-shared/types';
+import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
 import type { DesktopSessionSnapshotArgs } from '@canopy/desktop-shared/types';
 import { recordStaleWork } from '@canopy/desktop-shared/node/work-counters';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { validateId } from '../lib/validation';
+import {
+  listWorktreeChatSummaries,
+  predictChatPersistentRoute,
+} from './chat-service';
+import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import { listWorktreeChatSummaryBatch } from './worktree-chat-summary-batch';
 import {
   projectRemoteBackgroundService,
@@ -52,6 +59,32 @@ type SnapshotChatSummary =
 type SnapshotStandaloneChat =
   RemoteControlSessionShellState['standaloneChats'][number];
 
+/** Compact Cowork rows omit the routing and selection fields of the tab. */
+async function predictStandaloneChatPersistentRoute(
+  chat: SnapshotStandaloneChat,
+): Promise<CodexSpeedRouteFacts | undefined> {
+  if (chat.providerType !== 'codex' || !chat.model || !chat.workEntryId)
+    return undefined;
+  const target = {
+    projectId: chat.projectLocalId,
+    worktreeId: chat.workEntryId,
+    chatId: chat.localId,
+  };
+  // This is a metadata read, not a transcript page. If the tab disappeared
+  // or changed models after discovery, don't lend its route to the old row.
+  const file = await readChatTabsFile(
+    target.projectId,
+    target.worktreeId,
+  ).catch(() => undefined);
+  const tab = file?.tabs.find((candidate) => candidate.id === target.chatId);
+  if (
+    !tab?.model ||
+    resolveModelAlias(tab.model) !== resolveModelAlias(chat.model)
+  )
+    return undefined;
+  return predictChatPersistentRoute(target, tab);
+}
+
 /**
  * A row as `compactChats` sends it, without its model catalog and
  * capability details. The catalog alone was about 115 KB on every row, so a
@@ -66,6 +99,22 @@ function compactChatRow<
   delete compact.pluginSelectionsDetail;
   delete compact.claudeConnectorAvailability;
   delete compact.inputDelivery;
+  return compact;
+}
+
+function compactSummary(row: SnapshotChatSummary): SnapshotChatSummary {
+  const compact = compactChatRow(row);
+  const model = row.model && resolveModelAlias(row.model);
+  if (
+    row.providerType === 'codex' &&
+    model &&
+    row.availableModels?.some(
+      (option) =>
+        option.codexPersistentAvailable === true &&
+        resolveModelAlias(option.id) === model,
+    )
+  )
+    compact.codexPersistentAvailable = true;
   return compact;
 }
 
@@ -402,7 +451,20 @@ async function composeDesktopSessionSnapshot(
       }));
     chatSummaries = (
       await meterRemoteRead('snapshot.chatSummaries', () =>
-        listWorktreeChatSummaryBatch(targets),
+        listWorktreeChatSummaryBatch(
+          targets,
+          target?.workspaceLocalId && target.worktreeLocalId
+            ? ({
+                workspaceLocalId,
+                worktreeLocalId,
+              }): Promise<SnapshotChatSummary[]> =>
+                listWorktreeChatSummaries({
+                  workspaceId: workspaceLocalId,
+                  worktreeId: worktreeLocalId,
+                  includePersistent: true,
+                })
+            : undefined,
+        ),
       )
     ).flatMap(({ target: pair, summaries }) =>
       summaries.filter(
@@ -429,6 +491,7 @@ async function composeDesktopSessionSnapshot(
     projectId: string,
     worktreeId?: string,
     chatId?: string,
+    standaloneChat?: SnapshotStandaloneChat,
   ): Promise<NonNullable<RemoteControlSessionShellState['availableModels']>> =>
     meterRemoteRead('snapshot.catalog', async () => {
       const owner = await resolveAiCreditsScopeOwner({
@@ -444,10 +507,13 @@ async function composeDesktopSessionSnapshot(
         opencode: true,
         owner,
         projectId,
+        persistentRoute: standaloneChat
+          ? await predictStandaloneChatPersistentRoute(standaloneChat)
+          : undefined,
         agentDefaultModel: await resolveCatalogAgentDefaultModel(projectId),
       });
     });
-  if (standaloneChatLocalId !== undefined) {
+  if (standaloneChatLocalId !== undefined && compactChats !== true) {
     standaloneChats = await Promise.all(
       standaloneChats.map(async (chat) => ({
         ...chat,
@@ -455,6 +521,7 @@ async function composeDesktopSessionSnapshot(
           chat.projectLocalId,
           chat.workEntryId,
           chat.localId,
+          chat,
         ),
       })),
     );
@@ -494,7 +561,7 @@ async function composeDesktopSessionSnapshot(
     pipelineRuns: [],
     chatMessages: [],
     chatSummaries:
-      compactChats === true ? chatSummaries.map(compactChatRow) : chatSummaries,
+      compactChats === true ? chatSummaries.map(compactSummary) : chatSummaries,
     terminalSessions: [],
     terminalBuffers: {},
     changedFiles: {},

@@ -9,6 +9,7 @@ import {
   SHARED_PIPELINE_MAX_YAML_BYTES,
   SHARED_PIPELINE_YAML_LIMIT_MESSAGE,
   cloudAccountEndpointAuthority,
+  type CanopyGrantName,
   type PipelineSharedCreateParams,
   type PipelineSharedUpdateParams,
   type PipelineSharedListParams,
@@ -60,18 +61,40 @@ class RetryableHop extends Error {
   }
 }
 
-interface Binding {
+export interface Binding {
   credentialGeneration: number;
   _meta: { expectedCloudAccountId: string };
 }
-type Input<P> = Omit<P, keyof Binding>;
+export type Input<P> = Omit<P, keyof Binding>;
 
-function refused(): CanopyCloudClientError {
-  return new CanopyCloudClientError(
-    'missing-api-key',
-    'Workflow unavailable (access-removed)',
-  );
+/** A hosted share family routed here (CAN-9910): workflows, automations. */
+export interface CloudShareRouteFamily {
+  code: 'core.pipeline.shared' | 'core.automation.shared';
+  noun: 'Workflow' | 'Automation';
+  clientInstanceId: string;
+  grants: readonly CanopyGrantName[];
+  platforms: Readonly<Record<PlatformOperatingSystem, boolean>>;
+  /** The desktop is signed out, or signed in to another account. */
+  refused: () => CanopyCloudClientError;
+  assertSnapshot: (snapshot: string) => Promise<void>;
 }
+
+const PIPELINES: CloudShareRouteFamily = {
+  code: 'core.pipeline.shared',
+  noun: 'Workflow',
+  clientInstanceId: 'electron-main:pipeline-shared',
+  grants: [
+    CORE_PIPELINE_SHARED_READ_GRANT.read,
+    CORE_PIPELINE_SHARED_WRITE_GRANT.write,
+  ],
+  platforms: DAEMON_PIPELINE_SHARED_PLATFORMS,
+  refused: () =>
+    new CanopyCloudClientError(
+      'missing-api-key',
+      'Workflow unavailable (access-removed)',
+    ),
+  assertSnapshot: assertPipelineContextSnapshot,
+};
 
 // The direct client saw a validated 401 here: sign in again, never a
 // removed workflow (which would turn off background schedules).
@@ -88,7 +111,11 @@ function sessionExpired(): CanopyCloudClientError {
 
 // Preserve the hosted share classifier, especially the distinction between a
 // validated refusal and an indeterminate write after a lost connection.
-function projectError(error: unknown, write: boolean): CanopyCloudClientError {
+function projectError(
+  error: unknown,
+  write: boolean,
+  family = PIPELINES,
+): CanopyCloudClientError {
   const details =
     error instanceof CanopyClientError ? error.payload.details : undefined;
   const http =
@@ -101,7 +128,7 @@ function projectError(error: unknown, write: boolean): CanopyCloudClientError {
           'http-error',
           http.validatedServerError && error instanceof CanopyClientError
             ? error.payload.message
-            : 'The workflow service declined the request.',
+            : `The ${family.noun.toLowerCase()} service declined the request.`,
           http.httpStatus,
           typeof http.serverCode === 'string' ? http.serverCode : undefined,
           undefined,
@@ -122,43 +149,41 @@ function projectError(error: unknown, write: boolean): CanopyCloudClientError {
         )
       : new CanopyCloudClientError(
           'network-error',
-          'The workflow service is unavailable.',
+          `The ${family.noun.toLowerCase()} service is unavailable.`,
         );
   result.failedRead = !write;
   return result;
 }
 
-async function admit(): Promise<{
+async function admit(family: CloudShareRouteFamily): Promise<{
   client: ElectronDaemonClient;
   signal: AbortSignal;
   binding: Binding;
   stillCurrent: () => boolean;
   sameAccount: () => boolean;
 }> {
-  if (!DAEMON_PIPELINE_SHARED_PLATFORMS[hostPlatformOperatingSystem()])
-    throw refused();
+  if (!family.platforms[hostPlatformOperatingSystem()]) throw family.refused();
   const endpointAuthority = cloudAccountEndpointAuthority({
     baseUrl: getCanopyCloudBaseUrl(),
     wellKnownNamespace: BRAND.web.wellKnownNamespace,
     apiNamespace: BRAND.web.apiNamespace,
   });
   const read = await readCanopyCloudAccountWithStatus();
-  if (read.status !== 'ok') throw projectError(undefined, false);
-  if (!read.entry?.account?.id) throw refused();
+  if (read.status !== 'ok') throw projectError(undefined, false, family);
+  if (!read.entry?.account?.id) throw family.refused();
   const expectedCloudAccountId = read.entry.account.id;
   const digest = cloudAccountCredentialDigest(read.entry.apiKey);
   const context = await getElectronDaemonFilesContext();
   if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir())))
-    throw projectError(undefined, false);
+    throw projectError(undefined, false, family);
   const { client, signal } = await getElectronDaemonConnections().get(
     {
       principalId: 'local-desktop-user',
-      clientInstanceId: 'electron-main:pipeline-shared',
+      clientInstanceId: family.clientInstanceId,
       authorityId: context.authorityId,
       interfaceKind: 'desktop',
       grants: [
-        CORE_PIPELINE_SHARED_READ_GRANT.read,
-        CORE_PIPELINE_SHARED_WRITE_GRANT.write,
+        ...family.grants,
         'core.integration.read',
         CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
       ],
@@ -175,12 +200,12 @@ async function admit(): Promise<{
       { signal },
     )
     .catch((error: unknown) => {
-      throw new RetryableHop(projectError(error, false));
+      throw new RetryableHop(projectError(error, false, family));
     });
   // Unavailable custody (locked or unreadable credential storage) is an
   // outage even when an expired session is also recorded.
   if (custody.state !== 'active')
-    throw new RetryableHop(projectError(undefined, false));
+    throw new RetryableHop(projectError(undefined, false, family));
   // A credential other than the desktop's (mid-rotation) is a lag, whatever
   // its expiry; only the desktop's own credential can be expired.
   if (
@@ -188,12 +213,12 @@ async function admit(): Promise<{
     custody.credentialDigest !== digest ||
     custody.credentialGeneration === null
   )
-    throw new RetryableHop(projectError(undefined, false));
+    throw new RetryableHop(projectError(undefined, false, family));
   if (custody.sessionExpired) throw sessionExpired();
   // Provisioning can lag a desktop account switch: retry later, the
   // desktop's own account decides access.
   if (admitted !== expectedCloudAccountId)
-    throw new RetryableHop(projectError(undefined, false));
+    throw new RetryableHop(projectError(undefined, false, family));
   const stillCurrent = (): boolean => {
     const current = peekCanopyCloudAccount();
     return (
@@ -264,7 +289,7 @@ interface RouteOptions {
   sizeLimited?: boolean;
 }
 
-async function route<T>(
+export async function route<T>(
   snapshot: string | undefined,
   { write, sizeLimited = false }: RouteOptions,
   send: (
@@ -272,17 +297,18 @@ async function route<T>(
     binding: Binding,
     signal: AbortSignal,
   ) => Promise<T>,
+  family = PIPELINES,
 ): Promise<T> {
   for (const wait of write ? [] : READ_RETRY_DELAYS_MS) {
     try {
-      return await routeOnce(snapshot, { write, sizeLimited }, send);
+      return await routeOnce(snapshot, { write, sizeLimited }, send, family);
     } catch (error) {
       if (!(error instanceof RetryableHop)) throw error;
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }
   try {
-    return await routeOnce(snapshot, { write, sizeLimited }, send);
+    return await routeOnce(snapshot, { write, sizeLimited }, send, family);
   } catch (error) {
     if (error instanceof RetryableHop) throw error.projected;
     throw error;
@@ -297,20 +323,22 @@ async function routeOnce<T>(
     binding: Binding,
     signal: AbortSignal,
   ) => Promise<T>,
+  family: CloudShareRouteFamily,
 ): Promise<T> {
-  const { client, signal, binding, stillCurrent, sameAccount } =
-    await admit().catch((error: unknown) => {
-      if (error instanceof RetryableHop) throw write ? error.projected : error;
-      if (error instanceof CanopyCloudClientError) throw error;
-      if (error instanceof CanopyCloudConfigError)
-        throw new CanopyCloudClientError('cloud-not-configured', error.message);
-      // A lease reconnecting or a custody read the hop dropped: nothing was
-      // sent, so a read keeps its retry budget.
-      if (!write) throw new RetryableHop(projectError(error, false));
-      throw projectError(error, false);
-    });
-  if (snapshot !== undefined) await assertPipelineContextSnapshot(snapshot);
-  if (!stillCurrent()) throw projectError(undefined, false);
+  const { client, signal, binding, stillCurrent, sameAccount } = await admit(
+    family,
+  ).catch((error: unknown) => {
+    if (error instanceof RetryableHop) throw write ? error.projected : error;
+    if (error instanceof CanopyCloudClientError) throw error;
+    if (error instanceof CanopyCloudConfigError)
+      throw new CanopyCloudClientError('cloud-not-configured', error.message);
+    // A lease reconnecting or a custody read the hop dropped: nothing was
+    // sent, so a read keeps its retry budget.
+    if (!write) throw new RetryableHop(projectError(error, false, family));
+    throw projectError(error, false, family);
+  });
+  if (snapshot !== undefined) await family.assertSnapshot(snapshot);
+  if (!stillCurrent()) throw projectError(undefined, false, family);
   let result: T;
   try {
     result = await send(client, binding, signal);
@@ -319,23 +347,23 @@ async function routeOnce<T>(
       const { code, kind, details } = error.payload;
       // The daemon's account moved off the one admitted: access is removed
       // only when the desktop's own sign-in moved too; otherwise it is a lag.
-      if (code === 'core.pipeline.shared.accountMismatch') {
-        if (!sameAccount()) throw refused();
+      if (code === `${family.code}.accountMismatch`) {
+        if (!sameAccount()) throw family.refused();
         const reason =
           details && typeof details === 'object' && !Array.isArray(details)
             ? details.authorizationRefusal
             : undefined;
         throw reason === 'session-expired'
           ? sessionExpired()
-          : projectError(undefined, false);
+          : projectError(undefined, false, family);
       }
-      if (code === 'core.pipeline.shared.hostUnattached')
-        throw projectError(error, false);
+      if (code === `${family.code}.hostUnattached`)
+        throw projectError(error, false, family);
       // Refused before admission (no live lease): nothing ran. A read retries
       // on a fresh lease; an expired lease is never a missing capability.
       if (code === CANOPY_NOT_ADMITTED_CODE) {
-        if (!write) throw new RetryableHop(projectError(error, false));
-        throw projectError(error, false);
+        if (!write) throw new RetryableHop(projectError(error, false, family));
+        throw projectError(error, false, family);
       }
       // Refused before any cloud call: nothing was written. For a definition
       // this is the hosted size limit, never a lost publish.
@@ -347,7 +375,7 @@ async function routeOnce<T>(
           );
         throw new CanopyCloudClientError(
           'unsupported-capability',
-          'Workflow request unavailable.',
+          `${family.noun} request unavailable.`,
         );
       }
       // A bare refusal is final for a read. A write is only known unsent when
@@ -366,17 +394,17 @@ async function routeOnce<T>(
       ) {
         throw new CanopyCloudClientError(
           'unsupported-capability',
-          'Workflow request unavailable.',
+          `${family.noun} request unavailable.`,
         );
       }
     }
     if (write) noteCloudWriteSent();
     else if (retryableHop(error, signal))
-      throw new RetryableHop(projectError(error, false));
-    throw projectError(error, write);
+      throw new RetryableHop(projectError(error, false, family));
+    throw projectError(error, write, family);
   }
   if (write) noteCloudWriteSent();
-  if (!stillCurrent()) throw projectError(undefined, write);
+  if (!stillCurrent()) throw projectError(undefined, write, family);
   return result;
 }
 

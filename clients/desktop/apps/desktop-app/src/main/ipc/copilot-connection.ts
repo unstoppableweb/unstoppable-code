@@ -146,13 +146,6 @@ export function registerCopilotConnectionHandlers(): void {
       return models;
     }),
   );
-  registerIpcHandler(IPC_CHANNELS.copilotConnectionUsage, (event) =>
-    owned(event, false, async (signal) => {
-      return (await import('../copilot/connection')).readCopilotAccountUsage(
-        signal,
-      );
-    }),
-  );
   registerIpcHandler(IPC_CHANNELS.copilotConnectionAccount, (event) =>
     owned(event, false, async () => {
       const { readCopilotAccount } = await import('../copilot/connection');

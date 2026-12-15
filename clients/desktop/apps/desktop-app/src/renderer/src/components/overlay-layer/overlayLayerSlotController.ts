@@ -4,6 +4,7 @@ import type {
   OverlayLayerSlot as OverlayLayerSlotType,
 } from '@canopy/desktop-shared/types';
 import type { InAppNotificationPlacement } from '@canopy/ui-shared';
+import { isFocusReturnTarget } from '@canopy/ui-shared/lib';
 import { getWindow } from '@canopy/ui-shared/panels';
 import {
   BROWSER_NATIVE_VIEW_OVERLAY_ATTRIBUTE,
@@ -22,6 +23,12 @@ import {
 } from './overlayLayerBounds';
 
 const SWIPE_TRANSITION_MS = 450;
+// How long after an activation in the layer, while the layer keeps native
+// focus, a main-document focus move still counts as that activation's
+// handoff. Covers a dialog that waits on a lazy chunk or an account read
+// before it opens and focuses itself.
+const MAIN_FOCUS_HANDOFF_MS = 10_000;
+const MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
 // A card playing its exit carries this until it unmounts.
 const LEAVING_SELECTOR = '[data-ending-style]';
 const OVERLAY_SHADOW_ATTRIBUTES = [
@@ -64,6 +71,8 @@ export class OverlayLayerSlotController {
   private hideBoundsFrame: number | null = null;
   private shrinkTimer: number | null = null;
   private focusReturnTimer: number | null = null;
+  private mainFocusHandoffFrame: number | null = null;
+  private dialogCloseObserver: MutationObserver | null = null;
   private sentBounds: OverlayLayerRect | null = null;
   private pendingShrinkBounds: OverlayLayerRect | null = null;
   private pendingShrinkFollow: OverlayLayerFollow | undefined = undefined;
@@ -575,13 +584,130 @@ export class OverlayLayerSlotController {
       }, 0);
     };
 
+    // A control in the layer can open UI in the main document, such as a
+    // banner's dialog. Its focus trap moves the main document's focus, but no
+    // focus event fires there while the layer view has native focus, so
+    // keystrokes would keep going to the layer. Watch for that move after
+    // each activation and give the main view native focus.
+    const onLayerClick = (): void => {
+      this.watchMainFocusHandoff(layer);
+    };
+    const onLayerKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        this.watchMainFocusHandoff(layer);
+      }
+    };
+
     this.mainWindow.addEventListener('keydown', onMainKeyDown, true);
     layer.document.addEventListener('focusout', onLayerFocusOut);
+    layer.document.addEventListener('click', onLayerClick, true);
+    layer.document.addEventListener('keydown', onLayerKeyDown, true);
     this.layerFocusCleanup = (): void => {
       this.mainWindow.removeEventListener('keydown', onMainKeyDown, true);
       layer.document.removeEventListener('focusout', onLayerFocusOut);
+      layer.document.removeEventListener('click', onLayerClick, true);
+      layer.document.removeEventListener('keydown', onLayerKeyDown, true);
       this.cancelFocusReturnTimer(layer);
+      this.cancelMainFocusHandoff();
+      this.cancelDialogFocusReturn();
     };
+  }
+
+  private watchMainFocusHandoff(layer: OverlayLayer): void {
+    this.cancelMainFocusHandoff();
+    const previous = this.mainDocument.activeElement;
+    const trigger = layer.document.activeElement;
+    const deadline = this.mainWindow.performance.now() + MAIN_FOCUS_HANDOFF_MS;
+    const check = (): void => {
+      this.mainFocusHandoffFrame = null;
+      // Stop once the user has moved native focus out of the layer. A closed
+      // child window is unreadable; layer loss owns that case.
+      if (
+        this.layer !== layer ||
+        layer.isLost() ||
+        layer.window.closed ||
+        !layer.document.hasFocus()
+      ) {
+        return;
+      }
+
+      const active = this.mainDocument.activeElement;
+      if (
+        active !== null &&
+        active !== previous &&
+        active !== this.mainDocument.body
+      ) {
+        const dialog = active.closest(MODAL_DIALOG_SELECTOR);
+        if (dialog !== null && trigger !== layer.document.body) {
+          this.returnFocusWhenDialogCloses(layer, dialog, trigger);
+        }
+        void layer.focus('main');
+        return;
+      }
+
+      if (this.mainWindow.performance.now() < deadline) {
+        this.mainFocusHandoffFrame =
+          this.mainWindow.requestAnimationFrame(check);
+      }
+    };
+    this.mainFocusHandoffFrame = this.mainWindow.requestAnimationFrame(check);
+  }
+
+  /**
+   * A dialog in the main document restores focus to the element focused there
+   * before it opened, which is not the layer control that opened it. When the
+   * dialog leaves the document, give the layer native focus again and focus
+   * that control, unless it is gone, the main window lost focus, or another
+   * dialog now holds focus.
+   */
+  private returnFocusWhenDialogCloses(
+    layer: OverlayLayer,
+    dialog: Element,
+    trigger: Element | null,
+  ): void {
+    this.cancelDialogFocusReturn();
+    if (!isFocusReturnTarget(trigger)) {
+      return;
+    }
+
+    const observer = new this.mainWindow.MutationObserver(() => {
+      if (dialog.isConnected) {
+        return;
+      }
+
+      this.cancelDialogFocusReturn();
+      if (
+        this.layer !== layer ||
+        layer.isLost() ||
+        layer.window.closed ||
+        !trigger.isConnected ||
+        trigger.ownerDocument !== layer.document ||
+        !this.mainDocument.hasFocus() ||
+        this.mainDocument.activeElement?.closest(MODAL_DIALOG_SELECTOR) != null
+      ) {
+        return;
+      }
+
+      void layer.focus('layer');
+      trigger.focus();
+    });
+    observer.observe(this.mainDocument.body, {
+      childList: true,
+      subtree: true,
+    });
+    this.dialogCloseObserver = observer;
+  }
+
+  private cancelDialogFocusReturn(): void {
+    this.dialogCloseObserver?.disconnect();
+    this.dialogCloseObserver = null;
+  }
+
+  private cancelMainFocusHandoff(): void {
+    if (this.mainFocusHandoffFrame !== null) {
+      this.mainWindow.cancelAnimationFrame(this.mainFocusHandoffFrame);
+      this.mainFocusHandoffFrame = null;
+    }
   }
 
   private layerFocusCleanup: (() => void) | null = null;

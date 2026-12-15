@@ -1,3 +1,7 @@
+import {
+  hasPersistentEffort,
+  LegacyEffortRefusal,
+} from '../remote-control/host/persistent-effort-compatibility';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { assertCoworkChatRootPresent } from '../lib/cowork-folder-guard';
 import type {
@@ -121,6 +125,7 @@ import {
   type InputLedger,
   type InputRow,
 } from './chat-input-delivery-state';
+import { resolveLiveShareQuoteContext } from '../live-share/quote-attachment';
 
 type Target = ChatScopeKey & { chatId: string };
 type InputAttempt = InputRow['attempts'][number];
@@ -154,6 +159,8 @@ export interface TypedSteer {
 }
 const TYPED_STEER_UNMATCHED =
   'The running turn no longer matches this message. It stays queued.';
+const STEERING_EFFORT_MISMATCH =
+  'The running turn uses a different effort. Use Queue to send this message with its saved effort.';
 
 function isSameSteeringTarget(
   live: SteeringTarget | undefined,
@@ -164,6 +171,32 @@ function isSameSteeringTarget(
     pinned !== undefined &&
     live.sessionId === pinned.sessionId &&
     live.turnId === pinned.turnId
+  );
+}
+
+function steeringEffortMatches(
+  session: AgentSession,
+  provider: ChatSteeringCapabilities['provider'],
+  request: ChatSendMessageRequest,
+  rootUserMessageId: string | undefined,
+  target: SteeringTarget | undefined,
+): boolean {
+  if (provider !== 'codex') return true;
+  const persistent =
+    (request.turnOverride?.modelConfig?.thinkingLevel ??
+      request.modelConfig?.thinkingLevel ??
+      request.thinkingLevel) === 'persistent';
+  if (!session.getAppliedCodexThinkingLevel) return !persistent;
+  if (
+    rootUserMessageId === undefined ||
+    !isSameSteeringTarget(session.getSteeringTarget?.(), target)
+  )
+    return false;
+  const applied = session.getAppliedCodexThinkingLevel(rootUserMessageId);
+  return (
+    applied !== undefined &&
+    (applied === 'persistent') === persistent &&
+    !(persistent && request.legacyCodexEffort)
   );
 }
 
@@ -1397,6 +1430,8 @@ export class ChatInputDeliveryCoordinator {
   private async prepare(
     request: ChatSendMessageRequest,
     session?: AgentSession,
+    /** Only checking the input: its text is discarded, so nothing is resolved. */
+    validateOnly = false,
   ): Promise<string> {
     if (
       request.agentSent ||
@@ -1440,9 +1475,15 @@ export class ChatInputDeliveryCoordinator {
     await Promise.all(
       (request.attachmentPaths ?? []).map((path) => access(path)),
     );
-    return request.hiddenContext?.text
-      ? `${request.hiddenContext.text}\n\n${text}`
-      : text;
+    // An owner's attached live share message resolves here as at a turn's
+    // start (CAN-10119): a steer must never drop it silently.
+    const hidden = [
+      request.hiddenContext?.text,
+      validateOnly
+        ? undefined
+        : (await resolveLiveShareQuoteContext(request))?.text,
+    ].filter((part): part is string => part !== undefined && part.length > 0);
+    return hidden.length > 0 ? `${hidden.join('\n\n')}\n\n${text}` : text;
   }
 
   /**
@@ -1768,6 +1809,22 @@ export class ChatInputDeliveryCoordinator {
       if (checkLiveEligibility) throw new SteeringEligibilityLostError();
       throw new OrdinarySteerFallbackError();
     }
+    const liveTarget = session.getSteeringTarget?.();
+    if (!typed && caps.provider === 'codex') {
+      const { runtimeByChatId } = await this.repository.getState(request);
+      if (
+        !steeringEffortMatches(
+          session,
+          caps.provider,
+          request,
+          runtimeByChatId[request.chatId]?.activeTurn?.userMessageId,
+          liveTarget,
+        )
+      ) {
+        if (checkLiveEligibility) throw new SteeringEligibilityLostError();
+        throw new Error(STEERING_EFFORT_MISMATCH);
+      }
+    }
     // A typed steer joins only the Codex turn whose settings and effort its
     // check read; that native turn is pinned as the steer target (CAN-8967).
     const typedAdmission =
@@ -1826,9 +1883,24 @@ export class ChatInputDeliveryCoordinator {
         : undefined;
     const now = Date.now();
     const steeringTarget: SteeringTarget | undefined =
-      typedTarget ?? session.getSteeringTarget?.();
+      typedTarget ?? liveTarget;
     let epoch = 0;
+    let claimedRootUserMessageId: string | undefined;
     let claimCapabilities = caps;
+    const assertEffort = (): void => {
+      if (
+        !steeringEffortMatches(
+          session,
+          claimCapabilities.provider,
+          request,
+          claimedRootUserMessageId,
+          steeringTarget,
+        )
+      ) {
+        if (checkLiveEligibility) throw new SteeringEligibilityLostError();
+        throw new Error(STEERING_EFFORT_MISMATCH);
+      }
+    };
     let hostClaimed = false;
     if (deliveryOwner) {
       assertEligible();
@@ -1864,6 +1936,13 @@ export class ChatInputDeliveryCoordinator {
             throw new Error(
               'Chat settings or execution changed. The message remains queued.',
             );
+          if (
+            request.legacyCodexEffort &&
+            (hasPersistentEffort(latest) ||
+              hasPersistentEffort(request) ||
+              hasPersistentEffort(request.turnOverride))
+          )
+            throw new LegacyEffortRefusal();
           if (
             latest.inputDelivery !== undefined &&
             !isInputLedger(latest.inputDelivery)
@@ -1911,6 +1990,9 @@ export class ChatInputDeliveryCoordinator {
           // refuses it if the session's provider or generation has moved on.
           if (checkLiveEligibility && liveCapabilities)
             claimCapabilities = liveCapabilities;
+          claimedRootUserMessageId =
+            current.runtimeByChatId[request.chatId]?.activeTurn?.userMessageId;
+          assertEffort();
           const previous = ledger.rows.find(
             (row) => row.id === request.userMessageId,
           );
@@ -1935,9 +2017,7 @@ export class ChatInputDeliveryCoordinator {
                 displayText: request.text,
                 payloadSnapshot: structuredClone(request),
                 ...(steeringTarget ? { target: steeringTarget } : {}),
-                rootUserMessageId:
-                  current.runtimeByChatId[request.chatId]?.activeTurn
-                    ?.userMessageId,
+                rootUserMessageId: claimedRootUserMessageId,
                 ...(takenQueueId ? { queueId: takenQueueId } : {}),
               },
             ],
@@ -2018,6 +2098,7 @@ export class ChatInputDeliveryCoordinator {
             // refuses the claim here, so the row stays queued (CAN-9617).
             if (admittedTyped && !admittedTyped.stillAdmitted())
               throw new Error(TYPED_STEER_UNMATCHED);
+            assertEffort();
           },
         },
       );
@@ -2491,21 +2572,38 @@ export class ChatInputDeliveryCoordinator {
       return false;
     };
     if (canCommit && !canCommit()) return settleRevokedSteer();
-    // Buffered workflow and remote steers stay bound to the captured turn.
-    // So do typed steers, which re-read their whole admission, turn match
-    // included, in Codex's final pre-send callback (CAN-8967, CAN-9617).
-    const needsTurnFence = Boolean(workflowReceipt || canCommit || typed);
+    // Pin Codex's applied effort through the final pre-send callback, along
+    // with the workflow, pairing and typed steer fences.
+    const effortRequest = attempt.payloadSnapshot ?? row.payload;
+    const effortStillMatches = (): boolean =>
+      steeringEffortMatches(
+        session,
+        caps.provider,
+        effortRequest,
+        attempt.rootUserMessageId,
+        attempt.target,
+      );
+    const needsTurnFence = Boolean(
+      workflowReceipt ||
+      canCommit ||
+      typed ||
+      (caps.provider === 'codex' &&
+        session.getAppliedCodexThinkingLevel !== undefined),
+    );
     const handoff =
       needsTurnFence && attempt.rootUserMessageId !== undefined
         ? {
             expectedTurnId: attempt.rootUserMessageId,
-            canHandoff: typed
-              ? (): boolean => (canCommit?.() ?? true) && typed.stillAdmitted()
-              : (canCommit ?? ((): boolean => true)),
+            canHandoff: (): boolean =>
+              (canCommit?.() ?? true) &&
+              (typed?.stillAdmitted() ?? true) &&
+              effortStillMatches(),
           }
         : undefined;
+    const effortMatches = effortStillMatches();
     const steerable =
       (!needsTurnFence || handoff !== undefined) &&
+      effortMatches &&
       caps.steer &&
       attempt.generation === caps.generation &&
       attempt.provider === caps.provider &&
@@ -2519,7 +2617,12 @@ export class ChatInputDeliveryCoordinator {
             'The active turn has no binding slot left',
             chatInputRefusal('not-steerable'),
           ]
-        : ['The active session no longer accepts steering', notSteerable];
+        : [
+            effortMatches
+              ? 'The active session no longer accepts steering'
+              : STEERING_EFFORT_MISMATCH,
+            notSteerable,
+          ];
       try {
         const restored = await this.restoreRejectedAsOrdinary(
           target,
@@ -2586,7 +2689,8 @@ export class ChatInputDeliveryCoordinator {
           !current?.steer ||
           current.generation !== caps.generation ||
           current.provider !== caps.provider ||
-          session.isDisposed?.()
+          session.isDisposed?.() ||
+          !effortStillMatches()
         )
           throw workflowSteerPendingError();
       };
@@ -4056,6 +4160,7 @@ export class ChatInputDeliveryCoordinator {
     canCommit?: ChatPairingCheck,
     /** Set by a remote controller: the input it re-queues or resends is #11341's remote input. */
     remoteInput?: boolean,
+    legacyCodexEffort?: boolean,
   ): Promise<ChatCommandResult> {
     const command = envelope.command;
     if (command.type !== 'chat.input_delivery_action')
@@ -4070,7 +4175,31 @@ export class ChatInputDeliveryCoordinator {
     const markRemote = (
       request: ChatSendMessageRequest,
     ): ChatSendMessageRequest =>
-      remoteInput === true ? { ...request, remoteInput: true } : request;
+      remoteInput === true
+        ? {
+            ...request,
+            remoteInput: true,
+          }
+        : request;
+    const markDispatch = (
+      request: ChatSendMessageRequest,
+    ): ChatSendMessageRequest =>
+      legacyCodexEffort
+        ? { ...markRemote(request), legacyCodexEffort: true }
+        : markRemote(request);
+    const assertLegacyEffort = (tab: PersistedChatTab, row: InputRow): void => {
+      if (
+        legacyCodexEffort &&
+        (command.action === 'queue' ||
+          command.action === 'resend' ||
+          command.action === 'resend-original' ||
+          (command.action === 'save' && row.editResubmits)) &&
+        (hasPersistentEffort(tab) ||
+          hasPersistentEffort(row.payload) ||
+          hasPersistentEffort(row.payload.turnOverride))
+      )
+        throw new LegacyEffortRefusal();
+    };
     const target = {
       projectId: envelope.projectId,
       worktreeId: envelope.worktreeId,
@@ -4105,6 +4234,7 @@ export class ChatInputDeliveryCoordinator {
           ),
           'external.message_changed',
         );
+      assertLegacyEffort(tab, row);
       // A write from an editor another Edit has since reopened, or that has
       // closed since (CAN-8815). Untokened writes, this computer's own
       // included, behave as before.
@@ -4176,10 +4306,11 @@ export class ChatInputDeliveryCoordinator {
         ) => InputRow,
         commandReceipt?: Receipt,
         reopenedQuestionId?: string,
+        assertReplayStillSteerable?: () => void,
       ): Promise<void> => {
         await this.update(
           target,
-          (current, _tab, rootUserMessageId) => {
+          (current, currentTab, rootUserMessageId) => {
             if (current.epoch !== epoch || this.isSuspended(target))
               throw classifyError(
                 new Error('Stop or Interrupt superseded this message action'),
@@ -4193,6 +4324,7 @@ export class ChatInputDeliveryCoordinator {
                 ),
                 'external.message_changed',
               );
+            assertLegacyEffort(currentTab, currentRow);
             actionRevision++;
             return {
               ...current,
@@ -4215,7 +4347,12 @@ export class ChatInputDeliveryCoordinator {
                   reopenedQuestionId,
                 )
             : [],
-          pairingAtCommit,
+          assertReplayStillSteerable
+            ? (): void => {
+                pairingAtCommit?.();
+                assertReplayStillSteerable();
+              }
+            : pairingAtCommit,
         );
       };
       if (
@@ -4286,7 +4423,7 @@ export class ChatInputDeliveryCoordinator {
               state: 'cancelling',
               ...(command.action === 'queue'
                 ? {
-                    payload: markRemote(r.payload),
+                    payload: markDispatch(r.payload),
                     queueIntent: {
                       commandId: envelope.commandId,
                       epoch,
@@ -4302,8 +4439,21 @@ export class ChatInputDeliveryCoordinator {
         if (command.action !== 'cancel') {
           try {
             assertChatPairingAuthorized(canCommit);
+            if (
+              command.action === 'queue' &&
+              legacyCodexEffort &&
+              (hasPersistentEffort(attempt.payloadSnapshot) ||
+                hasPersistentEffort(attempt.payloadSnapshot?.turnOverride) ||
+                (attempt.provider === 'codex' &&
+                  attempt.rootUserMessageId !== undefined &&
+                  session.getAppliedCodexThinkingLevel?.(
+                    attempt.rootUserMessageId,
+                  ) === 'persistent'))
+            ) {
+              throw new LegacyEffortRefusal();
+            }
           } catch (error) {
-            // Unpaired after the claim: nothing is withdrawn, and the input
+            // Admission lost after the claim: nothing is withdrawn, and the input
             // stays pending as it was (CAN-8457).
             if (claimedPending)
               await this.update(target, (current) => ({
@@ -4502,9 +4652,10 @@ export class ChatInputDeliveryCoordinator {
         );
       }
       if (command.action === 'queue' && !receiptCommitted) {
+        assertLegacyEffort(await this.tab(target), row);
         const queued = requestWithText(row.payload, row.draft ?? row.text);
-        const queuedRequest = markRemote(queued.request);
-        await this.prepare(queuedRequest, session);
+        const queuedRequest = markDispatch(queued.request);
+        await this.prepare(queuedRequest, session, true);
         // Host queue insertion is handled through its canonical persistence hook.
         // Keep the reverse queue import lazy to avoid the coordinator/queue
         // initialization cycle; the packaged Electron main build covers it.
@@ -4537,7 +4688,7 @@ export class ChatInputDeliveryCoordinator {
             ? row.text
             : (command.text ?? row.draft ?? row.text),
         );
-        const request = markRemote(resent.request);
+        const request = markDispatch(resent.request);
         const workOwner = await resolveAiCreditsScopeOwner({
           kind: 'work',
           projectId: target.projectId,
@@ -4611,32 +4762,53 @@ export class ChatInputDeliveryCoordinator {
           const attemptId = randomUUID();
           const steeringTarget: SteeringTarget | undefined =
             session.getSteeringTarget?.();
+          let claimedRootUserMessageId: string | undefined;
+          const assertEffort = (): void => {
+            if (
+              !steeringEffortMatches(
+                session,
+                caps.provider,
+                request,
+                claimedRootUserMessageId,
+                steeringTarget,
+              )
+            )
+              throw classifyError(
+                new Error(STEERING_EFFORT_MISMATCH),
+                'external.state_changed',
+              );
+          };
           await replace(
-            (r, rootUserMessageId) => ({
-              ...r,
-              state: 'sending',
-              text: request.text,
-              payload: request,
-              draft: undefined,
-              queueIntent: undefined,
-              currentAttemptId: attemptId,
-              attempts: [
-                ...r.attempts,
-                {
-                  id: attemptId,
-                  generation: caps.generation,
-                  provider: caps.provider,
-                  createdAt: Date.now(),
-                  submittedText: text,
-                  displayText: request.text,
-                  payloadSnapshot: structuredClone(request),
-                  ...(steeringTarget ? { target: steeringTarget } : {}),
-                  rootUserMessageId,
-                },
-              ],
-            }),
+            (r, rootUserMessageId) => {
+              claimedRootUserMessageId = rootUserMessageId;
+              assertEffort();
+              return {
+                ...r,
+                state: 'sending',
+                text: request.text,
+                payload: request,
+                draft: undefined,
+                queueIntent: undefined,
+                currentAttemptId: attemptId,
+                attempts: [
+                  ...r.attempts,
+                  {
+                    id: attemptId,
+                    generation: caps.generation,
+                    provider: caps.provider,
+                    createdAt: Date.now(),
+                    submittedText: text,
+                    displayText: request.text,
+                    payloadSnapshot: structuredClone(request),
+                    ...(steeringTarget ? { target: steeringTarget } : {}),
+                    rootUserMessageId,
+                  },
+                ],
+              };
+            },
             receipt,
             resent.reopenedQuestionId,
+            caps.provider === 'codex' ? assertEffort : undefined,
           );
           await this.submit(
             target,

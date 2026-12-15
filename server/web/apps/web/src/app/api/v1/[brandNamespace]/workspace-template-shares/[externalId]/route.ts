@@ -16,6 +16,7 @@ import {
 } from '@canopy/protocol';
 import type { WorkspaceTemplateShareAudience } from '@canopy/protocol';
 import { readPipelinePackageClientVersion } from '@/lib/pipelines/pipeline-package-auth';
+import { workspaceTemplateReaderVersion } from '@/lib/workspace-templates/workspace-template-core';
 
 interface Context {
   params: Promise<{ brandNamespace: string; externalId: string }>;
@@ -163,6 +164,7 @@ export const GET = v1Route(
       const { externalId } = await context.params;
       const share = await getReadableWorkspaceTemplateShare(user, externalId, {
         clientPackageVersion: readPipelinePackageClientVersion(request),
+        readerVersion: workspaceTemplateReaderVersion(request),
       });
       if (!share)
         return Response.json({ error: 'Share not found' }, { status: 404 });

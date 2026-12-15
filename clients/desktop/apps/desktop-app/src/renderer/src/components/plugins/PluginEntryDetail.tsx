@@ -11,7 +11,19 @@ import {
   type SharedByYouFacts,
   type SharedLinkKind,
 } from '@canopy/ui-app/sharing';
-import { useMarketplaceCopyLinkMenuItem } from '@canopy/ui-app/capability';
+import {
+  mcpAccountProjectsScopeLabel,
+  mcpSignInPlacementOutcomeFor,
+  McpSignInPlacementNotice,
+  useMarketplaceCopyLinkMenuItem,
+  useMcpSignInPlacements,
+  type McpSignInPlacementChoice,
+} from '@canopy/ui-app/capability';
+import {
+  desktopMcpSignInPlacements,
+  useDesktopMcpSignInPlacementScope,
+} from '@/lib/mcpSignInPlacement';
+import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import type { PluginMcpNavigationTarget } from '@canopy/ui-shared/components';
 import {
   type JSX,
@@ -1217,6 +1229,44 @@ function PluginEntryDetailContent({
   // Add another account, Rename and Make default (CAN-6226): offered once the
   // person holds an account connection to this curated key, or a device copy
   // with no account yet.
+  // Where a new account of this connector goes once signed in (CAN-8552):
+  // the selected scope and its claim, while they can be read.
+  const placementScope = useDesktopMcpSignInPlacementScope(
+    ref.type === 'curated-mcp' &&
+      accountConnectionsAvailable === true &&
+      !curatedDesktopOnly
+      ? ref.key
+      : null,
+    accountConnections,
+  );
+  const [firstPlacement, setFirstPlacement] =
+    useState<McpSignInPlacementChoice>('all');
+  const firstSignInPlacement = useMemo(
+    () =>
+      placementScope && accountConnections.length === 0
+        ? {
+            // A first account replaces no one.
+            offer: {
+              scopeLabel: placementScope.scopeLabel,
+              holderName: null,
+              choice: firstPlacement,
+              onChoice: setFirstPlacement,
+            },
+            begin: (configId: string): string | null =>
+              placementScope.begin(configId, firstPlacement),
+          }
+        : null,
+    [accountConnections.length, firstPlacement, placementScope],
+  );
+  const placementOrganizations = useWorkspaceContextStore(
+    (store) => store.state.organizations,
+  );
+  const placementOutcome = mcpSignInPlacementOutcomeFor(
+    useMcpSignInPlacements(desktopMcpSignInPlacements),
+    placementScope?.accountKey ?? null,
+    ref.type === 'curated-mcp' ? ref.key : '',
+    accountConnections,
+  );
   const accountControls = useDesktopMcpAccountActions({
     serverKey:
       ref.type === 'curated-mcp' &&
@@ -1225,6 +1275,7 @@ function PluginEntryDetailContent({
         : null,
     firstOpen: firstCloudAccountBesideDevice,
     refresh: onServersChanged,
+    placement: placementScope,
   });
   const accountServerId =
     localServer?.scope === 'account'
@@ -2706,6 +2757,23 @@ function PluginEntryDetailContent({
                           ) === true)
                       }
                       addPending={accountControls.addPending}
+                      addPlacement={placementScope}
+                      placementNotice={
+                        placementOutcome ? (
+                          <McpSignInPlacementNotice
+                            outcome={placementOutcome.outcome}
+                            scopeLabel={mcpAccountProjectsScopeLabel(
+                              placementOutcome.scopeKey,
+                              placementOrganizations,
+                            )}
+                            onDismiss={(): void =>
+                              desktopMcpSignInPlacements.dismiss(
+                                placementOutcome.attemptId,
+                              )
+                            }
+                          />
+                        ) : null
+                      }
                     />
                     <ErrorBanner
                       className=""
@@ -2774,6 +2842,10 @@ function PluginEntryDetailContent({
             (curatedDesktopOnly || accountConnection?.status !== 'CONNECTED')
           }
           accountConnectionsAvailable={accountConnectionsAvailable}
+          // Opened by a tile's Add, the sign-in starts before any choice shows.
+          signInPlacement={
+            initialIntent === 'add' ? null : firstSignInPlacement
+          }
           accountSignIn={accountSignIn}
           accountConnection={accountConnection}
           accountConnectionBehindDevice={accountConnectionBehindDevice}

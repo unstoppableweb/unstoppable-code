@@ -13,9 +13,14 @@ import {
   type DaemonHelperClaudeSpawn,
 } from './helper-runner';
 import {
+  createCodexTurnHarness,
+  type CodexTurnHarnessOptions,
+} from './codex-turn-harness';
+import {
   serveDaemonAgentHost,
   type DaemonAgentHelperHarness,
   type DaemonAgentHostServeOptions,
+  type DaemonAgentTurnHarness,
 } from './server';
 
 /*
@@ -25,11 +30,12 @@ import {
  * agent host process. The daemon's process env is not the agent env here,
  * so each provider's child env goes through one choke point: the Claude CLI
  * is spawned from the filtered agent env, and every Codex helper thread
- * runs on the restricted spawn profile. Provider CLIs are the daemon's own
+ * runs on the restricted spawn profile, and every Codex turn on the agent
+ * profile, built from that filtered env. Provider CLIs are the daemon's own
  * children; no signal handler is installed and the process is never exited.
  *
  * The host stops when the daemon kills it (its channel disconnects) or when
- * it exits itself (after a reap): it aborts every helper run, waits a
+ * it exits itself (after a reap): it aborts every turn and helper run, waits a
  * bounded time for them to settle, stops its own Codex runtime and the
  * app-servers it started, SIGKILLs any Claude CLI still running, and only
  * then reports its exit.
@@ -45,6 +51,13 @@ export interface InProcessDaemonAgentHostOptions {
   readonly os: 'darwin' | 'linux' | 'win32';
   /** The filtered agent env the daemon launched this host with. */
   readonly environment: Readonly<Record<string, string>>;
+  /**
+   * How a turn's worker root id resolves to its directory (CAN-9909 G0-3a).
+   * Absent, no turn harness is composed and every turn fails typed.
+   */
+  readonly resolveCwd?: CodexTurnHarnessOptions['resolveCwd'];
+  /** Tests only: the turn harness in place of the Codex one. */
+  readonly harness?: DaemonAgentTurnHarness;
   /** Tests only: the helper runners in place of the provider ones. */
   readonly helpers?: DaemonAgentHelperHarness;
   /** Tests only: what serves the channel in place of the production host. */
@@ -87,23 +100,40 @@ export function startInProcessDaemonAgentHost(
       ),
     });
   // Every run also ends with the host, and the teardown waits for it.
+  const track = <T extends { readonly signal: AbortSignal }, R>(
+    input: T,
+    start: (input: T) => Promise<R>,
+  ): Promise<R> => {
+    if (lifetime.signal.aborted)
+      return Promise.reject(new Error('The agent host is stopping.'));
+    const run = start({
+      ...input,
+      signal: AbortSignal.any([input.signal, lifetime.signal]),
+    });
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    running.add(settled);
+    void settled.then(() => running.delete(settled));
+    return run;
+  };
   const helpers: DaemonAgentHelperHarness = {
-    run(input) {
-      if (lifetime.signal.aborted)
-        return Promise.reject(new Error('The agent host is stopping.'));
-      const run = base.run({
-        ...input,
-        signal: AbortSignal.any([input.signal, lifetime.signal]),
-      });
-      const settled = run.then(
-        () => undefined,
-        () => undefined,
-      );
-      running.add(settled);
-      void settled.then(() => running.delete(settled));
-      return run;
-    },
+    run: (input) => track(input, (tracked) => base.run(tracked)),
     ...(base.usageOf && { usageOf: base.usageOf.bind(base) }),
+  };
+  const { resolveCwd } = options;
+  const turns =
+    options.harness ??
+    (resolveCwd &&
+      createCodexTurnHarness({
+        runtime: () => codex.acquire(),
+        environment: options.environment,
+        resolveCwd,
+      }));
+  const harness: DaemonAgentTurnHarness | undefined = turns && {
+    ...(turns.refusal && { refusal: turns.refusal.bind(turns) }),
+    run: (input) => track(input, (tracked) => turns.run(tracked)),
   };
 
   let stopping = false;
@@ -137,6 +167,7 @@ export function startInProcessDaemonAgentHost(
   };
   (options.serve ?? serveDaemonAgentHost)(served, {
     helpers,
+    ...(harness && { harness }),
     signal: lifetime.signal,
   });
 }

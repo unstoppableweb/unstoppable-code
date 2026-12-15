@@ -121,8 +121,9 @@ function trustState(trust: PreparedLinuxMigrationTrust, role: Role): string {
 
 /**
  * Disabled L2 verifier, not production admission: issues no principal or session.
- * Matching image/invocation is not proof of Electron main: CAN-5762 must
- * disable runAsNode (or L3 supply a role proof) before L3/V6 enablement.
+ * It reads no fuses: a matching image/invocation is Electron main only when the
+ * pinned image is the shipped executable, whose RunAsNode fuse packaging asserts
+ * off (desktop-node-fuses.mjs), and only within the accepted limits below.
  * L1 attributes every received chunk. pidfd/starttime proves only process-instance
  * continuity: ptrace, preload, capable impersonation and an away-and-back exec
  * remain accepted native limits, not macOS-equivalent signing enforcement.

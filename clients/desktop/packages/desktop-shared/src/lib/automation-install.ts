@@ -89,7 +89,7 @@ export const SHARED_AUTOMATION_NEWER_VERSION_MESSAGE =
   'This share needs a newer version of the app. Update the app and try again.';
 
 const PIPELINES_NOT_INSTALLED_MESSAGE =
-  'Install the pipelines this automation uses before installing it.';
+  'Install the pipelines this schedule uses before installing it.';
 
 export interface InstallSharedAutomationBindings {
   /** Result of importing the exact hosted Agent snapshot, including collision remapping. */
@@ -555,7 +555,7 @@ function validateInputs(
   if (!inputs) return null;
   for (const key of Object.keys(inputs)) {
     if (!inputKeys.includes(key)) {
-      return `Input "${key}" is not part of this shared automation.`;
+      return `Input "${key}" is not part of this shared workflow.`;
     }
   }
   return null;
@@ -594,7 +594,7 @@ function mapAction(
       return {
         ok: false,
         error:
-          'Install the shared Agent this automation uses before installing the automation.',
+          'Install the shared Agent this workflow uses before installing the workflow.',
       };
     }
   }
@@ -636,7 +636,7 @@ function mapAction(
     if (!bindings.coworkWorkspaceId) {
       return {
         ok: false,
-        error: 'Choose a Cowork project for this automation before installing.',
+        error: 'Choose a Cowork project for this workflow before installing.',
       };
     }
     const prompt = mappedPrompt(action, localPipelineIds);
@@ -664,7 +664,7 @@ function mapAction(
   if (!bindings.workspaceId) {
     return {
       ok: false,
-      error: 'Choose a project for this automation before installing.',
+      error: 'Choose a project for this workflow before installing.',
     };
   }
 
@@ -719,7 +719,7 @@ function mapPipelineLocation(
   if (!workspaceId)
     return {
       ok: false,
-      error: 'Choose a project for this automation before installing.',
+      error: 'Choose a project for this workflow before installing.',
     };
   switch (kind) {
     case 'workspace':
@@ -794,7 +794,7 @@ function mapPipelineAction(
       return {
         ok: false,
         error:
-          'Install the bundled workflow definition before installing this automation.',
+          'Install the bundled workflow definition before installing this schedule.',
       };
     }
     return {
@@ -875,7 +875,7 @@ function mapPipelineAction(
       error:
         action.pipeline.source === 'curated'
           ? `Import or choose the "${subject}" workflow before installing.`
-          : 'Choose a workflow for this automation before installing.',
+          : 'Choose a workflow for this schedule before installing.',
     };
   }
 
@@ -888,7 +888,7 @@ function mapPipelineAction(
   ) {
     return {
       ok: false,
-      error: 'Choose a workflow for this automation before installing.',
+      error: 'Choose a workflow for this schedule before installing.',
     };
   }
   if (global && pipelineSource === 'project')
@@ -1012,7 +1012,7 @@ function validateInstallCompatibility(
   );
   if (resolved.status === 'error') return resolved.error;
   if (resolved.status !== 'resolved')
-    return 'Verify the selected workflow before installing this automation.';
+    return 'Verify the selected workflow before installing this schedule.';
   // A destination with no project resolves without project contexts.
   if (destination === 'global') return null;
   const context =
@@ -1020,7 +1020,7 @@ function validateInstallCompatibility(
       ? 'app_advisor'
       : projectKindToTargetContext(bindings.targetKind);
   if (!context || !resolved.contexts.includes(context))
-    return 'Choose a compatible target before installing this automation.';
+    return 'Choose a compatible target before installing this workflow.';
 
   return null;
 }

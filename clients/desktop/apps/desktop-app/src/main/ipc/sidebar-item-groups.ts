@@ -5,13 +5,18 @@ import type {
 } from '@canopy/protocol/sidebar';
 import { registerIpcHandler } from './register';
 import {
+  isDaemonSidebarGroupProject,
   sidebarItemGroupsService,
   type SidebarItemGroupCommitOptions,
 } from '../services/sidebar-item-groups-service';
 import { assertSidebarChangeAuthorized } from '../services/chat-dispatch-authorization';
 import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
 import { randomUUID } from 'node:crypto';
-import { CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
+import {
+  CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
+  CoreSidebarGroupCreateResultSchema,
+  type SidebarGroupScope,
+} from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { type CanopyInstructionOptions } from '@canopy/core-runtime';
 import { validateId } from '../lib/validation';
@@ -22,6 +27,11 @@ import { runWithSidebarGroupCommitOptions } from '../canopy-runtime/core-sidebar
 import { onSidebarItemGroupsChanged } from '../lib/sidebar-item-groups';
 import { sendToAllWindows } from '../lib/window-send';
 import { scheduleDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
+import {
+  routeSidebarGroupWrite,
+  type DaemonSidebarGroupOperation,
+  type DaemonWorktreeSettingsCall,
+} from '../lib/daemon-worktree-settings-route';
 
 let stopProjection: (() => void) | undefined;
 
@@ -115,6 +125,29 @@ const DESKTOP_SIDEBAR_CALL: Pick<CanopyInstructionOptions, 'caller'> = {
 };
 
 /**
+ * A local window's write for a code project, sent to core-daemon when its
+ * route takes it (CAN-9912 B-1). `null` keeps the write in process: a paired
+ * remote window (CAN-8398), the Default Bot, and a Cowork or Bot project,
+ * whose groups main still writes.
+ */
+function routeGroupWrite(
+  operation: DaemonSidebarGroupOperation,
+  options: SidebarItemGroupCommitOptions,
+  scope: SidebarGroupScope,
+  call: DaemonWorktreeSettingsCall,
+): Promise<{ readonly result: unknown } | null> {
+  if (options.canCommit !== undefined || !('workspaceId' in scope))
+    return Promise.resolve(null);
+  const { workspaceId } = scope;
+  return routeSidebarGroupWrite(
+    operation,
+    workspaceId,
+    () => isDaemonSidebarGroupProject(workspaceId),
+    call,
+  );
+}
+
+/**
  * The group writes on the desktop dispatcher (CAN-4727 L7c). Each captures
  * the pairing at entry, checks ids as the service does, then runs its
  * operation inside that capture and rethrows the host's own error.
@@ -131,6 +164,14 @@ const groupWrites = {
       name
     ].params.safeParse(groupParams(request));
     if (!parsed.success) throw schemaRefusal(name);
+    const sent = await routeGroupWrite(
+      name,
+      options,
+      parsed.data.scope,
+      (client, call) => client.instruction(name, parsed.data, call),
+    );
+    if (sent)
+      return CoreSidebarGroupCreateResultSchema.parse(sent.result).group;
     const { group } = await runWithSidebarGroupCommitOptions(options, () =>
       preserveRuntimeCauseError(
         getActiveDesktopRuntime().instruction(name, parsed.data, {
@@ -152,6 +193,13 @@ const groupWrites = {
       name
     ].params.safeParse(groupParams(request));
     if (!parsed.success) throw schemaRefusal(name);
+    const sent = await routeGroupWrite(
+      name,
+      options,
+      parsed.data.scope,
+      (client, call) => client.instruction(name, parsed.data, call),
+    );
+    if (sent) return;
     await runWithSidebarGroupCommitOptions(options, () =>
       preserveRuntimeCauseError(
         getActiveDesktopRuntime().instruction(name, parsed.data, {
@@ -172,6 +220,13 @@ const groupWrites = {
       name
     ].params.safeParse(groupParams(request));
     if (!parsed.success) throw schemaRefusal(name);
+    const sent = await routeGroupWrite(
+      name,
+      options,
+      parsed.data.scope,
+      (client, call) => client.instruction(name, parsed.data, call),
+    );
+    if (sent) return;
     await runWithSidebarGroupCommitOptions(options, () =>
       preserveRuntimeCauseError(
         getActiveDesktopRuntime().instruction(name, parsed.data, {
@@ -192,6 +247,13 @@ const groupWrites = {
       name
     ].params.safeParse(groupParams(request));
     if (!parsed.success) throw schemaRefusal(name);
+    const sent = await routeGroupWrite(
+      name,
+      options,
+      parsed.data.scope,
+      (client, call) => client.instruction(name, parsed.data, call),
+    );
+    if (sent) return;
     await runWithSidebarGroupCommitOptions(options, () =>
       preserveRuntimeCauseError(
         getActiveDesktopRuntime().instruction(name, parsed.data, {
@@ -212,6 +274,13 @@ const groupWrites = {
       name
     ].params.safeParse(groupParams(request));
     if (!parsed.success) throw schemaRefusal(name);
+    const sent = await routeGroupWrite(
+      name,
+      options,
+      parsed.data.scope,
+      (client, call) => client.instruction(name, parsed.data, call),
+    );
+    if (sent) return;
     await runWithSidebarGroupCommitOptions(options, () =>
       preserveRuntimeCauseError(
         getActiveDesktopRuntime().instruction(name, parsed.data, {

@@ -31,6 +31,8 @@
     "./local-sandbox/settings": "./src/local-sandbox/settings.ts",
     "./local-sandbox/credential-locations": "./src/local-sandbox/credential-locations.ts",
     "./local-sandbox/labs-choice": "./src/local-sandbox/labs-choice.ts",
+    "./local-sandbox/labs-choice-cache": "./src/local-sandbox/labs-choice-cache.ts",
+    "./local-sandbox/state-files": "./src/local-sandbox/state-files.ts",
     "./local-sandbox/store": "./src/local-sandbox/store.ts",
     "./codex-mcp-launcher": "./src/codex-mcp-launcher/index.ts",
     "./execution-host/*": "./src/execution-host/*.ts",

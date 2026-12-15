@@ -7,6 +7,7 @@ import {
   splitSubagentReference,
 } from '@canopy/ui-shared/components';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import { parseLiveShareQuoteMarker } from '@canopy/protocol/untrusted-quote';
 import type { PersistedChatBlock } from '@canopy/desktop-shared/types';
 import type { DisplayBlock } from './types';
 
@@ -24,6 +25,15 @@ export interface UserMessagePresentation {
     readonly firstTextBlockIndex: number;
     readonly body: string;
     readonly title: string;
+  } | null;
+  /**
+   * A live share message the person attached (CAN-10119): the quote marker
+   * leading the text, shown as the "Quoted <name>'s message" chip.
+   */
+  readonly attachedLiveShareQuote: {
+    readonly firstTextBlockIndex: number;
+    readonly commentId: string;
+    readonly body: string;
   } | null;
   /** The message's own text as the bubble shows it, `@file` references included. */
   readonly copyText: string;
@@ -67,6 +77,13 @@ export function userMessagePresentation({
   const attachedSubagentReference = split?.reference
     ? { firstTextBlockIndex, body: split.body, title: split.reference.title }
     : null;
+  const quote =
+    agentSent || firstText === undefined || attachedSubagentReference
+      ? null
+      : parseLiveShareQuoteMarker(firstText);
+  const attachedLiveShareQuote = quote
+    ? { firstTextBlockIndex, commentId: quote.commentId, body: quote.rest }
+    : null;
   const copyText = blocks
     .flatMap((block, blockIndex) => {
       if (block.type === 'text') {
@@ -75,7 +92,9 @@ export function userMessagePresentation({
             ? steeringRequest.text
             : attachedSubagentReference?.firstTextBlockIndex === blockIndex
               ? attachedSubagentReference.body
-              : block.text,
+              : attachedLiveShareQuote?.firstTextBlockIndex === blockIndex
+                ? attachedLiveShareQuote.body
+                : block.text,
         ];
       }
       if (block.type === 'file_references') {
@@ -88,7 +107,12 @@ export function userMessagePresentation({
       return [];
     })
     .join('\n');
-  return { steeringRequest, attachedSubagentReference, copyText };
+  return {
+    steeringRequest,
+    attachedSubagentReference,
+    attachedLiveShareQuote,
+    copyText,
+  };
 }
 
 /** A user message's own text as its bubble shows and copies it. */

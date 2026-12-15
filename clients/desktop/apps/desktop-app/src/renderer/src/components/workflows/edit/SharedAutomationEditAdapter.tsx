@@ -116,7 +116,7 @@ export function SharedAutomationEditAdapter({
         <Notice
           errorSource="automation-source-error-shared-edit-adapter"
           intent="destructive"
-          title="Couldn't load this automation."
+          title="Couldn't load this workflow."
           data-testid="automation-source-error"
           actions={
             <NoticeButton onClick={(): void => setReloadKey((n) => n + 1)}>
@@ -135,7 +135,7 @@ export function SharedAutomationEditAdapter({
       return (
         <DelayedLoadingPlaceholder
           className=""
-          slowNote="Still loading automation…"
+          slowNote="Still loading workflow…"
         >
           <div className="box-content flex min-h-full flex-1 py-8">
             <CenteredLoadingSpinner className="" />
@@ -160,7 +160,7 @@ export function SharedAutomationEditAdapter({
     <>
       <WorkflowEditShell
         kind="automation"
-        name={detail?.name ?? fallbackName ?? 'Shared automation'}
+        name={detail?.name ?? fallbackName ?? 'Shared workflow'}
         backLabel={backLabel}
         onBack={goBack}
         plan={plan}

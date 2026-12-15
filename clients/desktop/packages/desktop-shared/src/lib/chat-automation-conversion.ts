@@ -864,10 +864,10 @@ export function chatAutomationToPipeline(
 } {
   const verdict = convertibleChatAutomation(activity);
   if (!verdict.convertible)
-    throw new Error(`This automation can't convert (${verdict.reason}).`);
+    throw new Error(`This schedule can't convert (${verdict.reason}).`);
   const { action } = activity;
   if (!isChatAutomationAction(action))
-    throw new Error("This automation can't convert (not_a_chat_action).");
+    throw new Error("This schedule can't convert (not_a_chat_action).");
   const built = steps(activity, action);
   const inputs = {
     ...built.inputs,

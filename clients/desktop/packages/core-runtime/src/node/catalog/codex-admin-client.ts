@@ -8,8 +8,9 @@ import {
 
 /*
  * CAN-9911 T06 (Q1): the daemon's narrow Codex admin. One bundled
- * `codex app-server` per operation, JSON-RPC over JSONL, and only the five
- * marketplace methods. It is not the agent runtime's pooled connection: it
+ * `codex app-server` per operation, JSON-RPC over JSONL, and only the six
+ * marketplace methods (`plugin/installed`: CAN-9911 BF1, as main resolves a
+ * registration `plugin/list` omits). It is not the agent runtime's pooled connection: it
  * holds no thread, auth session or MCP broker, and stops its process as soon
  * as the one answer arrives. The process starts through the launch port, so
  * the launch environment (CAN-7798) decides its credentials.
@@ -21,6 +22,7 @@ export const CODEX_ADMIN_METHODS = [
   'marketplace/remove',
   'plugin/list',
   'plugin/read',
+  'plugin/installed',
 ] as const;
 export type CodexAdminMethod = (typeof CODEX_ADMIN_METHODS)[number];
 

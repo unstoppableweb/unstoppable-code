@@ -79,7 +79,7 @@ export interface ChatAutomationMigrationResult {
 /** The candidate changed since the list was read: a skip, not a failure. */
 class ChatAutomationNotMigratedError extends Error {
   constructor() {
-    super('This automation is no longer migrated.');
+    super('This schedule is no longer migrated.');
     this.name = 'ChatAutomationNotMigratedError';
   }
 }

@@ -357,6 +357,19 @@ export interface PanelLayoutState {
     options?: { focus?: boolean },
   ): void;
   /**
+   * Makes `panelId` the tab its group shows for `chatTabId` once that chat is
+   * selected again, without selecting it now or moving it to the selected
+   * chat (which {@link selectTab} does). For a tab that chat owns while
+   * another chat is selected: an agent's page stays in the agent's chat.
+   * Returns whether it was remembered.
+   */
+  rememberTabForChat(
+    worktreeKey: string,
+    groupId: string,
+    panelId: string,
+    chatTabId: string,
+  ): boolean;
+  /**
    * Reorders a tab within its group. `toIndex` is the tab's final index in
    * the group's FULL tab array (i.e. after removal from its current
    * position), clamped to the valid range. It counts tabs hidden for another
@@ -524,17 +537,21 @@ export interface PanelLayoutState {
    * user's, recording on the persisted descriptor that the group may be
    * reopened automatically once it gains content. Omit it for every user
    * action: an unflagged collapse is never undone.
+   *
+   * `animate: false` lays the grid out at once instead of sliding the panels
+   * (a chat switch restoring that chat's own layout).
    */
   collapseGroup(
     worktreeKey: string,
     groupId: string,
-    options?: { readonly auto?: boolean },
+    options?: { readonly auto?: boolean; readonly animate?: boolean },
   ): boolean;
   /**
    * Expands a collapsed group back to its pre-collapse size and constraints,
    * focuses it unless `focus` is `false`, and optionally activates one of its
    * tabs. Returns `false` (no mutation) when the layout/group is unknown or the
-   * group is not collapsed.
+   * group is not collapsed. `animate: false` skips the slide, as for
+   * `collapseGroup`.
    */
   expandGroup(
     worktreeKey: string,
@@ -542,6 +559,7 @@ export interface PanelLayoutState {
     options?: {
       readonly activatePanelId?: string;
       readonly focus?: boolean;
+      readonly animate?: boolean;
     },
   ): boolean;
   /**
@@ -2921,6 +2939,44 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       commitWork(worktreeKey, work);
     },
 
+    rememberTabForChat: (worktreeKey, groupId, panelId, chatTabId): boolean => {
+      const layout = get().layouts[worktreeKey];
+      const tab = layout?.groups[groupId]?.tabs.find(
+        (candidate) => candidate.panelId === panelId,
+      );
+      if (
+        layout === undefined ||
+        tab === undefined ||
+        tab.chatScope !== chatTabId ||
+        layout.chatScope === null ||
+        layout.chatScope.activeChatTabId === chatTabId
+      ) {
+        return false;
+      }
+      const groupMemory = layout.chatScopeMemory[groupId] ?? {};
+      if (groupMemory[chatTabId] === panelId) return true;
+      set((state) => {
+        const current = state.layouts[worktreeKey];
+        if (current === undefined) return {};
+        return {
+          layouts: {
+            ...state.layouts,
+            [worktreeKey]: {
+              ...current,
+              chatScopeMemory: {
+                ...current.chatScopeMemory,
+                [groupId]: {
+                  ...(current.chatScopeMemory[groupId] ?? {}),
+                  [chatTabId]: panelId,
+                },
+              },
+            },
+          },
+        };
+      });
+      return true;
+    },
+
     reorderTab: (worktreeKey, groupId, panelId, toIndex): void => {
       const layout = get().layouts[worktreeKey];
       const group = layout?.groups[groupId];
@@ -3666,6 +3722,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           commitWork(worktreeKey, work);
           return true;
         },
+        { animate: options?.animate },
       ),
 
     expandGroup: (worktreeKey, groupId, options): boolean =>
@@ -3698,6 +3755,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           commitWork(worktreeKey, work);
           return true;
         },
+        { animate: options?.animate },
       ),
 
     ensureGroupExpanded: (worktreeKey, groupId, options): void => {

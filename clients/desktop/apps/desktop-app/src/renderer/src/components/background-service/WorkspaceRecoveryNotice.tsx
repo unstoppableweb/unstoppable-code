@@ -20,7 +20,10 @@ import {
   useRecoveryShellSnapshotStore,
 } from '@/stores/recoveryShellSnapshotStore';
 import { isDesktopSharedSidebarEnabled } from '../sidebar/desktop-shared-sidebar-flag';
-import { useLocalBackgroundServiceNotice } from './useLocalBackgroundServiceNotice';
+import {
+  useLocalBackgroundServiceNotice,
+  useSecurityPolicyHelpProps,
+} from './useLocalBackgroundServiceNotice';
 
 export function WorkspaceRecoveryNotice(): JSX.Element | null {
   const remoteContext = useRemoteControlStore((store) => store.context);
@@ -43,6 +46,7 @@ export function WorkspaceRecoveryNotice(): JSX.Element | null {
   const [status, setStatus] = useState<W5RecoveryStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const localService = useLocalBackgroundServiceNotice(local);
+  const securityPolicyHelp = useSecurityPolicyHelpProps();
   const remoteService = useMemo(
     () =>
       !local && remoteNotices?.backgroundService
@@ -51,9 +55,10 @@ export function WorkspaceRecoveryNotice(): JSX.Element | null {
             repairCommand: backgroundServiceRepairCommand(
               formatBrandText('{cli}'),
             ),
+            ...securityPolicyHelp,
           }
         : undefined,
-    [local, remoteNotices?.backgroundService],
+    [local, remoteNotices?.backgroundService, securityPolicyHelp],
   );
   const paused =
     status?.state === 'restart-required' ||

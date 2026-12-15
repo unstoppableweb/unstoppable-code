@@ -20,7 +20,7 @@ import {
 import type { WebAgentActionHost } from './host-context';
 
 const CONNECT_GITHUB =
-  "The chat owner hasn't linked GitHub, or GitHub rejected it. Ask them to link GitHub in Settings → Connections, then retry.";
+  "The chat owner hasn't linked GitHub, or GitHub rejected it. Ask them to link GitHub in Settings → Git, then retry.";
 const NOT_AVAILABLE =
   "Reading pull requests from the agent isn't available here yet.";
 const NO_SHELL_POLLING =

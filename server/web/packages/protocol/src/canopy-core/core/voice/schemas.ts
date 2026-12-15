@@ -66,6 +66,12 @@ export type VoiceModelStatus = z.output<typeof VoiceModelStatusSchema>;
 
 export const VoiceModelStatusGetParamsSchema = z.strictObject({});
 
+export const VoiceSpeechAvailabilityGetParamsSchema = z.strictObject({});
+
+export const VoiceSpeechAvailabilitySchema = z.strictObject({
+  available: z.boolean(),
+});
+
 /**
  * Someone asked for the model: a first read aloud, or Download in
  * Settings. It downloads unless it's installed or already downloading.

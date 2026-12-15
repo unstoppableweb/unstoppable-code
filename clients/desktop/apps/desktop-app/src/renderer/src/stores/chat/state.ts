@@ -1406,6 +1406,11 @@ export interface ChatStaleSessionSlice {
   /** Rejects with `HandoffModelUnavailableError` when the model can't run. */
   handleStaleSessionHandOff: (
     options?: HandoffSummaryRunOptions,
+    /** A Bot tool call's hand-off (CAN-10162 C1c): what its send carries. */
+    send?: Pick<
+      SendMessageDispatchOptions,
+      'initiationSource' | 'routedBotModeOrigins'
+    >,
   ) => Promise<void>;
   dismissStaleSession: () => void;
 }

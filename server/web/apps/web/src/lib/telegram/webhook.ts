@@ -22,7 +22,7 @@ import {
   findChannelLinkComputer,
 } from '@/lib/messaging-channels/channel-links';
 import { receiveChannelWebhook } from '@/lib/messaging-channels/core/ingress';
-import { ensureMessagingFirstPartyClient } from '@/lib/messaging-channels/first-party-clients';
+import { ensureChannelLinkFirstPartyClient } from '@/lib/messaging-channels/first-party-clients';
 import { escapeTelegramHtml } from '@/lib/messaging-channels/adapters/telegram/format';
 import { TELEGRAM_CONNECTIONS_PATH } from '@/lib/messaging-channels/adapters/telegram/copy';
 import {
@@ -175,7 +175,7 @@ export const PRISMA_TELEGRAM_LINK_DEPS: TelegramLinkCompleteDeps = {
   catalog: MCP_POLICY_CATALOG,
   ensureClient: async () => {
     const { prisma } = await import('@/lib/prisma');
-    await ensureMessagingFirstPartyClient(prisma, 'telegram');
+    await ensureChannelLinkFirstPartyClient(prisma, 'telegram');
   },
   commit: async (commit) => {
     const { prisma } = await import('@/lib/prisma');

@@ -44,6 +44,8 @@ import {
 } from '@canopy/ui-shared/components';
 import {
   PANEL_TAB_BUSY_ATTRIBUTE,
+  PANEL_TAB_UNREAD_ATTRIBUTE,
+  PanelChatTabAttentionGlyph,
   PanelChatTabBackgroundGlyph,
   PanelChatTabQuestionMarker,
   PanelFillChatTabGlyph,
@@ -134,7 +136,7 @@ function titleForKind(kind: string): string {
   if (kind === 'file-diff') return 'File';
   if (kind === 'activity-section') return 'Activity';
   if (kind === 'activity-card') return 'Activity';
-  if (kind === 'file-explorer') return 'File Explorer';
+  if (kind === 'file-explorer') return 'File explorer';
   if (kind === CHAT_VISUALS_PANEL_KIND) return CHAT_VISUALS_PANEL_TITLE;
   if (kind === 'subagents') return 'Subagents';
   if (kind === 'subagent-chat') return 'Subagent';
@@ -661,6 +663,37 @@ export function RemoteControlPanelGrid({
     [worktreeChatSummaries],
   );
 
+  // Chats whose plan waits for the user's review, as the composer's plan
+  // review card reads it. It outranks every state but a question.
+  const planReviewChatIds = useMemo(
+    () =>
+      new Set(
+        worktreeChatSummaries
+          .filter((summary) => summary.planReview != null)
+          .map((summary) => summary.chatId),
+      ),
+    [worktreeChatSummaries],
+  );
+
+  // Chats with output the user hasn't viewed, local read receipts applied as
+  // the tab menu's read state does. The tab's glyph shows the unread dot.
+  const worktreeChatReadReceipts = context.worktreeChatReadReceipts;
+  const unreadChatIds = useMemo(
+    () =>
+      new Set(
+        worktreeChatSummaries
+          .filter((summary) => {
+            const [chat] = applyRemoteControlChatReadReceipts(
+              webWorktreeReadStateChats([summary]),
+              worktreeChatReadReceipts ?? NO_READ_RECEIPTS,
+            );
+            return chat?.hasUnread === true;
+          })
+          .map((summary) => summary.chatId),
+      ),
+    [worktreeChatSummaries, worktreeChatReadReceipts],
+  );
+
   // Drop the placeholder as soon as the real summary arrives, so the title and
   // ordering come from the host rather than sticking on "New chat".
   // Clear the placeholder only once the REAL summary exists — clearing it on
@@ -757,6 +790,8 @@ export function RemoteControlPanelGrid({
           provider={chatProviderByChatId.get(chatId) ?? ''}
           streaming={streamingChatIds.has(chatId)}
           question={questionChatIds.has(chatId)}
+          planReview={planReviewChatIds.has(chatId)}
+          unread={unreadChatIds.has(chatId)}
           backgroundTasks={backgroundTasksByChatId.get(chatId) ?? 0}
         />
       );
@@ -764,8 +799,10 @@ export function RemoteControlPanelGrid({
     [
       backgroundTasksByChatId,
       chatProviderByChatId,
+      planReviewChatIds,
       questionChatIds,
       streamingChatIds,
+      unreadChatIds,
     ],
   );
 
@@ -973,16 +1010,46 @@ export function RemoteControlPanelGrid({
       context.target.workspaceLocalId,
       context.target.worktreeLocalId,
     ) === 'loading';
+  // The chat states the tab's icon slot shows, which the tab bar hides from
+  // assistive technology, so the label (or a pinned tab's status) names them.
+  const chatTabStatuses = useCallback(
+    (chatId: string): string[] =>
+      [
+        // The spinner shows while the chat streams, unless a needs-input dot
+        // outranks it.
+        streamingChatIds.has(chatId) &&
+        !questionChatIds.has(chatId) &&
+        !planReviewChatIds.has(chatId)
+          ? 'running'
+          : null,
+        questionChatIds.has(chatId) ? 'question waiting' : null,
+        !questionChatIds.has(chatId) && planReviewChatIds.has(chatId)
+          ? 'plan waiting for review'
+          : null,
+        unreadChatIds.has(chatId) ? 'unread' : null,
+      ].filter((state) => state !== null),
+    [planReviewChatIds, questionChatIds, streamingChatIds, unreadChatIds],
+  );
   const renderTabLabel = useCallback(
-    (tab: PanelTabModel): ReactNode =>
-      chatListLoading &&
-      tab.kind === 'chat' &&
-      remoteControlChatIdFromInstance(tab.instance) === undefined ? (
-        <PanelTabLabelSkeleton label="Loading chats" />
+    (tab: PanelTabModel): ReactNode => {
+      const chatId =
+        tab.kind === 'chat'
+          ? remoteControlChatIdFromInstance(tab.instance)
+          : undefined;
+      if (chatListLoading && tab.kind === 'chat' && chatId === undefined) {
+        return <PanelTabLabelSkeleton label="Loading chats" />;
+      }
+      const states = chatId === undefined ? [] : chatTabStatuses(chatId);
+      return states.length > 0 ? (
+        <>
+          {getTabTitle(tab)}
+          <span className="sr-only">, {states.join(', ')}</span>
+        </>
       ) : (
         getTabTitle(tab)
-      ),
-    [chatListLoading, getTabTitle],
+      );
+    },
+    [chatListLoading, chatTabStatuses, getTabTitle],
   );
   const renderTabTrailing = useCallback(
     (tab: PanelTabModel): ReactNode => {
@@ -1001,29 +1068,20 @@ export function RemoteControlPanelGrid({
     },
     [context.target.workspaceLocalId, context.target.worktreeLocalId],
   );
-  const renderTabAttention = useCallback(
-    (tab: PanelTabModel): ReactNode => {
-      const chatId =
-        tab.kind === 'chat'
-          ? remoteControlChatIdFromInstance(tab.instance)
-          : undefined;
-      return chatId !== undefined && questionChatIds.has(chatId) ? (
-        <PanelChatTabQuestionMarker chatId={chatId} />
-      ) : null;
-    },
-    [questionChatIds],
-  );
   const renderTabAccessibleStatus = useCallback(
     (tab: PanelTabModel): ReactNode => {
       const chatId =
         tab.kind === 'chat'
           ? remoteControlChatIdFromInstance(tab.instance)
           : undefined;
-      return chatId !== undefined && questionChatIds.has(chatId)
-        ? 'Question waiting'
-        : null;
+      if (chatId === undefined) return null;
+      // A pinned tab shows no label, so its status names every state.
+      const states = chatTabStatuses(chatId);
+      if (states.length === 0) return null;
+      const text = states.join(', ');
+      return text.charAt(0).toUpperCase() + text.slice(1);
     },
-    [questionChatIds],
+    [chatTabStatuses],
   );
   const appName = useBrand().displayName;
   const panelErrorHost = useMemo(
@@ -1042,7 +1100,6 @@ export function RemoteControlPanelGrid({
       renderTabTooltip: renderTabTooltipService,
       renderTabTrailing,
       renderTabAccessibleStatus,
-      renderTabAttention,
       // The desktop's tab rows: tabs shrink to a square, then the row
       // scrolls, with the ⌄ list of every tab after it.
       tabStyle: 'fill',
@@ -1093,7 +1150,6 @@ export function RemoteControlPanelGrid({
       renderTabIcon,
       renderTabTrailing,
       renderTabAccessibleStatus,
-      renderTabAttention,
       tabStripAccessory,
       worktreeKey,
     ],
@@ -1134,41 +1190,84 @@ export function RemoteControlPanelGrid({
 
 /**
  * A chat tab's glyph, matching the bar it sits in: in the fill tab row the
- * shared number or running spinner (as on desktop); in a collapsed group's
- * icon strip the spinner or the chat's provider glyph. A waiting question
- * outranks the spinner: fill tabs show its marker on their right, and the
- * collapsed strip, which has no right side, shows it here.
+ * shared chat icon, running spinner or unread dot (as on desktop); in a
+ * collapsed group's icon strip the spinner or the chat's provider glyph. A
+ * waiting question outranks them all, in both, so every chat state shows in
+ * this one slot.
  */
 function RemoteControlChatTabLeadingContent({
   chatId,
   provider,
   streaming,
   question,
+  planReview,
+  unread,
   backgroundTasks,
 }: {
   readonly chatId: string;
   readonly provider: string;
   readonly streaming: boolean;
   readonly question: boolean;
+  readonly planReview: boolean;
+  readonly unread: boolean;
   readonly backgroundTasks: number;
 }): JSX.Element {
   const fill = usePanelTabStyle() === 'fill';
-  if (backgroundTasks > 0 && !streaming && !question) {
+  // The tab bar reads it to dot ⌄ while this tab is out of view.
+  const unreadProps = unread ? { [PANEL_TAB_UNREAD_ATTRIBUTE]: true } : {};
+  if (question && fill) {
+    // A waiting question outranks every other state: the user is what the
+    // chat needs. A fill tab shows the orange needs-input dot, as on desktop.
+    return (
+      <PanelChatTabAttentionGlyph
+        label="Question waiting"
+        data-testid={`panel-tab-question-${chatId}`}
+        {...unreadProps}
+      />
+    );
+  }
+  if (question) {
+    // A waiting question outranks every other state: the user is what the
+    // chat needs.
+    return (
+      <span className="inline-flex shrink-0 items-center" {...unreadProps}>
+        <PanelChatTabQuestionMarker chatId={chatId} />
+      </span>
+    );
+  }
+  if (planReview) {
+    // A plan waiting for review needs the user too, so it shows the orange
+    // needs-input dot desktop's fill tabs use.
+    return (
+      <PanelChatTabAttentionGlyph
+        label="Plan waiting for review"
+        data-testid={`panel-tab-plan-review-${chatId}`}
+        {...unreadProps}
+      />
+    );
+  }
+  if (backgroundTasks > 0 && !streaming) {
     // Background work alone. Closing a tab never ends a cloud chat's tasks,
     // so the tab stays closable.
     return (
       <PanelChatTabBackgroundGlyph
         backgroundTasks={backgroundTasks}
         fill={fill}
+        unread={fill && unread}
         data-testid={`panel-tab-background-${chatId}`}
+        {...unreadProps}
       />
     );
   }
   if (fill) {
-    return <PanelFillChatTabGlyph busy={streaming && !question} />;
-  }
-  if (question) {
-    return <PanelChatTabQuestionMarker chatId={chatId} />;
+    // Unread shows here, on the tab's left, as on desktop.
+    return (
+      <PanelFillChatTabGlyph
+        busy={streaming}
+        unread={unread}
+        {...unreadProps}
+      />
+    );
   }
   if (streaming) {
     return (

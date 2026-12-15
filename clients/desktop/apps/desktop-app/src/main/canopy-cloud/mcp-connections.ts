@@ -42,14 +42,59 @@ let generation = 0;
 let cache:
   | { owner: string; expiresAt: number; rows: AccountMcpConnection[] }
   | undefined;
-let pending:
-  | { owner: string; promise: Promise<AccountMcpConnection[]> }
-  | undefined;
+const pending = new Map<string, Promise<AccountMcpConnection[]>>();
+
+/** Bumped by every invalidation: a daemon read across one is not kept. */
+export function accountMcpConnectionsGeneration(): number {
+  return generation;
+}
+
+/**
+ * A full list the daemon answered main's readers (CAN-9911 S2): it renews
+ * main's cache until 60 s after the cloud answered and hands its claims to the
+ * "All projects" fills, as a list main fetched itself does. Only a list newer
+ * than the cached one, for the account it was asked for, under no
+ * invalidation since, is kept or handed on.
+ */
+export async function acceptDaemonAccountMcpList(
+  listed: {
+    readonly connections: AccountMcpConnection[];
+    readonly scopeAccounts?: unknown;
+    readonly fetchedAt?: number;
+  },
+  startedGeneration: number,
+  accountId: string,
+): Promise<void> {
+  if (listed.fetchedAt === undefined) return;
+  const credentials = await resolveCanopyCloudCredentialContext();
+  if (
+    !credentials.apiKey ||
+    credentials.account?.id !== accountId ||
+    generation !== startedGeneration
+  )
+    return;
+  const owner = credentialOwner(credentials);
+  const expiresAt = listed.fetchedAt + 60_000;
+  if (
+    expiresAt <= Date.now() ||
+    (cache?.owner === owner && cache.expiresAt >= expiresAt)
+  )
+    return;
+  const rows = listed.connections.map(projectConnection);
+  cache = { owner, rows, expiresAt };
+  scopeAccountsListener?.(
+    mcpScopeAccountsSnapshot(
+      { scopeAccounts: listed.scopeAccounts },
+      credentials,
+      rows,
+    ),
+  );
+}
 
 export function invalidateAccountMcpConnections(): void {
   generation += 1;
   cache = undefined;
-  pending = undefined;
+  pending.clear();
 }
 
 /**
@@ -341,18 +386,33 @@ export async function startAccountMcpConnection(
         embeddedUrl: embeddedUrl ?? url.toString(),
       };
     }
-    let opened = false;
-    if (signInPath !== null) {
-      const { openAuthenticatedCloudPage } =
-        await import('./authenticated-cloud-page');
-      opened = await openAuthenticatedCloudPage(signInPath, {
-        credentialContext: credentials,
-      });
-    }
-    if (!opened) await openExternalUrl(url.toString());
+    await openAccountMcpSignIn(url.toString(), signInPath, credentials);
     return { authorizationUrl: url.toString() };
   }
   return { connection: readConnection(payload) };
+}
+
+/**
+ * Opens an OAuth start's sign-in in the browser: the cloud's sign-in page
+ * through an auth link minted for `credentials`' account when the cloud named
+ * one, else, or when the browser could not be opened that way, the
+ * provider's page directly. `authorizationUrl` is an https URL already
+ * checked to carry no credentials.
+ */
+export async function openAccountMcpSignIn(
+  authorizationUrl: string,
+  signInPath: string | null,
+  credentials: CanopyCloudCredentialContext | null,
+): Promise<void> {
+  let opened = false;
+  if (signInPath !== null && credentials !== null) {
+    const { openAuthenticatedCloudPage } =
+      await import('./authenticated-cloud-page');
+    opened = await openAuthenticatedCloudPage(signInPath, {
+      credentialContext: credentials,
+    });
+  }
+  if (!opened) await openExternalUrl(authorizationUrl);
 }
 
 export async function getAccountMcpConnection(
@@ -695,11 +755,23 @@ function isConnection(value: unknown): value is AccountMcpConnection {
   );
 }
 
-/** Credentials are checked even on cache hits; a sign-out cannot reuse rows. */
-export async function listAccountMcpConnections(): Promise<
-  AccountMcpConnection[]
-> {
-  const credentials = await resolveCanopyCloudCredentialContext();
+/**
+ * Credentials are checked even on cache hits; a sign-out cannot reuse rows.
+ * With `preserveAccountReadErrors`, a credential store that can't be read
+ * throws its own error, on the first read and on the revalidation alike,
+ * instead of reading as signed out (`missing-api-key`).
+ */
+export async function listAccountMcpConnections(
+  options: { preserveAccountReadErrors?: boolean } = {},
+): Promise<AccountMcpConnection[]> {
+  const strict = options.preserveAccountReadErrors === true;
+  const resolveCredentials = (): ReturnType<
+    typeof resolveCanopyCloudCredentialContext
+  > =>
+    strict
+      ? resolveCanopyCloudCredentialContext({ preserveAccountReadErrors: true })
+      : resolveCanopyCloudCredentialContext();
+  const credentials = await resolveCredentials();
   if (!credentials.apiKey)
     throw new CanopyCloudClientError(
       'missing-api-key',
@@ -708,7 +780,12 @@ export async function listAccountMcpConnections(): Promise<
   const owner = credentialOwner(credentials);
   if (cache && cache.owner === owner && cache.expiresAt > Date.now())
     return structuredClone(cache.rows);
-  if (pending?.owner === owner) return structuredClone(await pending.promise);
+  // Strict and lenient reads only share an in-flight read of the same
+  // strictness: a strict revalidation keeps storage errors (failing closed),
+  // while a lenient one maps them to `missing-api-key` for device fallback.
+  const pendingKey = `${strict ? '1' : '0'}:${owner}`;
+  const existing = pending.get(pendingKey);
+  if (existing) return structuredClone(await existing);
   const startedGeneration = generation;
   const promise = (async (): Promise<AccountMcpConnection[]> => {
     await assertCanopyCloudCapability('mcp-connections-v1', credentials);
@@ -728,7 +805,7 @@ export async function listAccountMcpConnections(): Promise<
         'Invalid account MCP connections response.',
       );
     }
-    const current = await resolveCanopyCloudCredentialContext();
+    const current = await resolveCredentials();
     if (
       current.apiKey !== credentials.apiKey ||
       current.baseUrl !== credentials.baseUrl
@@ -745,11 +822,11 @@ export async function listAccountMcpConnections(): Promise<
     }
     return rows;
   })();
-  pending = { owner, promise };
+  pending.set(pendingKey, promise);
   try {
     return structuredClone(await promise);
   } finally {
-    if (pending?.promise === promise) pending = undefined;
+    if (pending.get(pendingKey) === promise) pending.delete(pendingKey);
   }
 }
 

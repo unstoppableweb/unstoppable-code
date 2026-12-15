@@ -73,6 +73,7 @@ import {
   type AccountMcpStartData,
   saveAccountMcpEnabledTools,
 } from '@/lib/remote-control/cloud-mcp-service';
+import { webMcpSignInPlacements } from '@/lib/remote-control/mcp-sign-in-placement';
 
 /** A failed OAuth callback, carried back on the URL by the callback route. */
 export interface McpCallbackFailure {
@@ -382,6 +383,11 @@ export interface AccountMcpConnectionTarget {
   readonly label?: string;
   /** Serialize Add submissions for this connector until the current POST settles. */
   readonly addAccount?: true;
+  /**
+   * The "All projects" choice this start carries (CAN-8552). A start without
+   * it ends any other choice waiting on the same account.
+   */
+  readonly placementAttemptId?: string;
   /** Extra upstream headers stored with a new CUSTOM connection. */
   readonly headers?: Readonly<Record<string, string>>;
   /**
@@ -983,6 +989,12 @@ export function useAccountMcpConnectionStart(
               configId: target.configId,
             })
           : undefined;
+      if (target.customUrl === undefined)
+        webMcpSignInPlacements.noteSignInStart({
+          serverKey: target.serverKey,
+          configId: target.configId,
+          attemptId: target.placementAttemptId ?? null,
+        });
       updateRow(key, {
         busy: true,
         error: null,

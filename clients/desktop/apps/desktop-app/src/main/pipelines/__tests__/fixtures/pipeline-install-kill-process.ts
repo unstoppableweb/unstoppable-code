@@ -12,8 +12,6 @@ import * as path from 'node:path';
 import { hashPipelinePackageYaml } from '@canopy/desktop-shared/node';
 import type { InstallReceipt } from '@canopy/execution-engine/lib/resource-context-policy';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
-import { saveStoredPipeline } from '@canopy/execution-engine/pipelines/store';
-import { seedAsDefinitionsWriter } from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-seed';
 import type { PipelinePackageInstallRecordV1 } from '@canopy/execution-engine/types/pipeline';
 import {
   getDataDir,
@@ -25,6 +23,10 @@ import {
   recoverInterruptedPipelineInstalls,
 } from '../../pipeline-install-intents';
 import { upsertPipelinePackageInstall } from '../../pipeline-package-install-store';
+import {
+  daemonDefinitionStore,
+  registerDaemonStoreDefinitionRoute,
+} from './daemon-store-definition-route';
 
 /*
  * One pipeline install, or one startup recovery, in its own process
@@ -325,18 +327,17 @@ async function install(
     change,
     contentHash: hashPipelinePackageYaml(text),
   });
-  const saved = seedAsDefinitionsWriter(() =>
-    saveStoredPipeline(
-      {
-        id,
-        name: 'Installed',
-        description: '',
-        icon: '',
-        content: parsePipelineText(text),
-        rawContent: text,
-      },
-      change === 'created' ? { id } : undefined,
-    ),
+  // The daemon commits the install's definition write (CAN-7524).
+  const saved = daemonDefinitionStore().saveStoredPipeline(
+    {
+      id,
+      name: 'Installed',
+      description: '',
+      icon: '',
+      content: parsePipelineText(text),
+      rawContent: text,
+    },
+    change === 'created' ? { id } : undefined,
   );
   if (!saved.success) throw new Error(saved.error);
   await intent.noteReceipt(id, {
@@ -363,6 +364,9 @@ async function main(): Promise<void> {
     );
   const { boundaries, patchHandles } = instrument(killAt);
   await patchHandles();
+  // The daemon owns the definitions (CAN-7524): the journal's restores and
+  // removals go out on main's route, here to a daemon in this process.
+  registerDaemonStoreDefinitionRoute();
   if (scenario === 'recover') await recoverInterruptedPipelineInstalls();
   else await install(scenario);
   process.stdout.write(

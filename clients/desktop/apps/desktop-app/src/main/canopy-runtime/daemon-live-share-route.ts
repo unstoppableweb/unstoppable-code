@@ -1,6 +1,7 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
+  LIVE_SHARE_COMMENT_GRANTS,
   LIVE_SHARE_HOST_GRANTS,
   type CanopyCallerDescriptor,
   type LiveShareHostFileWatchItem,
@@ -67,12 +68,18 @@ async function liveShareSession(
     clientInstanceId,
     authorityId,
     interfaceKind: 'desktop',
-    grants: [LIVE_SHARE_HOST_GRANTS.owner, LIVE_SHARE_HOST_GRANTS.transport],
+    grants: [
+      LIVE_SHARE_HOST_GRANTS.owner,
+      LIVE_SHARE_HOST_GRANTS.transport,
+      LIVE_SHARE_COMMENT_GRANTS.owner,
+      LIVE_SHARE_COMMENT_GRANTS.transport,
+    ],
   };
   return getElectronDaemonConnections().get(caller, owner.signal);
 }
 
-async function onLiveShareSession<T>(
+/** One call on main's live-share daemon session; exported for the comment route. */
+export async function onLiveShareSession<T>(
   fn: (session: ElectronDaemonClient) => Promise<T>,
   clientInstanceId?: string,
 ): Promise<T> {
@@ -129,9 +136,14 @@ export function removeLiveShareHostShareInDaemon(
 export function putLiveShareHostViewerInDaemon(
   shareId: string,
   viewerId: string,
+  label?: string,
 ): Promise<LiveShareHostShare> {
   return onLiveShareSession((s) =>
-    s.instruction('core.liveShareHost.viewer.put', { shareId, viewerId }),
+    s.instruction('core.liveShareHost.viewer.put', {
+      shareId,
+      viewerId,
+      ...(label !== undefined && { label }),
+    }),
   );
 }
 

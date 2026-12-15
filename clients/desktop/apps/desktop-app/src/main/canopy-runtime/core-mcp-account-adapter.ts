@@ -31,8 +31,36 @@ function fingerprintParams(params: McpAccountConnectParams): unknown {
 
 const defaultDeps: CopyToCloudDeps = {
   accountEnabled: () => false,
-  readServer: async (serverId) =>
-    (await import('../ipc/mcp-servers')).readMcpServerForCloudCopy(serverId),
+  // CAN-10237: the daemon reads the server's secrets itself; main never does.
+  copyOnDaemon: async (params, expectedCloudAccountId) =>
+    (
+      await import('../lib/daemon-mcp-account-route')
+    ).copyDeviceMcpServerOnDaemon(params, expectedCloudAccountId),
+  signedInAccountId: async () => {
+    const { resolveCanopyCloudCredentialContext } =
+      await import('../canopy-cloud/client');
+    return (await resolveCanopyCloudCredentialContext()).account?.id ?? null;
+  },
+  openSignIn: async ({ authorizationUrl, signInPath }, accountId) => {
+    const [{ resolveCanopyCloudCredentialContext }, { openAccountMcpSignIn }] =
+      await Promise.all([
+        import('../canopy-cloud/client'),
+        import('../canopy-cloud/mcp-connections'),
+      ]);
+    const credentials = await resolveCanopyCloudCredentialContext();
+    // The auth link signs the browser in as main's account: only for the
+    // account the copy ran under, else the provider's page directly.
+    await openAccountMcpSignIn(
+      authorizationUrl,
+      signInPath ?? null,
+      credentials.account?.id === accountId ? credentials : null,
+    );
+  },
+  connectionsChanged: () => {
+    void import('../canopy-cloud/mcp-connections').then(
+      ({ accountMcpConnectionsChanged }) => accountMcpConnectionsChanged(),
+    );
+  },
   start: async (request) =>
     (await import('../canopy-cloud/mcp-connections')).startAccountMcpConnection(
       request,

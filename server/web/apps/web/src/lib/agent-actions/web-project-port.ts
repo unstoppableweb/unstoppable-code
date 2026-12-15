@@ -136,6 +136,8 @@ export interface WebProjectCore {
     params: CoreChatMessageSendParams,
     sender: CloudPipelineTurnSender,
     signal?: AbortSignal,
+    /** A scheduled run sends it (CAN-10104). */
+    unattended?: boolean,
   ): Promise<{ receipt: CoreChatCommandReceipt; queued: boolean }>;
   /**
    * `core.chat.attachment.upload` (CAN-5988): one file into the chat,
@@ -211,7 +213,7 @@ export const WEB_PROJECT_CORE: WebProjectCore = {
       throw error;
     }
   },
-  sendMessage: async (session, params, sender, signal) => {
+  sendMessage: async (session, params, sender, signal, unattended) => {
     const method = 'core.chat.message.send';
     // The operation's own gates and params, then its handler body with the
     // trusted sender the wire cannot carry.
@@ -226,6 +228,7 @@ export const WEB_PROJECT_CORE: WebProjectCore = {
     const sent = await sendWebCoreChatMessage(session, parsed.data, {
       agentSender: sender,
       ...(signal === undefined ? {} : { signal }),
+      ...(unattended === true ? { unattended: true } : {}),
     });
     return {
       receipt: definition.result.parse(sent.receipt),
@@ -544,6 +547,11 @@ export interface WebPipelineProjectPortOptions {
   /** The run's own settings for the message the step sends. */
   readonly message?: WebPipelineMessageOptions;
   /**
+   * A schedule started the run (CAN-10104): its messages run without the
+   * accounts an "All projects" fill added.
+   */
+  readonly unattended?: boolean;
+  /**
    * The step's withdrawal: a step withdrawn while its files upload sends no
    * message.
    */
@@ -606,6 +614,7 @@ async function sendInput(
     readonly uncertain: boolean;
     readonly message?: WebPipelineMessageOptions;
     readonly signal?: AbortSignal;
+    readonly unattended?: boolean;
   },
 ): Promise<AcceptedInputReceipt> {
   const { address, commandId, message } = input;
@@ -681,6 +690,7 @@ async function sendInput(
       },
       input.sender,
       input.signal,
+      input.unattended,
     ),
   );
   if (
@@ -736,6 +746,7 @@ export function createWebPipelineProjectPort(
           uncertain: options.uncertain === true,
           ...(message === undefined ? {} : { message }),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
+          ...(options.unattended === true ? { unattended: true } : {}),
         });
       if (
         action.type !== 'projects.create_task' &&
@@ -962,6 +973,8 @@ export interface WebPipelineProjectRequest {
   readonly message?: WebPipelineMessageOptions;
   /** The step's withdrawal; not part of the request's fingerprint. */
   readonly signal?: AbortSignal;
+  /** A schedule started the run (CAN-10104); fixed for the run. */
+  readonly unattended?: boolean;
 }
 
 /**
@@ -1031,6 +1044,7 @@ export async function dispatchWebPipelineProjectAction(
               ...(request.signal === undefined
                 ? {}
                 : { signal: request.signal }),
+              ...(request.unattended === true ? { unattended: true } : {}),
               uncertain,
             });
             const response = await port.dispatch(action, call);

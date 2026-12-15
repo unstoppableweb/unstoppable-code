@@ -223,6 +223,7 @@ export function DialogSpecimen(): JSX.Element {
               subtitle="Shown in the sidebar and on the web."
               onClose={noop}
               portalContainer={container}
+              // A specimen drawn inline on the lab page, not a modal over it.
               trapFocus={false}
               closeOnEscape={false}
               noEnterAnimation
@@ -251,6 +252,7 @@ export function DialogSpecimen(): JSX.Element {
               title="Invite a teammate"
               onClose={noop}
               portalContainer={container}
+              // A specimen drawn inline on the lab page, not a modal over it.
               trapFocus={false}
               closeOnEscape={false}
               noEnterAnimation
@@ -290,6 +292,7 @@ export function DialogSpecimen(): JSX.Element {
               title="Archive chat?"
               onClose={noop}
               portalContainer={container}
+              // A specimen drawn inline on the lab page, not a modal over it.
               trapFocus={false}
               closeOnEscape={false}
               noEnterAnimation
@@ -319,6 +322,7 @@ export function DialogSpecimen(): JSX.Element {
               title="Organization"
               onClose={noop}
               portalContainer={container}
+              // A specimen drawn inline on the lab page, not a modal over it.
               trapFocus={false}
               closeOnEscape={false}
               noEnterAnimation

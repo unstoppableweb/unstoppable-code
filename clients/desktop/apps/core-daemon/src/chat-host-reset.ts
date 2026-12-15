@@ -50,10 +50,15 @@ import type {
 
 export type DaemonChatResetCheckouts = ChatResetCheckouts;
 
+/** The checkouts, or (CAN-9909 D5c-R) checkouts bound to each reset's context. */
+export type DaemonChatResetCheckoutsSeam =
+  | DaemonChatResetCheckouts
+  | ((context: CanopyHandlerContext) => DaemonChatResetCheckouts);
+
 export interface DaemonChatResetOptions {
   readonly getRepository: () => ChatStateV2Repository | undefined;
   readonly liveSessions: DaemonChatLiveSessions;
-  readonly checkouts?: DaemonChatResetCheckouts;
+  readonly checkouts?: DaemonChatResetCheckoutsSeam;
   readonly cancelRetry: (
     target: DaemonChatSessionTarget,
     reason: string,
@@ -180,7 +185,10 @@ export function createDaemonChatResetHandler(
           message: 'Stop the running turn before reverting.',
           retry: { kind: 'never' },
         });
-      const checkouts = options.checkouts;
+      const checkouts =
+        typeof options.checkouts === 'function'
+          ? options.checkouts(context)
+          : options.checkouts;
       if (!checkouts)
         throw options.uncomposed(
           'Worktree checkouts are not composed for chat resets on this daemon.',

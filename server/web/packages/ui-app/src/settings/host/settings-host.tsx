@@ -146,6 +146,11 @@ export interface AiGatewayConnectionKeyProps {
   readonly baseUrl: string;
   /** The preset a custom URL belongs to, so a new key is checked its way. */
   readonly gatewayKind?: AiGatewayKind | null;
+  /**
+   * The gateway in the owner's list (CAN-10012); omitted means the default.
+   * Two gateways can share a URL, so the key row names the gateway.
+   */
+  readonly gatewayId?: string;
   /** Bumped after a key is saved, so the host reads the stored key again. */
   readonly revision: number;
 }
@@ -193,6 +198,8 @@ export type AiGatewayDeviceKeyStatus =
 export interface AiGatewayDeviceKeyInput {
   readonly organizationId: string;
   readonly baseUrl: string;
+  /** The gateway in the owner's list; omitted means the default. */
+  readonly gatewayId?: string;
   /** Bumped after a key is saved on the page, so the host reads it again. */
   readonly revision: number;
 }
@@ -309,6 +316,20 @@ export interface SettingsUiHost {
    * whose cloud chats can't run on those keys leaves it unset. Default-deny.
    */
   readonly providerApiKeys?: boolean;
+  /**
+   * Whether the AI gateway pages show an owner's list of gateways
+   * (CAN-10012): the server announces `ai-gateway-list-v1`. Without it the
+   * pages keep the single-gateway editor. A hook, since the account can
+   * change while a page is open. Default-deny.
+   */
+  readonly useMultipleAiGateways?: () => boolean;
+  /**
+   * Whether Bot modes (CAN-10150) are rolled out for this host, so
+   * Organization settings › Policies shows the Bot modes card. A hook, since
+   * the rollout flag can change while a page is open. Default-deny: a host
+   * that doesn't read the flag leaves it unset.
+   */
+  readonly useBotModesEnabled?: () => boolean;
 }
 
 const SettingsHostContext = createContext<SettingsUiHost | null>(null);
@@ -428,6 +449,16 @@ export function useSettingsAiGatewayDeviceUse(
 ): AiGatewayDeviceUse | null {
   const useDeviceUse = useSettingsHost().useAiGatewayDeviceUse ?? NO_DEVICE_USE;
   return useDeviceUse(organizationId);
+}
+
+/** Whether the AI gateway pages show the gateway list; see the host port. */
+export function useSettingsMultipleAiGateways(): boolean {
+  return useSettingsHost().useMultipleAiGateways?.() === true;
+}
+
+/** Whether Bot modes are rolled out for this host; see the host port. */
+export function useSettingsBotModesEnabled(): boolean {
+  return useSettingsHost().useBotModesEnabled?.() === true;
 }
 
 export function useSettingsPrivacy(): SettingsReplayPrivacy {

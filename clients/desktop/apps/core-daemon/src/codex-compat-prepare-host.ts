@@ -132,8 +132,11 @@ async function withinBuildBound(root: string): Promise<boolean> {
  * Declined before the catalog changes, so main runs it in process: a catalog
  * that is not valid or was recovered, a managed or legacy marketplace, a
  * source over the build bound, a reply the wire cannot carry, or another
- * writer publishing meanwhile. A key dir built before a decline is harmless:
- * main's build of the same key keeps it.
+ * writer publishing meanwhile. Each decline is that request's alone
+ * (hostDeclined, CAN-9911 P2): main runs it in process but never marks the
+ * session hostless, so a later prepare whose reply is lost is not rerun in
+ * main. A key dir built before a decline is harmless: main's build of the
+ * same key keeps it.
  */
 export function createDaemonCodexCompatPrepareHost(options: {
   readonly dataRoot: string;
@@ -143,7 +146,7 @@ export function createDaemonCodexCompatPrepareHost(options: {
   const declined = (): CanopyOperationError =>
     new CanopyOperationError({
       kind: 'capability_unavailable',
-      code: CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached,
+      code: CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined,
       message: 'Codex compatibility is prepared by the desktop app.',
       retry: { kind: 'never' },
     });

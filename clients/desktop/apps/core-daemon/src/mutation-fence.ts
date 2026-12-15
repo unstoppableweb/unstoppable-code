@@ -98,12 +98,16 @@ export interface MutationFenceRegistry {
    * write to a worktree is reported on its owners' streams. With `fence`,
    * the key is held exactly as for a write, but nothing is recorded or
    * reported: a repository write fences the sibling worktrees it does not
-   * write to. Call the returned release once the write settles.
+   * write to. Holds in `passing` do not refuse a fence-only admission, and
+   * one admitted past them is not counted in flight on that key, so no
+   * later publish of the key waits for it; `passing` with `write` throws.
+   * Call the returned release once the write settles.
    */
   admit(
     key: string,
     scope?: CanopyWorkspaceScope,
     mode?: 'write' | 'fence',
+    passing?: ReadonlySet<MutationFenceHold>,
   ): () => void;
   /**
    * Refuses exactly as `admit` does while no owner has published or a live
@@ -654,12 +658,21 @@ export function createMutationFenceRegistry(
       };
     },
     assertReady,
-    admit: (key, scope, mode = 'write') => {
+    admit: (key, scope, mode = 'write', passing) => {
+      if (mode === 'write' && passing !== undefined)
+        throw new Error('Only a fence-only admission can pass holds.');
       assertReady();
       const holds = new Set<MutationFenceHold>();
+      let passed = false;
       for (const fences of owners.values())
-        for (const hold of fences.keys.get(key) ?? []) holds.add(hold);
+        for (const hold of fences.keys.get(key) ?? []) {
+          if (passing?.has(hold)) passed = true;
+          else holds.add(hold);
+        }
       if (holds.size > 0) throw refusal('held', HELD_MESSAGES[heldBy(holds)]);
+      // Nothing that holds this key now waits on it: a republish of the same
+      // hold must not stall behind a write it already let through.
+      if (passed) return (): void => undefined;
       const at = now();
       if (mode === 'write') lastAdmitted.set(key, at);
       // Only a worktree can be deleted for inactivity; a workspace-wide
@@ -889,7 +902,8 @@ function gitScopeUnsupported(
  * base branch is checked out, and a branch delete names no worktree at all.
  * A worktree add creates or checks out its branch and names a worktree whose
  * checkout does not exist yet (CAN-9221). Each is admitted against every
- * recorded worktree of its workspace.
+ * recorded worktree of its workspace; an add passes a sibling's archive or
+ * Auto Delete hold (CAN-10194).
  */
 export const REPOSITORY_SCOPED_GIT_WRITES: ReadonlySet<string> = new Set([
   // Only the optional repair enters this guard. origin/HEAD is shared.
@@ -902,6 +916,23 @@ export const REPOSITORY_SCOPED_GIT_WRITES: ReadonlySet<string> = new Set([
   // data root and its registration in the repository's shared Git directory.
   'worker.git.checkout.repoShadow.ensure',
 ]);
+
+/**
+ * The sibling holds a worktree add does not wait out (CAN-10194). A sibling
+ * being archived or deleted keeps its own checkout and branch; Git refuses to
+ * check out a branch another worktree has, or to delete a checked-out one, so
+ * a new worktree's add cannot change it, and a slow or failed removal must
+ * not stop worktree setup across the project. The removal's own Git commands
+ * run in desktop main, outside this fence, and may now meet the add on a
+ * repository-wide lock file (`config.lock`, `packed-refs.lock`). Git takes
+ * those briefly and fails the loser cleanly rather than writing through, as
+ * it does for any two Git commands an agent runs in sibling worktrees; that
+ * one-off failure is the cost of never stalling setup for a whole archive.
+ * A split lock or data cleanup still refuses the add, and so does every hold
+ * for a merge or branch delete.
+ */
+const WORKTREE_ADD_PASSES_SIBLING_HOLDS: ReadonlySet<MutationFenceHold> =
+  new Set(['archive', 'autoDelete']);
 
 /**
  * A workspace's recorded worktree ids, from the same trusted records the
@@ -954,6 +985,7 @@ async function admitRepository(
   listRecordedWorktrees: RecordedWorktreeList | undefined,
   registry: MutationFenceRegistry,
   lookupWorktreeRoot: WorktreeRootLookup<string | undefined>,
+  siblingsPassing?: ReadonlySet<MutationFenceHold>,
 ): Promise<() => void> {
   const worktreeIds = listRecordedWorktrees
     ? await listRecordedWorktrees(workspaceId).catch(() => null)
@@ -985,7 +1017,7 @@ async function admitRepository(
       releases.push(
         named
           ? registry.admit(key, scope)
-          : registry.admit(key, { workspaceId }, 'fence'),
+          : registry.admit(key, { workspaceId }, 'fence', siblingsPassing),
       );
   } catch (error) {
     releaseAll();
@@ -1053,6 +1085,9 @@ export function createMutationFenceGuard(options: {
         options.listRecordedWorktrees,
         options.registry,
         options.lookupWorktreeRoot,
+        operation === 'worker.git.worktree.add'
+          ? WORKTREE_ADD_PASSES_SIBLING_HOLDS
+          : undefined,
       );
     let key: string;
     try {

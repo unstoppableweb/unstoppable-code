@@ -8,6 +8,7 @@ import {
   LEGACY_PUBLIC_AGENT_SHARE_PATH_PREFIX,
   LEGACY_PUBLIC_AUTOMATION_SHARE_PATH_PREFIX,
   LEGACY_PORTAL_AUTOMATION_DETAIL_PATH_PREFIX,
+  LEGACY_PORTAL_BOT_SHARE_PATH_PREFIX,
   LEGACY_PUBLIC_WORKSPACE_TEMPLATE_SHARE_PATH_PREFIX,
 } from '../../../../../packages/protocol/src/marketplace/index';
 
@@ -69,6 +70,14 @@ export function marketplaceRedirects() {
     {
       source: `${LEGACY_PORTAL_AUTOMATION_DETAIL_PATH_PREFIX}/:id`,
       destination: `${MARKETPLACE_PUBLIC_SHARE_PREFIXES.automation}/:id`,
+      statusCode: 308 as const,
+    },
+    // Bot pages moved from `/portal/plugins/bots/` (CAN-10095). One segment
+    // only, so `/portal/plugins/bots` itself is untouched. The destination is
+    // a fixed prefix plus that segment, never a target from input.
+    {
+      source: `${LEGACY_PORTAL_BOT_SHARE_PATH_PREFIX}/:id`,
+      destination: `${MARKETPLACE_PUBLIC_SHARE_PREFIXES.bot}/:id`,
       statusCode: 308 as const,
     },
     {

@@ -88,6 +88,7 @@ import {
 } from '../canopy-runtime/desktop-runtime';
 import { enqueueFastRefresh, requestRefresh } from '../lib/github-poller';
 import { registerWorkspaceTypes } from '../lib/workspace-registry';
+import { registerPrWatchLedgerRouteSuite } from './pr-watch-ledger-route-suite';
 
 jest.setTimeout(120_000);
 
@@ -1232,3 +1233,6 @@ describe('pull request reads fail closed for local windows (CAN-9913 PR 7.11o)',
     });
   });
 });
+
+// CAN-9912 L6 P0: the poller's refresh ledger goes to core-daemon only.
+registerPrWatchLedgerRouteSuite();

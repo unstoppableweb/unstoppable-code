@@ -63,12 +63,12 @@ export function backgroundExecutionDeniedMessage(
     } again to run it in ${mismatch.targetContext}.`;
     if (mismatch.projectMoved) {
       return turnedOff
-        ? `Turned off because ${mismatch.targetName} moved to ${mismatch.targetContext}, but this automation still runs in ${mismatch.boundContext}. ${next}`
-        : `${mismatch.targetName} moved to ${mismatch.targetContext}, but this automation still runs in ${mismatch.boundContext}. ${next}`;
+        ? `Turned off because ${mismatch.targetName} moved to ${mismatch.targetContext}, but this workflow still runs in ${mismatch.boundContext}. ${next}`
+        : `${mismatch.targetName} moved to ${mismatch.targetContext}, but this workflow still runs in ${mismatch.boundContext}. ${next}`;
     }
     return turnedOff
-      ? `Turned off because ${mismatch.targetName} is in ${mismatch.targetContext}, but this automation was turned on in ${mismatch.boundContext}. ${next}`
-      : `${mismatch.targetName} is in ${mismatch.targetContext}, but this automation was turned on in ${mismatch.boundContext}. ${next}`;
+      ? `Turned off because ${mismatch.targetName} is in ${mismatch.targetContext}, but this workflow was turned on in ${mismatch.boundContext}. ${next}`
+      : `${mismatch.targetName} is in ${mismatch.targetContext}, but this workflow was turned on in ${mismatch.boundContext}. ${next}`;
   }
   const labels = {
     'context-mismatch':
@@ -112,10 +112,10 @@ export function automationContextRefusalMessage(
 ): string {
   const next =
     input.action === 'enable'
-      ? 'turn this automation on'
+      ? 'turn this workflow on'
       : input.action === 'save'
-        ? 'save this automation again'
-        : 'run this automation again';
+        ? 'save this workflow again'
+        : 'run this workflow again';
   return `${input.targetName} is in an organization you're not a member of. Ask for access, then ${next}.`;
 }
 
@@ -130,8 +130,8 @@ export function automationContextNoteMessage(
   input: AutomationContextNoteInput,
 ): string {
   return input.targetContext === null
-    ? `${input.targetName} is in an organization you're not a member of. Ask for access to turn this automation on or run it.`
-    : `${input.targetName} is in ${input.targetContext}, so turning this automation on runs it there.`;
+    ? `${input.targetName} is in an organization you're not a member of. Ask for access to turn this workflow on or run it.`
+    : `${input.targetName} is in ${input.targetContext}, so turning this workflow on runs it there.`;
 }
 
 /** Where an automation runs, shown on its row: `Runs in Personal` or `Runs in {organization}`. */

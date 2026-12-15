@@ -92,7 +92,8 @@ interface ActionMenuItemBase<K extends string> {
    */
   readonly userAuthoredLabel?: boolean;
   /**
-   * Every row leads with an icon, so the labels line up down the menu. A run
+   * Every row leads with an icon, so the labels line up down the menu; a
+   * menu where every row's icon is `null` has no icon column at all. A run
    * of similar rows in one group (Close, Close others, Close to the right)
    * shares one icon: rows that repeat the icon above them leave the slot
    * empty, so only the first row of the run shows it.
@@ -283,6 +284,7 @@ export function ActionMenuRichTooltip<K extends string>({
       <Tooltip
         replayBlock
         label={item.tooltip}
+        tone="inverse"
         clamp={false}
         disabled={!item.tooltip}
         className="w-full"
@@ -316,6 +318,10 @@ export function ActionMenuItems<K extends string>({
   items: readonly ActionMenuItem<K>[];
   onSelect: (item: ActionMenuItem<K>) => void;
 }): JSX.Element {
+  // A menu whose rows carry no icon at all (the approval card's scope
+  // choices) drops the icon column, so its labels start at the row's inset
+  // instead of after an empty slot.
+  const iconColumn = items.some((item) => item.icon != null);
   return (
     <>
       {items.map((item, index) => (
@@ -362,7 +368,11 @@ export function ActionMenuItems<K extends string>({
                     onSelect(item);
                   }}
                 >
-                  <MenuItemIcon>{actionMenuRowIcon(items, index)}</MenuItemIcon>
+                  {iconColumn && (
+                    <MenuItemIcon>
+                      {actionMenuRowIcon(items, index)}
+                    </MenuItemIcon>
+                  )}
                   {/* A row is one line: a label too long for the menu ends in
                       an ellipsis instead of wrapping out of its 32px row. */}
                   <span

@@ -155,3 +155,19 @@ export {
   type SharedBotTurnOnRoutinesProps,
 } from './share/SharedBotTurnOnRoutines';
 export * from './bot-mode';
+export {
+  BOT_APPROVAL_LINE_IDLE,
+  deriveBotApprovalLineModel,
+  type BotApprovalLineAlwaysAllow,
+  type BotApprovalLineChoice,
+  type BotApprovalLineLocal,
+  type BotApprovalLineNow,
+  type BotApprovalLineProblem,
+  type BotApprovalLineState,
+  type BotApprovalLineView,
+} from './approvals/bot-approval-line-model';
+export {
+  BotTriggersPanel,
+  type BotTriggersPanelProps,
+} from './triggers/BotTriggersPanel';
+export { BOT_TRIGGERS_COPY } from './bots-copy';

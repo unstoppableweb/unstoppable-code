@@ -34,7 +34,6 @@ import {
  */
 type DesktopNavigationLink =
   | DesktopDeepLink
-  | { destination: 'settings'; section: 'approvals' }
   | { destination: 'workflow-draft'; botId: string };
 
 export type DeepLinkSender = (link: DesktopNavigationLink) => boolean;
@@ -192,11 +191,6 @@ export function handleDeepLinkUrl(
 function queueNavigationLink(link: DesktopNavigationLink): void {
   state.pendingLink = { kind: 'deep-link', link };
   flushPendingDeepLink();
-}
-
-/** Queue this local Settings action until the main renderer can receive it. */
-export function queueApprovalsSettingsOpen(): void {
-  queueNavigationLink({ destination: 'settings', section: 'approvals' });
 }
 
 /**

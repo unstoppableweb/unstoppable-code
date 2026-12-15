@@ -11,6 +11,7 @@ import {
   CoreWorkspaceRetentionUpdateResultSchema,
   CoreWorkspacePluginsUpdateParamsSchema,
   CoreWorkspacePluginsUpdateResultSchema,
+  CORE_WORKTREE_UPDATE_GROUP_RECONCILE_REVISION,
   CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION,
   CoreWorktreeReorderParamsSchema,
   CoreWorktreeUpdateParamsSchema,
@@ -21,6 +22,7 @@ import {
   type CoreWorkspaceRetentionUpdateResult,
   type CoreWorkspacePluginsUpdateResult,
 } from '@canopy/protocol/canopy-core';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
@@ -104,9 +106,22 @@ export const DAEMON_COWORK_SETTINGS_OPERATIONS = [
   'core.workspace.cowork.update',
 ] as const;
 
+/** A code project's sidebar group writes (CAN-9912 B-1), with the same route. */
+export const DAEMON_SIDEBAR_GROUP_OPERATIONS = [
+  'core.sidebar.group.create',
+  'core.sidebar.group.assign',
+  'core.sidebar.group.update',
+  'core.sidebar.group.ungroup',
+  'core.sidebar.group.item.move',
+  'core.sidebar.group.move',
+] as const;
+export type DaemonSidebarGroupOperation =
+  (typeof DAEMON_SIDEBAR_GROUP_OPERATIONS)[number];
+
 export type DaemonWorktreeSettingsOperation =
   | (typeof DAEMON_WORKTREE_SETTINGS_OPERATIONS)[number]
-  | (typeof DAEMON_COWORK_SETTINGS_OPERATIONS)[number];
+  | (typeof DAEMON_COWORK_SETTINGS_OPERATIONS)[number]
+  | DaemonSidebarGroupOperation;
 
 export interface DaemonWorktreeSettingsClient {
   readonly instruction: ElectronDaemonClient['instruction'];
@@ -154,6 +169,7 @@ export interface DaemonWorktreeSettingsSave {
 }
 
 /** One typed send of an operation on a session, with its call options. */
+export type DaemonWorktreeSettingsCall = Call;
 type Call = (
   client: DaemonWorktreeSettingsClient,
   options: {
@@ -390,7 +406,7 @@ export function createDaemonWorktreeSettingsRoute(
             ? (options.pluginsSession ?? options.session)
             : options.session,
           (reason) => (plugins ? unavailable() : daemonUnavailable(reason)),
-          plugins,
+          plugins || save.operation.startsWith('core.sidebar.group.'),
         );
         // A daemon without W5 events serves none of these.
         if (!client.manifest.has('operations', save.operation)) {
@@ -651,9 +667,10 @@ function sendableRevision(
  * A save naming `expectedCreatedAt` or `worktreeOrder` (schema revision 2,
  * CAN-9912) is sent only to a daemon that advertises the revision, which
  * decides both with the patch; an older daemon keeps it in process. A save
- * changing `branchGroupingOverride` stays in process: it changes a branch
- * stack, whose sidebar group membership only main's registry reconciler
- * keeps (the daemon's list write has none yet).
+ * changing `branchGroupingOverride` (schema revision 3) is sent only to a
+ * daemon that reconciles the sidebar group sidecar whenever a save changes a
+ * branch stack, as main's registry reconciler does; an older daemon, and a
+ * Bot project (whose sidecar the daemon cannot place), keep it in process.
  */
 export async function routeWorktreeUpdate(
   request: {
@@ -670,10 +687,14 @@ export async function routeWorktreeUpdate(
   const route = active;
   if (!route || !routable(caller, request.workspaceId, request.idempotencyKey))
     return false;
-  if (request.patch.branchGroupingOverride !== undefined) return false;
   const { workspaceId, worktreeId, expectedCreatedAt, worktreeOrder } = request;
-  const hostFields =
-    expectedCreatedAt !== undefined || worktreeOrder !== undefined;
+  const grouping = request.patch.branchGroupingOverride !== undefined;
+  if (grouping && isBotProjectId(workspaceId)) return false;
+  const required = grouping
+    ? CORE_WORKTREE_UPDATE_GROUP_RECONCILE_REVISION
+    : expectedCreatedAt !== undefined || worktreeOrder !== undefined
+      ? CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION
+      : 1;
   const build = (
     expectedRevision: number,
   ): ReturnType<typeof CoreWorktreeUpdateParamsSchema.safeParse> =>
@@ -694,11 +715,11 @@ export async function routeWorktreeUpdate(
       const sent = await route.send(
         { operation: 'core.worktree.update', workspaceId },
         async (client) => {
-          // A daemon that predates revision 2 would refuse the fields.
+          // A daemon that predates revision 2 would refuse the fields, and
+          // one before revision 3 would not reconcile the sidebar groups.
           if (
-            hostFields &&
             (client.manifest.schemaRevisions?.get('core.worktree.update') ??
-              1) < CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION
+              1) < required
           )
             return null;
           const revision =
@@ -763,6 +784,25 @@ export async function routeWorktreeMove(
   } catch (error) {
     throw worktreeRefusal(error);
   }
+}
+
+// Only a known residual scope may continue in process. Once admitted, a
+// missing route or older daemon cannot authorize a second writer.
+export async function routeSidebarGroupWrite(
+  operation: DaemonSidebarGroupOperation,
+  workspaceId: string,
+  admit: () => Promise<boolean>,
+  call: DaemonWorktreeSettingsCall,
+): Promise<{ readonly result: unknown } | null> {
+  if (
+    !isWritableScope(workspaceId) ||
+    MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(workspaceId) ||
+    !(await admit())
+  )
+    return null;
+  const sent = await active?.send({ operation, workspaceId }, () => call);
+  if (!sent) throw daemonUnavailable('host_unavailable');
+  return sent;
 }
 
 /**

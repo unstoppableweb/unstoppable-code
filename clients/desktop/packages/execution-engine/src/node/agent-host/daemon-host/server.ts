@@ -141,16 +141,25 @@ export type DaemonAgentTurnFrame =
  * What runs a turn inside a serving host (CAN-6995 S5c-1). It receives the
  * run's params and the provider session the launch resolved to, and hands
  * back frames; the host numbers them and adds the accepted and terminal
- * envelopes. No build composes one yet: the provider runtimes come with
- * S5c-2, so a production host fails every turn typed.
+ * envelopes. It runs only once the daemon spent the run's enqueue
+ * permission (AQ-5b1), and calls `accepted` when the provider took the
+ * prompt: the host's only source of acceptance. Frames before it are
+ * dropped. The in-process host composes the Codex one (CAN-9909 G0-3a);
+ * a turn no composed harness serves fails typed.
  */
 export interface DaemonAgentTurnHarness {
+  /**
+   * Why this harness refuses the turn, if it does. Checked before the host
+   * posts ready, so a refused turn spends no permission and starts nothing.
+   */
+  refusal?(params: WorkerAgentTurnRunParams): string | null;
   run(input: {
     readonly params: WorkerAgentTurnRunParams;
     readonly session: DaemonAgentTurnSession;
     readonly claudeRouting?: ClaudeTurnRouting;
     readonly signal: AbortSignal;
     readonly emit: (frame: DaemonAgentTurnFrame) => void;
+    readonly accepted: () => void;
     readonly sessionEvents?: ReturnType<typeof createTurnSessionEvents>;
   }): Promise<Exclude<WorkerAgentTurnOutcome, 'cancelled'>>;
 }
@@ -334,6 +343,11 @@ function serveTurns(
   options: DaemonAgentHostServeOptions,
 ): void {
   const running = new Map<string, AbortController>();
+  // The R4 binding of each running turn (AQ-5b1).
+  const gates = new Map<
+    string,
+    { consume(generation: number): void; revoke(): void }
+  >();
   const subagents = new Map<string, AbortController>();
   const helpers = new Map<string, AbortController>();
   const post = (reply: DaemonAgentHostServingReply): void =>
@@ -367,6 +381,14 @@ function serveTurns(
       running.get(message.turnRunId)?.abort();
       return;
     }
+    if (message.kind === 'turn.consume') {
+      gates.get(message.turnRunId)?.consume(message.generation);
+      return;
+    }
+    if (message.kind === 'turn.revoke') {
+      gates.get(message.turnRunId)?.revoke();
+      return;
+    }
     if (message.kind === 'subagent.cancel') {
       subagents.get(message.subagentRunId)?.abort();
       return;
@@ -395,7 +417,7 @@ function serveTurns(
       );
       return;
     }
-    const { turnRunId, params, session } = message;
+    const { turnRunId, params, session, attempt } = message;
     if (running.has(turnRunId)) return;
     const controller = new AbortController();
     running.set(turnRunId, controller);
@@ -444,6 +466,7 @@ function serveTurns(
       event({ kind: 'terminal', outcome });
       open = false;
       running.delete(turnRunId);
+      gates.delete(turnRunId);
       const eventCount = sequence;
       post({
         kind: 'turn.result',
@@ -462,16 +485,11 @@ function serveTurns(
             : { turnRunId, eventCount, status: outcome },
       });
     };
-    // A replay on the child channel must not manufacture acceptance. Core
-    // writes the marker immediately, before it sees any later failure.
+    // A refused turn never posts ready: the daemon spends no permission on it.
     if (!servable) {
       finish('failed');
       return;
     }
-    event({ kind: 'accepted' });
-    controller.signal.addEventListener('abort', () => finish('cancelled'), {
-      once: true,
-    });
     type TurnInput = Parameters<DaemonAgentTurnHarness['run']>[0];
     type TurnOutcome = ReturnType<DaemonAgentTurnHarness['run']>;
     const { claudeHarness, harness } = options;
@@ -492,46 +510,87 @@ function serveTurns(
       )
     )
       dispatch = (input): TurnOutcome => harness.run(input);
-    if (!dispatch) {
+    const refusal = dispatch && !claude ? harness?.refusal?.(params) : null;
+    if (!dispatch || refusal) {
       finish(
         'failed',
-        claude ? undefined : DAEMON_AGENT_HOST_NO_HARNESS_MESSAGE,
+        refusal || (claude ? undefined : DAEMON_AGENT_HOST_NO_HARNESS_MESSAGE),
       );
       return;
     }
-    if (params.providerId === 'claude')
-      effects = createTurnSessionEvents(
-        { ...params.scope, turnRunId },
-        params.turnId,
-        (value) => {
-          if (open) channel.postMessage(value);
-        },
+    const run = dispatch;
+    // Prepared: abort (cancel, revoke or the host's end) before consume
+    // starts nothing; only a matching consume hands the prompt over, once.
+    let consumed = false;
+    let accepted = false;
+    controller.signal.addEventListener('abort', () => finish('cancelled'), {
+      once: true,
+    });
+    const start = (): void => {
+      if (params.providerId === 'claude')
+        effects = createTurnSessionEvents(
+          { ...params.scope, turnRunId },
+          params.turnId,
+          (value) => {
+            if (open) channel.postMessage(value);
+          },
+        );
+      let outcome: TurnOutcome;
+      try {
+        const input: TurnInput = {
+          params,
+          session,
+          ...(params.launch?.routing && {
+            claudeRouting: createClaudeTurnRouting(params.launch.routing),
+          }),
+          signal: controller.signal,
+          ...(effects && { sessionEvents: effects }),
+          // Acceptance only when the provider took the prompt (R4:75).
+          accepted: () => {
+            if (open && !accepted) {
+              accepted = true;
+              event({ kind: 'accepted' });
+            }
+          },
+          emit: (frame) => {
+            if (!accepted) return;
+            if (open && frame.kind === 'transcript')
+              effects?.observe(frame.payload);
+            event(frame);
+          },
+        };
+        outcome = run(input);
+      } catch {
+        finish('failed');
+        return;
+      }
+      outcome.then(
+        (result) => finish(result),
+        () => finish('failed'),
       );
-    let outcome: TurnOutcome;
-    try {
-      const input: TurnInput = {
-        params,
-        session,
-        ...(params.launch?.routing && {
-          claudeRouting: createClaudeTurnRouting(params.launch.routing),
-        }),
-        signal: controller.signal,
-        ...(effects && { sessionEvents: effects }),
-        emit: (frame) => {
-          if (open && frame.kind === 'transcript')
-            effects?.observe(frame.payload);
-          event(frame);
-        },
-      };
-      outcome = dispatch(input);
-    } catch {
-      finish('failed');
-      return;
-    }
-    outcome.then(
-      (result) => finish(result),
-      () => finish('failed'),
-    );
+    };
+    gates.set(turnRunId, {
+      consume: (generation) => {
+        if (!open || consumed) return;
+        // Fail closed and say so: a stale permission starts nothing.
+        if (generation !== (attempt?.generation ?? 0)) {
+          post({
+            kind: 'turn.consume.refused',
+            turnRunId,
+            reason: 'generation_mismatch',
+          });
+          return;
+        }
+        consumed = true;
+        start();
+      },
+      revoke: () => {
+        if (!open) return;
+        post({ kind: 'turn.revoked', turnRunId, consumed });
+        controller.abort();
+      },
+    });
+    post({ kind: 'turn.ready', turnRunId });
   });
 }
 

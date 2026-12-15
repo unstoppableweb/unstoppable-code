@@ -5,7 +5,7 @@ import {
   CanopyErrorPayloadSchema,
   CanopyQueryRetryDirectiveSchema,
 } from '../shared';
-import { TranscriptTargetSchema } from './transcript';
+import { TranscriptTargetSchema, containsHostPath } from './transcript';
 
 const ordinal = z.number().int().nonnegative();
 const safeId = z
@@ -18,7 +18,6 @@ const scope = CanopyWorkspaceScopeSchema.safeExtend({
   worktreeId: safeId,
   chatId: safeId,
 });
-const HOST_PATH = /^(?:\/|[A-Za-z]:[\\/]|\\\\|file:\/\/)/;
 
 /**
  * Serialized bytes of one bounded block page. Every wrapper it crosses (the
@@ -163,39 +162,6 @@ export const CoreChatTranscriptBlocksPageParamsSchema = z
 export type CoreChatTranscriptBlocksPageParams = z.output<
   typeof CoreChatTranscriptBlocksPageParamsSchema
 >;
-
-function containsHostPath(value: unknown): boolean {
-  if (typeof value === 'string') return false;
-  if (Array.isArray(value)) return value.some(containsHostPath);
-  if (typeof value === 'object' && value !== null) {
-    if (
-      'type' in value &&
-      value.type === 'image' &&
-      'path' in value &&
-      typeof value.path === 'string' &&
-      HOST_PATH.test(value.path)
-    )
-      return true;
-    if (
-      'type' in value &&
-      value.type === 'compaction_info' &&
-      'transcriptPath' in value &&
-      typeof value.transcriptPath === 'string' &&
-      HOST_PATH.test(value.transcriptPath)
-    )
-      return true;
-    return Object.entries(value).some(
-      ([key, child]) =>
-        [
-          'absolutePath',
-          'attachmentPath',
-          'attachmentPaths',
-          'attachmentPromptContexts',
-        ].includes(key) || containsHostPath(child),
-    );
-  }
-  return false;
-}
 
 /**
  * One ordinal page of a row's logical block list, whether the row stores

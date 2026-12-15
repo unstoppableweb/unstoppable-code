@@ -358,6 +358,8 @@ interface SelectionRead {
   readonly revision: number;
   /** Whose catalog decides what the selection can offer. */
   readonly catalogWorkspaceId: string;
+  /** A chat's: the stamp of the defaults `selected` used (CAN-9977). */
+  readonly defaultsRevision?: string;
 }
 
 async function chatSelection(
@@ -368,6 +370,7 @@ async function chatSelection(
     contentRevision,
     effectivePluginSelections,
     getOwnedChat,
+    pluginDefaultsRevision,
     selectionEntryIds,
   } = await cloud();
   const chat = await getOwnedChat(session.user.id, chatId);
@@ -398,6 +401,10 @@ async function chatSelection(
       selected: [...selected].sort(),
     }),
     catalogWorkspaceId: chat.workspaceId,
+    defaultsRevision: pluginDefaultsRevision(
+      chat.workspaceDefaultPluginSelectionsRevision ?? 0,
+      chat.organizationDefaults,
+    ),
   };
 }
 
@@ -440,7 +447,7 @@ const selectionGet = defineWebCoreOperation(
       (chatId === undefined) === (workspaceId === undefined)
     )
       throw invalid('Scope a selection by a chat or a workspace.');
-    const { selected, revision, catalogWorkspaceId } =
+    const { selected, revision, catalogWorkspaceId, defaultsRevision } =
       chatId === undefined
         ? await workspaceSelection(session, workspaceId)
         : await chatSelection(session, chatId);
@@ -461,6 +468,7 @@ const selectionGet = defineWebCoreOperation(
       revision,
       selectedItemIds: selected,
       unavailableItemIds: selected.filter((id) => !offered.has(id)),
+      ...(defaultsRevision === undefined ? {} : { defaultsRevision }),
     };
   },
   signedIn,

@@ -14,6 +14,7 @@ import {
   type CoreCloudAccountProvisionParams,
   type CoreCloudAccountProvisionResult,
 } from '@canopy/protocol/canopy-core';
+import { routeClientSource } from '../canopy-runtime/electron-daemon-connection';
 
 /*
  * Provisions each connected daemon's own Cloud account record from this
@@ -493,6 +494,18 @@ export function createDaemonCloudAccountRoute(options: {
     };
   }
 
+  /**
+   * The observed client a caller's client stands for: a shared route's
+   * fenced client matches the connection client it wraps, while its route
+   * lives. A closed route handle stands for none.
+   */
+  function own(
+    client: DaemonCloudAccountClient,
+  ): DaemonCloudAccountClient | null {
+    const source = routeClientSource(client);
+    return source !== client && client.signal.aborted ? null : source;
+  }
+
   function usable(
     session: DaemonCloudAccountSession,
   ): DaemonCloudAccountClient | null {
@@ -911,8 +924,10 @@ export function createDaemonCloudAccountRoute(options: {
         if (owner) held.queue = held.queue.then(() => amendRejection(owner));
       }
     },
-    provisioned(client): boolean {
+    provisioned(given): boolean {
       if (!options.selected || !wanted || wanted.digest === null) return false;
+      const client = given && own(given);
+      if (client === null) return false;
       for (const { session, owner } of sessions.values())
         if (
           owner !== undefined &&
@@ -923,11 +938,13 @@ export function createDaemonCloudAccountRoute(options: {
           return true;
       return false;
     },
-    async admissionIdentity(client): Promise<string | undefined> {
+    async admissionIdentity(given): Promise<string | undefined> {
       if (!options.selected || wanted?.digest === null) return undefined;
+      const client = own(given);
+      if (!client) return undefined;
       // One launch budget, not one per queued observation or account change.
       const signal = AbortSignal.any([
-        client.signal,
+        given.signal,
         AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       ]);
       for (const [session, held] of sessions) {
@@ -954,8 +971,10 @@ export function createDaemonCloudAccountRoute(options: {
       }
       return undefined;
     },
-    admissionRefused(client): boolean {
+    admissionRefused(given): boolean {
       if (!options.selected || wanted?.digest === null) return true;
+      const client = own(given);
+      if (!client) return false;
       // Not usable(): that forgets an ended session, and this only reads.
       for (const { session, owner } of sessions.values()) {
         if (owner?.client !== client) continue;

@@ -1,6 +1,7 @@
 import { getPublicBotShare } from '@/lib/bots/bot-service';
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
+import { botReaderVersion } from '@/lib/bots/bot-route';
 
 interface Context {
   params: Promise<{ brandNamespace: string; externalId: string }>;
@@ -17,7 +18,10 @@ export const GET = v1Route(
     if (brand instanceof Response) return brand;
 
     const { externalId } = await params;
-    const share = await getPublicBotShare(externalId);
+    const share = await getPublicBotShare(
+      externalId,
+      botReaderVersion(request),
+    );
     if (!share) {
       return Response.json(
         { error: 'Share not found' },

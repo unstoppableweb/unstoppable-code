@@ -32,7 +32,7 @@ export const PIPELINE_TARGET_TASK_ID_ERROR =
 export const PIPELINE_TARGET_WORKSPACE_REQUIRED_ERROR =
   'Worktree pipeline action requires a workspaceId.';
 export const PIPELINE_TARGET_GLOBAL_PROJECT_FIELDS_ERROR =
-  "A workflow automation with no project can't name a worktree, repository, or project file.";
+  "A workflow schedule with no project can't name a worktree, repository, or project file.";
 export const PIPELINE_TARGET_GLOBAL_PROJECT_PIPELINE_ERROR =
   'Project workflows need a project. Choose another workflow or a project destination.';
 export const PIPELINE_TARGET_BASE_WORKTREE_ERROR =
@@ -41,7 +41,7 @@ export const PIPELINE_TARGET_NEW_WORKTREE_COWORK_ERROR = `${CHAT_LABEL} projects
 export const PIPELINE_TARGET_TASK_MISSING_ERROR =
   'This task is no longer available. Choose another task.';
 export const PIPELINE_TARGET_OWNER_MISMATCH_ERROR =
-  "This workflow belongs to a different owner than this automation. Choose a workflow from the automation's owner.";
+  "This workflow belongs to a different owner than this schedule. Choose a workflow from the schedule's owner.";
 export const PIPELINE_TARGET_PROJECT_ROOT_REQUIRED_ERROR =
   'This project has no folder to run the workflow in. Choose a repository or another destination.';
 

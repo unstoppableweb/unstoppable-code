@@ -31,7 +31,7 @@ const EVENT_TYPE_LABELS: Readonly<Record<string, string>> = {
   COMMIT_MESSAGE_GENERATION: 'Commit message',
   BRANCH_NAMING: 'Branch naming',
   CRON_GENERATION: 'Cron generation',
-  AUTOMATION_IF_COMMAND_GENERATION: 'Automation command',
+  AUTOMATION_IF_COMMAND_GENERATION: 'Schedule command',
   WORKTREE_SUMMARY: 'Worktree summary',
   CHAT_SUMMARY: 'Chat summary',
   ARCHIVE_SUMMARY: 'Archive summary',

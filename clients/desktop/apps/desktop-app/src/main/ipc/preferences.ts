@@ -52,8 +52,6 @@ import {
   type PreferencesLoadResult,
   type PreferencesSaveResult,
   type PreferencesProjectionOptions,
-  type LocalMemoryImportRequest,
-  type LocalMemoryImportResult,
   type SetApprovalDefaultPreferenceRequest,
   type SetPipelineDisabledPreferenceRequest,
 } from '@canopy/desktop-shared/types';
@@ -145,7 +143,6 @@ import {
 } from '@canopy/desktop-shared/types';
 import { recordOnboardingProfileTelemetry } from '../lib/desktop-telemetry';
 import { syncOnboardingProfilePreferences } from '../services/onboarding-profile-sync-service';
-import { enqueueManualLocalMemoryImportBatch } from '../memory/local/import/import-job';
 import { assertMemoryPathContained } from '@canopy/memory-store/memory-files';
 import { replicaAwareLocalMemoryScopeDir } from '../memory/local/scope-resolver';
 import { logMainProcessWarn } from '../lib/main-process-logging';
@@ -1344,25 +1341,6 @@ export function registerPreferenceHandlers(
       if (error !== '') {
         throw new Error(`Could not open memory folder: ${error}`);
       }
-    },
-  );
-
-  registerIpcHandler(
-    IPC_CHANNELS.preferencesImportClaudeMemory,
-    async (
-      _event,
-      request: LocalMemoryImportRequest,
-    ): Promise<LocalMemoryImportResult> => {
-      if (!isRecord(request)) {
-        throw new Error('Invalid local memory import request.');
-      }
-      if (request.workspaceId !== undefined) {
-        if (typeof request.workspaceId !== 'string') {
-          throw new Error('Invalid local memory import project id.');
-        }
-        validateId(request.workspaceId, 'workspaceId');
-      }
-      return enqueueManualLocalMemoryImportBatch(request.workspaceId);
     },
   );
 

@@ -26,10 +26,14 @@ export type FactFeedbackCommitResource =
   | { kind: 'memory_feedback'; externalId: string }
   | { kind: 'memory_feedback_existing'; externalId: string };
 
-/** Called inside the insert or replay-receipt transaction. */
+/**
+ * Called inside the insert or replay-receipt transaction, with the answer
+ * that transaction settles.
+ */
 export type FactFeedbackCommitHook = (
   tx: Prisma.TransactionClient,
   resource: FactFeedbackCommitResource,
+  result: RecordFactFeedbackResult,
 ) => Promise<void>;
 
 export interface RecordFactFeedbackOptions {
@@ -97,12 +101,14 @@ async function findStoredFeedback(
 async function settleExistingFeedback(
   onCommit: FactFeedbackCommitHook,
   searchId: string,
+  feedback: MemoryFactFeedback,
 ): Promise<void> {
   await prisma.$transaction((tx) =>
-    onCommit(tx, {
-      kind: 'memory_feedback_existing',
-      externalId: searchId,
-    }),
+    onCommit(
+      tx,
+      { kind: 'memory_feedback_existing', externalId: searchId },
+      { recorded: false, feedback },
+    ),
   );
 }
 
@@ -119,7 +125,7 @@ export async function recordFactFeedback(
   const existing = await findStoredFeedback(input);
   if (existing !== undefined) {
     if (onCommit !== undefined) {
-      await settleExistingFeedback(onCommit, input.searchId);
+      await settleExistingFeedback(onCommit, input.searchId, existing);
     }
     return { recorded: false, feedback: existing };
   }
@@ -151,10 +157,11 @@ export async function recordFactFeedback(
             });
             try {
               if (onCommit !== undefined) {
-                await onCommit(tx, {
-                  kind: 'memory_feedback',
-                  externalId: input.searchId,
-                });
+                await onCommit(
+                  tx,
+                  { kind: 'memory_feedback', externalId: input.searchId },
+                  { recorded: true, feedback: serializeFeedback(created) },
+                );
               }
             } catch (error) {
               commitHookFailed = true;
@@ -169,7 +176,7 @@ export async function recordFactFeedback(
       const raced = await findStoredFeedback(input);
       if (raced === undefined) return { recorded: false };
       if (onCommit !== undefined) {
-        await settleExistingFeedback(onCommit, input.searchId);
+        await settleExistingFeedback(onCommit, input.searchId, raced);
       }
       return { recorded: false, feedback: raced };
     }

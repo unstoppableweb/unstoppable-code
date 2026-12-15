@@ -536,10 +536,13 @@ async function installRecommendedPlugin(
     return { ok: true };
   }
 
-  const installed = await installPlugin(
-    marketplace.id,
-    lookup.pluginName,
-    lookup.sourceUrl,
+  const { installImportedPlugin } =
+    await import('../plugins/plugin-import-install');
+  const { id: marketplaceId } = marketplace;
+  const { pluginName: name, sourceUrl } = lookup;
+  const installed = await installImportedPlugin(
+    { marketplaceId, pluginName: name, sourceUrl, remote: false },
+    () => installPlugin(marketplaceId, name, sourceUrl),
   );
   if (!installed.success) {
     return {

@@ -41,6 +41,7 @@ import {
   materializeIsolatedDelegationBases,
   type IsolatedDelegationBase,
 } from './isolated-worktree';
+import { DELEGATE_CHAT_TURN } from './gate';
 
 /** Apply reads, compares and writes files up to this size. */
 const FILE_BYTES = DELEGATION_FILE_MAX_BYTES;
@@ -990,6 +991,8 @@ export async function manageIsolatedDelegationWorkspace(options: {
     projectId: record.parent.projectId,
     worktreeId: record.parent.worktreeId,
     chatId: record.parent.chatId,
+    // The root chat's declaration (CAN-10162 C4).
+    chatTurn: DELEGATE_CHAT_TURN,
     provider:
       record.parent.harnessId === 'codex'
         ? 'codex'

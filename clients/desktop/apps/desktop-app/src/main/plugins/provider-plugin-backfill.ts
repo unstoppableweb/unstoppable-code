@@ -513,6 +513,7 @@ export function writeProviderPluginBackfillState(
  */
 async function liveDependencies(): Promise<ProviderPluginBackfillDependencies> {
   const service = await import('./plugin-service');
+  const { installImportedBuiltIn } = await import('./plugin-import-install');
   const inventory = await import('./invocable-inventory-service');
   const { codexInstallOpen } = await import('./codex-marketplace-service');
   return {
@@ -528,7 +529,10 @@ async function liveDependencies(): Promise<ProviderPluginBackfillDependencies> {
         marketplaces,
       };
     },
-    installPlugin: (request) => service.installBuiltInPlugin(request),
+    installPlugin: (request) =>
+      installImportedBuiltIn(request, () =>
+        service.installBuiltInPlugin(request),
+      ),
     codexInstallOpen,
     readState: () => readProviderPluginBackfillState(),
     writeState: (state) => writeProviderPluginBackfillState(state),

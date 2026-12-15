@@ -603,9 +603,12 @@ HANDLE owned_child_create_job(void) {
 // bInheritHandles=TRUE and no handle list on another launcher thread can
 // inherit it only inside that window. The launcher's JS thread cannot
 // interleave: this call is synchronous on it, as libuv's spawns are.
+// `launch_error` receives CreateProcessW's own error when it refuses the
+// image, such as 1260 (AppLocker), 4551 (App Control) or 225 (Defender).
 static bool create_root(const wchar_t *executable, wchar_t *line,
                         wchar_t *environment, HANDLE job, HANDLE in,
-                        HANDLE out, PROCESS_INFORMATION *created) {
+                        HANDLE out, PROCESS_INFORMATION *created,
+                        DWORD *launch_error) {
   wchar_t directory[MAX_PATH + 1];
   UINT length = GetSystemWindowsDirectoryW(directory, MAX_PATH + 1);
   if (length == 0 || length > MAX_PATH) return false;
@@ -647,10 +650,12 @@ static bool create_root(const wchar_t *executable, wchar_t *line,
                                     &startup.StartupInfo, created);
     // Any refusal of the breakaway attempt falls back to nesting; a request
     // that cannot start at all fails the same way again.
-    if (!ok)
+    if (!ok) {
       ok = CreateProcessW(executable, line, NULL, NULL, TRUE, flags,
                           environment, directory, &startup.StartupInfo,
                           created);
+      if (!ok) *launch_error = GetLastError();
+    }
   }
   // The caller closes `in` next; clearing the flag first shortens the window.
   SetHandleInformation(in, HANDLE_FLAG_INHERIT, 0);
@@ -823,10 +828,12 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
   free(nonce);
   PROCESS_INFORMATION created;
   memset(&created, 0, sizeof created);
+  DWORD launch_error = 0;
   bool started = job && handed && (!with_channel || channel) &&
                  in != INVALID_HANDLE_VALUE &&
                  out != INVALID_HANDLE_VALUE &&
-                 create_root(executable, line, block, job, in, out, &created);
+                 create_root(executable, line, block, job, in, out, &created,
+                             &launch_error);
   if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
   if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
   free(executable);
@@ -838,6 +845,21 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
     if (channel) CloseHandle(channel);
     if (job) CloseHandle(job);
     free(item);
+    if (valid && launch_error != 0) {
+      // The launch error alone, as a number: a security policy that refused
+      // the image is told apart from an ordinary failure in JS.
+      napi_value message, error, number;
+      napi_create_string_utf8(env, "Owned child could not be started.",
+                              NAPI_AUTO_LENGTH, &message);
+      napi_create_error(env, NULL, message, &error);
+      napi_create_string_utf8(env, "ERR_OWNED_CHILD_SPAWN", NAPI_AUTO_LENGTH,
+                              &message);
+      napi_set_named_property(env, error, "code", message);
+      napi_create_uint32(env, launch_error, &number);
+      napi_set_named_property(env, error, "win32", number);
+      napi_throw(env, error);
+      return NULL;
+    }
     throw_code(env, valid ? "ERR_OWNED_CHILD_SPAWN" : "ERR_OWNED_CHILD_ARGUMENT",
                valid ? "Owned child could not be started."
                      : "Owned child call is invalid.");
@@ -1740,6 +1762,8 @@ NAPI_MODULE_INIT() {
       {"listConfinedDirectory", NULL, confined_list_directory, NULL, NULL,
        NULL, napi_enumerable, NULL},
       {"folderEntryCommit", NULL, confined_folder_entry_commit, NULL, NULL,
+       NULL, napi_enumerable, NULL},
+      {"folderEntryUnlink", NULL, confined_folder_entry_unlink, NULL, NULL,
        NULL, napi_enumerable, NULL},
       {"confinedWriteAtomic", NULL, confined_write_atomic, NULL, NULL, NULL,
        napi_enumerable, NULL},

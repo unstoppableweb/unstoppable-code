@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import {
   DEVICE_RELAY_TOKEN_TTL_MS,
   DeviceRelayTokenClaimsSchema,
+  type DeviceRelayLiveShareGrant,
   type DeviceRelayTokenClaims,
   type DeviceKind,
   type DeviceRelayTokenResponse,
@@ -22,16 +23,31 @@ export function signDeviceRelayToken(
   secret: string,
 ): string {
   const validated = DeviceRelayTokenClaimsSchema.parse(claims);
-  const encodedClaims = Buffer.from(
-    JSON.stringify({
-      v: validated.v,
-      userId: validated.userId,
-      deviceId: validated.deviceId,
-      expiresAt: validated.expiresAt,
-      ...(validated.kind === undefined ? {} : { kind: validated.kind }),
-    }),
-    'utf8',
-  ).toString('base64url');
+  // Fixed key order, matching the relay's reference codec.
+  const canonical =
+    validated.v === 2
+      ? {
+          v: validated.v,
+          userId: validated.userId,
+          deviceId: validated.deviceId,
+          expiresAt: validated.expiresAt,
+          kind: validated.kind,
+          liveShare: {
+            grantId: validated.liveShare.grantId,
+            hostUserId: validated.liveShare.hostUserId,
+            hostDeviceId: validated.liveShare.hostDeviceId,
+          },
+        }
+      : {
+          v: validated.v,
+          userId: validated.userId,
+          deviceId: validated.deviceId,
+          expiresAt: validated.expiresAt,
+          ...(validated.kind === undefined ? {} : { kind: validated.kind }),
+        };
+  const encodedClaims = Buffer.from(JSON.stringify(canonical), 'utf8').toString(
+    'base64url',
+  );
   const signature = createHmac('sha256', secret)
     .update(encodedClaims)
     .digest('base64url');
@@ -42,6 +58,11 @@ export interface MintDeviceRelayTokenInput {
   userId: string;
   deviceId: string;
   kind?: DeviceKind;
+  /**
+   * A live-share viewer token (CAN-10166) for this grant: version 2 claims,
+   * always the desktop kind. Only for a grant `liveShareGrantForMint` found.
+   */
+  liveShare?: DeviceRelayLiveShareGrant;
   config: DeviceRelayConfig;
   /** Milliseconds since the epoch; defaults to the current time. */
   now?: number;
@@ -53,13 +74,22 @@ export function mintDeviceRelayToken(
 ): DeviceRelayTokenResponse {
   const expiresAt = (input.now ?? Date.now()) + DEVICE_RELAY_TOKEN_TTL_MS;
   const token = signDeviceRelayToken(
-    {
-      v: 1,
-      userId: input.userId,
-      deviceId: input.deviceId,
-      ...(input.kind === undefined ? {} : { kind: input.kind }),
-      expiresAt,
-    },
+    input.liveShare === undefined
+      ? {
+          v: 1,
+          userId: input.userId,
+          deviceId: input.deviceId,
+          ...(input.kind === undefined ? {} : { kind: input.kind }),
+          expiresAt,
+        }
+      : {
+          v: 2,
+          userId: input.userId,
+          deviceId: input.deviceId,
+          expiresAt,
+          kind: 'desktop',
+          liveShare: input.liveShare,
+        },
     input.config.secret,
   );
   return {

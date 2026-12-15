@@ -3,6 +3,11 @@
 import { memo, useCallback, useMemo, useState, type JSX } from 'react';
 import type { PipelineRunArtifactReceiptV1 } from '@canopy/protocol/agent-artifacts';
 import {
+  Stack,
+  Surface,
+  WordBoundaryTruncatedText,
+} from '@canopy/ui-shared/components';
+import {
   PipelineRunTreeRow,
   type PipelineRunExecutionState,
   type PipelineRunRenderSlot,
@@ -53,6 +58,12 @@ export interface PipelineRunReceiptCardProps {
     Record<string, PipelineRunExecutionState | undefined>
   >;
   readonly liveOverride?: PipelineRunReceiptLiveOverride;
+  /**
+   * The host has no record of the run (its record was deleted, for example
+   * with its worktree). The card then says so instead of the receipt's
+   * stale status, and offers no run actions.
+   */
+  readonly recordMissing?: boolean;
   /** Controlled sub-pipeline expansion; uncontrolled internal state when omitted. */
   readonly expandedIds?: ReadonlySet<string>;
   readonly onToggleExpand?: (executionId: string) => void;
@@ -94,6 +105,7 @@ export const PipelineRunReceiptCard = memo(function PipelineRunReceiptCard({
   summaries = EMPTY_SUMMARIES,
   statesById = EMPTY_STATES,
   liveOverride,
+  recordMissing = false,
   expandedIds,
   onToggleExpand,
   actions = NO_ACTIONS,
@@ -118,6 +130,30 @@ export const PipelineRunReceiptCard = memo(function PipelineRunReceiptCard({
     },
     [controlled, onToggleExpand],
   );
+  if (recordMissing) {
+    return (
+      <Surface
+        variant="subtle"
+        padding="default"
+        data-testid={`pipeline-run-card-${receipt.executionId}`}
+        data-run-status="not_found"
+        data-run-id={receipt.executionId}
+      >
+        <Stack gap="tight" className="min-w-0">
+          <div className="min-w-0 text-xs font-medium fg-primary">
+            <WordBoundaryTruncatedText
+              text={receipt.pipelineName}
+              hoverTitle
+              className="block"
+            />
+          </div>
+          <span className="text-xs fg-secondary">
+            This run can't be found. It may have been deleted with its worktree.
+          </span>
+        </Stack>
+      </Surface>
+    );
+  }
   return (
     <PipelineRunTreeRow
       node={view.node}

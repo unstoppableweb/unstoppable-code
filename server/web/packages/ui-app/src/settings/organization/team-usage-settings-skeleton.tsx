@@ -102,55 +102,11 @@ export function DataSharingScopesSkeleton({
   );
 }
 
-export const EXTERNAL_SHARES_EMPTY_COPY =
-  'Nothing is shared outside the organization.';
-
-/** The heading of the list of shares outside the organization. */
-export function ExternalSharesHeader(): JSX.Element {
-  return (
-    <Stack gap="tight">
-      <Heading level={3} variant="title">
-        Shared outside the organization
-      </Heading>
-      <p className="text-xs fg-secondary">
-        Worktrees and Work Entries members have shared with people outside this
-        organization. Removing a share takes effect right away.
-      </p>
-    </Stack>
-  );
-}
-
-/**
- * The shares while the first page loads, as the empty list's one line: the
- * usual answer, and a list's first row stands about as tall.
- */
-function ExternalSharesSample(): JSX.Element {
-  return <p className="text-xs fg-secondary">{EXTERNAL_SHARES_EMPTY_COPY}</p>;
-}
-
-export function ExternalSharesSkeleton(): JSX.Element {
-  return (
-    <Skeleton
-      loading
-      label="Loading shares"
-      testId="settings-skeleton-form"
-      className="w-full"
-    >
-      <ExternalSharesSample />
-    </Skeleton>
-  );
-}
-
 const SETTING_ROWS = {
   enforce: {
     label: 'Enforce member data sharing policy',
     description:
       "Members use this organization's settings instead of their own.",
-  },
-  external: {
-    label: 'Allow sharing outside the organization',
-    description:
-      'Members can share worktrees and Cowork work by email with people outside this organization.',
   },
 } as const;
 
@@ -175,8 +131,6 @@ export interface DataSharingCardSkeletonProps {
   readonly brandName: string;
   /** Whether the org enforces its policy, which lists the scopes. */
   readonly enforcing: boolean;
-  /** The viewer may manage shares outside the organization. */
-  readonly showExternalShares: boolean;
   /** The host shows public artifacts for this organization. */
   readonly showPublicArtifacts: boolean;
 }
@@ -186,7 +140,6 @@ export function DataSharingCardSkeleton({
   orgId,
   brandName,
   enforcing,
-  showExternalShares,
   showPublicArtifacts,
 }: DataSharingCardSkeletonProps): JSX.Element {
   return (
@@ -209,13 +162,6 @@ export function DataSharingCardSkeleton({
           <Stack gap="group">
             <SampleSwitchRow {...SETTING_ROWS.enforce} />
             {enforcing ? <DataSharingScopesSample orgId={orgId} /> : null}
-            <SampleSwitchRow {...SETTING_ROWS.external} />
-            {showExternalShares ? (
-              <Stack gap="item">
-                <ExternalSharesHeader />
-                <ExternalSharesSample />
-              </Stack>
-            ) : null}
             {showPublicArtifacts ? (
               <>
                 <AllowPublicArtifactsSettingRow

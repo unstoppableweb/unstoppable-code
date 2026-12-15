@@ -208,6 +208,8 @@ export function createCliOpenCodeHost(
               await assertCurrent();
               return outcome;
             },
+            // Headless runs never carry a Bot chat (CAN-10173).
+            botModeToolRefusal: (): null => null,
           },
           async authorize(
             input,

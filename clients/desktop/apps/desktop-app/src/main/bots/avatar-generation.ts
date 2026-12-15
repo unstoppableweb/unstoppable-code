@@ -88,7 +88,6 @@ export async function runAvatarHelper(
       label: 'Bot Avatar',
       systemPrompt: SYSTEM_PROMPT,
       userMessage: prompt,
-      codexPrompt: `${SYSTEM_PROMPT}\n\n${prompt}\n\nRespond with ONLY a JSON object: {"svg":"<svg …>"}`,
       schema: SVG_SCHEMA,
       isResult: isSvgResponse,
       timeoutMs: BOT_AVATAR_GENERATE_TIMEOUT_MS + 5_000,

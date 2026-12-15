@@ -66,7 +66,7 @@ export function AutomationSendAs({
             connector.value === null
               ? subject === 'step'
                 ? `Choose the ${connector.connector} account this step sends as. A scheduled run never picks one for you.`
-                : `Choose the ${connector.connector} account this automation acts as. A run never picks one for you.`
+                : `Choose the ${connector.connector} account this workflow acts as. A run never picks one for you.`
               : `Runs act as this ${connector.connector} account and stop if it's gone`
           }
           dataTestId={`automation-send-as-${connector.serverKey}`}

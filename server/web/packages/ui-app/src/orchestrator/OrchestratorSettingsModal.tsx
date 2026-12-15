@@ -12,16 +12,19 @@ import {
   Stack,
   TabBar,
 } from '@canopy/ui-shared/components';
-import { BOTS_COPY } from '../bots/bots-copy';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { BOT_TRIGGERS_COPY, BOTS_COPY } from '../bots/bots-copy';
 import {
   SLACK_INTEREST_COPY,
   SlackInterestTermsPanel,
 } from './SlackInterestTermsPanel';
+import { useSlackConnectionSlot } from './slack-connection-slot';
 
 export type OrchestratorSettingsTab =
   | 'defaults'
   | 'instructions'
   | 'slack'
+  | 'triggers'
   | 'advanced';
 type SettingsTab = OrchestratorSettingsTab;
 
@@ -43,6 +46,8 @@ export interface OrchestratorSettingsModalProps {
   readonly defaultsLabel?: string;
   /** An action above the instructions editor ("Insert orchestration guidance"). */
   readonly instructionsAction?: ReactNode;
+  /** A custom Bot's Triggers tab (CAN-10216); absent, no Triggers tab. */
+  readonly triggers?: ReactNode;
   /** More under Advanced, after retention (a custom Bot's Delete). */
   readonly advancedExtra?: ReactNode;
   /**
@@ -85,6 +90,7 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: 'defaults', label: 'Defaults' },
   { id: 'instructions', label: 'Instructions' },
   { id: 'slack', label: SLACK_INTEREST_COPY.tab },
+  { id: 'triggers', label: BOT_TRIGGERS_COPY.tab },
   { id: 'advanced', label: 'Advanced' },
 ];
 const DEFAULT_DAYS = 7;
@@ -97,6 +103,7 @@ export function OrchestratorSettingsModal({
   sections,
   defaultsLabel,
   instructionsAction,
+  triggers,
   advancedExtra,
   slackAgent,
   testIdPrefix: prefix,
@@ -123,16 +130,25 @@ export function OrchestratorSettingsModal({
   footerError,
   workflowCount = 0,
 }: OrchestratorSettingsModalProps): JSX.Element {
+  const named = title !== ORCHESTRATOR_LABEL;
+  const sectionsLabel = `${title} settings sections`;
+  const sectionsLabelId = `${prefix}-settings-sections-label`;
   // No read when this dialog can't show the Slack tab.
   const slack = useSlackInterestTerms(
     sections === undefined || sections.includes('slack')
       ? slackAgent
       : undefined,
   );
+  // Not yet listening, the tab is only its connection row: without a host
+  // that supplies one, it would be a dead end.
+  const connectionSlot = useSlackConnectionSlot();
   const tabs = TABS.filter(
     (tab) =>
       (sections === undefined || sections.includes(tab.id)) &&
-      (tab.id !== 'slack' || slack.view.status !== 'hidden'),
+      (tab.id !== 'triggers' || triggers !== undefined) &&
+      (tab.id !== 'slack' ||
+        (slack.view.status !== 'hidden' &&
+          (slack.view.status !== 'notListening' || connectionSlot !== null))),
   ).map((tab) =>
     tab.id === 'defaults' && defaultsLabel !== undefined
       ? { ...tab, label: defaultsLabel }
@@ -157,13 +173,19 @@ export function OrchestratorSettingsModal({
     <DialogModal
       inset="flush"
       onClose={onClose}
-      title={title}
+      // A custom Bot's name is user-authored, so session replay masks it.
+      title={named ? <span className={REPLAY_MASK_CLASS}>{title}</span> : title}
       titleId={`${prefix}-settings-title`}
       maxWidth="2xl"
       minHeight="28rem"
       dataTestId={`${prefix}-settings-modal`}
       trapFocus
     >
+      {named ? (
+        <span id={sectionsLabelId} hidden className={REPLAY_MASK_CLASS}>
+          {sectionsLabel}
+        </span>
+      ) : null}
       <TabBar
         items={tabs.map((tab) => ({
           ...tab,
@@ -171,7 +193,8 @@ export function OrchestratorSettingsModal({
         }))}
         value={activeTab}
         onChange={(next): void => setActiveTab(next)}
-        label={`${title} settings sections`}
+        label={sectionsLabel}
+        labelledBy={named ? sectionsLabelId : undefined}
         density="compact"
         inset="dialog"
       />
@@ -216,6 +239,7 @@ export function OrchestratorSettingsModal({
             testIdPrefix={prefix}
           />
         ) : null}
+        {contentReady && activeTab === 'triggers' ? triggers : null}
         {contentReady && activeTab === 'advanced' ? (
           <Stack gap="group">
             <OrchestratorRetentionCard

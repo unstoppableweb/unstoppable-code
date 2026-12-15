@@ -2,6 +2,7 @@
 
 import { useCallback, useMemo, type JSX, type RefObject } from 'react';
 import {
+  COMPOSER_MODEL_PICKER_LAYOUT,
   getModelCatalogProviderLabel,
   MODEL_PICKER_AUTO_REASONS,
   managedOpenCodeAutoUnavailableReason,
@@ -388,7 +389,9 @@ export function RemoteControlModelPicker({
   /**
    * One rail tab per connected AI gateway (CAN-6444), keyed by its desktop
    * organization when the row says so, else by its name: cloud rows carry
-   * only the gateway's name, and a cloud chat has at most one gateway.
+   * only the gateway's name, and a cloud chat has at most one gateway. An
+   * owner's gateway other than its default gets its own tab, keyed by its
+   * gateway id (CAN-10012); rows arrive in settings order, the default first.
    */
   const gatewayTabs = useMemo<readonly ModelPickerGatewayTab[]>(() => {
     const tabs = new Map<
@@ -398,9 +401,13 @@ export function RemoteControlModelPicker({
     for (const [id, routes] of modelRoutes) {
       const row = routes.find(isOwnGatewayRow);
       if (!row) continue;
-      const key = row.vendor?.startsWith(ORG_GATEWAY_VENDOR_PREFIX)
+      const owner = row.vendor?.startsWith(ORG_GATEWAY_VENDOR_PREFIX)
         ? row.vendor.slice(ORG_GATEWAY_VENDOR_PREFIX.length)
         : (row.familyLabel ?? OWN_GATEWAY_VENDOR);
+      const key =
+        row.aiGatewayId && row.defaultAiGateway === false
+          ? `${owner}:${row.aiGatewayId}`
+          : owner;
       const tab = tabs.get(key) ?? {
         label: row.familyLabel ?? OWN_GATEWAY_LABEL,
         ...(row.gatewayPresetId ? { iconProvider: row.gatewayPresetId } : {}),
@@ -564,6 +571,7 @@ export function RemoteControlModelPicker({
     );
     const [gatewayName] = gatewayNames;
     return {
+      ...COMPOSER_MODEL_PICKER_LAYOUT.vendorLabels,
       'ai-gateway': brandDisplayName ?? 'AI Credits',
       [OWN_GATEWAY_VENDOR]:
         gatewayNames.size === 1 && gatewayName !== undefined
@@ -958,6 +966,7 @@ export function RemoteControlModelPicker({
     });
   return (
     <ModelPickerMenu
+      {...COMPOSER_MODEL_PICKER_LAYOUT.menu}
       disabled={disabled}
       {...(openSignal === undefined ? {} : { openSignal })}
       catalog={menuCatalog}
@@ -973,8 +982,7 @@ export function RemoteControlModelPicker({
         selectRoute(option, selection);
       }}
       harnessTabs={{
-        allModelsTab: true,
-        leadingFavorites: true,
+        ...COMPOSER_MODEL_PICKER_LAYOUT.tabs,
         brandIcon: null,
         brandLabel: brandDisplayName ?? 'AI Credits',
         // The user's own gateway leads when it holds the only runnable

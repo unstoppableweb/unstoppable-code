@@ -1,3 +1,5 @@
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { posix, win32 } from 'node:path';
 import {
   WORKER_CATALOG_CACHE_CODES,
@@ -16,7 +18,7 @@ import { mapWithConcurrency } from '../concurrency';
 /**
  * CAN-9911 T07/T08. Main must import these helpers at cutover and remove the
  * corresponding implementations in plugin-service and plugin-copy-retirement.
- * This module plans metadata changes only. T03 is the sole publisher. A
+ * T03 is the sole publisher. A
  * retirement never authorizes deleting a payload or bypassing the lease sweep.
  */
 interface CopyBinding {
@@ -478,4 +480,112 @@ export async function publishCatalogRetiringCopies(
         : {}),
     };
   }
+}
+
+export function eligibleRetirement(
+  timestamp: number,
+  processStartedAt: number,
+): boolean {
+  return (
+    Number.isFinite(timestamp) &&
+    timestamp < processStartedAt &&
+    Date.now() - timestamp >= 60 * 60 * 1000
+  );
+}
+
+/** W3. Both sweepers run inside D3. The host supplies a closed set of
+ * stamped provider/catalog evidence and the admitted payload remover. */
+export async function sweepRetiredPluginCopies(options: {
+  readonly cacheRoot: string;
+  readonly retired: readonly RetiredCopy[];
+  readonly processStartedAt: number;
+  readonly pathIdentity: (path: string) => string | undefined;
+  readonly protectionIdentity: (path: string) => string;
+  readonly protects: (candidate: string) => boolean;
+  readonly reconfirm: () => Promise<boolean>;
+  readonly leased: (candidate: string) => Promise<boolean>;
+  readonly admitted: () => boolean;
+  readonly observed: (candidate: string) => boolean;
+  readonly removeCopy: (candidate: string) => Promise<void>;
+}): Promise<RetiredCopy[]> {
+  const {
+    cacheRoot,
+    processStartedAt,
+    pathIdentity,
+    protectionIdentity,
+    removeCopy,
+  } = options;
+  // Main's eight hex digits or the daemon's plugin-<randomUUID>. Neither
+  // syntax admits stages, the compatibility tree or arbitrary directories.
+  const copyName =
+    /^(?:[A-Za-z0-9_-]+-[0-9a-f]{8}|plugin-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/;
+  const retired = new Map<string, number>();
+  for (const entry of options.retired) {
+    const key = pathIdentity(entry.cachePath);
+    if (!key) continue;
+    // A duplicate spelling must not shorten a newer grace period.
+    retired.set(
+      key,
+      Math.max(retired.get(key) ?? -Infinity, Date.parse(entry.retiredAt)),
+    );
+  }
+  const deleted = new Set<string>();
+  const managedCopies = new Set<string>();
+  const names = await fs.readdir(cacheRoot).catch((error: unknown) => {
+    if (record(error) && error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const identityCounts = new Map<string, number>();
+  for (const name of names) {
+    const identity = pathIdentity(path.join(cacheRoot, name));
+    if (!identity) continue;
+    const key = protectionIdentity(identity);
+    identityCounts.set(key, (identityCounts.get(key) ?? 0) + 1);
+  }
+  for (const name of names) {
+    if (!copyName.test(name)) continue;
+    const candidate = path.join(cacheRoot, name);
+    const key = pathIdentity(candidate);
+    if (!key || !retired.has(key)) continue;
+    const stat = await fs.lstat(candidate).catch((error: unknown) => {
+      if (record(error) && error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) continue;
+    managedCopies.add(key);
+    // Case-sensitive volumes can hold distinct children with one folded key.
+    const protectedKey = protectionIdentity(key);
+    if (identityCounts.get(protectedKey) !== 1) continue;
+    // Inbound cache aliases are unsupported: never realpath untrusted catalog paths.
+    if (options.protects(candidate)) continue;
+    const timestamp = retired.get(key);
+    if (timestamp === undefined) continue;
+    if (!eligibleRetirement(timestamp, processStartedAt)) continue;
+    // Reconfirm stamped evidence, then check live leases immediately before rm.
+    // Codex listings are judged once per pass. The age and process-start gates
+    // bound races with late or older readers and same-tick file rewrites.
+    if (
+      !(await options.reconfirm()) ||
+      (await options.leased(candidate)) ||
+      !options.admitted() ||
+      options.observed(candidate)
+    )
+      continue;
+    try {
+      await removeCopy(candidate);
+      deleted.add(key);
+    } catch (error) {
+      process.stderr.write(
+        `[plugins] Leaving plugin copy in place (${candidate}): ${String(error)}\n`,
+      );
+    }
+  }
+  return options.retired.filter((entry) => {
+    const candidate = pathIdentity(entry.cachePath);
+    return (
+      candidate !== undefined &&
+      managedCopies.has(candidate) &&
+      !deleted.has(candidate)
+    );
+  });
 }

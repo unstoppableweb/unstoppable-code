@@ -8,7 +8,11 @@ import {
 } from '@canopy/core-runtime';
 import {
   CATALOG_GRANTS,
+  CORE_CATALOG_MCP_ACCOUNT_COPY_CODES,
   type CanopyCallerDescriptor,
+  type McpAccountCopyDeviceServerParams,
+  type McpAccountCopyDeviceServerResult,
+  type McpAccountListResult,
 } from '@canopy/protocol/canopy-core';
 import {
   ACCOUNT_MCP_TOOLS_REAUTH_REQUIRED,
@@ -185,6 +189,7 @@ async function askDaemon<T>(
   op: string,
   instruction: boolean,
   expectedCloudAccountId: string,
+  isDefinite: (error: unknown) => boolean = isDefiniteWriteAnswer,
 ): Promise<T | typeof IN_PROCESS> {
   const accountRoute = getDaemonDomainRoute<CloudAccountDaemonRoute>(
     DAEMON_DOMAIN_IDS.cloudAccount,
@@ -267,8 +272,7 @@ async function askDaemon<T>(
     // A write the daemon may have sent, without a definite answer (lost
     // reply, deadline, an internal error with no code), has an unknown
     // result: never reported as failed, never run again.
-    if (instruction && !isDefiniteWriteAnswer(error))
-      throw uncertainWriteError();
+    if (instruction && !isDefinite(error)) throw uncertainWriteError();
     throw error;
   }
   await assertAccountIdentity();
@@ -480,6 +484,19 @@ export function listAccountMcpConnectionsSend(): Send<
       .connections;
 }
 
+/**
+ * Main's own list readers (CAN-9911 S2): full rows, scope claims and
+ * `fetchedAt` from the daemon's 60 s per-account cache; `fresh` drops it.
+ */
+export function listFullAccountMcpConnectionsSend(
+  fresh: boolean,
+): Send<McpAccountListResult> {
+  return (session, _meta, options) => {
+    const params = { full: true, ...(fresh ? { fresh } : {}), _meta };
+    return session.query('core.catalog.mcpAccount.list', params, options);
+  };
+}
+
 export function listAccountMcpUpstreamToolsSend(
   id: string,
 ): Send<AccountMcpUpstreamTool[]> {
@@ -593,4 +610,63 @@ export function setAccountMcpConnectionToolsOnRoute(
     setAccountMcpConnectionToolsSend(id, tools),
     inProcess,
   );
+}
+
+const COPY_OPERATION = 'core.catalog.mcpAccount.copyDeviceServer';
+const COPY_CODES: ReadonlySet<string> = new Set(
+  CORE_CATALOG_MCP_ACCOUNT_COPY_CODES,
+);
+
+/** A copy's own typed refusals settle it too, whatever their kind. */
+function isDefiniteCopyAnswer(error: unknown): boolean {
+  const code = payloadOf(error)?.code;
+  return (
+    (code !== undefined && COPY_CODES.has(code)) || isDefiniteWriteAnswer(error)
+  );
+}
+
+/**
+ * Copies a device MCP server to the cloud account on the daemon (CAN-10237):
+ * the daemon reads the server and its consented secrets from its own MCP
+ * server store and starts the connection with its own Cloud account, bound to
+ * `expectedCloudAccountId`. Main sends which server, configuration and slots,
+ * and never reads a secret. There is no in-process path (q-69): an unselected
+ * host, a latched or unreachable daemon, another data root, a connection that
+ * doesn't offer the copy, or an unsettled or refused admission refuses as the
+ * background service's outage with nothing sent. A copy that may have reached
+ * the cloud without a definite answer is `daemonUnavailable`, never run again.
+ */
+export async function copyDeviceMcpServerOnDaemon(
+  params: Omit<McpAccountCopyDeviceServerParams, '_meta'>,
+  expectedCloudAccountId: string,
+): Promise<McpAccountCopyDeviceServerResult> {
+  const health = getElectronDaemonHealth();
+  health.setConsumerEnabled('mcp_account_route', true);
+  if (
+    !selectDaemonMcpAccountRoute(DAEMON_MCP_ACCOUNT_WRITE_PLATFORMS) ||
+    health.isLatched()
+  )
+    throw outage();
+  let answer: McpAccountCopyDeviceServerResult | typeof IN_PROCESS;
+  try {
+    answer = await askDaemon<McpAccountCopyDeviceServerResult>(
+      (session, _meta, options) =>
+        session.instruction(COPY_OPERATION, { ...params, _meta }, options),
+      COPY_OPERATION,
+      true,
+      expectedCloudAccountId,
+      isDefiniteCopyAnswer,
+    );
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      health.noteFallback('mcp_account_route', reason);
+      throw outage();
+    }
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
+  }
+  if (answer === IN_PROCESS) throw outage();
+  return answer;
 }

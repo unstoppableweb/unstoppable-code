@@ -18,8 +18,10 @@ import { createInMemoryAgentActionReceipts } from '../../receipts';
 import { AgentPortError } from '../../port/environment-port';
 import {
   createSharedArtifactActionFamily,
+  type AgentSharedArtifactPublishRequest,
   type AgentSharedArtifactRepublishRequest,
   type AgentSharedArtifactsPort,
+  type SharedArtifactPublishOutcome,
   type SharedArtifactRepublishOutcome,
 } from '../../families/shared-artifacts';
 import { agentActionEffect } from '../../delegated-child';
@@ -182,7 +184,11 @@ describe('shared artifact republish family', () => {
       Promise<SharedArtifactRepublishOutcome>,
       [AgentSharedArtifactRepublishRequest, string]
     >(() => Promise.resolve(outcome));
-    const port: AgentSharedArtifactsPort<typeof host> = { republish };
+    const port: AgentSharedArtifactsPort<typeof host> = {
+      republish,
+      publish: () => Promise.reject(new Error('not called')),
+      listAudiences: () => Promise.reject(new Error('not called')),
+    };
     return { republish, family: createSharedArtifactActionFamily({ port }) };
   }
   const action = {
@@ -252,5 +258,113 @@ describe('shared artifact republish family', () => {
         error: { code },
       });
     }
+  });
+});
+
+// Headless publish (2026-12-11): the agent names the audience the person
+// chose; nothing trusted comes from the payload, and a retried call replays.
+describe('shared artifact publish family', () => {
+  const host = {};
+  const ORG = '22222222-2222-4222-8222-222222222222';
+  function fixture(outcome: SharedArtifactPublishOutcome): {
+    publish: jest.Mock<
+      Promise<SharedArtifactPublishOutcome>,
+      [AgentSharedArtifactPublishRequest, string]
+    >;
+    family: ReturnType<typeof createSharedArtifactActionFamily<typeof host>>;
+  } {
+    const publish = jest.fn<
+      Promise<SharedArtifactPublishOutcome>,
+      [AgentSharedArtifactPublishRequest, string]
+    >(() => Promise.resolve(outcome));
+    const port: AgentSharedArtifactsPort<typeof host> = {
+      republish: () => Promise.reject(new Error('not called')),
+      publish,
+      listAudiences: () =>
+        Promise.resolve({
+          status: 'listed',
+          audiences: [{ scope: 'organization', id: ORG, name: 'Acme' }],
+        }),
+    };
+    return { publish, family: createSharedArtifactActionFamily({ port }) };
+  }
+  const action = {
+    type: 'shared_artifact.publish',
+    source: { type: 'file', path: 'reports/ci-cost.html' },
+    audience: { scope: 'organization', organizationId: ORG },
+  };
+  const created = {
+    status: 'created' as const,
+    artifactId: '11111111-1111-4111-8111-111111111111',
+    title: 'CI cost',
+    revisionNumber: 1,
+    url: 'https://canopy.example/share/artifacts/11111111-1111-4111-8111-111111111111',
+    access: { audience: 'organization' as const, id: ORG, name: 'Acme' },
+  };
+
+  it('refuses trusted fields and malformed audiences before the port', () => {
+    const { family, publish } = fixture(created);
+    for (const input of [
+      { ...action, artifactId: created.artifactId },
+      { ...action, grantId: created.artifactId },
+      { ...action, audience: { scope: 'team' } },
+      { ...action, audience: { scope: 'organization', organizationId: 'x' } },
+      { ...action, audience: { scope: 'public' } },
+      { ...action, public: 'yes' },
+      { ...action, title: '' },
+      { type: 'shared_artifact.publish', audience: action.audience },
+    ])
+      expect(family.parse(input)).toMatchObject({ ok: false });
+    expect(publish).not.toHaveBeenCalled();
+    expect(agentActionEffect('shared_artifact.publish')).toBe('external');
+  });
+
+  it('passes the chosen audience and answers the link, keyed by the tool call', async () => {
+    const { family, publish } = fixture(created);
+    const parsed = family.parse({ ...action, public: true });
+    if (!parsed?.ok) throw new Error('Expected a publish action');
+    expect(await parsed.dispatch({ host, toolUseId: 'tool-1' })).toMatchObject({
+      ok: true,
+      result: created,
+    });
+    await parsed.dispatch({ host, toolUseId: 'tool-1' });
+    expect(publish.mock.calls[0]?.[0]).toEqual({
+      source: action.source,
+      audience: action.audience,
+      public: true,
+    });
+    expect(publish.mock.calls[0]?.[1]).toBe(publish.mock.calls[1]?.[1]);
+  });
+
+  it('answers audienceRequired as a typed error that tells the agent to ask', async () => {
+    const { family } = fixture({
+      status: 'refused',
+      reason: 'audienceRequired',
+    });
+    const parsed = family.parse({
+      type: 'shared_artifact.publish',
+      source: action.source,
+    });
+    if (!parsed?.ok) throw new Error('Expected a publish action');
+    const response = await parsed.dispatch({ host });
+    expect(response).toMatchObject({
+      ok: false,
+      result: { status: 'refused', reason: 'audienceRequired' },
+      error: { code: 'validation_failed' },
+    });
+    expect(JSON.stringify(response)).toContain('Ask the person');
+  });
+
+  it('lists the audiences the person can share with', async () => {
+    const { family } = fixture(created);
+    const parsed = family.parse({ type: 'shared_artifact.list_audiences' });
+    if (!parsed?.ok) throw new Error('Expected a list action');
+    expect(await parsed.dispatch({ host })).toMatchObject({
+      ok: true,
+      result: {
+        status: 'listed',
+        audiences: [{ scope: 'organization', id: ORG, name: 'Acme' }],
+      },
+    });
   });
 });

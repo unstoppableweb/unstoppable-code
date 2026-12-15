@@ -6,42 +6,29 @@ import {
 import type { ConnectorScope } from '@canopy/desktop-shared/lib/connector-scope';
 import type { OrganizationLayer } from '../organization-capabilities/service';
 import { connectorScopeForOwnership } from '@canopy/desktop-shared/lib/connector-scope';
-import { createHash } from 'node:crypto';
 import {
-  CatalogHostRefusedError,
-  CatalogSelectionNotFoundError,
-  CatalogSelectionUnavailableError,
-  catalogContentRevision,
+  boundedCatalogPluginHarnesses,
+  clipCatalogText,
   marketplaceCatalogSource,
-  type CatalogHostRefusal,
-  type CatalogSelectionRead,
-  type CatalogSelectionScope,
+  readCatalogChatSelectionLayers,
+  type CatalogPluginFacts,
+  type CatalogSelectionPolicy,
   type CatalogSnapshotRead,
   type CatalogSourceRecord,
   type CoreCatalogHost,
   type CoreMcpRemovalHost,
 } from '@canopy/core-runtime/node/catalog';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import { isStorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import {
-  CatalogEntrySchema,
-  CoreWorkspacePluginsUpdateParamsSchema,
-  catalogSelectionRefsOf,
-  collectionEntryId,
-  mcpServerEntryId,
   pluginEntryId,
-  selectionEntryIds,
-  skillEntryId,
   type CanopyCallerDescriptor,
   type CatalogEntry,
-  type CatalogPluginHarness,
   type CatalogPluginHarnesses,
   type CatalogSelectionRefs,
   type CoreWorkspacePluginsUpdateParams,
   type CoreWorkspacePluginsUpdateResult,
+  type WorkerPipelineOwnerRequest,
+  type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
-import type { InstalledItemRef } from '@canopy/protocol/installed-items';
-import type { RemoteControlPluginCatalogMcpServer } from '@canopy/protocol/remote-control/shell';
 import {
   chatInheritsProjectDefaults,
   chatSurfaceUsesGlobalPluginDefaults,
@@ -66,34 +53,19 @@ import type {
 } from '@canopy/execution-engine/types/plugins';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { pluginDefaultsWorkspaceId } from '../plugins/plugin-defaults-revision';
-import type { CachedPluginCatalog } from '../services/plugin-catalog-service';
 import { runningCatalogRefresh } from './core-catalog-mutation-host';
-import { bumpGlobalPluginDefaultsRevision } from '../plugins/plugin-defaults-revision';
 
-/** What the desktop catalog host reads and writes; tests inject fakes. Defaults load lazily. */
+/** What the desktop catalog host reads; tests inject fakes. Defaults load lazily. */
 export interface DesktopCatalogHostDeps {
-  buildCachedPluginCatalog(): Promise<CachedPluginCatalog>;
-  readCollection(id: string): Promise<{
-    skills: { sourceId: string; skillName: string }[];
-    plugins: { marketplaceId: string; pluginName: string }[];
-    mcpServers?: { serverId: string; configId: string }[];
-  } | null>;
   loadMarketplacesCacheOnly(): Promise<IPCResult<PluginsCache>>;
   readPluginHarnessFacts(
     marketplace: MarketplaceInfo,
     plugin: PluginInfo,
   ): Promise<CatalogPluginHarnesses>;
-  readInstalledItemPolicy(): Promise<{
-    isDisabled(ref: InstalledItemRef): boolean;
-  }>;
   readPreferences(): Promise<{
     preferences: PreferencesData;
     authority: 'ok' | 'absent' | 'unreadable';
   }>;
-  updatePreferences(
-    updater: (latest: PreferencesData) => Partial<PreferencesData> | null,
-  ): Promise<{ previous: PreferencesData; next: PreferencesData }>;
-  afterGlobalSelectionChanged(next: PreferencesData): Promise<void>;
   readWorkspaceConfig(workspaceId: string): Promise<{
     config: WorkspaceConfigFile;
     authority: 'ok' | 'absent' | 'unreadable';
@@ -120,7 +92,30 @@ export interface DesktopCatalogHostDeps {
     workspaceId: string,
     scope: ConnectorScope,
   ): Promise<OrganizationLayer | undefined>;
+  /** The catalog snapshot core-daemon serves (CAN-9911 T05). */
+  readDaemonSnapshot?(): Promise<CatalogEntry[]>;
+  /** Main's resource-context-filtered Collection index; absent reads the Collection store's. */
+  readCollectionIndex?(): Promise<{ collections: readonly { id: string }[] }>;
+  /**
+   * Main's live authorization of one indexed Collection: true when it may be
+   * served, false when it is gone, and throws when live authorization denies
+   * it or can't decide. Absent reads it through `readCollectionConfig`, which
+   * runs the resource-context check.
+   */
+  authorizeCollection?(id: string): Promise<boolean>;
 }
+
+/** The desktop-shared selection merge rules the core-runtime host runs (CAN-9911 T05). */
+export const DESKTOP_CATALOG_SELECTION_POLICY: CatalogSelectionPolicy = {
+  normalizePluginSelections,
+  chatSurfaceUsesGlobalPluginDefaults,
+  chatInheritsProjectDefaults,
+  connectorScopeForOwnership,
+  effectiveChatPluginSelections,
+  withOnlyAllowedOrganizationRefs,
+  isOrganizationSkillSourceId,
+  pluginSelectionsEqual,
+};
 
 function readOrganizationLayer(
   deps: Pick<DesktopCatalogHostDeps, 'readOrganizationLayer'>,
@@ -140,16 +135,6 @@ const defaultDeps: Omit<
   DesktopCatalogHostDeps,
   'dispatchWorkspacePluginsUpdate'
 > = {
-  buildCachedPluginCatalog: async () =>
-    (
-      await import('../services/plugin-catalog-service')
-    ).buildCachedPluginCatalog(),
-  readCollection: async (id) =>
-    (
-      await (
-        await import('../collections/collection-store')
-      ).readCollectionConfig(id)
-    )?.collection ?? null,
   loadMarketplacesCacheOnly: async () =>
     (await import('../plugins/plugin-service')).loadMarketplacesCacheOnly(),
   readPluginHarnessFacts: async (marketplace, plugin) =>
@@ -157,24 +142,8 @@ const defaultDeps: Omit<
       marketplace,
       plugin,
     ),
-  readInstalledItemPolicy: async () =>
-    (
-      await import('../installed-items/installed-item-policy')
-    ).readInstalledItemPolicy(),
   readPreferences: async () =>
     (await import('../lib/preferences-store')).readPreferencesFileDetailed(),
-  updatePreferences: async (updater) =>
-    (
-      await import('../lib/preferences-store')
-    ).updatePreferencesFileWithPrevious(updater),
-  afterGlobalSelectionChanged: async (next) => {
-    bumpGlobalPluginDefaultsRevision();
-    const { broadcastPreferencesSynced } =
-      await import('../lib/preferences-broadcast');
-    const { projectPreferencesForRuntime } =
-      await import('../lib/preferences-store');
-    broadcastPreferencesSynced(next, projectPreferencesForRuntime);
-  },
   readWorkspaceConfig: async (workspaceId) =>
     (await import('../lib/workspace-persistence')).readWorkspaceConfigDetailed(
       workspaceId,
@@ -199,90 +168,64 @@ const defaultDeps: Omit<
     (await import('../mcp/account-catalog')).normalizeAccountMcpTombstones(
       value,
     ),
+  readDaemonSnapshot: async () =>
+    (
+      await import('../lib/daemon-catalog-selection-route')
+    ).readDaemonSnapshot(),
 };
 
-/** `text` within `max` UTF-16 units, never splitting a surrogate pair. */
-function clip(text: string, max: number | null): string {
-  if (max === null || text.length <= max) return text;
-  const head = text.slice(0, max);
-  return /[\uD800-\uDBFF]$/.test(head) ? head.slice(0, -1) : head;
-}
-
-const labels = (
-  name: string,
-  description: string,
-): Pick<CatalogEntry, 'name' | 'description'> => ({
-  name: clip(name, CatalogEntrySchema.shape.name.maxLength),
-  description: clip(
-    description,
-    CatalogEntrySchema.shape.description.maxLength,
-  ),
-});
-
-const sourceLabel = (label: string): Pick<CatalogEntry, 'sourceLabel'> => ({
-  sourceLabel: clip(label, CatalogEntrySchema.shape.name.maxLength),
-});
-
-/** The entry's selection ref, when every part fits the schema. */
-function selectionRef<T extends Record<string, string>>(
-  ref: T,
-): { selectionRef: T } | Record<string, never> {
-  return Object.values(ref).every(
-    (part) => part.length >= 1 && part.length <= 512,
-  )
-    ? { selectionRef: ref }
-    : {};
-}
-
-const MEMBERS_MAX = 1024;
-const MEMBER_NAME_MAX = 512;
-const MEMBER_DESCRIPTION_MAX = 4096;
-
-/** Harness facts within the schema's bounds. */
-function boundedHarnesses(
-  harnesses: CatalogPluginHarnesses,
-): CatalogPluginHarnesses {
-  const bound = (harness: CatalogPluginHarness): CatalogPluginHarness => ({
-    ...harness,
-    members: harness.members.slice(0, MEMBERS_MAX).map((member) => ({
-      kind: member.kind,
-      name: clip(member.name, MEMBER_NAME_MAX),
-      description: clip(member.description, MEMBER_DESCRIPTION_MAX),
-    })),
-  });
-  return {
-    claude: bound(harnesses.claude),
-    codex: bound(harnesses.codex),
-    ollama: bound(harnesses.ollama),
-    copilot: bound(harnesses.copilot),
-    opencode: bound(harnesses.opencode),
-    ...(harnesses.antigravity
-      ? { antigravity: bound(harnesses.antigravity) }
-      : {}),
-  };
-}
-
-interface PluginFacts {
-  /** The plugin's description, else its marketplace's. */
-  description: string;
-  harnesses: CatalogPluginHarnesses;
+/** The strict layers of a chat's selection (D9); throws the core-runtime selection errors. */
+export function readDesktopChatSelectionLayers(
+  deps: Pick<
+    DesktopCatalogHostDeps,
+    | 'readPreferences'
+    | 'readWorkspaceRevision'
+    | 'readWorkspaceConfig'
+    | 'readChatTabs'
+    | 'normalizeAccountSelections'
+    | 'normalizeAccountTombstones'
+    | 'readOrganizationLayer'
+  >,
+  scope: { workspaceId: string; worktreeId: string; chatId: string },
+): Promise<{
+  read: Awaited<ReturnType<typeof readCatalogChatSelectionLayers>>['read'];
+  effective: ChatTabPluginSelections;
+  preferences: PreferencesData;
+}> {
+  return readCatalogChatSelectionLayers(
+    {
+      policy: DESKTOP_CATALOG_SELECTION_POLICY,
+      readPreferences: () => deps.readPreferences(),
+      readWorkspaceConfig: (id) => deps.readWorkspaceConfig(id),
+      readWorkspaceRevision: (id) => deps.readWorkspaceRevision(id),
+      readChatTabs: (workspaceId, worktreeId) =>
+        deps.readChatTabs(workspaceId, worktreeId),
+      normalizeAccountSelections: (value) =>
+        deps.normalizeAccountSelections(value),
+      normalizeAccountTombstones: (value) =>
+        deps.normalizeAccountTombstones(value),
+      readOrganizationLayer: (workspaceId, connectorScope) =>
+        readOrganizationLayer(deps, workspaceId, connectorScope),
+    },
+    scope,
+    pluginDefaultsWorkspaceId({
+      projectId: scope.workspaceId,
+      worktreeId: scope.worktreeId,
+    }),
+  );
 }
 
 /**
  * The facts the cached marketplace plugin behind each catalog plugin row
- * adds. A cache that can't be read leaves them out.
+ * adds. One plugin root that can't be read leaves that plugin's out.
  */
 async function readPluginFacts(
-  deps: Pick<
-    DesktopCatalogHostDeps,
-    'loadMarketplacesCacheOnly' | 'readPluginHarnessFacts'
-  >,
-): Promise<Map<string, PluginFacts>> {
-  const facts = new Map<string, PluginFacts>();
-  const cache = await deps.loadMarketplacesCacheOnly();
-  if (!cache.success || !cache.data) return facts;
+  deps: Pick<DesktopCatalogHostDeps, 'readPluginHarnessFacts'>,
+  cache: PluginsCache,
+): Promise<Map<string, CatalogPluginFacts>> {
+  const facts = new Map<string, CatalogPluginFacts>();
   await Promise.all(
-    cache.data.marketplaces.flatMap((marketplace) =>
+    cache.marketplaces.flatMap((marketplace) =>
       marketplace.plugins.map(async (plugin) => {
         let harnesses: CatalogPluginHarnesses;
         try {
@@ -303,7 +246,7 @@ async function readPluginFacts(
           }),
           {
             description: plugin.description ?? marketplace.description ?? '',
-            harnesses: boundedHarnesses(harnesses),
+            harnesses: boundedCatalogPluginHarnesses(harnesses),
           },
         );
       }),
@@ -312,219 +255,242 @@ async function readPluginFacts(
   return facts;
 }
 
-function mcpAvailability(
-  server: RemoteControlPluginCatalogMcpServer,
-  disabled: boolean,
-): CatalogEntry['availability'] {
-  if (disabled || server.connectionEnabled === false) return 'disabled';
-  if (
-    server.connectionState === 'reauth_required' ||
-    server.connectionState === 'not_connected'
-  )
-    return 'auth_required';
-  return 'available';
-}
+type CatalogMainFactsRequest = Extract<
+  WorkerPipelineOwnerRequest,
+  { action: 'owner.catalog.mainFacts' }
+>;
+type CatalogMainFacts = Extract<
+  WorkerPipelineOwnerResult,
+  { kind: 'catalog.mainFacts' }
+>;
 
-function globalRead(preferences: PreferencesData): CatalogSelectionRead {
-  const refs = catalogSelectionRefsOf(
-    normalizePluginSelections(preferences.globalPluginSelections),
-  );
+const NAME_MAX = 512;
+const DESCRIPTION_MAX = 4096;
+
+/** A selection set as the owner channel carries it: no legacy bundle ids. */
+function wireSelections(
+  selections: ChatTabPluginSelections,
+): NonNullable<CatalogMainFacts['organization']>['layer'] {
   return {
-    revision: catalogContentRevision(refs),
-    selections: refs,
-    tombstones: null,
+    collectionIds: selections.collectionIds,
+    skillRefs: selections.skillRefs,
+    pluginRefs: selections.pluginRefs,
+    ...(selections.mcpServerRefs
+      ? { mcpServerRefs: selections.mcpServerRefs }
+      : {}),
+    ...(selections.mcpHttpAuthPreferences
+      ? { mcpHttpAuthPreferences: selections.mcpHttpAuthPreferences }
+      : {}),
+    ...(selections.unresolvedCapabilities
+      ? { unresolvedCapabilities: selections.unresolvedCapabilities }
+      : {}),
   };
 }
 
-/** The strict layers of a chat's selection (D9); throws the core-runtime selection errors. */
-export async function readDesktopChatSelectionLayers(
-  deps: Pick<
-    DesktopCatalogHostDeps,
-    | 'readPreferences'
-    | 'readWorkspaceRevision'
-    | 'readWorkspaceConfig'
-    | 'readChatTabs'
-    | 'normalizeAccountSelections'
-    | 'normalizeAccountTombstones'
-    | 'readOrganizationLayer'
-  >,
-  scope: { workspaceId: string; worktreeId: string; chatId: string },
-): Promise<{
-  read: CatalogSelectionRead;
-  effective: ChatTabPluginSelections;
-  preferences: PreferencesData;
-}> {
-  const { preferences, authority } = await deps.readPreferences();
-  if (authority === 'unreadable') throw new CatalogSelectionUnavailableError();
-  const layerId = pluginDefaultsWorkspaceId({
-    projectId: scope.workspaceId,
-    worktreeId: scope.worktreeId,
-  });
-  // App-managed surfaces take no workspace or global layer and have no
-  // workspace manifest, so only their chat file is read.
-  const uses = chatSurfaceUsesGlobalPluginDefaults(scope.workspaceId);
-  let wsRevision = 0;
-  let config: WorkspaceConfigFile | null = null;
-  let ownerMalformed = false;
-  if (uses) {
-    try {
-      wsRevision = await deps.readWorkspaceRevision(layerId);
-    } catch (error) {
-      throw new CatalogSelectionUnavailableError(error);
-    }
-    const workspace = await deps.readWorkspaceConfig(layerId);
-    if (workspace.authority === 'unreadable')
-      throw new CatalogSelectionUnavailableError();
-    if (workspace.authority === 'absent')
-      throw new CatalogSelectionNotFoundError();
-    config = workspace.config;
-    ownerMalformed = workspace.ownerMalformed === true;
-  }
-  let tabs: ChatTabsFile;
-  try {
-    tabs = await deps.readChatTabs(scope.workspaceId, scope.worktreeId);
-  } catch (error) {
-    throw new CatalogSelectionUnavailableError(error);
-  }
-  const tab = tabs.tabs.find((candidate) => candidate.id === scope.chatId);
-  if (!tab) throw new CatalogSelectionNotFoundError();
-  const local = normalizePluginSelections(tab.pluginSelections);
-  const chatTombstones = normalizePluginSelectionTombstones(
-    tab.disabledGlobalPluginSelections,
-  );
-  const inherits = chatInheritsProjectDefaults(tab);
-  // In an organization's workspace a person's global connectors stay out
-  // (CAN-6230), and the organization's shared set is inherited and enforced
-  // (CAN-6237, CAN-6240), as the session resolves them. An owner that failed
-  // validation is the organization case it cannot rule out, as the session
-  // reads it.
-  const connectorScope = config
-    ? connectorScopeForOwnership(
-        ownerMalformed
-          ? { authority: 'unreadable' }
-          : {
-              authority: 'ok',
-              ...(config.owner ? { owner: config.owner } : {}),
-            },
-      )
-    : undefined;
-  const organization = connectorScope
-    ? await readOrganizationLayer(deps, layerId, connectorScope)
-    : undefined;
-  const effective = config
-    ? effectiveChatPluginSelections({
-        local: await deps.normalizeAccountSelections(local),
-        projectDefaults: inherits
-          ? await deps.normalizeAccountSelections(
-              normalizePluginSelections(config.defaultPluginSelections),
-            )
-          : undefined,
-        global: await deps.normalizeAccountSelections(
-          normalizePluginSelections(preferences.globalPluginSelections),
-        ),
-        projectTombstones: await deps.normalizeAccountTombstones(
-          config.disabledGlobalPluginSelections,
-        ),
-        chatTombstones: await deps.normalizeAccountTombstones(chatTombstones),
-        ...(connectorScope ? { connectorScope } : {}),
-        ...(organization && inherits
-          ? { organization: organization.layer }
-          : {}),
-        ...(organization
-          ? { allowedOrganizationItems: organization.allowed }
-          : {}),
-      })
-    : withOnlyAllowedOrganizationRefs(
-        await deps.normalizeAccountSelections(local),
-        undefined,
-      ).selections;
-  const tombstones = catalogSelectionRefsOf(chatTombstones ?? {});
-  const globalTag = globalRead(preferences).revision;
-  return {
-    read: {
-      revision: catalogContentRevision({
-        global: globalTag,
-        workspace: wsRevision,
-        local: catalogSelectionRefsOf(local),
-        tombstones,
-        inherits,
-        uses,
-        organization: organization
-          ? catalogSelectionRefsOf(organization.layer)
-          : null,
+/**
+ * What only Electron main can read for core-daemon's catalog reads
+ * (CAN-9911 T05, interim; Rulings 00:16 and 00:29). Main keeps the cloud
+ * reads, the project access check and its caches. A piece that can't be read
+ * throws, so the daemon refuses the whole read.
+ */
+export async function readDesktopCatalogMainFacts(
+  request: CatalogMainFactsRequest,
+  overrides: Partial<DesktopCatalogHostDeps> = {},
+): Promise<CatalogMainFacts> {
+  const deps = { ...defaultDeps, ...overrides };
+  const answer: CatalogMainFacts = { kind: 'catalog.mainFacts' };
+  if (request.snapshot) {
+    const [rows, cache] = await Promise.all([
+      import('../services/plugin-catalog-service').then((service) =>
+        service.readCatalogMainSnapshotRows(),
+      ),
+      deps.loadMarketplacesCacheOnly(),
+    ]);
+    if (!cache.success || !cache.data)
+      throw new Error('The plugin cache cannot be read right now.');
+    const marketplaces = cache.data.marketplaces;
+    // Main's per-Collection resource-context decision and Codex's own
+    // disabled plugins: either unreadable throws, never an unfiltered list.
+    const [facts, collections, codexDisabled] = await Promise.all([
+      readPluginFacts(deps, cache.data),
+      deps.readCollectionIndex
+        ? deps.readCollectionIndex()
+        : import('../collections/collection-store').then((store) =>
+            store.readCollectionIndex(),
+          ),
+      import('../installed-items/installed-item-policy').then((policy) =>
+        policy.readCodexDisabledPluginRefs(marketplaces),
+      ),
+    ]);
+    // The index only says a local snapshot exists. Every id still passes
+    // main's live authorization, as the members read did before T05; one
+    // denial (a throw) refuses the whole read, never a shorter list.
+    const authorize =
+      deps.authorizeCollection ??
+      (async (id: string): Promise<boolean> =>
+        (await (
+          await import('../collections/collection-store')
+        ).readCollectionConfig(id)) !== null);
+    const authorized = await Promise.all(
+      collections.collections.map(({ id }) => authorize(id)),
+    );
+    answer.snapshot = {
+      allowedCollectionIds: collections.collections
+        .filter((_collection, i) => authorized[i])
+        .map(({ id }) => id),
+      codexDisabledPluginRefs: codexDisabled ?? [],
+      skills: rows.skills.map((skill) => ({
+        sourceId: skill.sourceId,
+        skillName: skill.skillName,
+        name: clipCatalogText(skill.name, NAME_MAX),
+        description: clipCatalogText(skill.description, DESCRIPTION_MAX),
+        source: clipCatalogText(skill.source, NAME_MAX),
+        ...(skill.builtIn === true ? { builtIn: true as const } : {}),
+      })),
+      plugins: rows.plugins.map((plugin) => {
+        const fact = facts.get(pluginEntryId(plugin));
+        return {
+          marketplaceId: plugin.marketplaceId,
+          pluginName: plugin.pluginName,
+          name: clipCatalogText(plugin.name, NAME_MAX),
+          description: clipCatalogText(plugin.description, DESCRIPTION_MAX),
+          marketplaceName: clipCatalogText(plugin.marketplaceName, NAME_MAX),
+          claudeSupported: plugin.claudeSupported,
+          codexSupported: plugin.codexSupported,
+          ...(fact
+            ? {
+                facts: {
+                  description: clipCatalogText(
+                    fact.description,
+                    DESCRIPTION_MAX,
+                  ),
+                  harnesses: fact.harnesses,
+                },
+              }
+            : {}),
+        };
       }),
-      selections: catalogSelectionRefsOf(effective),
-      tombstones,
-      // An organization's skill copies are not in the skill inventory the
-      // snapshot lists, but the turn loads those the workspace allows.
-      ...(organization
-        ? {
-            offered: catalogSelectionRefsOf({
-              skillRefs: organization.allowed.selections.skillRefs.filter(
-                (ref) => isOrganizationSkillSourceId(ref.sourceId),
+      // Account rows only ever carry these three states.
+      accountMcpServers: rows.accountMcpServers.flatMap((server) =>
+        server.connectionId !== undefined &&
+        (server.connectionState === 'connected' ||
+          server.connectionState === 'reauth_required' ||
+          server.connectionState === 'not_connected')
+          ? [
+              {
+                serverId: server.serverId,
+                configId: server.configId,
+                serverName: clipCatalogText(server.serverName, NAME_MAX),
+                configName: clipCatalogText(server.configName, NAME_MAX),
+                connectionId: server.connectionId,
+                connectionState: server.connectionState,
+                ...(server.connectionEnabled === undefined
+                  ? {}
+                  : { connectionEnabled: server.connectionEnabled }),
+              },
+            ]
+          : [],
+      ),
+    };
+  }
+  if (request.accountConnections) {
+    const connections = await (
+      await import('../mcp/account-catalog')
+    ).loadAccountMcpRefConnections();
+    answer.accountConnections =
+      connections?.map((connection) => ({
+        id: connection.id,
+        serverKey: connection.serverKey,
+        configId: connection.configId,
+        kind: connection.kind,
+        ...(connection.isDefault === undefined
+          ? {}
+          : { isDefault: connection.isDefault }),
+      })) ?? null;
+  }
+  if (request.organization) {
+    // No catch: a layer that can't be read refuses the read (Ruling 00:16).
+    const layer = await (
+      await import('../organization-capabilities/service')
+    ).organizationLayerForWorkspace(
+      request.organization.workspaceId,
+      request.organization.connectorScope,
+    );
+    answer.organization = layer
+      ? {
+          layer: wireSelections(layer.layer),
+          allowed: {
+            organizationId: layer.allowed.organizationId,
+            selections: wireSelections(layer.allowed.selections),
+          },
+        }
+      : null;
+  }
+  if (request.chatTabs) {
+    // Main still owns chats (CAN-9911 T05): a read-only projection of the
+    // worktree's tabs, only the fields a selection read uses. No catch: a
+    // tabs file main can't read refuses the read.
+    const { tabs } = await deps.readChatTabs(
+      request.chatTabs.workspaceId,
+      request.chatTabs.worktreeId,
+    );
+    answer.chatTabs = tabs.map((tab) => {
+      const tombstones = normalizePluginSelectionTombstones(
+        tab.disabledGlobalPluginSelections,
+      );
+      return {
+        id: tab.id,
+        ...(tab.pluginSelections
+          ? {
+              pluginSelections: wireSelections(
+                normalizePluginSelections(tab.pluginSelections),
               ),
-            }),
-          }
-        : {}),
-    },
-    effective,
-    preferences,
+            }
+          : {}),
+        ...(tombstones ? { disabledGlobalPluginSelections: tombstones } : {}),
+        ...(typeof tab.inheritedPluginDefaultsVersion === 'number'
+          ? {
+              inheritedPluginDefaultsVersion:
+                tab.inheritedPluginDefaultsVersion,
+            }
+          : {}),
+      };
+    });
+  }
+  return answer;
+}
+
+/** The refs a snapshot's entries name, for id resolution. */
+function entryRefs(entries: readonly CatalogEntry[]): CatalogSelectionRefs {
+  const refs: CatalogSelectionRefs = {
+    collectionIds: [],
+    skillRefs: [],
+    pluginRefs: [],
+    mcpServerRefs: [],
   };
+  for (const entry of entries) {
+    const { content } = entry;
+    if (content.kind === 'collection')
+      refs.collectionIds.push(entry.entryId.slice('collection:'.length));
+    else if (content.kind === 'skill' && content.selectionRef)
+      refs.skillRefs.push(content.selectionRef);
+    else if (content.kind === 'plugin' && content.selectionRef)
+      refs.pluginRefs.push(content.selectionRef);
+    else if (content.kind === 'mcp_server' && content.selectionRef)
+      refs.mcpServerRefs?.push(content.selectionRef);
+  }
+  return refs;
 }
-
-/** Workspace defaults without the legacy bundle ids `core.workspace.plugins.update` does not take. */
-function withoutBundleIds({
-  bundleIds,
-  ...selections
-}: ChatTabPluginSelections): Omit<ChatTabPluginSelections, 'bundleIds'> {
-  void bundleIds;
-  return selections;
-}
-
-/** W5 keys are at most 512 characters; a longer namespaced key is hashed. */
-const W5_IDEMPOTENCY_KEY_MAX = 512;
-
-function boundedWorkspaceKey(key: string): string {
-  return key.length <= W5_IDEMPOTENCY_KEY_MAX
-    ? key
-    : `catalog-selection:sha256:${createHash('sha256').update(key, 'utf8').digest('hex')}`;
-}
-
-const WORKSPACE_REFUSALS: Readonly<Record<string, CatalogHostRefusal>> = {
-  'core.workspace.revisionConflict': 'workspace-revision-conflict',
-  'core.workspace.notFound': 'workspace-not-found',
-  'core.workspace.configurationUnavailable': 'workspace-unavailable',
-  'core.workspace.idempotencyKeyReused': 'workspace-key-reused',
-  'core.workspace.requestInProgress': 'workspace-in-progress',
-  'core.workspace.recoveryRequired': 'workspace-recovery-required',
-  'core.workspace.outcomeExpired': 'workspace-outcome-expired',
-};
 
 const MUTATIONS_LATER = 'Catalog mutations are served from CAN-4123 PR4.';
+const SERVED_BY_DAEMON =
+  'Catalog selections are served by core-daemon (CAN-9911).';
 
-/** The identities a catalog lists; reads no collection config. */
-export function installedCatalogRefs(
-  catalog: CachedPluginCatalog,
-): CatalogSelectionRefs {
-  return {
-    collectionIds: (catalog.collections ?? []).map(
-      (collection) => collection.id,
-    ),
-    skillRefs: catalog.skills.map((skill) => ({
-      sourceId: skill.sourceId,
-      skillName: skill.skillName,
-    })),
-    pluginRefs: catalog.plugins.map((plugin) => ({
-      marketplaceId: plugin.marketplaceId,
-      pluginName: plugin.pluginName,
-    })),
-    mcpServerRefs: catalog.mcpServers.map((server) => ({
-      serverId: server.serverId,
-      configId: server.configId,
-    })),
-  };
-}
-
+/**
+ * Electron main's catalog host (CAN-4123). Its snapshot is core-daemon's
+ * (CAN-9911 T05), for the publish checks still served here; the selection
+ * reads and writes are served only by core-daemon.
+ */
 export function createDesktopCatalogHost(
   overrides: Partial<DesktopCatalogHostDeps> = {},
 ): CoreCatalogHost {
@@ -533,302 +499,17 @@ export function createDesktopCatalogHost(
     ...defaultDeps,
     ...overrides,
   };
-
-  const readWorkspace = async (
-    workspaceId: string,
-  ): Promise<CatalogSelectionRead> => {
-    let revision: number;
-    try {
-      revision = await deps.readWorkspaceRevision(workspaceId);
-    } catch (error) {
-      throw new CatalogSelectionUnavailableError(error);
-    }
-    const workspace = await deps.readWorkspaceConfig(workspaceId);
-    if (workspace.authority === 'unreadable')
-      throw new CatalogSelectionUnavailableError();
-    if (workspace.authority === 'absent')
-      throw new CatalogSelectionNotFoundError();
-    return {
-      revision,
-      selections: catalogSelectionRefsOf(
-        normalizePluginSelections(workspace.config.defaultPluginSelections),
-      ),
-      tombstones: catalogSelectionRefsOf(
-        normalizePluginSelectionTombstones(
-          workspace.config.disabledGlobalPluginSelections,
-        ) ?? {},
-      ),
-    };
-  };
-
-  const readSelection = async (
-    scope: CatalogSelectionScope,
-  ): Promise<CatalogSelectionRead> => {
-    if (scope.kind === 'global') {
-      const { preferences, authority } = await deps.readPreferences();
-      if (authority === 'unreadable')
-        throw new CatalogSelectionUnavailableError();
-      return globalRead(preferences);
-    }
-    if (scope.kind === 'workspace') return readWorkspace(scope.workspaceId);
-    return (await readDesktopChatSelectionLayers(deps, scope)).read;
-  };
-
-  const snapshot = async (): Promise<CatalogSnapshotRead> => {
-    const catalog = await deps.buildCachedPluginCatalog();
-    const pluginFacts = await readPluginFacts(deps);
-    const policy = await deps.readInstalledItemPolicy();
-    const at = new Date().toISOString();
-    const stamp = { revision: 0, createdAt: at, updatedAt: at };
-    const collections = await Promise.all(
-      (catalog.collections ?? []).map(async (collection) => ({
-        collection,
-        members: await deps.readCollection(collection.id),
-      })),
-    );
-    const entries: CatalogEntry[] = [
-      ...catalog.skills.map(
-        (skill): CatalogEntry => ({
-          entryId: skillEntryId(skill),
-          kind: 'skill',
-          ...labels(skill.name, skill.description),
-          ...sourceLabel(skill.source),
-          source: skill.builtIn === true ? 'bundled' : 'user',
-          content: {
-            kind: 'skill',
-            entrypoint: null,
-            ...selectionRef({
-              sourceId: skill.sourceId,
-              skillName: skill.skillName,
-            }),
-          },
-          availability: policy.isDisabled({
-            kind: 'skill',
-            sourceId: skill.sourceId,
-            skillName: skill.skillName,
-          })
-            ? 'disabled'
-            : 'available',
-          ...stamp,
-        }),
-      ),
-      ...catalog.plugins.map((plugin): CatalogEntry => {
-        const facts = pluginFacts.get(pluginEntryId(plugin));
-        return {
-          entryId: pluginEntryId(plugin),
-          kind: 'plugin',
-          ...labels(plugin.name, facts?.description ?? plugin.description),
-          ...sourceLabel(plugin.marketplaceName),
-          source: 'plugin',
-          content: {
-            kind: 'plugin',
-            manifest: {
-              name: plugin.pluginName,
-              version: '',
-              capabilities: [],
-              dependencies: [],
-              providerSupport: {
-                claude: plugin.claudeSupported,
-                codex: plugin.codexSupported,
-              },
-            },
-            ...(facts ? { harnesses: facts.harnesses } : {}),
-            ...selectionRef({
-              marketplaceId: plugin.marketplaceId,
-              pluginName: plugin.pluginName,
-            }),
-          },
-          availability: policy.isDisabled({
-            kind: 'plugin',
-            marketplaceId: plugin.marketplaceId,
-            pluginName: plugin.pluginName,
-          })
-            ? 'disabled'
-            : !plugin.claudeSupported && !plugin.codexSupported
-              ? 'incompatible'
-              : 'available',
-          ...stamp,
-        };
-      }),
-      ...catalog.mcpServers.map(
-        (server): CatalogEntry => ({
-          entryId: mcpServerEntryId(server),
-          kind: 'mcp_server',
-          ...labels(server.serverName, server.description),
-          ...sourceLabel(server.serverName),
-          source: 'user',
-          content: {
-            kind: 'mcp_server',
-            transport: server.transport === 'command' ? 'stdio' : 'http',
-            commandRef: null,
-            url: null,
-            authIntegrationId: server.connectionId ?? null,
-            ...(server.connectionState === undefined
-              ? {}
-              : { connectionState: server.connectionState }),
-            ...(server.enabledTools === undefined
-              ? {}
-              : { enabledTools: server.enabledTools }),
-            ...(server.configName
-              ? { configName: clip(server.configName, MEMBER_NAME_MAX) }
-              : {}),
-            ...selectionRef({
-              serverId: server.serverId,
-              configId: server.configId,
-            }),
-          },
-          availability: mcpAvailability(
-            server,
-            policy.isDisabled({
-              kind: 'mcp-config',
-              serverId: server.serverId,
-              configId: server.configId,
-            }),
-          ),
-          ...stamp,
-        }),
-      ),
-      ...collections.map(
-        ({ collection, members }): CatalogEntry => ({
-          entryId: collectionEntryId(collection.id),
-          kind: 'collection',
-          ...labels(collection.name, collection.description),
-          source: 'user',
-          content: {
-            kind: 'collection',
-            entryIds: members
-              ? selectionEntryIds({
-                  skillRefs: members.skills,
-                  pluginRefs: members.plugins,
-                  mcpServerRefs: members.mcpServers ?? [],
-                })
-              : [],
-          },
-          availability: policy.isDisabled({
-            kind: 'collection',
-            collectionId: collection.id,
-          })
-            ? 'disabled'
-            : members === null
-              ? 'missing'
-              : 'available',
-          ...stamp,
-        }),
-      ),
-    ];
-    const read: CatalogSnapshotRead = {
-      entries,
-      refs: installedCatalogRefs(catalog),
-    };
-    if (catalog.collections === null) read.unreadableKinds = ['collection'];
-    return read;
-  };
-
+  const readDaemonSnapshot = deps.readDaemonSnapshot;
   return {
-    snapshot,
-    readSelection,
-    replaceGlobalSelection: async (expectedRevision, refs) => {
-      let conflict = false;
-      let change: { previous: PreferencesData; next: PreferencesData };
-      try {
-        change = await deps.updatePreferences((latest) => {
-          conflict = false;
-          const current = normalizePluginSelections(
-            latest.globalPluginSelections,
-          );
-          if (
-            catalogContentRevision(catalogSelectionRefsOf(current)) !==
-            expectedRevision
-          ) {
-            conflict = true;
-            return null;
-          }
-          return { globalPluginSelections: { ...current, ...refs } };
-        });
-      } catch (error) {
-        if (
-          (typeof error === 'object' &&
-            error !== null &&
-            'code' in error &&
-            error.code === 'PREFERENCES_RECOVERY_REQUIRED') ||
-          isStorageOutcomeUnknownError(error)
-        )
-          throw new CatalogSelectionUnavailableError(error);
-        throw error;
-      }
-      if (
-        !conflict &&
-        !pluginSelectionsEqual(
-          normalizePluginSelections(change.previous.globalPluginSelections),
-          normalizePluginSelections(change.next.globalPluginSelections),
-        )
-      ) {
-        try {
-          await deps.afterGlobalSelectionChanged(change.next);
-        } catch (error) {
-          logMainProcessWarn(
-            '[core-catalog] global plugin defaults changed, but sessions were not notified',
-            error,
-          );
-        }
-      }
-      return {
-        outcome: conflict ? 'conflict' : 'replaced',
-        read: globalRead(change.next),
-      };
+    snapshot: async (): Promise<CatalogSnapshotRead> => {
+      if (!readDaemonSnapshot) throw new Error(SERVED_BY_DAEMON);
+      const entries = await readDaemonSnapshot();
+      return { entries, refs: entryRefs(entries) };
     },
-    replaceWorkspaceSelection: async (request) => {
-      const current = await deps.readWorkspaceConfig(request.workspaceId);
-      if (current.authority === 'absent')
-        throw new CatalogHostRefusedError('workspace-not-found');
-      if (current.authority === 'unreadable')
-        throw new CatalogHostRefusedError('workspace-unavailable');
-      const existing = withoutBundleIds(
-        normalizePluginSelections(current.config.defaultPluginSelections),
-      );
-      const parsed = CoreWorkspacePluginsUpdateParamsSchema.safeParse({
-        workspaceId: request.workspaceId,
-        expectedRevision: request.expectedRevision,
-        change: {
-          kind: 'setDefaults',
-          defaultPluginSelections: { ...existing, ...request.refs },
-        },
-        _meta: { idempotencyKey: boundedWorkspaceKey(request.idempotencyKey) },
-      });
-      if (!parsed.success)
-        throw new CatalogHostRefusedError(
-          'workspace-unavailable',
-          parsed.error,
-        );
-      const dispatch = deps.dispatchWorkspacePluginsUpdate;
-      if (!dispatch) throw new CatalogHostRefusedError('workspace-unavailable');
-      let committed: CoreWorkspacePluginsUpdateResult;
-      try {
-        committed = await dispatch(parsed.data, {
-          ...request.caller,
-          grants: ['core.workspace.write'],
-        });
-      } catch (error) {
-        const code =
-          error instanceof CanopyOperationError
-            ? error.payload.code
-            : undefined;
-        const refusal =
-          code === undefined ? undefined : WORKSPACE_REFUSALS[code];
-        if (refusal) throw new CatalogHostRefusedError(refusal, error);
-        throw error;
-      }
-      const after = await readWorkspace(request.workspaceId);
-      // A replayed W5 receipt reports the defaults that request committed.
-      return committed.defaultPluginSelections
-        ? {
-            ...after,
-            selections: catalogSelectionRefsOf(
-              normalizePluginSelections(committed.defaultPluginSelections),
-            ),
-          }
-        : after;
-    },
+    readSelection: () => Promise.reject(new Error(SERVED_BY_DAEMON)),
+    replaceGlobalSelection: () => Promise.reject(new Error(SERVED_BY_DAEMON)),
+    replaceWorkspaceSelection: () =>
+      Promise.reject(new Error(SERVED_BY_DAEMON)),
     listSources: async () => {
       const cache = await deps.loadMarketplacesCacheOnly();
       if (!cache.success || !cache.data)

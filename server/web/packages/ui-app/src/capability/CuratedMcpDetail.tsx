@@ -512,12 +512,10 @@ function McpLayoutDetail<T extends McpDetailEntry>({
                 </DetailFact>
               ) : undefined,
           }}
+          accounts={accounts}
           factsFooter={
             accounts !== null ? (
-              <>
-                {accounts}
-                {!providerOnly && availability}
-              </>
+              !providerOnly && availability
             ) : !providerOnly ? (
               <>
                 {connectionContent}

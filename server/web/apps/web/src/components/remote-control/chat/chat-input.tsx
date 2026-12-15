@@ -2,15 +2,23 @@
 
 import { resolveModelSelectionMetadata } from '@canopy/protocol/models';
 
-import { ModelSelectionNotice } from '@canopy/ui-shared/components';
+import {
+  ComposerNoticeStack,
+  ModelSelectionNotice,
+} from '@canopy/ui-shared/components';
 
 import { useSuggestionsClaimApi } from '@canopy/ui-app/suggestions';
 import {
   ComposerVoiceModeButton,
-  ComposerVoiceModeRow,
+  ComposerVoiceModeFailure,
+  ComposerVoiceModeSurface,
   useComposerVoiceMode,
 } from '@canopy/ui-app/voice';
 import { composerHasSendableContent } from '@canopy/ui-app/code/composer/composer-send-content';
+import {
+  SteerByDefaultTip,
+  useSteerByDefaultTipLatch,
+} from '@canopy/ui-app/onboarding-tips';
 
 import {
   AttachmentDropOverlay,
@@ -43,6 +51,7 @@ import {
 } from '@canopy/ui-shared/components/chat/PlanApprovalPrompt';
 import { ComposerIconButton } from '@canopy/ui-shared/components/chat/ComposerIconButton';
 import { isTypingOutside } from '@canopy/ui-shared/components/chat/ComposerPrompt';
+import { useRefocusAfterPromptClose } from '@canopy/ui-shared/components/chat/useRefocusAfterPromptClose';
 import {
   QuestionPrompt,
   QuestionSkipButton,
@@ -327,6 +336,7 @@ export {
   toUsageIndicatorUsage,
 };
 
+import type { PluginsPickerSaveBase } from '@canopy/ui-app';
 export { buildComposerOverflowMenuItems } from '@canopy/ui-app';
 
 const EMPTY_SELECTIONS: RemoteControlChatTabPluginSelections = {
@@ -522,6 +532,12 @@ interface ChatInputProps {
   question?: ChatInputQuestion | null;
   /** Active chat id; required by the cloud invocables endpoint. */
   chatId?: string;
+  /**
+   * The chat voice mode talks in, for a host that passes no `chatId` (a
+   * Cowork chat on a directly controlled computer, whose Work Entry is
+   * `worktreeLocalId`). Defaults to `chatId`.
+   */
+  voiceModeChatId?: string;
   /**
    * The chat whose insert-text requests this composer takes, when the host
    * keys its drafts by something other than `chatId` (the standalone Portal
@@ -757,7 +773,10 @@ interface ChatInputProps {
   deferredPluginPolicy?: RemoteControlPluginsPickerProps['deferredTools'];
   onChangePluginSelections?: (
     selections: RemoteControlChatTabPluginSelections,
+    base?: PluginsPickerSaveBase,
   ) => void | Promise<void>;
+  /** The stamp of the defaults `pluginSelections` used (CAN-9977). */
+  pluginDefaultsRevision?: string;
   /**
    * Called synchronously from the plugins selector's Save click with the
    * saved and the previous selection, so the cloud host can start sign-in
@@ -975,6 +994,7 @@ function ChatInputContent({
   beforeComposer,
   afterComposer,
   chatId,
+  voiceModeChatId = chatId,
   insertChatId = chatId,
   composerText,
   initialText,
@@ -1029,6 +1049,7 @@ function ChatInputContent({
   pluginSelections,
   inheritWorkspacePluginSelections = false,
   inheritedPluginSelections,
+  pluginDefaultsRevision,
   onChangePluginSelections,
   deferredPluginPolicy,
   onPluginSelectionsApplied,
@@ -1102,12 +1123,17 @@ function ChatInputContent({
   // Voice mode (CAN-8468) is the shared composer control. On the web it
   // calls the paired computer, which runs the conversation (CAN-8620); the
   // composite offers it only in that computer's chats. While it runs it owns
-  // the box, as on desktop: its row replaces the text row and the toolbar.
+  // the box, as on desktop: its bar replaces the text row and the toolbar,
+  // or its view covers the chat panel (`VoiceModeViewHost`) when narrow.
   const voiceMode = useComposerVoiceMode(
-    workspaceLocalId && worktreeLocalId && chatId
-      ? { projectId: workspaceLocalId, worktreeId: worktreeLocalId, chatId }
+    workspaceLocalId && worktreeLocalId && voiceModeChatId
+      ? {
+          projectId: workspaceLocalId,
+          worktreeId: worktreeLocalId,
+          chatId: voiceModeChatId,
+        }
       : null,
-    Boolean(workspaceLocalId && worktreeLocalId && chatId),
+    Boolean(workspaceLocalId && worktreeLocalId && voiceModeChatId),
   );
   const voiceModeActive = voiceMode?.active === true;
   const planReviewAvailable = planReview != null && onApprovePlan !== undefined;
@@ -2848,6 +2874,15 @@ function ChatInputContent({
     });
     return (): void => cancelAnimationFrame(frame);
   }, [questionFocusKey, questionFocusRequest, questionStepHasField]);
+  // A question that closes on its own also moves the editor out of its
+  // row; focus goes back if that dropped it mid-typing. A touch screen does
+  // not raise its keyboard for it.
+  useRefocusAfterPromptClose(questionPromptOpen, {
+    rootRef: composerBoxRef,
+    focusEditor: (): void => editorRef.current?.focus(),
+    canFocus: (): boolean =>
+      window.matchMedia?.('(pointer: coarse)').matches !== true,
+  });
   const statusRowRef = useRef<HTMLDivElement | null>(null);
   const statusCompact = useStatusRowCompact(statusRowRef);
   const [pluginsOpenFor, setPluginsOpenFor] = useState<string | null>(null);
@@ -3424,6 +3459,9 @@ function ChatInputContent({
               ? {}
               : { unavailable: pluginSelectionsUnavailable })}
             inheritedSelections={inheritedPluginSelections}
+            {...(pluginDefaultsRevision === undefined
+              ? {}
+              : { defaultsRevision: pluginDefaultsRevision })}
             {...(onPluginSelectionsApplied === undefined
               ? {}
               : { onApplied: onPluginSelectionsApplied })}
@@ -3674,9 +3712,23 @@ function ChatInputContent({
     turnActive: turnInFlight,
     focusComposer: composerTools.focusComposer,
   });
+  const steerByDefaultTipLatch = useSteerByDefaultTipLatch();
   const composerTips = (
     <>
       <PlanModeHint hint={hint} />
+      {/* The steer heads-up (CAN-7355) needs the paired desktop's "When a
+          turn is running" setting, which Remote Control does not carry yet
+          (CAN-7353's follow-up): no picker and no steering, so it stays
+          hidden here until that lands. */}
+      <SteerByDefaultTip
+        chatTargetKey={`${workspaceLocalId}/${worktreeLocalId}/${chatId}`}
+        latch={steerByDefaultTipLatch}
+        runningTurnSendMode={runningTurnSendMode}
+        steerByDefaultEnabled={false}
+        canSend={draftHasSendableContent}
+        active={hintActivity.active}
+        toggle={null}
+      />
       <GitHubStarPrompt
         prompt={starPrompt}
         appName={brand?.displayName ?? ''}
@@ -3703,7 +3755,7 @@ function ChatInputContent({
     draftRevision: composerText,
     minTextWidth: CHAT_COMPOSER_MIN_TEXT_WIDTH_PX,
     sideContentKey: `${effectivePlanMode}:${plusCompact}`,
-    // Voice mode's row spans the box and its live words wrap; the shell
+    // Voice mode's bar spans the box and its live words wrap; the shell
     // keeps it a pill on its own (`voiceOnly`).
     allowed: composerHoldsOneRow && !voiceModeActive,
   });
@@ -3929,6 +3981,13 @@ function ChatInputContent({
         failure={composerModelLibrary.failure}
         onDismiss={composerModelLibrary.dismissFailure}
       />
+      {voiceMode?.failure ? (
+        // Why voice mode ended early, with Try again, above the composer
+        // (desktop shows it in its own notice stack).
+        <ComposerNoticeStack data-testid="voice-mode-failure-stack">
+          <ComposerVoiceModeFailure voiceMode={voiceMode} />
+        </ComposerNoticeStack>
+      ) : null}
       {typeof beforeComposer === 'function' ? (
         beforeComposer(composerTips, composerTools)
       ) : (
@@ -4058,13 +4117,22 @@ function ChatInputContent({
                   ]}
                   onClose={() => setClosedPlanReviewId(planReview?.requestId)}
                 >
-                  {/* Voice mode's row takes the editor's place, as on
+                  {/* Voice mode's bar takes the editor's place, as on
                       desktop, so a question or plan approval still shows
                       above it. The editor stays mounted, only hidden, so
                       ending voice mode never drops the draft. */}
                   {voiceModeActive && voiceMode !== null ? (
                     <div key="voice-mode" className="min-w-0 flex-1">
-                      <ComposerVoiceModeRow voiceMode={voiceMode} />
+                      <ComposerVoiceModeSurface
+                        voiceMode={voiceMode}
+                        promptKey={
+                          questionPromptOpen && question !== null
+                            ? `question:${question.requestId}`
+                            : planReviewOpen
+                              ? `plan:${planReview.requestId}`
+                              : null
+                        }
+                      />
                     </div>
                   ) : null}
                   <div
@@ -4118,7 +4186,7 @@ function ChatInputContent({
                 </div>
               )}
             </div>
-            {/* Voice mode's row holds its own controls (mute, Stop). */}
+            {/* Voice mode's bar holds its own controls (Mute, Expand, End). */}
             <div className={voiceModeActive ? 'hidden' : 'contents'}>
               <ChatComposerToolbar
                 capsuleLayout
@@ -4126,11 +4194,11 @@ function ChatInputContent({
                 inline={composerInline || questionPromptOpen}
                 measureInline
                 dataTestId="remote-control-chat-composer-toolbar"
-                // Beside Stop or a question's action, voice mode stays a
-                // quiet button. With an idle composer it is in the trailing
-                // slot instead, or gives that slot to Send.
+                // Beside a question's action, voice mode stays a quiet
+                // button; beside Stop it is hidden. With an idle composer it
+                // is in the trailing slot instead, or gives that slot to Send.
                 voiceSlot={
-                  voiceMode !== null && (turnInFlight || questionPromptOpen) ? (
+                  voiceMode !== null && questionPromptOpen ? (
                     <ComposerVoiceModeButton voiceMode={voiceMode} />
                   ) : undefined
                 }

@@ -65,9 +65,14 @@
 import { inspect } from 'node:util';
 import type { HostedSlackTurnStatus } from '@canopy/protocol/remote-control/channels';
 import {
+  parseHostedSlackTurnStatus,
   SLACK_NO_REPLY_MARKER,
   SLACK_OWNER_MENTION_TOKEN,
 } from '@canopy/protocol/remote-control/channels';
+import {
+  botAvatarObjectKey,
+  isOwnBotAvatarKey,
+} from '@/lib/uploads/gcs-config';
 import type {
   ChannelAmbientLimits,
   ChannelAmbientReservation,
@@ -110,6 +115,13 @@ import {
   SLACK_REPLY_BODY_MAX,
 } from '@/lib/slack/reply-format';
 import type { SlackReplyJob } from '@/lib/slack/reply-publisher';
+import {
+  createSlackRepliesNoteBinding,
+  noteWindowSeconds,
+  remainingSeconds,
+  SLACK_REPLIES_BUDGET_WINDOW_MS,
+  type SlackRepliesBudget,
+} from '@/lib/slack/replies-budget';
 import type {
   SlackDispatchUpdateRow,
   SlackReplyFinalKind,
@@ -151,6 +163,16 @@ const OWNER_DISPLAY_NAME = 'Aaron';
 const OWNER_REAL_NAME = 'Aaron Quirk';
 const OWNER_IMAGE =
   'https://storage.googleapis.com/public-bucket/avatars/42.png';
+/** The owner's account id in object keys, and the public store's origin. */
+const OWNER_EXTERNAL_ID = '0f8e3a52-7c1d-4b6e-9a2f-5d4c3b2a1908';
+const PUBLIC_ORIGIN = 'https://storage.googleapis.com/public-bucket/';
+/** A Bot picture's public URL under `externalId`'s profile pictures. */
+const botImageUrl = (digit: string, externalId = OWNER_EXTERNAL_ID): string =>
+  `${PUBLIC_ORIGIN}${botAvatarObjectKey(externalId, digit.repeat(64))}`;
+/** The production check over the public store's keys, as composed. */
+const ownerBotImages = async () => (url: string) =>
+  url.startsWith(PUBLIC_ORIGIN) &&
+  isOwnBotAvatarKey(url.slice(PUBLIC_ORIGIN.length), OWNER_EXTERNAL_ID);
 /** The attribution line every post of the default owner starts with. */
 const LINE = "Aaron's agent";
 
@@ -258,6 +280,7 @@ function rowFixture(): Mutable<SlackReplyRow> {
     finalReservedAt: null,
     finalPostedAt: null,
     finalMessageTs: null,
+    finalCardBase: null,
     approvalReservedAt: null,
     approvalPostedAt: null,
     pendingMarkedAt: null,
@@ -375,11 +398,12 @@ const store: SlackReplyStore = {
     row.finalReservedAt = now;
     return 'ok';
   },
-  confirmFinal: async (_key, token, ts, now) => {
+  confirmFinal: async (_key, token, ts, now, cardBase) => {
     if (row === null || !held(token) || row.finalKind === null)
       return 'claim_lost';
     row.finalPostedAt = now;
     row.finalMessageTs = ts;
+    row.finalCardBase = cardBase ?? null;
     return 'ok';
   },
   clearFinal: async (_key, token, reservedAt) => {
@@ -486,6 +510,7 @@ const store: SlackReplyStore = {
     }
     row.replyCompletedAt = now;
     row.replyOutcome = outcome;
+    row.finalCardBase = null;
     if (row.trackingState !== null) {
       row.trackingState =
         trackingEnd ??
@@ -666,11 +691,26 @@ const deps = (): SlackReplyDeps => ({
           Number(message.ts) <= latest,
       );
       if (match === undefined) return { found: false };
+      // A plain post comes back with its text as sent and Slack's own block.
+      if (match.blocks === undefined || match.blocks.length === 0) {
+        return {
+          found: true,
+          ts: match.ts,
+          text: match.text,
+          blocks: [{ type: 'rich_text', block_id: 'b0', elements: [] }],
+        };
+      }
+      // CAN-10211: as the live card showed, Slack returns a block message's
+      // `text` fallback with its line breaks as spaces, and each block with
+      // a `block_id`. Only the blocks keep what was posted.
       return {
         found: true,
         ts: match.ts,
-        text: match.text,
-        ...(match.blocks === undefined ? {} : { blocks: match.blocks }),
+        text: match.text.replace(/\n/g, ' '),
+        blocks: match.blocks.map((block, index) => ({
+          ...block,
+          block_id: `b${index}`,
+        })),
       };
     },
     updateMessage: async (_token, message) => {
@@ -882,6 +922,7 @@ beforeEach(() => {
       ownerImageReads.push(userId);
       return ownerImageAnswer;
     },
+    ownerBotImages,
     now: () => new Date(clock),
     logger: {
       warn: (message, meta) => logs.push({ level: 'warn', message, meta }),
@@ -1875,6 +1916,195 @@ describe('work tracking', () => {
     }
     expect(card()?.text).toContain('*Status:* CI is green');
     expect(card()?.text.split(LINE)).toHaveLength(2);
+  });
+
+  /**
+   * A tracked card with `ack` as its base, then three status edits through
+   * the read-back: the row has no stored base (CAN-10212), as a card posted
+   * before it has, so each edit rebuilds the card from what Slack returns.
+   */
+  async function editThreeTimes(ack: string): Promise<string> {
+    trackingEnabled = true;
+    statuses = [armedStatus()];
+    replyMessages = [...codexHandoff(), assistant(ack)];
+    expect(await deliver()).toBe('ack');
+    expect(row?.trackingState).toBe('active');
+    if (row === null) throw new Error('no row');
+    row.finalCardBase = null;
+    const base = textOf(finalPosts()[0]);
+    const fires: RemoteControlChatMessage[] = [];
+    for (const step of [1, 2, 3]) {
+      fires.push(fired(`w-${step}`));
+      following = [assistant('ack'), ...fires];
+      updateTurn(`w-${step}`, `[[status]] Step ${step}`);
+      clock += SLACK_TRACKING_CARD_EDIT_FLOOR_MS + 60_000;
+      expect(await deliver({ attempt: step + 1 })).toBe('ack');
+    }
+    expect(edits()).toHaveLength(3);
+    expect(posts.filter((post) => post.method === 'read')).toHaveLength(3);
+    return base;
+  }
+
+  it('CAN-10211: three edits keep one line, the base as posted and only the latest status', async () => {
+    const base = await editThreeTimes('On it.\n\nUpdates here.');
+    expect(base).toBe('On it.\n\nUpdates here.');
+    const body = `${base}\n\n*Status:* Step 3`;
+    expect(card()?.text).toBe(`${LINE}\n\n${body}`);
+    expect(card()?.blocks).toEqual([
+      {
+        type: 'context',
+        elements: [
+          {
+            type: 'image',
+            image_url: OWNER_IMAGE,
+            alt_text: 'Profile picture',
+          },
+          { type: 'mrkdwn', text: LINE, verbatim: true },
+        ],
+      },
+      { type: 'section', text: { type: 'mrkdwn', text: body, verbatim: true } },
+    ]);
+  });
+
+  it('CAN-10211: a base cut into two sections inside a code block comes back whole', async () => {
+    const code = Array.from(
+      { length: 160 },
+      (_, index) => `const value${index} = ${index};`,
+    ).join('\n');
+    const base = await editThreeTimes(`On it.\n\n\`\`\`\n${code}\n\`\`\``);
+    expect(base.length).toBeGreaterThan(3_000);
+    const posted = blocksOf(edits()[2]);
+    if (!Array.isArray(posted)) throw new Error('an edit without blocks');
+    // The cut closed the code block and opened it again.
+    expect(posted).toHaveLength(3);
+    expect(card()?.text).toBe(`${LINE}\n\n${base}\n\n*Status:* Step 3`);
+  });
+
+  /**
+   * CAN-10212: the thread-read budget the agent's `slack_thread.read` claims,
+   * as `replies-budget.ts`'s SQL keeps it on the fake clock: one window per
+   * workspace and app, taken only when free, and a note pushes it to
+   * `max(now + max(60 s, Retry-After))` without shortening it.
+   */
+  function clockBudget(): SlackRepliesBudget {
+    let availableAt: number | null = null;
+    return {
+      claim: async () => {
+        if (availableAt === null || availableAt <= clock) {
+          availableAt = clock + SLACK_REPLIES_BUDGET_WINDOW_MS;
+          return { kind: 'claimed' };
+        }
+        return {
+          kind: 'rate_limited',
+          retryAfterSeconds: remainingSeconds(availableAt - clock),
+        };
+      },
+      note: async (_teamId, _appId, retryAfterMs) => {
+        availableAt = Math.max(
+          availableAt ?? clock,
+          clock + noteWindowSeconds(retryAfterMs) * 1000,
+        );
+      },
+    };
+  }
+
+  /** A delivery wired as `reply-composition.ts` wires production: every read-back is noted. */
+  function deliverNoted(
+    budget: SlackRepliesBudget,
+    attempt: number,
+  ): Promise<'ack' | 'nack'> {
+    const notes = createSlackRepliesNoteBinding(budget);
+    const base = deps();
+    return handleSlackReplyJob(
+      JOB,
+      { deliveryAttempt: attempt, signal: new AbortController().signal },
+      {
+        ...base,
+        botToken: async (teamId, appId) => {
+          const token = await base.botToken(teamId, appId);
+          if (token !== null) notes.remember(token.botToken, teamId, appId);
+          return token;
+        },
+        slack: {
+          ...base.slack,
+          findKeyedBotMessage: async (token, target) => {
+            const found = await base.slack.findKeyedBotMessage(token, target);
+            await notes.after(token, found);
+            return found;
+          },
+        },
+      },
+    );
+  }
+
+  it("CAN-10212: card edits rebuild the card from its posted base and never read the thread, so the agent's next thread read gets the budget; a second read stays limited", async () => {
+    const budget = clockBudget();
+    await trackedCard();
+    const posted = card();
+    if (posted === undefined) throw new Error('no card');
+    const base = slackPostedBody(posted.text, posted.blocks);
+    const bodyOfCard = (): string => {
+      const current = card();
+      if (current === undefined) throw new Error('no card');
+      return slackPostedBody(current.text, current.blocks);
+    };
+    following = [assistant('ack'), fired('w-1'), fired('w-2')];
+    updateTurn('w-1', '[[status]] PR opened');
+    updateTurn('w-2', '[[status]] CI is green');
+    clock += 60_000;
+    expect(await deliverNoted(budget, 2)).toBe('ack');
+    clock += SLACK_TRACKING_CARD_EDIT_FLOOR_MS;
+    expect(await deliverNoted(budget, 3)).toBe('ack');
+    expect(edits()).toHaveLength(2);
+    // The second edit replaces the first status: the base and one line.
+    expect(bodyOfCard()).toBe(`${base}\n\n*Status:* CI is green`);
+
+    // A newer request in the tab ends it with a card line, still unread.
+    trackedBoundary = 'slack-msg-2';
+    following = [
+      ...following,
+      {
+        messageId: 'slack-msg-2',
+        chatId: 'slack-chat-1',
+        role: 'user',
+        status: 'complete',
+        text: 'next',
+        createdAtMs: START,
+      },
+    ];
+    clock += 1_000;
+    expect(await deliverNoted(budget, 4)).toBe('ack');
+    expect(outcome()).toBe('tracking_superseded');
+    expect(edits()).toHaveLength(3);
+    expect(bodyOfCard().startsWith(`${base}\n\n*Status:* `)).toBe(true);
+    expect(bodyOfCard().split('*Status:*')).toHaveLength(2);
+
+    expect(posts.filter((post) => post.method === 'read')).toEqual([]);
+    // The agent's first read in its turn, right after: claimed.
+    expect(await budget.claim(KEY.teamId, KEY.appId)).toEqual({
+      kind: 'claimed',
+    });
+    // A second agent read inside the minute is still limited.
+    expect(await budget.claim(KEY.teamId, KEY.appId)).toEqual({
+      kind: 'rate_limited',
+      retryAfterSeconds: 60,
+    });
+  });
+
+  it('CAN-10212: a card with no stored base (posted before it, or confirmed by read-back) still edits through the read-back, which spends the budget', async () => {
+    const budget = clockBudget();
+    await trackedCard();
+    if (row === null) throw new Error('no row');
+    row.finalCardBase = null;
+    following = [assistant('ack'), fired('w-1')];
+    updateTurn('w-1', '[[status]] PR opened');
+    clock += 60_000;
+    expect(await deliverNoted(budget, 2)).toBe('ack');
+    expect(posts.filter((post) => post.method === 'read')).toHaveLength(1);
+    expect(card()?.text).toContain('*Status:* PR opened');
+    expect(await budget.claim(KEY.teamId, KEY.appId)).toMatchObject({
+      kind: 'rate_limited',
+    });
   });
 
   it('arms through the desktop fact when the tool input was cut, and the card still posts', async () => {
@@ -2889,6 +3119,157 @@ describe('attribution (CAN-9800)', () => {
     expect(rawTextOf(finalPosts()[0])).toBe(`${LINE}\n\nAnswer.`);
   });
 
+  it("a named Bot's reply shows the Bot's own picture from the owner's cloud account, else the owner's", async () => {
+    const DESIGN_IMAGE = botImageUrl('a');
+    const WRITER_IMAGE = botImageUrl('b');
+    const line = (name: string) => `Aaron's ${name} bot`;
+    /** One reply whose turn status, as the computer sent it, is `raw`. */
+    const replyWith = async (raw: unknown, answer = 'Done.') => {
+      row = { ...rowFixture(), sentAt: new Date(clock) };
+      posts = [];
+      thread = [];
+      completed(assistant(answer));
+      const status = parseHostedSlackTurnStatus(raw);
+      if (status === null) throw new Error('unreadable status');
+      statuses = [status];
+      return deliver();
+    };
+    const bot = (name: string, agentImageUrl?: string) => ({
+      state: 'completed',
+      worktreeId: 'bot-slack-entry',
+      closed: true,
+      agent: { kind: 'bot', name },
+      ...(agentImageUrl === undefined ? {} : { agentImageUrl }),
+    });
+
+    // The Bot's own picture, not the owner's.
+    expect(await replyWith(bot('Design', DESIGN_IMAGE))).toBe('ack');
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(line('Design'), DESIGN_IMAGE),
+      sectionOf('Done.'),
+    ]);
+    // Another Bot of the same owner shows its own, from the same cached
+    // owner: one lookup, and the owner's picture read once.
+    expect(await replyWith(bot('Writer', WRITER_IMAGE))).toBe('ack');
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(line('Writer'), WRITER_IMAGE),
+      sectionOf('Done.'),
+    ]);
+    expect(userInfoCalls).toHaveLength(1);
+    expect(ownerImageReads).toEqual([OWNER_USER_ID]);
+    // The Orchestrator, and a Bot with no picture (signed out, or no image
+    // avatar), keep the owner's picture.
+    expect(await replyWith({ state: 'completed', worktreeId: 'e' })).toBe(
+      'ack',
+    );
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(LINE, OWNER_IMAGE),
+      sectionOf('Done.'),
+    ]);
+    expect(await replyWith(bot('Design'))).toBe('ack');
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(line('Design'), OWNER_IMAGE),
+      sectionOf('Done.'),
+    ]);
+    // A picture that isn't one of the owner's Bot pictures (another
+    // person's, another path, another host, not https) shows the owner's.
+    for (const other of [
+      botImageUrl('c', '1a2b3c4d-0000-4000-8000-000000000000'),
+      `${PUBLIC_ORIGIN}canopy/avatars/user/${OWNER_EXTERNAL_ID}/42.png`,
+      DESIGN_IMAGE.replace('storage.googleapis.com', 'evil.example'),
+      DESIGN_IMAGE.replace('https:', 'http:'),
+    ]) {
+      expect(await replyWith(bot('Design', other))).toBe('ack');
+      expect(blocksOf(finalPosts()[0])).toEqual([
+        contextOf(line('Design'), OWNER_IMAGE),
+        sectionOf('Done.'),
+      ]);
+    }
+    // A picture without an agent is the Orchestrator's: its line keeps its
+    // words and shows the picture, when it is one of the owner's Bot
+    // pictures, else the owner's.
+    const ORCHESTRATOR_IMAGE = botImageUrl('d');
+    const orchestrator = (agentImageUrl: string) => ({
+      state: 'completed',
+      worktreeId: 'e',
+      agentImageUrl,
+    });
+    expect(await replyWith(orchestrator(ORCHESTRATOR_IMAGE))).toBe('ack');
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(LINE, ORCHESTRATOR_IMAGE),
+      sectionOf('Done.'),
+    ]);
+    for (const other of [
+      botImageUrl('d', '1a2b3c4d-0000-4000-8000-000000000000'),
+      ORCHESTRATOR_IMAGE.replace('https:', 'http:'),
+    ]) {
+      expect(await replyWith(orchestrator(other))).toBe('ack');
+      expect(blocksOf(finalPosts()[0])).toEqual([
+        contextOf(LINE, OWNER_IMAGE),
+        sectionOf('Done.'),
+      ]);
+    }
+    // A malformed agent drops its picture with it, so the Orchestrator's
+    // line never shows a Bot's picture.
+    expect(
+      parseHostedSlackTurnStatus({
+        state: 'completed',
+        agent: { kind: 'bot', name: '' },
+        agentImageUrl: DESIGN_IMAGE,
+      }),
+    ).toEqual({ state: 'completed' });
+
+    // Slack refuses the Design Bot's picture: the retry shows the owner's,
+    // and so does its next reply. The Writer Bot's picture still shows.
+    postAnswers = [{ ok: false, error: 'invalid_blocks' }];
+    expect(await replyWith(bot('Design', DESIGN_IMAGE))).toBe('nack');
+    clock += 30_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(blocksOf(finalPosts()[1])).toEqual([
+      contextOf(line('Design'), OWNER_IMAGE),
+      sectionOf('Done.'),
+    ]);
+    expect(await replyWith(bot('Design', DESIGN_IMAGE))).toBe('ack');
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(line('Design'), OWNER_IMAGE),
+      sectionOf('Done.'),
+    ]);
+    expect(await replyWith(bot('Writer', WRITER_IMAGE))).toBe('ack');
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(line('Writer'), WRITER_IMAGE),
+      sectionOf('Done.'),
+    ]);
+    // Then the owner's picture is refused too: the Design Bot's line shows
+    // none, the Orchestrator's none, and the Writer Bot's still its own.
+    postAnswers = [{ ok: false, error: 'invalid_blocks' }];
+    expect(await replyWith(bot('Design', DESIGN_IMAGE))).toBe('nack');
+    clock += 30_000;
+    expect(await deliver({ attempt: 2 })).toBe('ack');
+    expect(blocksOf(finalPosts()[1])).toEqual([
+      contextOf(line('Design'), null),
+      sectionOf('Done.'),
+    ]);
+    expect(await replyWith({ state: 'completed', worktreeId: 'e' })).toBe(
+      'ack',
+    );
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(LINE, null),
+      sectionOf('Done.'),
+    ]);
+    expect(await replyWith(bot('Writer', WRITER_IMAGE))).toBe('ack');
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(line('Writer'), WRITER_IMAGE),
+      sectionOf('Done.'),
+    ]);
+    // An hour on, both refused pictures show again.
+    clock += 61 * 60_000;
+    expect(await replyWith(bot('Design', DESIGN_IMAGE))).toBe('ack');
+    expect(blocksOf(finalPosts()[0])).toEqual([
+      contextOf(line('Design'), DESIGN_IMAGE),
+      sectionOf('Done.'),
+    ]);
+  });
+
   it('a follow-up reply and a DM reply carry the line; the DM reply mentions nobody', async () => {
     if (row !== null) row.source = slackDispatchSourceOf('follow_up');
     completed(assistant('Follow-up answer.'));
@@ -2918,6 +3299,7 @@ describe('attribution (CAN-9800)', () => {
       attribution = createSlackAttributionResolver({
         userInfo: async () => userInfoAnswer(),
         ownerImage: async () => ownerImageAnswer,
+        ownerBotImages,
         now: () => new Date(clock),
         logger: { warn: () => undefined },
       });
@@ -3211,6 +3593,33 @@ describe('attribution (CAN-9800)', () => {
     );
     expect(slackPostedBody(`${LINE}\n\nBody.`, undefined)).toBe(
       `${LINE}\n\nBody.`,
+    );
+  });
+
+  it("CAN-10211: a read-back of our blocks is their sections, never Slack's flattened text", () => {
+    const flat = `${LINE}  Body.  More.`;
+    const section = (text: string) => ({
+      type: 'section',
+      block_id: 'x',
+      text: { type: 'mrkdwn', text },
+    });
+    const line = {
+      type: 'context',
+      elements: [{ type: 'mrkdwn', text: LINE }],
+    };
+    expect(slackPostedBody(flat, [line, section('Body.\n\nMore.')])).toBe(
+      'Body.\n\nMore.',
+    );
+    // A post without the line is its sections too.
+    expect(slackPostedBody('Body.  More.', [section('Body.\n\nMore.')])).toBe(
+      'Body.\n\nMore.',
+    );
+    // Slack's own blocks, or a section that isn't mrkdwn text, read the text.
+    expect(
+      slackPostedBody('Plain.\n\nPost.', [{ type: 'rich_text', elements: [] }]),
+    ).toBe('Plain.\n\nPost.');
+    expect(slackPostedBody(flat, [line, { type: 'section', fields: [] }])).toBe(
+      flat,
     );
   });
 });

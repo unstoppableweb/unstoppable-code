@@ -9,6 +9,7 @@ import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
+import type { RuntimeService } from '../../kernel/service-container';
 import {
   createMarketplaceProgressStreamHandlers,
   type MarketplaceProgressHub,
@@ -43,22 +44,32 @@ export const CORE_CATALOG_PLUGIN_WRITE_CALLER_GRANTS: Readonly<
 export function createCoreCatalogPluginWriteModule(
   options: CoreCatalogPluginWriteHandlerOptions & {
     readonly marketplace?: CoreCatalogPluginWriteMarketplace;
+    /**
+     * The hub a host's own marketplace service reports to (CAN-9911 S1b):
+     * the module serves its progress stream without taking add or refresh.
+     */
+    readonly progress?: MarketplaceProgressHub;
   } = {},
 ): RuntimeModule {
-  const { marketplace, ...handlerOptions } = options;
+  const { marketplace, progress, ...handlerOptions } = options;
   if (marketplace === undefined)
     return defineRuntimeModule({
       name: 'core.catalog.plugin.writes',
       plane: 'core',
+      services: progress ? [progressService(progress)] : [],
       definitions: {
         queries: {},
         instructions: CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS,
-        streams: {},
+        streams: progress
+          ? CORE_CATALOG_PLUGIN_MARKETPLACE_PROGRESS_STREAM_DEFINITIONS
+          : {},
       },
       handlers: {
         queries: {},
         instructions: createCoreCatalogPluginWriteHandlers(handlerOptions),
-        streams: {},
+        streams: progress
+          ? createMarketplaceProgressStreamHandlers(progress)
+          : {},
       },
       // CAN-9911: the origin-bearing ops are at revision 2.
       schemaRevisions: CORE_CATALOG_PLUGIN_WRITE_SCHEMA_REVISIONS,
@@ -70,18 +81,7 @@ export function createCoreCatalogPluginWriteModule(
   return defineRuntimeModule({
     name: 'core.catalog.plugin.writes',
     plane: 'core',
-    services: [
-      {
-        name: 'core.catalog.pluginMarketplace.progress',
-        plane: 'core',
-        start: (): void => undefined,
-        stop: {
-          5: (): void => {
-            marketplace.progress.dispose();
-          },
-        },
-      },
-    ],
+    services: [progressService(marketplace.progress)],
     definitions: {
       queries: {},
       instructions: CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS,
@@ -104,4 +104,13 @@ export function createCoreCatalogPluginWriteModule(
     // CAN-9911: the origin-bearing ops are at revision 2.
     schemaRevisions: CORE_CATALOG_PLUGIN_WRITE_SCHEMA_REVISIONS,
   });
+}
+
+function progressService(hub: MarketplaceProgressHub): RuntimeService {
+  return {
+    name: 'core.catalog.pluginMarketplace.progress',
+    plane: 'core',
+    start: (): void => undefined,
+    stop: { 5: (): void => hub.dispose() },
+  };
 }

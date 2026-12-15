@@ -3,7 +3,7 @@ import {
   isCodexSpeed,
 } from '@canopy/execution-engine/lib/codex-speed';
 import {
-  isThinkingLevel,
+  isChatThinkingLevel,
   normalizeAgentModelConfig,
   type AgentModelConfig,
 } from '../../types';
@@ -41,11 +41,11 @@ export function buildModelConfigInput(
   },
 ): AgentModelConfig | undefined {
   assertCodexSpeedInput(modelConfig);
-  const normalized = normalizeAgentModelConfig(modelConfig) ?? {};
+  const normalized = normalizeAgentModelConfig(modelConfig, 'chat') ?? {};
   if (
     normalized.thinkingLevel === undefined &&
     typeof legacy.thinkingLevel === 'string' &&
-    isThinkingLevel(legacy.thinkingLevel)
+    isChatThinkingLevel(legacy.thinkingLevel)
   ) {
     normalized.thinkingLevel = legacy.thinkingLevel;
   }

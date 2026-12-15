@@ -29,6 +29,7 @@ import {
   recordDaemonRoute,
   recordDaemonRouteDecision,
 } from '../daemon-route-telemetry';
+import type * as DaemonHooksRouteModule from '../daemon-hooks-route';
 import type * as MemoryReadsAccessModule from '../electron-daemon-access';
 import type * as MemoryReadsAdapterModule from '../core-memory-maintenance-adapter';
 import type * as MemoryReadsClientModule from '@canopy/core-client';
@@ -63,7 +64,9 @@ import type * as PluginReadServiceModule from '../../plugins/plugin-service';
 import type * as PluginReadRowsModule from '../../services/catalog-account-mcp-rows';
 import type * as PluginReadProtocolModule from '@canopy/protocol/canopy-core';
 import type * as AgentProvidersRouteModule from '../../agent-providers/daemon-agent-providers-route';
+import type * as ProviderPlatformProjectionModule from '../../agent-providers/provider-platform-projection';
 import type * as TelemetrySharingRouteModule from '../../lib/daemon-telemetry-sharing-route';
+import type * as DiagnosticsRouteModule from '../daemon-observability-diagnostics-route';
 import type * as UiDataSharingFeaturesModule from '@canopy/ui-shared/lib/data-sharing-features';
 
 // Every isolated route uses the real, immutable protocol definitions. Share
@@ -3650,6 +3653,977 @@ describe('catalog source list parity with Electron main (CAN-9057)', () => {
   });
 });
 
+// CAN-4483: types for the skill list blocks below, which load their modules
+// in beforeAll with their own module mocks.
+import type * as SkillRouteModule from '../../lib/daemon-skill-catalog-route';
+import type * as SkillDaemonModule from '../../../../../core-daemon/src/skill-catalog-reads';
+import type * as SkillHostModule from '../core-skill-catalog-host';
+import type * as SkillServiceModule from '../../skills/skill-service';
+import type * as SkillContextModule from '../../skills/skill-install-context';
+import type * as SkillStoreReadsModule from '@canopy/core-runtime/node/catalog/skill-store-reads';
+import type * as SkillRuntimeCatalogModule from '@canopy/core-runtime/node/catalog';
+import type * as SkillDispatchModule from '../skill-catalog-dispatch';
+import type * as SkillBrandModule from '@canopy/brand/current';
+import type * as SkillCryptoModule from 'node:crypto';
+
+/**
+ * Both skill list blocks mock daemon access, health and the host platform at
+ * the same paths; their factories call through these doubles, which each
+ * block sets in beforeEach, so whichever factory's module a block's route
+ * loads answers as that block means.
+ */
+const skillListDoubles: {
+  get: (caller: unknown, signal: unknown) => Promise<{ client: unknown }>;
+  filesContext: () => Promise<unknown>;
+  latched: () => boolean;
+  noteFallback: (...args: unknown[]) => void;
+  platform: () => string | undefined;
+} = {
+  get: (): Promise<{ client: unknown }> =>
+    Promise.reject(new Error('no daemon session in this test')),
+  filesContext: (): Promise<unknown> =>
+    Promise.reject(new Error('no daemon host in this test')),
+  latched: (): boolean => false,
+  noteFallback: (): void => undefined,
+  platform: (): string | undefined => undefined,
+};
+
+const skillListAccessMock = (): unknown => ({
+  getElectronDaemonConnections: (): unknown => ({
+    get: (caller: unknown, signal: unknown) =>
+      skillListDoubles.get(caller, signal),
+  }),
+  getElectronDaemonFilesContext: (): Promise<unknown> =>
+    skillListDoubles.filesContext(),
+});
+const skillListHealthMock = (): unknown => ({
+  getElectronDaemonHealth: (): unknown => ({
+    setConsumerEnabled: (): void => undefined,
+    isLatched: (): boolean => skillListDoubles.latched(),
+    noteFallback: (...args: unknown[]): void => {
+      skillListDoubles.noteFallback(...args);
+    },
+  }),
+});
+const skillListPlatformMock = (): unknown => {
+  const actual = jest.requireActual<typeof CatalogPlatformModule>(
+    '@canopy/core-platform',
+  );
+  return {
+    ...actual,
+    hostPlatformOperatingSystem: (): string =>
+      skillListDoubles.platform() ?? actual.hostPlatformOperatingSystem(),
+  };
+};
+
+describe('core.catalog.skill.list daemon route (CAN-4483)', () => {
+  type CanopyHandlerContext = CatalogRuntimeModule.CanopyHandlerContext;
+  type Row = SkillListAnswer['skills'][number];
+  type SkillListAnswer = { skills: Record<string, unknown>[] };
+
+  const { LOCAL_DESKTOP_AUTHORITY_ID } = jest.requireActual<
+    typeof CatalogIdentityModule
+  >('../desktop-runtime-identity');
+  const { remoteBridgeCaller } = jest.requireActual<
+    typeof CatalogIpcCallerModule
+  >('../desktop-ipc-caller');
+
+  const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  const mockFilesContext = jest.fn<Promise<unknown>, []>();
+  const mockNoteFallback = jest.fn();
+  let mockLatched = false;
+  let mockPlatform: string | undefined;
+  let mockDataDir = '/data';
+  let mockContextGate = false;
+  let mockPending = false;
+  let mockGeneration = 0;
+  let mockSettled: Promise<void> = Promise.resolve();
+  const mockOrder: string[] = [];
+  const mockWarn = jest.fn<void, [string, unknown]>();
+  const MOCKED = [
+    '../electron-daemon-access',
+    '../electron-daemon-health',
+    '@canopy/core-platform',
+    '../../skills/resource-lanes',
+    '../../skills/skill-mutations',
+    '../../skills/lock-file',
+    '../../skills/skill-link-log',
+  ];
+
+  let paths: typeof CatalogPathsModule;
+  let logging: typeof CatalogLoggingModule;
+  const spies: jest.SpyInstance[] = [];
+  let CanopyClientError: typeof CatalogClientModule.CanopyClientError;
+  let CanopyOperationError: typeof CatalogRuntimeModule.CanopyOperationError;
+  let markUnreachable: typeof CatalogConnectionModule.markUnreachable;
+  let BRAND: typeof SkillBrandModule.BRAND;
+  let DAEMON_SKILL_CATALOG_LIST_PLATFORMS: typeof SkillRouteModule.DAEMON_SKILL_CATALOG_LIST_PLATFORMS;
+  let listSkillsInDaemon: typeof SkillRouteModule.listSkillsInDaemon;
+  let withDaemonSkillCatalogList: typeof SkillRouteModule.withDaemonSkillCatalogList;
+  let SKILL_CATALOG_DESKTOP_CALLER: typeof SkillDispatchModule.SKILL_CATALOG_DESKTOP_CALLER;
+  let SKILL_CATALOG_REMOTE_CONTROL_CALLER: typeof SkillDispatchModule.SKILL_CATALOG_REMOTE_CONTROL_CALLER;
+
+  beforeAll(async () => {
+    jest.doMock('../electron-daemon-access', skillListAccessMock);
+    jest.doMock('../electron-daemon-health', skillListHealthMock);
+    jest.doMock('@canopy/core-platform', skillListPlatformMock);
+    jest.doMock('../../skills/resource-lanes', () => ({
+      skillResourceContextEnabled: (): boolean => mockContextGate,
+    }));
+    jest.doMock('../../skills/skill-mutations', () => ({
+      skillMutationPending: (): boolean => mockPending,
+    }));
+    jest.doMock('../../skills/lock-file', () => ({
+      skillLockMigrationSettled: (): Promise<void> => {
+        mockOrder.push('migration settled asked');
+        return mockSettled;
+      },
+    }));
+    jest.doMock('../../skills/skill-link-log', () => ({
+      skillLinkGeneration: (): number => mockGeneration,
+    }));
+    await jest.isolateModulesAsync(async () => {
+      paths = await import('../../lib/paths');
+      logging = await import('../../lib/main-process-logging');
+      ({ BRAND } = await import('@canopy/brand/current'));
+      ({ CanopyClientError } = await import('@canopy/core-client'));
+      ({ CanopyOperationError } = await import('@canopy/core-runtime'));
+      ({ markUnreachable } = await import('../electron-daemon-connection'));
+      ({
+        DAEMON_SKILL_CATALOG_LIST_PLATFORMS,
+        listSkillsInDaemon,
+        withDaemonSkillCatalogList,
+      } = await import('../../lib/daemon-skill-catalog-route'));
+    });
+    ({ SKILL_CATALOG_DESKTOP_CALLER, SKILL_CATALOG_REMOTE_CONTROL_CALLER } =
+      jest.requireActual<typeof SkillDispatchModule>(
+        '../skill-catalog-dispatch',
+      ));
+  }, 60_000);
+
+  afterAll(() => {
+    for (const name of MOCKED) jest.dontMock(name);
+  });
+
+  const PARAMS = {};
+  const IN_PROCESS: SkillListAnswer = { skills: [] };
+  const installedRow = {
+    entryId: 'skill:installed',
+    sourceId: 'github:owner:repo',
+    skillName: 'alpha',
+    description: 'Alpha',
+    source: 'owner/repo',
+    origin: 'installed',
+    installedAt: '',
+    updatedAt: '',
+    updateAvailable: false,
+    version: null,
+  };
+  const ON_DAEMON: SkillListAnswer = {
+    skills: [
+      installedRow,
+      {
+        ...installedRow,
+        sourceId: 'custom:app',
+        skillName: 'beta',
+        source: '',
+        origin: 'custom',
+      },
+      {
+        ...installedRow,
+        sourceId: 'builtin:app',
+        skillName: 'gamma',
+        source: '',
+        origin: 'builtin',
+      },
+    ],
+  };
+  const mockReadInProcess = jest.fn<Promise<SkillListAnswer>, []>();
+
+  const read = (): Promise<unknown> =>
+    listSkillsInDaemon(PARAMS, () => mockReadInProcess() as never);
+
+  function session(
+    answer: () => Promise<unknown>,
+    signal: AbortSignal = new AbortController().signal,
+  ): { client: unknown; query: jest.Mock } {
+    const query = jest.fn<Promise<unknown>, [string, unknown]>(() => {
+      mockOrder.push('daemon asked');
+      return answer();
+    });
+    return { client: { query, signal }, query };
+  }
+
+  function context(
+    caller: CanopyHandlerContext['caller'],
+  ): CanopyHandlerContext {
+    return {
+      requestId: 'skill-list-route',
+      metadata: {},
+      signal: new AbortController().signal,
+      caller,
+    };
+  }
+
+  const WINDOW_CALLER = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: ['core.catalog.read'],
+  } satisfies CanopyHandlerContext['caller'];
+
+  const logged = (): unknown[] => mockWarn.mock.calls.map((call) => call[1]);
+
+  /** A refusal as the daemon sends it. */
+  const refusal = (payload: Record<string, unknown>): Promise<never> =>
+    Promise.reject(
+      new CanopyClientError({
+        message: 'refused',
+        retry: { kind: 'never' },
+        ...payload,
+      } as never),
+    );
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    mockFilesContext.mockReset();
+    mockFilesContext.mockResolvedValue({
+      authorityId: 'local',
+      canonicalDataRoot: '/data',
+    });
+    mockNoteFallback.mockReset();
+    mockWarn.mockReset();
+    mockReadInProcess.mockReset();
+    mockReadInProcess.mockResolvedValue(IN_PROCESS);
+    mockLatched = false;
+    mockPlatform = 'darwin';
+    mockDataDir = '/data';
+    mockContextGate = false;
+    mockPending = false;
+    mockGeneration = 0;
+    mockSettled = Promise.resolve();
+    mockOrder.length = 0;
+    skillListDoubles.get = (caller, signal): Promise<{ client: unknown }> =>
+      mockGet(caller, signal);
+    skillListDoubles.filesContext = (): Promise<unknown> => mockFilesContext();
+    skillListDoubles.latched = (): boolean => mockLatched;
+    skillListDoubles.noteFallback = (...args): void => {
+      mockNoteFallback(...args);
+    };
+    skillListDoubles.platform = (): string | undefined => mockPlatform;
+    spies.push(
+      jest
+        .spyOn(paths, 'getDataDir')
+        .mockImplementation((): string => mockDataDir),
+      jest
+        .spyOn(logging, 'logMainProcessWarn')
+        .mockImplementation((message: string, detail?: unknown): void => {
+          mockWarn(message, detail);
+        }),
+    );
+  });
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    mockPlatform = undefined;
+  });
+
+  it('selects macOS, Linux and Windows', () => {
+    expect(DAEMON_SKILL_CATALOG_LIST_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+
+  it.each(['darwin', 'linux', 'win32'])(
+    "answers with the daemon's rows on %s, built-in and custom labelled with main's brand",
+    async (platform) => {
+      mockPlatform = platform;
+      const daemon = session(() => Promise.resolve(ON_DAEMON));
+      mockGet.mockResolvedValue({ client: daemon.client });
+
+      const answer = (await read()) as SkillListAnswer;
+      expect(
+        answer.skills.map((row: Row) => [row.skillName, row.source]),
+      ).toEqual([
+        ['alpha', 'owner/repo'],
+        ['beta', `${BRAND.displayName} (custom)`],
+        ['gamma', `${BRAND.displayName} (built-in)`],
+      ]);
+      expect(daemon.query).toHaveBeenCalledWith(
+        'core.catalog.skill.list',
+        PARAMS,
+      );
+      expect(mockGet.mock.calls[0]?.[0]).toMatchObject({
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:skill-catalog-list',
+        authorityId: 'local',
+        interfaceKind: 'desktop',
+        grants: ['core.catalog.read'],
+      });
+      expect(mockReadInProcess).not.toHaveBeenCalled();
+      expect(mockWarn).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['freebsd'])(
+    'reads in process on %s without asking the daemon',
+    async (platform) => {
+      mockPlatform = platform;
+      await expect(read()).resolves.toEqual(IN_PROCESS);
+      expect(mockGet).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reads in process while the daemon is latched unreachable, without asking it', async () => {
+    mockLatched = true;
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+  });
+
+  it('reads in process while the workspace-context gate is on, without asking the daemon', async () => {
+    mockContextGate = true;
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(logged()).toEqual([
+      { code: 'context_gate_on', reason: 'the workspace-context gate is on' },
+    ]);
+  });
+
+  it('reads in process while a skill change is pending, without asking the daemon', async () => {
+    mockPending = true;
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(logged()).toEqual([
+      { code: 'skill_change_pending', reason: 'a skill change is pending' },
+    ]);
+  });
+
+  it('asks the daemon only once a started lock migration has settled', async () => {
+    let settle = (): void => undefined;
+    mockSettled = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    const daemon = session(() => Promise.resolve(ON_DAEMON));
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const pending = read();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(daemon.query).not.toHaveBeenCalled();
+    settle();
+    await pending;
+    expect(mockOrder).toEqual(['migration settled asked', 'daemon asked']);
+  });
+
+  it('drops an answer a rename or uninstall landed under and reads in process', async () => {
+    const daemon = session(() => {
+      mockGeneration += 1;
+      return Promise.resolve(ON_DAEMON);
+    });
+    mockGet.mockResolvedValue({ client: daemon.client });
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(daemon.query).toHaveBeenCalled();
+    expect(logged()).toEqual([
+      { code: 'skills_changed', reason: 'skills changed under the read' },
+    ]);
+  });
+
+  it('drops an answer a skill change started under and reads in process', async () => {
+    const daemon = session(() => {
+      mockPending = true;
+      return Promise.resolve(ON_DAEMON);
+    });
+    mockGet.mockResolvedValue({ client: daemon.client });
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(logged()).toEqual([
+      { code: 'skills_changed', reason: 'skills changed under the read' },
+    ]);
+  });
+
+  it('reads in process for a data root main spells differently', async () => {
+    mockDataDir = '/other-spelling/data';
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(logged()).toEqual([
+      { code: 'data_root_mismatch', reason: 'another data root spelling' },
+    ]);
+  });
+
+  it('reads in process when the daemon is found unreachable, and notes the fallback', async () => {
+    mockGet.mockRejectedValue(
+      markUnreachable(new Error('refused'), 'connect_timeout'),
+    );
+    await expect(read()).resolves.toEqual(IN_PROCESS);
+    expect(mockNoteFallback).toHaveBeenCalledWith(
+      'catalog_source_list',
+      'connect_timeout',
+    );
+  });
+
+  it.each([
+    'lock_not_current',
+    'custom_recovery_pending',
+    'contained_path',
+    'bundled_dir_unknown',
+  ])(
+    "reads in process on the daemon's own %s refusal and logs its reason",
+    async (reason) => {
+      const daemon = session(() =>
+        refusal({
+          kind: 'unavailable',
+          code: 'core.catalog.skillsUnavailable',
+          details: { reason },
+          retry: { kind: 'same_request' },
+        }),
+      );
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await expect(read()).resolves.toEqual(IN_PROCESS);
+      expect(logged()).toEqual([{ code: 'daemon_declined', reason }]);
+    },
+  );
+
+  it.each([
+    'not_found',
+    'capability_unavailable',
+    'permission_denied',
+  ] as const)(
+    'reads in process on a %s refusal without a skill code (a missing operation, a lapsed lease, or a connection not taken for the peer)',
+    async (kind) => {
+      const daemon = session(() => refusal({ kind }));
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await expect(read()).resolves.toEqual(IN_PROCESS);
+      expect(logged()).toEqual([{ code: 'daemon_declined', reason: kind }]);
+    },
+  );
+
+  it("answers a skill's own not_found code, never reading in process", async () => {
+    const daemon = session(() =>
+      refusal({ kind: 'not_found', code: 'core.catalog.skillNotFound' }),
+    );
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const refused: unknown = await read().catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(CanopyOperationError);
+    expect(refused).toMatchObject({
+      payload: { kind: 'not_found', code: 'core.catalog.skillNotFound' },
+    });
+    expect(mockReadInProcess).not.toHaveBeenCalled();
+  });
+
+  it('logs a fallback with its code and reason only, never a path', async () => {
+    mockDataDir = '/secret/data';
+    await read();
+    expect(mockWarn).toHaveBeenCalledTimes(1);
+    const [message] = mockWarn.mock.calls[0] ?? [];
+    expect(message).toBe('Skill list read in process');
+    expect(JSON.stringify(mockWarn.mock.calls)).not.toContain('/secret');
+  });
+
+  describe('withDaemonSkillCatalogList', () => {
+    const inProcess = jest.fn(
+      (): Promise<SkillListAnswer> => Promise.resolve(IN_PROCESS),
+    );
+    beforeEach(() => inProcess.mockClear());
+
+    it("routes main's window caller to the daemon", async () => {
+      const daemon = session(() => Promise.resolve(ON_DAEMON));
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await expect(
+        withDaemonSkillCatalogList(inProcess as never)(
+          PARAMS,
+          context(WINDOW_CALLER),
+        ),
+      ).resolves.toMatchObject({ skills: ON_DAEMON.skills.map(() => ({})) });
+      expect(inProcess).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, () => CanopyHandlerContext['caller']]>([
+      [
+        "the Portal's skill reader (SKILL_CATALOG_REMOTE_CONTROL_CALLER)",
+        (): CanopyHandlerContext['caller'] =>
+          SKILL_CATALOG_REMOTE_CONTROL_CALLER,
+      ],
+      [
+        "main's skill pages (SKILL_CATALOG_DESKTOP_CALLER)",
+        (): CanopyHandlerContext['caller'] => SKILL_CATALOG_DESKTOP_CALLER,
+      ],
+      [
+        "a remote device's bridge",
+        (): CanopyHandlerContext['caller'] =>
+          remoteBridgeCaller({ controllerDeviceId: 'phone-1', bridgeId: 7 }, [
+            'core.catalog.read',
+          ]),
+      ],
+      [
+        'the local principal on another authority',
+        (): CanopyHandlerContext['caller'] => ({
+          ...WINDOW_CALLER,
+          authorityId: 'another-authority',
+        }),
+      ],
+    ])(
+      'reads in process for %s, without asking the daemon',
+      async (_name, caller) => {
+        await expect(
+          withDaemonSkillCatalogList(inProcess as never)(
+            PARAMS,
+            context(caller()),
+          ),
+        ).resolves.toEqual(IN_PROCESS);
+        expect(mockGet).not.toHaveBeenCalled();
+        expect(inProcess).toHaveBeenCalled();
+      },
+    );
+  });
+});
+
+describe('skill list parity with Electron main (CAN-4483)', () => {
+  const fs = jest.requireActual<typeof CatalogFsModule>('node:fs');
+  const os = jest.requireActual<typeof CatalogOsModule>('node:os');
+  const path = jest.requireActual<typeof CatalogPathModule>('node:path');
+
+  let root: string;
+  let bundled: string;
+  let previousDataDir: string | undefined;
+  let previousResources: string | undefined;
+  let resourcesEnv = '';
+  const MOCKED = [
+    '../electron-daemon-access',
+    '../electron-daemon-health',
+    '@canopy/core-platform',
+    '../../local-only/hosted-features',
+    '../../skills/resource-lanes',
+  ];
+  const mockQuery = jest.fn<Promise<unknown>, [string, unknown]>();
+
+  let logging: typeof CatalogLoggingModule;
+  let skillPaths: typeof CatalogPathsModule;
+  let routePaths: typeof CatalogPathsModule;
+  let routeLogging: typeof CatalogLoggingModule;
+  const spies: jest.SpyInstance[] = [];
+  let service: typeof SkillServiceModule;
+  let skillContext: typeof SkillContextModule;
+  let createDesktopSkillCatalogHost: typeof SkillHostModule.createDesktopSkillCatalogHost;
+  let createDaemonSkillCatalogList: typeof SkillDaemonModule.createDaemonSkillCatalogList;
+  let DAEMON_SKILL_LIST_PEER_GRANT: typeof SkillDaemonModule.DAEMON_SKILL_LIST_PEER_GRANT;
+  let SKILL_STORE_UNAVAILABLE_MESSAGE: typeof SkillStoreReadsModule.SKILL_STORE_UNAVAILABLE_MESSAGE;
+  let CATALOG_SKILL_REFUSAL_ERRORS: typeof SkillRuntimeCatalogModule.CATALOG_SKILL_REFUSAL_ERRORS;
+  let listSkillsInDaemon: typeof SkillRouteModule.listSkillsInDaemon;
+
+  beforeAll(async () => {
+    // An earlier block can leave a mock of these paths in Jest's shared mock
+    // registry, which an isolated registry still falls back to before it
+    // calls its own factory; start this block's loads from none.
+    jest.resetModules();
+    jest.doMock('../electron-daemon-access', skillListAccessMock);
+    jest.doMock('../electron-daemon-health', skillListHealthMock);
+    jest.doMock('@canopy/core-platform', skillListPlatformMock);
+    jest.doMock('../../local-only/hosted-features', () => ({
+      ...jest.requireActual<Record<string, unknown>>(
+        '../../local-only/hosted-features',
+      ),
+      organizationProjectsAvailable: (): boolean => false,
+    }));
+    await jest.isolateModulesAsync(async () => {
+      logging = await import('../../lib/main-process-logging');
+      skillPaths = await import('../../lib/paths');
+      service = await import('../../skills/skill-service');
+      skillContext = await import('../../skills/skill-install-context');
+      ({ createDesktopSkillCatalogHost } =
+        await import('../core-skill-catalog-host'));
+      ({ SKILL_STORE_UNAVAILABLE_MESSAGE } =
+        await import('@canopy/core-runtime/node/catalog/skill-store-reads'));
+      ({ CATALOG_SKILL_REFUSAL_ERRORS } =
+        await import('@canopy/core-runtime/node/catalog'));
+      const { BRAND } = await import('@canopy/brand/current');
+      resourcesEnv = `${BRAND.environment.prefixes[0]}_BUNDLED_RESOURCES_DIR`;
+    });
+    // Main's route and the daemon's module, with this block's mocks installed,
+    // in one registry, so the daemon's refusals are the route's own
+    // CanopyOperationError class.
+    jest.isolateModules(() => {
+      jest.doMock('../electron-daemon-access', skillListAccessMock);
+      jest.doMock('../electron-daemon-health', skillListHealthMock);
+      jest.doMock('@canopy/core-platform', skillListPlatformMock);
+      // The gate is off here, as the host's context reads it with
+      // organization projects unavailable.
+      jest.doMock('../../skills/resource-lanes', (): unknown => ({
+        skillResourceContextEnabled: (): boolean => false,
+      }));
+      routePaths =
+        jest.requireActual<typeof CatalogPathsModule>('../../lib/paths');
+      routeLogging = jest.requireActual<typeof CatalogLoggingModule>(
+        '../../lib/main-process-logging',
+      );
+      ({ listSkillsInDaemon } = jest.requireActual<typeof SkillRouteModule>(
+        '../../lib/daemon-skill-catalog-route',
+      ));
+      ({ createDaemonSkillCatalogList, DAEMON_SKILL_LIST_PEER_GRANT } =
+        jest.requireActual<typeof SkillDaemonModule>(
+          '../../../../../core-daemon/src/skill-catalog-reads',
+        ));
+    });
+  }, 60_000);
+
+  afterAll(() => {
+    for (const name of MOCKED) jest.dontMock(name);
+  });
+
+  beforeEach(() => {
+    root = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), 'skill-list-')),
+    );
+    bundled = path.join(root, 'resources');
+    fs.mkdirSync(path.join(bundled, 'skills'), { recursive: true });
+    previousDataDir = process.env.CANOPY_DATA_DIR;
+    previousResources = process.env[resourcesEnv];
+    process.env.CANOPY_DATA_DIR = root;
+    process.env[resourcesEnv] = bundled;
+    mockQuery.mockReset();
+    skillListDoubles.get = (): Promise<{ client: unknown }> =>
+      Promise.resolve({
+        client: {
+          query: (name: string, params: unknown): Promise<unknown> =>
+            mockQuery(name, params),
+          signal: new AbortController().signal,
+        },
+      });
+    skillListDoubles.filesContext = (): Promise<unknown> =>
+      Promise.resolve({ authorityId: 'local', canonicalDataRoot: root });
+    skillListDoubles.latched = (): boolean => false;
+    skillListDoubles.noteFallback = (): void => undefined;
+    skillListDoubles.platform = (): string => 'linux';
+    const daemon = createDaemonSkillCatalogList({
+      dataRoot: root,
+      bundledSkillsDir: path.join(bundled, 'skills'),
+    });
+    mockQuery.mockImplementation((name, params) =>
+      Promise.resolve(
+        daemon.handlers.queries[name as 'core.catalog.skill.list']?.(
+          params as never,
+          {
+            requestId: 'skill-parity',
+            metadata: {},
+            signal: new AbortController().signal,
+            caller: {
+              principalId: 'local-user',
+              clientInstanceId: 'peer',
+              authorityId: 'local',
+              interfaceKind: 'desktop',
+              grants: ['core.catalog.read', DAEMON_SKILL_LIST_PEER_GRANT],
+            },
+          } as never,
+        ),
+      ),
+    );
+    spies.push(
+      jest
+        .spyOn(logging, 'logMainProcessWarn')
+        .mockImplementation((): void => undefined),
+      // Main's data root for this block's tree, as the daemon's is.
+      jest.spyOn(skillPaths, 'getDataDir').mockImplementation(() => root),
+      jest.spyOn(routePaths, 'getDataDir').mockImplementation(() => root),
+      jest
+        .spyOn(routeLogging, 'logMainProcessWarn')
+        .mockImplementation((): void => undefined),
+    );
+  });
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    if (previousResources === undefined) delete process.env[resourcesEnv];
+    else process.env[resourcesEnv] = previousResources;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const skills = (): string => path.join(root, 'skills');
+  const write = (relativePath: string, text: string): void => {
+    fs.mkdirSync(path.dirname(path.join(root, relativePath)), {
+      recursive: true,
+    });
+    fs.writeFileSync(path.join(root, relativePath), text);
+  };
+  const skillFile = (description: string): string =>
+    `---\nname: x\ndescription: ${description}\n---\nBody of ${description}\n`;
+  const hashOf = (text: string): string =>
+    jest
+      .requireActual<typeof SkillCryptoModule>('node:crypto')
+      .createHash('sha256')
+      .update(text, 'utf8')
+      .digest('hex');
+
+  /** An installed copy linked with its consent, a local, a custom and a bundled skill. */
+  async function seed(): Promise<void> {
+    const lock = {
+      version: 2,
+      skills: {
+        'github:owner:repo/alpha': {
+          source: 'owner/repo',
+          sourceType: 'github',
+          sourceUrl: 'https://github.com/owner/repo',
+          skillPath: 'skills/alpha',
+          skillFolderHash: 'f'.repeat(40),
+          installedAt: '2026-11-01T10:00:00+02:00',
+          updatedAt: '2026-11-02T00:00:00.000Z',
+        },
+        'local:_work_delta/delta': {
+          source: '/work/delta',
+          sourceType: 'local',
+          sourceUrl: '/work/delta',
+          skillPath: '',
+          skillFolderHash: '',
+          installedAt: 'not a date',
+          updatedAt: '2026-11-03T00:00:00.000Z',
+        },
+        'url:gone/missing': {
+          source: 'https://example.com/missing',
+          sourceType: 'url',
+          sourceUrl: 'https://example.com/missing',
+          skillPath: '',
+          skillFolderHash: '',
+          installedAt: '',
+          updatedAt: '',
+        },
+        'hidden-entry': { source: 'x', sourceType: 'github' },
+        'github:owner:repo/odd': { source: 'x', sourceType: 'svn' },
+      },
+    };
+    write('skills/skills-lock.json', JSON.stringify(lock));
+    write('skills/github:owner:repo/alpha/SKILL.md', skillFile('Alpha'));
+    write('skills/github:owner:repo/alpha/scripts/run.sh', 'echo alpha\n');
+    write('skills/local:_work_delta/delta/SKILL.md', skillFile('Delta'));
+    write('skills/custom:app/beta/SKILL.md', skillFile('Beta'));
+    write('skills/custom:app/no-skill-file/notes.md', 'notes');
+    write('skills/custom:app/.canopy-skill-kept-1/SKILL.md', skillFile('Kept'));
+    write('skills/custom:app/stray-file', 'not a folder');
+    write('resources/skills/gamma/SKILL.md', skillFile('Gamma'));
+    write('resources/skills/no-skill/readme.md', 'readme');
+    write(
+      'skills/update-status.json',
+      JSON.stringify({
+        'github:owner:repo/alpha': true,
+        'local:_work_delta/delta': 'yes',
+      }),
+    );
+    const link = (remoteId: string, contentHash: string): unknown => ({
+      remoteId,
+      contentHash,
+      shareScope: 'private',
+      sharedAt: '2026-11-04T00:00:00.000Z',
+    });
+    write(
+      'skills/.share-links.json',
+      JSON.stringify({
+        'github:owner:repo/alpha': link(
+          'remote-alpha',
+          hashOf(skillFile('Alpha')),
+        ),
+        'local:_work_delta/delta': link('remote-delta', 'not-a-hash'),
+        'custom:app/beta': link('remote-beta', hashOf('older text')),
+        'builtin:app/gamma': link('remote-gamma', hashOf(skillFile('Gamma'))),
+      }),
+    );
+    const fingerprint = await service.fingerprintInstalledSkillForCloudCopy(
+      'github:owner:repo/alpha',
+    );
+    write(
+      'skills/.cloud-copy-consents.json',
+      JSON.stringify({
+        version: 1,
+        entries: {
+          'github:owner:repo/alpha': {
+            accountId: 'account',
+            remoteId: 'remote-alpha',
+            keepInStep: false,
+            consentedAt: '2026-11-04T00:00:00.000Z',
+            selectedOptionalResourceIds: [],
+            files: [],
+            withheld: [],
+            sourceFingerprint: fingerprint,
+          },
+        },
+      }),
+    );
+  }
+
+  /** Electron main's list, in process, with the workspace-context gate off. */
+  async function inProcess(): Promise<unknown> {
+    const host = createDesktopSkillCatalogHost({
+      service,
+      context: skillContext,
+      refreshInventory: (): void => undefined,
+    });
+    return { skills: await host.list() };
+  }
+
+  /** The route's answer, and whether it read in process. */
+  async function routed(): Promise<{
+    answer: unknown;
+    inProcessRead: boolean;
+  }> {
+    let inProcessRead = false;
+    const answer = await listSkillsInDaemon({}, async () => {
+      inProcessRead = true;
+      return (await inProcess()) as never;
+    });
+    return { answer, inProcessRead };
+  }
+
+  /** Every entry under the data root, with sizes and modification times. */
+  const tree = (): string[] =>
+    (fs.readdirSync(root, { recursive: true }) as string[])
+      .sort()
+      .map((relativePath) => {
+        const info = fs.lstatSync(path.join(root, relativePath));
+        return `${relativePath} ${info.size} ${info.mtimeMs}`;
+      });
+
+  it("refuses with Electron main's own unavailable text", () => {
+    expect(SKILL_STORE_UNAVAILABLE_MESSAGE).toBe(
+      CATALOG_SKILL_REFUSAL_ERRORS['skills-unavailable'].message,
+    );
+  });
+
+  it('answers the same rows on the daemon as Electron main: lock, bundled and custom skills, update state, versions and cloud links', async () => {
+    await seed();
+    const main = await inProcess();
+    const { answer, inProcessRead } = await routed();
+    expect(inProcessRead).toBe(false);
+    expect(answer).toEqual(main);
+    // The installed copy's folder matches its consent; the custom link is out of step.
+    expect(
+      (
+        answer as { skills: { skillName: string; cloudShare?: unknown }[] }
+      ).skills.map((row) => [row.skillName, row.cloudShare]),
+    ).toEqual([
+      [
+        'alpha',
+        {
+          role: 'author',
+          remoteId: 'remote-alpha',
+          linkedContentHash: hashOf(skillFile('Alpha')),
+          localContentHash: hashOf(skillFile('Alpha')),
+        },
+      ],
+      [
+        'beta',
+        {
+          role: 'author',
+          remoteId: 'remote-beta',
+          linkedContentHash: hashOf('older text'),
+          localContentHash: hashOf(skillFile('Beta')),
+        },
+      ],
+      [
+        'delta',
+        {
+          role: 'author',
+          remoteId: 'remote-delta',
+          linkedContentHash: null,
+          // A local-folder install is an installed copy: no consent, no hash.
+          localContentHash: null,
+        },
+      ],
+      [
+        'gamma',
+        {
+          role: 'author',
+          remoteId: 'remote-gamma',
+          linkedContentHash: hashOf(skillFile('Gamma')),
+          localContentHash: hashOf(skillFile('Gamma')),
+        },
+      ],
+    ]);
+  });
+
+  it("answers alike once any file in an installed copy's folder changed since its consent (the copy reads out of step)", async () => {
+    await seed();
+    write('skills/github:owner:repo/alpha/scripts/run.sh', 'echo changed\n');
+    const main = await inProcess();
+    const { answer, inProcessRead } = await routed();
+    expect(inProcessRead).toBe(false);
+    expect(answer).toEqual(main);
+    expect(JSON.stringify(answer)).toContain('"localContentHash":null');
+  });
+
+  it.each<[string, () => void]>([
+    ['no skills folder', (): void => undefined],
+    [
+      'a damaged share links store',
+      (): void => write('skills/.share-links.json', '{"broken":'),
+    ],
+    [
+      'a newer consents file',
+      (): void =>
+        write(
+          'skills/.cloud-copy-consents.json',
+          JSON.stringify({ version: 9, entries: {} }),
+        ),
+    ],
+    [
+      'an update status that is not JSON',
+      (): void => write('skills/update-status.json', 'nope'),
+    ],
+  ])('answers alike for %s', async (name, change) => {
+    if (name !== 'no skills folder') await seed();
+    change();
+    const main = await inProcess();
+    const { answer, inProcessRead } = await routed();
+    expect(inProcessRead).toBe(false);
+    expect(answer).toEqual(main);
+  });
+
+  it('writes nothing under the data root, where Electron main reads the same tree', async () => {
+    await seed();
+    const before = tree();
+    for (let pass = 0; pass < 3; pass += 1) {
+      const { inProcessRead } = await routed();
+      expect(inProcessRead).toBe(false);
+    }
+    expect(tree()).toEqual(before);
+  });
+
+  it('known gap (Q-C): a linked SKILL.md main follows is refused on the daemon, so main reads it in process and the answer stays the same', async () => {
+    await seed();
+    fs.rmSync(path.join(skills(), 'custom:app', 'beta', 'SKILL.md'));
+    fs.symlinkSync(
+      path.join(bundled, 'skills', 'gamma', 'SKILL.md'),
+      path.join(skills(), 'custom:app', 'beta', 'SKILL.md'),
+    );
+    const main = await inProcess();
+    const { answer, inProcessRead } = await routed();
+    expect(inProcessRead).toBe(true);
+    expect(answer).toEqual(main);
+    expect(
+      (
+        main as { skills: { skillName: string; description: string }[] }
+      ).skills.find((row) => row.skillName === 'beta')?.description,
+    ).toBe('Gamma');
+  });
+
+  it('reads in process on a version 1 lock, which only Electron main migrates', async () => {
+    await seed();
+    write(
+      'skills/skills-lock.json',
+      JSON.stringify({ version: 1, skills: {} }),
+    );
+    const before = tree();
+    await expect(
+      mockQuery('core.catalog.skill.list', {}),
+    ).rejects.toMatchObject({
+      payload: {
+        code: 'core.catalog.skillsUnavailable',
+        details: { reason: 'lock_not_current' },
+      },
+    });
+    expect(tree()).toEqual(before);
+    const { inProcessRead } = await routed();
+    expect(inProcessRead).toBe(true);
+  });
+});
+
 describe('code-graph build route outcomes (CAN-5093)', () => {
   async function settle(
     selected: boolean,
@@ -5288,64 +6262,110 @@ describe('pull request writes on the daemon route (CAN-9827)', () => {
     }
   });
 
-  it('W12e pre-send get failure falls back to closePrForRepo with comment once; post-comment get failure falls back without repeating comment; caller refusals never comment', async () => {
-    // 1. Pre-comment get fails -> direct closePrForRepo receives comment once.
-    const preCommentFail = lifecycleDispatcher({
-      responses: [
-        {
-          error: new CanopyOperationError({
-            kind: 'unavailable',
-            code: 'core.pullRequest.projectionUnavailable',
-            message: 'projection read failed',
+  // CAN-9913 S1 (Ruling 12:22 Dec 15): a refused pre-write read is the
+  // answer; main never closes or updates in process after it.
+  const PRE_READ_REFUSALS = [
+    'not found',
+    'rate limited',
+    'projection unavailable',
+  ] as const;
+  const preReadRefusal = (name: (typeof PRE_READ_REFUSALS)[number]): Error =>
+    new CanopyOperationError(
+      name === 'not found'
+        ? {
+            kind: 'not_found',
+            code: 'core.pullRequest.notFound',
+            message: 'golden: no such pull request',
             retry: { kind: 'never' },
-          }),
-        },
-      ],
-    });
-    await dispatch.dispatchedPullRequestClose(
-      preCommentFail.dispatcher,
-      () => windowCaller(),
-      'golden-ws',
-    )('/golden/checkout', 42, 'Split into #99.');
-    expect(mockPostCommentDirect).not.toHaveBeenCalled();
-    expect(mockCloseDirect).toHaveBeenCalledTimes(1);
-    expect(mockCloseDirect).toHaveBeenCalledWith(
-      '/golden/checkout',
-      42,
-      'Split into #99.',
-      { owner: OWNER, repo: REPO },
+          }
+        : name === 'rate limited'
+          ? {
+              kind: 'resource_exhausted',
+              code: 'core.pullRequest.integrationUnavailable',
+              message: 'golden: GitHub rate limit',
+              retry: { kind: 'same_request' },
+            }
+          : {
+              kind: 'unavailable',
+              code: 'core.pullRequest.projectionUnavailable',
+              message: 'golden: projection read failed',
+              retry: { kind: 'never' },
+            },
     );
 
-    // 2. Post-comment refresh get fails -> direct closePrForRepo runs WITHOUT repeating comment.
-    clearDirect();
-    const postCommentFail = lifecycleDispatcher({
-      responses: [
-        { revision: 3 },
-        {
-          error: new CanopyOperationError({
-            kind: 'unavailable',
-            code: 'core.pullRequest.projectionUnavailable',
-            message: 'post-comment read failed',
-            retry: { kind: 'never' },
-          }),
-        },
-      ],
-    });
-    await dispatch.dispatchedPullRequestClose(
-      postCommentFail.dispatcher,
-      () => windowCaller(),
-      'golden-ws',
-    )('/golden/checkout', 42, 'Split into #99.');
-    expect(mockPostCommentDirect).toHaveBeenCalledTimes(1);
-    expect(mockCloseDirect).toHaveBeenCalledTimes(1);
-    expect(mockCloseDirect).toHaveBeenCalledWith(
-      '/golden/checkout',
-      42,
-      undefined,
-      { owner: OWNER, repo: REPO },
-    );
+  it.each(PRE_READ_REFUSALS)(
+    'W12e a %s pre-comment get refuses the close typed: no comment, no closePrForRepo, no core close',
+    async (name) => {
+      const error = preReadRefusal(name);
+      const d = lifecycleDaemon();
+      const refused = lifecycleDispatcher({ responses: [{ error }] });
+      await expect(
+        dispatch.dispatchedPullRequestClose(
+          refused.dispatcher,
+          () => windowCaller(),
+          'golden-ws',
+        )('/golden/checkout', 42, 'Split into #99.'),
+      ).rejects.toBe(error);
+      expect(mockPostCommentDirect).not.toHaveBeenCalled();
+      expect(mockCloseDirect).not.toHaveBeenCalled();
+      expect(refused.localClose).not.toHaveBeenCalled();
+      expect(d.instruction).not.toHaveBeenCalled();
+    },
+  );
 
-    // 3. Caller refusal on pre-comment get rethrows BEFORE commenting or closing.
+  it.each(PRE_READ_REFUSALS)(
+    'W12e a %s post-comment get refuses the close typed with no closePrForRepo; the resume posts no second comment',
+    async (name) => {
+      const error = preReadRefusal(name);
+      const d = lifecycleDaemon();
+      const refused = lifecycleDispatcher({
+        responses: [{ revision: 3 }, { error }],
+      });
+      await expect(
+        dispatch.dispatchedPullRequestClose(
+          refused.dispatcher,
+          () => windowCaller(),
+          'golden-ws',
+        )('/golden/checkout', 42, 'Split into #99.'),
+      ).rejects.toBe(error);
+      expect(mockPostCommentDirect).toHaveBeenCalledTimes(1);
+      expect(mockCloseDirect).not.toHaveBeenCalled();
+      expect(refused.localClose).not.toHaveBeenCalled();
+      expect(d.instruction).not.toHaveBeenCalled();
+
+      // Resume once the read answers: closes through core, comment still once.
+      const resumed = lifecycleDispatcher({
+        responses: [{ revision: 4 }, { revision: 5 }],
+      });
+      await dispatch.dispatchedPullRequestClose(
+        resumed.dispatcher,
+        () => windowCaller(),
+        'golden-ws',
+      )('/golden/checkout', 42, 'Split into #99.');
+      expect(mockPostCommentDirect).toHaveBeenCalledTimes(1);
+      expect(d.instruction).toHaveBeenCalledTimes(1);
+      expect(mockCloseDirect).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(PRE_READ_REFUSALS)(
+    'W12f a %s pre-write get refuses the base update typed: no updatePrBaseBranchForRepo, no core update',
+    async (name) => {
+      const error = preReadRefusal(name);
+      const d = daemon();
+      const local = inProcess();
+      local.query.mockImplementation(() => Promise.reject(error));
+      await expect(
+        run('update', windowCaller(), local.dispatcher),
+      ).rejects.toBe(error);
+      expect(directCalls()).toBe(0);
+      expect(local.instruction).not.toHaveBeenCalled();
+      expect(d.instruction).not.toHaveBeenCalled();
+    },
+  );
+
+  it('W12e caller refusals never comment or close', async () => {
+    // A caller refusal on the pre-comment get rethrows before commenting or closing.
     clearDirect();
     const refusedRun = lifecycleDispatcher({
       responses: [
@@ -5368,7 +6388,7 @@ describe('pull request writes on the daemon route (CAN-9827)', () => {
     expect(mockPostCommentDirect).not.toHaveBeenCalled();
     expect(mockCloseDirect).not.toHaveBeenCalled();
 
-    // 4. resolveCaller throwing refuses BEFORE commenting or closing.
+    // resolveCaller throwing refuses before commenting or closing.
     clearDirect();
     const anyRun = lifecycleDispatcher();
     await expect(
@@ -6346,7 +7366,7 @@ import type * as HygieneOsModule from 'node:os';
 /**
  * Local memory consolidation stale-alert hygiene and explorer overflow dedupe
  * (CAN-9870): pins shared failure-episode anchoring across
- * `core.memory.consolidation.run` / `consolidation-scheduler.ts` (`setTimeout`)
+ * `core.memory.consolidation.run` / the core-daemon scheduler (`setTimeout`)
  * and `local-memory:list` overflow warning deduplication in `explorer.ts`.
  */
 describe('local memory consolidation stale-alert hygiene (CAN-9870)', () => {
@@ -6392,7 +7412,7 @@ describe('local memory consolidation stale-alert hygiene (CAN-9870)', () => {
 
   it('does not alert on first evaluation of legacy failure state, seeds from oldest retained failure, and keeps preflight and post-run checks on one anchor', async () => {
     const { ConsolidationHygieneTracker } =
-      await import('../../memory/local/consolidation-hygiene');
+      await import('@canopy/core-runtime/node/memory/consolidation');
     const {
       readConsolidationState,
       recordConsolidationRun,
@@ -6504,7 +7524,7 @@ describe('local memory consolidation stale-alert hygiene (CAN-9870)', () => {
 
   it('seeds legacy failure state from now when no failed run is retained and never blames lastConsolidatedAt for a quiet stretch', async () => {
     const { ConsolidationHygieneTracker } =
-      await import('../../memory/local/consolidation-hygiene');
+      await import('@canopy/core-runtime/node/memory/consolidation');
     const {
       readConsolidationState,
       recordConsolidationRun,
@@ -6621,7 +7641,7 @@ describe('local memory consolidation stale-alert hygiene (CAN-9870)', () => {
 
   it('preserves earliest failure after a retained success in legacy history and keeps preflight and stale check in agreement', async () => {
     const { ConsolidationHygieneTracker } =
-      await import('../../memory/local/consolidation-hygiene');
+      await import('@canopy/core-runtime/node/memory/consolidation');
     const {
       readConsolidationState,
       recordConsolidationRun,
@@ -10262,24 +11282,18 @@ describe('memory import source list route (CAN-9123)', () => {
 
     /*
      * The handoff after the daemon's import (import-job.ts): an automatic
-     * run announces each memory the daemon names as changed and re-arms
-     * consolidation for each it names to re-arm, as core-daemon answers them
-     * (daemon.test.ts "the one import writer"); a disabled run re-arms
-     * nothing. A confirmed import, through the desktop adapter's own host,
-     * re-arms the memory it staged into, or one it deferred into.
+     * run announces each memory the daemon names as changed, and a confirmed
+     * import, through the desktop adapter's own host, announces the memory
+     * it staged into. core-daemon re-arms consolidation itself (CAN-9910
+     * O6), so main re-arms nothing.
      */
-    it('hands the daemon import targets to the consolidation re-arm, after automatic and confirmed imports', async () => {
-      const scheduler =
-        await import('../../memory/local/consolidation-scheduler');
+    it('announces the daemon import targets after automatic and confirmed imports and leaves the re-arm to core-daemon', async () => {
       const changeEvents = await import('../../memory/local/change-events');
       const importJob = await import('../../memory/local/import/import-job');
-      const rearmed = jest
-        .spyOn(scheduler, 'requestLocalMemoryConsolidation')
-        .mockResolvedValue(undefined);
       const announced = jest
         .spyOn(changeEvents, 'broadcastLocalMemoryChanged')
         .mockImplementation(() => undefined);
-      spies.push(rearmed, announced);
+      spies.push(announced);
       const answers: unknown[] = [];
       const daemon = sessionWithImport(
         () => Promise.resolve(ON_DAEMON),
@@ -10292,7 +11306,6 @@ describe('memory import source list route (CAN-9123)', () => {
         deferred,
       });
 
-      // Only Codex files staged: the user memory changed and is re-armed.
       answers.push({
         ...settled(2, 0),
         changed: [{ scope: 'user' }],
@@ -10305,41 +11318,12 @@ describe('memory import source list route (CAN-9123)', () => {
         'core.memory.import.automatic',
       );
       expect(announced.mock.calls).toEqual([[{ scope: 'user' }]]);
-      expect(rearmed.mock.calls).toEqual([[{ scope: 'user' }]]);
 
-      // A project opening that staged nothing, into a project memory still
-      // holding staged imports: re-armed, not announced.
-      announced.mockClear();
-      rearmed.mockClear();
-      answers.push({
-        ...settled(0, 0),
-        changed: [],
-        rearm: [{ scope: 'workspace', workspaceId: 'a' }],
-      });
-      await importJob.enqueueWorkspaceLocalMemoryImportBatch('a');
-      expect(announced).not.toHaveBeenCalled();
-      expect(rearmed.mock.calls).toEqual([
-        [{ scope: 'workspace', workspaceId: 'a' }],
-      ]);
-
-      // Local memory off: nothing is re-armed.
-      rearmed.mockClear();
-      answers.push({
-        ...settled(0, 0),
-        disabled: true,
-        changed: [],
-        rearm: [{ scope: 'user' }],
-      });
-      await importJob.enqueueStartupLocalMemoryImportBatch();
-      expect(rearmed).not.toHaveBeenCalled();
-
-      // A confirmed import, settled by the adapter's own desktop host.
       const instructions = createCoreMemoryMaintenanceAdapter().instructions;
-      const confirmed = (key: string, workspaceId?: string): Promise<unknown> =>
+      const confirmed = (key: string): Promise<unknown> =>
         Promise.resolve(
           instructions?.['core.memory.import.external']?.(
             {
-              ...(workspaceId === undefined ? {} : { workspaceId }),
               expectedSourcesDigest: ON_DAEMON.digest,
               _meta: { idempotencyKey: key },
             },
@@ -10357,71 +11341,12 @@ describe('memory import source list route (CAN-9123)', () => {
         settled(2, 0),
       );
       expect(announced.mock.calls).toEqual([[{ scope: 'user' }]]);
-      expect(rearmed.mock.calls).toEqual([[{ scope: 'user' }]]);
 
-      // Only deferred: re-armed for the deferred import, not announced.
+      // Only deferred: nothing staged, so nothing is announced.
       announced.mockClear();
-      rearmed.mockClear();
       answers.push(settled(0, 1));
       await confirmed('confirmed-deferred');
       expect(announced).not.toHaveBeenCalled();
-      expect(rearmed.mock.calls).toEqual([[{ scope: 'user' }]]);
-
-      // A confirmed project import that staged and deferred nothing, while
-      // only that project's memory still holds staged imports: the daemon
-      // is asked for that project, and only that project is re-armed (from
-      // its pending staged files), with nothing announced.
-      const memoryRoot = fs.realpathSync(
-        fs.mkdtempSync(path.join(os.tmpdir(), 'import-settle-')),
-      );
-      try {
-        const userDir = path.join(memoryRoot, 'user');
-        const projectDir = path.join(memoryRoot, 'workspace-a');
-        fs.mkdirSync(userDir, { recursive: true });
-        fs.mkdirSync(path.join(projectDir, 'imported'), { recursive: true });
-        fs.writeFileSync(
-          path.join(projectDir, 'imported', 'codex-memory.md'),
-          '# Imported\n',
-        );
-        const scopes = await import('../../memory/local/scope-resolver');
-        const scopeDirs = jest
-          .spyOn(scopes, 'replicaAwareLocalMemoryScopeDir')
-          .mockImplementation((scope) =>
-            scope.scope === 'workspace' && scope.workspaceId === 'a'
-              ? projectDir
-              : userDir,
-          );
-        spies.push(scopeDirs);
-        announced.mockClear();
-        rearmed.mockClear();
-        daemon.instruction.mockClear();
-        answers.push(settled(0, 0));
-        await expect(confirmed('confirmed-pending', 'a')).resolves.toEqual(
-          settled(0, 0),
-        );
-        expect(daemon.instruction.mock.calls).toEqual([
-          [
-            'core.memory.import.external',
-            {
-              workspaceId: 'a',
-              expectedSourcesDigest: ON_DAEMON.digest,
-              _meta: { idempotencyKey: 'confirmed-pending' },
-            },
-          ],
-        ]);
-        expect(scopeDirs.mock.calls).toEqual(
-          expect.arrayContaining([
-            [{ scope: 'user' }],
-            [{ scope: 'workspace', workspaceId: 'a' }],
-          ]),
-        );
-        expect(announced).not.toHaveBeenCalled();
-        expect(rearmed.mock.calls).toEqual([
-          [{ scope: 'workspace', workspaceId: 'a' }],
-        ]);
-      } finally {
-        fs.rmSync(memoryRoot, { recursive: true, force: true });
-      }
     });
   });
 });
@@ -13437,6 +14362,87 @@ describe('core.catalog.* plugin and marketplace write daemon route (CAN-3166 S9)
     });
     expect(secondAdd).not.toHaveBeenCalled();
     expect(declinedFallbacks).toEqual([
+      CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined,
+    ]);
+
+    // CAN-9911 P2: a declined Codex compat prepare runs in main for that
+    // request alone (not marked daemon-declined), and the session stays
+    // attached: the next prepare is sent, and a later lost reply is never
+    // rerun in main, since the daemon may already have applied it.
+    const prepareFallbacks: string[] = [];
+    let prepareCalls = 0;
+    const prepareController = new AbortController();
+    const prepareClient = {
+      signal: prepareController.signal,
+      manifest: { has: (): boolean => true },
+      instruction: (): Promise<never> => {
+        prepareCalls += 1;
+        if (prepareCalls === 1)
+          return Promise.reject(
+            new CanopyClientError({
+              kind: 'capability_unavailable',
+              code: CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined,
+              message: 'Prepared by the desktop app.',
+              retry: { kind: 'never' },
+            }),
+          );
+        if (prepareCalls === 2)
+          return Promise.resolve({
+            success: true,
+            source: 'daemon',
+          }) as Promise<never>;
+        prepareController.abort(new Error('socket dropped'));
+        return Promise.reject(new Error('socket dropped'));
+      },
+    };
+    const prepareRoute = createDaemonPluginWriteRoute({
+      platform: 'win32',
+      reachable: (): boolean => true,
+      // One client for every prepare: the hostless ledger is keyed by client.
+      session: () => Promise.resolve(prepareClient),
+      onFallback: (_code, reason) => prepareFallbacks.push(reason),
+    });
+    const prepareInProcess = jest.fn((fallback?: unknown) => {
+      void fallback;
+      return Promise.resolve({ success: true, source: 'in-process' });
+    });
+    await expect(
+      prepareRoute.prepareCodexCompatibility(
+        { marketplaceId: 'acme/plugins', pluginName: 'big' },
+        prepareInProcess,
+      ),
+    ).resolves.toEqual({
+      routed: false,
+      result: { success: true, source: 'in-process' },
+    });
+    expect(prepareInProcess).toHaveBeenCalledWith({ daemonDeclined: false });
+    await expect(
+      prepareRoute.prepareCodexCompatibility(
+        { marketplaceId: 'acme/plugins', pluginName: 'small' },
+        prepareInProcess,
+      ),
+    ).resolves.toEqual({
+      routed: true,
+      result: { success: true, source: 'daemon' },
+    });
+    await expect(
+      prepareRoute.prepareCodexCompatibility(
+        {
+          marketplaceId: 'acme/plugins',
+          pluginName: 'lost',
+          idempotencyKey: 'k-prepare-lost',
+        },
+        prepareInProcess,
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    expect(prepareInProcess).toHaveBeenCalledTimes(1);
+    expect(prepareCalls).toBe(3);
+    expect(prepareFallbacks).toEqual([
       CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined,
     ]);
   });
@@ -16866,6 +17872,489 @@ describe('daemon hook runs route (CAN-3166)', () => {
   });
 });
 
+describe('daemon automatic hook firings route (CAN-9909 H1)', () => {
+  const COMMAND_HOOK = {
+    hookKey: 'project:pr:create',
+    triggerName: 'pr:create',
+    label: 'PR Created',
+    actions: [{ type: 'command' as const, command: 'echo hi' }],
+    target: 'project' as const,
+  };
+  const SNAPSHOT = {
+    version: 1,
+    capturedAt: '2026-12-14T00:00:00.000Z',
+    branch: { headRefName: 'feat/h1', baseRefName: 'develop' },
+    repository: { owner: 'acme', name: 'app', fullName: 'acme/app' },
+    pr: { number: 7, htmlUrl: 'https://github.com/acme/app/pull/7' },
+  };
+  type Frame =
+    | { kind: 'item'; item: unknown }
+    | { kind: 'end'; outcome: 'completed' };
+
+  interface FakeControl {
+    readonly controller: AbortController;
+    readonly artifacts: unknown[];
+    readonly value: {
+      readonly operationId: string;
+      readonly signal: AbortSignal;
+      readonly recordGate: jest.Mock;
+      readonly recordArtifact: (artifact: unknown) => void;
+    };
+  }
+
+  function control(operationId = 'op-accepted-1'): FakeControl {
+    const controller = new AbortController();
+    const artifacts: unknown[] = [];
+    return {
+      controller,
+      artifacts,
+      value: {
+        operationId,
+        signal: controller.signal,
+        recordGate: jest.fn(),
+        recordArtifact: (artifact: unknown): void => {
+          artifacts.push(artifact);
+        },
+      },
+    };
+  }
+
+  interface FakeSession {
+    readonly signal: AbortSignal;
+    readonly sessionAbort: AbortController;
+    readonly manifest: {
+      readonly has: () => boolean;
+      readonly schemaRevisions: Map<string, number>;
+    };
+    readonly query: jest.Mock;
+    readonly openStream: jest.Mock;
+    readonly instruction: jest.Mock<
+      Promise<unknown>,
+      [string, Record<string, unknown>, unknown?]
+    >;
+  }
+
+  function fakeSession(args: {
+    revision?: number;
+    start?: (
+      params: Record<string, unknown>,
+      emit: (item: unknown) => void,
+    ) => Promise<unknown>;
+  }): FakeSession {
+    let onFrame: ((frame: Frame) => void) | null = null;
+    const sessionAbort = new AbortController();
+    const instruction = jest.fn(
+      (op: string, params: Record<string, unknown>): Promise<unknown> => {
+        if (op !== 'core.initiatedWork.hookRun.start')
+          return Promise.resolve({ result: null });
+        const emit = (item: unknown): void => onFrame?.({ kind: 'item', item });
+        return (
+          args.start?.(params, emit) ??
+          Promise.resolve({
+            runId: params.runId,
+            result: {
+              success: true,
+              stopped: false,
+              exitCode: 0,
+              output: 'ran on daemon',
+              timedOut: false,
+              durationMs: 9,
+            },
+          })
+        );
+      },
+    );
+    const session = {
+      signal: sessionAbort.signal,
+      sessionAbort,
+      manifest: {
+        has: (): boolean => true,
+        schemaRevisions: new Map(
+          args.revision === undefined
+            ? []
+            : [['core.initiatedWork.hookRun.start', args.revision]],
+        ),
+      },
+      query: jest.fn(),
+      openStream: jest.fn(() =>
+        Promise.resolve({
+          onFrame: (cb: (frame: Frame) => void): (() => void) => {
+            onFrame = cb;
+            return (): void => {
+              onFrame = null;
+            };
+          },
+          close: jest.fn(),
+        }),
+      ),
+      instruction,
+    };
+    return session;
+  }
+
+  type Route = typeof DaemonHooksRouteModule;
+  type Deps = NonNullable<Parameters<Route['runFiredHookInDaemon']>[2]>;
+  function deps(session: unknown, extra: Partial<Deps> = {}): Deps {
+    return {
+      select: () => true,
+      latched: () => false,
+      session: () => Promise.resolve(session as never),
+      buildEnv: () => ({ TEST_BASE: 'yes' }),
+      ...extra,
+    };
+  }
+
+  function options(
+    overrides: Record<string, unknown> = {},
+  ): Parameters<Route['runFiredHookInDaemon']>[0] {
+    return {
+      projectId: 'proj-1',
+      worktreeId: 'wt-1',
+      hook: COMMAND_HOOK,
+      cwd: '/unused',
+      invocation: 'automatic',
+      pause: 'enforce',
+      timeoutSeconds: 120,
+      currentSnapshot: SNAPSHOT,
+      env: { CANOPY_TRIGGER_VAR: 'v1' },
+      getWindow: () => null,
+      ...overrides,
+    } as unknown as Parameters<Route['runFiredHookInDaemon']>[0];
+  }
+
+  it('G1: runs an admitted PR firing on the daemon under its operation and maps frames onto main callbacks', async () => {
+    const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+    const session = fakeSession({
+      revision: 2,
+      start: (params, emit) => {
+        const base = {
+          runId: params.runId,
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          hook: { ...COMMAND_HOOK, actions: [] },
+        };
+        emit({ ...base, kind: 'started', hook: COMMAND_HOOK });
+        emit({
+          ...base,
+          kind: 'output',
+          lines: ['line 1'],
+          activeActionIndex: 0,
+        });
+        return Promise.resolve({
+          runId: params.runId,
+          result: {
+            success: true,
+            stopped: false,
+            exitCode: 0,
+            output: 'line 1',
+            timedOut: false,
+            durationMs: 9,
+          },
+        });
+      },
+    });
+    const run = control();
+    const seen: string[] = [];
+    const result = await runFiredHookInDaemon(
+      options({
+        onStarted: (hook: { hookKey: string }, ref: { runId: string }) =>
+          seen.push(`started:${hook.hookKey}:${ref.runId}`),
+        onOutput: (_hook: unknown, lines: string[]) =>
+          seen.push(`output:${lines.join('|')}`),
+        onComplete: (_hook: unknown, response: { output: string }) =>
+          seen.push(`complete:${response.output}`),
+      }),
+      run.value,
+      deps(session),
+    );
+
+    expect(result).toMatchObject({ success: true, output: 'line 1' });
+    const startCall = session.instruction.mock.calls.find(
+      ([op]) => op === 'core.initiatedWork.hookRun.start',
+    );
+    const [, params, callOptions] = startCall as unknown as [
+      string,
+      Record<string, unknown>,
+      { execution?: { childEnvironment: Record<string, string> } },
+    ];
+    expect(params).toMatchObject({
+      target: { kind: 'project', workspaceId: 'proj-1', worktreeId: 'wt-1' },
+      triggerName: 'pr:create',
+      timeoutSeconds: 120,
+      firing: {
+        invocation: 'automatic',
+        operationId: 'op-accepted-1',
+        pullRequest: true,
+      },
+    });
+    expect(callOptions.execution?.childEnvironment).toMatchObject({
+      TEST_BASE: 'yes',
+      CANOPY_TRIGGER_VAR: 'v1',
+    });
+    const runId = params.runId as string;
+    expect(seen).toEqual([
+      `started:project:pr:create:${runId}`,
+      'output:line 1',
+      'complete:line 1',
+    ]);
+    expect(run.artifacts).toEqual([{ kind: 'runLog', id: runId }]);
+  });
+
+  it('a firing without a PR snapshot (pre-commit failure) sends pullRequest false', async () => {
+    const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+    const session = fakeSession({ revision: 2 });
+    await runFiredHookInDaemon(
+      options({ currentSnapshot: undefined }),
+      control().value,
+      deps(session),
+    );
+    expect(session.instruction).toHaveBeenCalledWith(
+      'core.initiatedWork.hookRun.start',
+      expect.objectContaining({
+        firing: {
+          invocation: 'automatic',
+          operationId: 'op-accepted-1',
+          pullRequest: false,
+        },
+      }),
+      expect.anything(),
+    );
+  });
+
+  it('an older daemon without the firing revision runs the firing in process before anything is sent', async () => {
+    const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+    const session = fakeSession({});
+    await expect(
+      runFiredHookInDaemon(options(), control().value, deps(session)),
+    ).resolves.toBeNull();
+    expect(session.openStream).not.toHaveBeenCalled();
+    expect(session.instruction).not.toHaveBeenCalled();
+  });
+
+  it('a firing that reaches the daemon route after the shutdown hold starts nothing and does not fall back in process', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+      const { holdHooksForShutdown } = await import('../../lib/hook-runner');
+      const session = fakeSession({ revision: 2 });
+      let openSession!: () => void;
+      const opened = new Promise<void>((resolve) => {
+        openSession = resolve;
+      });
+      const pending = runFiredHookInDaemon(
+        options(),
+        control().value,
+        deps(session, {
+          session: () => opened.then(() => session as never),
+        }),
+      );
+      // The hold lands while the firing awaits its session.
+      holdHooksForShutdown();
+      openSession();
+      await expect(pending).resolves.toMatchObject({
+        success: false,
+        stopped: true,
+        output: 'The app is shutting down.',
+      });
+      expect(session.openStream).not.toHaveBeenCalled();
+      expect(session.instruction).not.toHaveBeenCalled();
+    });
+  });
+
+  it('G4: mixed, chat and interactive hooks stay whole in process without opening a session', async () => {
+    const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+    const session = jest.fn();
+    for (const actions of [
+      [
+        { type: 'command', command: 'echo a' },
+        { type: 'chat', prompt: 'review' },
+      ],
+      [{ type: 'command', command: 'vim', interactive: true }],
+    ]) {
+      await expect(
+        runFiredHookInDaemon(
+          options({ hook: { ...COMMAND_HOOK, actions } }),
+          control().value,
+          deps(null, { session }),
+        ),
+      ).resolves.toBeNull();
+    }
+    expect(session).not.toHaveBeenCalled();
+  });
+
+  it("the daemon's pre-start hostActionRequired refusal runs the firing in process", async () => {
+    const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+    const { CanopyOperationError } =
+      await import('@canopy/core-runtime/runtime/errors');
+    const session = fakeSession({
+      revision: 2,
+      start: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'core.initiatedWork.hookRun.hostActionRequired',
+            message: 'needs the desktop host',
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    const run = control();
+    await expect(
+      runFiredHookInDaemon(options(), run.value, deps(session)),
+    ).resolves.toBeNull();
+    expect(run.artifacts).toEqual([]);
+  });
+
+  it('G5: a latched or unreachable daemon fails the firing closed as unavailable, with nothing sent', async () => {
+    const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+    const { markUnreachable } = await import('../electron-daemon-connection');
+    const session = fakeSession({ revision: 2 });
+    await expect(
+      runFiredHookInDaemon(
+        options(),
+        control().value,
+        deps(session, { latched: () => true }),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    await expect(
+      runFiredHookInDaemon(
+        options(),
+        control().value,
+        deps(null, {
+          session: () =>
+            Promise.reject(
+              markUnreachable(new Error('socket gone'), 'host_unavailable'),
+            ),
+        }),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(session.instruction).not.toHaveBeenCalled();
+  });
+
+  it('a connection lost after start fails the firing as outcome unknown and never runs it in process', async () => {
+    const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+    const session: ReturnType<typeof fakeSession> = fakeSession({
+      revision: 2,
+      start: (params, emit) => {
+        emit({
+          kind: 'started',
+          runId: params.runId,
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          hook: COMMAND_HOOK,
+        });
+        session.sessionAbort.abort();
+        return Promise.reject(new Error('connection closed'));
+      },
+    });
+    const completed: Array<{ success: boolean }> = [];
+    await expect(
+      runFiredHookInDaemon(
+        options({
+          onComplete: (_hook: unknown, response: { success: boolean }) =>
+            completed.push(response),
+        }),
+        control().value,
+        deps(session),
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'never' } },
+    });
+    expect(completed).toEqual([expect.objectContaining({ success: false })]);
+  });
+
+  it('G7: stopping the firing (engine cancel or worktree teardown) sends hookRun.stop for its hook', async () => {
+    const { runFiredHookInDaemon, stopWorktreeHooksInDaemon } =
+      await import('../daemon-hooks-route');
+    let release!: () => void;
+    const run = control();
+    const session = fakeSession({
+      revision: 2,
+      start: (params) =>
+        new Promise((resolve) => {
+          release = (): void =>
+            resolve({
+              runId: params.runId,
+              result: {
+                success: false,
+                stopped: true,
+                exitCode: null,
+                output: 'Hook run cancelled.',
+                timedOut: false,
+                durationMs: 3,
+              },
+            });
+        }),
+    });
+    const pending = runFiredHookInDaemon(options(), run.value, deps(session));
+    await new Promise((resolve) => setImmediate(resolve));
+    run.controller.abort();
+    await stopWorktreeHooksInDaemon(
+      { projectId: 'proj-1', worktreeId: 'wt-1' },
+      deps(session),
+    );
+    release();
+    await expect(pending).resolves.toMatchObject({ stopped: true });
+    const stops = session.instruction.mock.calls.filter(
+      ([op]) => op === 'core.initiatedWork.hookRun.stop',
+    );
+    expect(stops).toEqual(
+      expect.arrayContaining([
+        [
+          'core.initiatedWork.hookRun.stop',
+          expect.objectContaining({ hookKey: 'project:pr:create' }),
+          expect.anything(),
+        ],
+        [
+          'core.initiatedWork.hookRun.stop',
+          expect.objectContaining({
+            workspaceId: 'proj-1',
+            worktreeId: 'wt-1',
+          }),
+          expect.anything(),
+        ],
+      ]),
+    );
+  });
+
+  it('G6: an automatic run body (fired or recovered) executes through the registered daemon executor; manual runs do not', async () => {
+    const { registerDaemonHookExecutor, resumedHookRunBody } =
+      await import('../../lib/hook-runner');
+    const executor = jest.fn(() =>
+      Promise.resolve({
+        success: true,
+        stopped: false,
+        exitCode: 0,
+        output: '',
+        timedOut: false,
+        durationMs: 1,
+      }),
+    );
+    const unregister = registerDaemonHookExecutor(executor);
+    try {
+      const run = control('op-recovered-1');
+      const executed = await resumedHookRunBody(options()).execute(run.value);
+      expect(executed.result.status).toBe('succeeded');
+      expect(executor).toHaveBeenCalledWith(
+        expect.objectContaining({ invocation: 'automatic' }),
+        expect.objectContaining({ operationId: 'op-recovered-1' }),
+      );
+    } finally {
+      unregister();
+    }
+  });
+
+  it('G8: automatic firings use the hook runs selection, true on darwin, linux and win32', async () => {
+    const { DAEMON_HOOK_RUNS_PLATFORMS, selectDaemonHookRuns } =
+      await import('../daemon-hooks-route');
+    expect(DAEMON_HOOK_RUNS_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    expect(selectDaemonHookRuns('win32')).toBe(true);
+  });
+});
+
 import type * as McpCuratedRouteModule from '../../lib/daemon-mcp-curated-route';
 import { registerCatalogCapabilitySetupSuite } from '../../../../../core-daemon/src/__tests__/catalog-capability-setup-suite';
 import { registerCapabilitySetupRouteCases } from './capability-setup-route-suite';
@@ -18008,15 +19497,23 @@ describe('core.config.update daemon route (CAN-9905)', () => {
     },
   );
 
-  it('stays in process before the send on an unknown platform or a latched daemon, without opening a session', async () => {
-    for (const h of [
-      harness({ platform: null }),
-      harness({ reachable: false }),
-    ]) {
-      await expect(h.run()).resolves.toBe(local);
-      expect(h.session).not.toHaveBeenCalled();
-      expect(h.instruction).not.toHaveBeenCalled();
-    }
+  it('stays in process on an unknown platform, without opening a session', async () => {
+    const h = harness({ platform: null });
+    await expect(h.run()).resolves.toBe(local);
+    expect(h.session).not.toHaveBeenCalled();
+    expect(h.instruction).not.toHaveBeenCalled();
+  });
+
+  // CAN-9913 L7 S5: an outage refuses every caller, keyed, with no
+  // in-process write (this context names no window caller).
+  it('refuses a latched daemon typed unavailable before the send, without opening a session or writing in process', async () => {
+    const h = harness({ reachable: false });
+    await expect(h.run()).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    expect(h.session).not.toHaveBeenCalled();
+    expect(h.instruction).not.toHaveBeenCalled();
+    expect(h.inProcess).not.toHaveBeenCalled();
   });
 
   it('keeps an attached (non-peer) desktop in process: the daemon offers it no core.config.update', async () => {
@@ -18026,12 +19523,15 @@ describe('core.config.update daemon route (CAN-9905)', () => {
     expect(h.onFallback).not.toHaveBeenCalled();
   });
 
-  it('falls back and notes the reason when the daemon is unreachable before the send; rethrows other session errors', async () => {
+  it('refuses typed and notes the reason when the daemon is unreachable before the send; rethrows other session errors', async () => {
     const unreachable = harness({
       session: () => Promise.reject(mockUnreachable),
     });
-    await expect(unreachable.run()).resolves.toBe(local);
+    await expect(unreachable.run()).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
     expect(unreachable.onFallback).toHaveBeenCalledWith('host_unavailable');
+    expect(unreachable.inProcess).not.toHaveBeenCalled();
 
     const broken = new Error('session refused');
     const refused = harness({
@@ -18041,7 +19541,7 @@ describe('core.config.update daemon route (CAN-9905)', () => {
     expect(refused.inProcess).not.toHaveBeenCalled();
   });
 
-  it('falls back in process when the daemon write latch held the update before writes opened: nothing was written', async () => {
+  it('refuses with the write latch reason when the daemon held the update before writes opened: nothing is written anywhere', async () => {
     const { CanopyClientError } = await import('@canopy/core-client');
     const held = harness({
       instruction: jest.fn(() =>
@@ -18055,9 +19555,15 @@ describe('core.config.update daemon route (CAN-9905)', () => {
         ),
       ),
     });
-    await expect(held.run()).resolves.toBe(local);
+    await expect(held.run()).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: { reason: 'core.config.writesHeld' },
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
     expect(held.instruction).toHaveBeenCalledTimes(1);
-    expect(held.inProcess).toHaveBeenCalledTimes(1);
+    expect(held.inProcess).not.toHaveBeenCalled();
     expect(held.onFallback).not.toHaveBeenCalled();
   });
 
@@ -19417,6 +20923,7 @@ describe('daemon agent providers route (CAN-9909)', () => {
   let mockPlatform = 'darwin';
 
   let route: typeof AgentProvidersRouteModule;
+  let projection: typeof ProviderPlatformProjectionModule;
   let CanopyClientError: typeof MemoryReadsClientModule.CanopyClientError;
   let markUnreachable: typeof MemoryReadsConnectionModule.markUnreachable;
   let health: typeof MemoryReadsHealthModule;
@@ -19438,6 +20945,8 @@ describe('daemon agent providers route (CAN-9909)', () => {
       ({ markUnreachable } = await import('../electron-daemon-connection'));
       route =
         await import('../../agent-providers/daemon-agent-providers-route');
+      projection =
+        await import('../../agent-providers/provider-platform-projection');
     });
   });
 
@@ -19532,30 +21041,124 @@ describe('daemon agent providers route (CAN-9909)', () => {
     },
   );
 
-  it('falls back in process when latched, unreachable, unsupported or lease lapsed, and rethrows real domain refusals', async () => {
+  // CAN-9913 L7 S5: one shape per caller kind main answers today.
+  const PLATFORM_CALLERS: readonly (readonly [
+    string,
+    Parameters<
+      typeof ProviderPlatformProjectionModule.isProviderPlatformSupportedThroughWorker
+    >[1],
+  ])[] = [
+    [
+      'window',
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-web-contents:3',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop',
+        grants: [],
+      },
+    ],
+    [
+      'Remote Control bridge',
+      {
+        principalId: 'remote-device:controller-1',
+        clientInstanceId: 'remote-bridge:4',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop',
+        grants: [],
+      },
+    ],
+    [
+      'main feature',
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'desktop-main:provider-picker',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop',
+        grants: [],
+      },
+    ],
+  ];
+
+  it.each(PLATFORM_CALLERS)(
+    'answers a %s read from the daemon while it is reachable',
+    async (_label, caller) => {
+      const query = jest.fn(() => Promise.resolve(PLATFORM_ON_DAEMON));
+      mockGet.mockResolvedValue({
+        client: { query, signal: new AbortController().signal },
+      });
+      const platformFallback = jest.fn(() =>
+        Promise.resolve(PLATFORM_IN_PROCESS),
+      );
+      // codex is supported only on the daemon's answer.
+      await expect(
+        projection.isProviderPlatformSupportedThroughWorker(
+          { query: platformFallback },
+          caller,
+          'codex',
+        ),
+      ).resolves.toBe(true);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(platformFallback).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(PLATFORM_CALLERS)(
+    'refuses a %s read typed unavailable when latched, unreachable or lease lapsed, never in process',
+    async (_label, caller) => {
+      const platformFallback = jest.fn(() =>
+        Promise.resolve(PLATFORM_IN_PROCESS),
+      );
+      const read = (): Promise<unknown> =>
+        projection.isProviderPlatformSupportedThroughWorker(
+          { query: platformFallback },
+          caller,
+          'claude',
+        );
+      const expectUnavailable = async (): Promise<void> => {
+        const error = await read().catch((cause: unknown) => cause);
+        expect(error).toMatchObject({ payload: { kind: 'unavailable' } });
+      };
+
+      mockLatched = true;
+      await expectUnavailable();
+      expect(mockGet).not.toHaveBeenCalled();
+
+      mockLatched = false;
+      mockGet.mockRejectedValue(
+        markUnreachable(new Error('down'), 'connection_lost'),
+      );
+      await expectUnavailable();
+      expect(mockNoteFallback).toHaveBeenCalledWith(
+        'model_harness_overrides',
+        'connection_lost',
+      );
+
+      mockGet.mockResolvedValue({
+        client: {
+          query: jest.fn(() =>
+            Promise.reject(
+              new CanopyClientError({
+                kind: 'not_found',
+                message:
+                  'This operation requires a live client lease on this connection.',
+                retry: { kind: 'never' },
+              }),
+            ),
+          ),
+          signal: new AbortController().signal,
+        },
+      });
+      await expectUnavailable();
+      expect(platformFallback).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps a daemon that does not serve the read in process, and rethrows real domain refusals', async () => {
     const platformFallback = jest.fn(() =>
       Promise.resolve(PLATFORM_IN_PROCESS),
     );
 
-    mockLatched = true;
-    await expect(
-      route.getProviderPlatformInDaemon({ scope: {} }, platformFallback),
-    ).resolves.toEqual(PLATFORM_IN_PROCESS);
-    expect(mockGet).not.toHaveBeenCalled();
-
-    mockLatched = false;
-    mockGet.mockRejectedValue(
-      markUnreachable(new Error('down'), 'connection_lost'),
-    );
-    await expect(
-      route.getProviderPlatformInDaemon({ scope: {} }, platformFallback),
-    ).resolves.toEqual(PLATFORM_IN_PROCESS);
-    expect(mockNoteFallback).toHaveBeenCalledWith(
-      'model_harness_overrides',
-      'connection_lost',
-    );
-
-    platformFallback.mockClear();
     mockGet.mockResolvedValue({
       client: {
         query: jest.fn(() =>
@@ -19563,27 +21166,6 @@ describe('daemon agent providers route (CAN-9909)', () => {
             new CanopyClientError({
               kind: 'capability_unavailable',
               message: 'not served',
-              retry: { kind: 'never' },
-            }),
-          ),
-        ),
-        signal: new AbortController().signal,
-      },
-    });
-    await expect(
-      route.getProviderPlatformInDaemon({ scope: {} }, platformFallback),
-    ).resolves.toEqual(PLATFORM_IN_PROCESS);
-    expect(platformFallback).toHaveBeenCalledTimes(1);
-
-    platformFallback.mockClear();
-    mockGet.mockResolvedValue({
-      client: {
-        query: jest.fn(() =>
-          Promise.reject(
-            new CanopyClientError({
-              kind: 'not_found',
-              message:
-                'This operation requires a live client lease on this connection.',
               retry: { kind: 'never' },
             }),
           ),
@@ -20899,6 +22481,15 @@ describe('panel layout daemon route (CAN-9905)', () => {
   let mockLatched = false;
   let mockPlatform: string | undefined;
   let mockDataDir = '/data';
+  // Waits (bounded, well under the Jest timeout) until an in-flight step has
+  // reached the point a test needs, instead of a fixed sleep that a loaded CI
+  // runner can outlast. Callers still assert the exact state afterwards.
+  async function waitForPanelLayoutStep(ready: () => boolean): Promise<void> {
+    const deadline = Date.now() + 2_000;
+    while (!ready() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  }
   const MOCKED = [
     '../electron-daemon-access',
     '../daemon-split-lock-fences',
@@ -22349,7 +23940,7 @@ describe('panel layout daemon route (CAN-9905)', () => {
 
     // Trigger background replay and pause it at the RPC barrier.
     for (const listener of leaseActiveListeners) listener();
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await waitForPanelLayoutStep(() => releaseReplay !== undefined);
     expect(callOrder).toEqual(['initialize:minimal']);
 
     // Queue an explicit Advanced save behind the paused replay, then issue load().
@@ -22504,7 +24095,7 @@ describe('panel layout daemon route (CAN-9905)', () => {
           'entry-disposal-seed-b',
           'minimal',
         );
-      await new Promise((resolve) => setTimeout(resolve, 15));
+      await waitForPanelLayoutStep(() => rejectLateInit !== undefined);
       expect(inFlightInit).toHaveBeenCalledTimes(1);
 
       // Tear down daemon connections while seed B's initialize() is in flight.
@@ -22646,7 +24237,7 @@ describe('panel layout daemon route (CAN-9905)', () => {
             'entry-eio-seed-c',
             'minimal',
           );
-        await new Promise((resolve) => setTimeout(resolve, 15));
+        await waitForPanelLayoutStep(() => rejectSeedCInit !== undefined);
         // Now switch reader to a paused successful read and trigger hydration
         // from an unrelated worktree's load().
         modePersistence.setModeOutboxRawReaderForTests(
@@ -22666,7 +24257,7 @@ describe('panel layout daemon route (CAN-9905)', () => {
             'cowork-other-project',
             'entry-unrelated',
           );
-        await new Promise((resolve) => setTimeout(resolve, 15));
+        await waitForPanelLayoutStep(() => releasePausedRead !== undefined);
         // While hydration is paused mid-read, fail seed C's initialize() so it
         // queues persistOutbox() behind the active hydration.
         rejectSeedCInit?.(
@@ -24776,6 +26367,7 @@ import type * as EntryAdapterModule from '../core-catalog-adapter';
 import type * as EntryClientModule from '@canopy/core-client';
 import type * as EntryIpcCallerModule from '../desktop-ipc-caller';
 import type * as EntryIdentityModule from '../desktop-runtime-identity';
+import type * as SourceWriteRouteModule from '../daemon-catalog-source-write-route';
 import type * as EntryOsModule from 'node:os';
 import type * as EntryCryptoModule from 'node:crypto';
 import type * as EntryOperationsModule from '@canopy/core-runtime/node/operations';
@@ -25094,7 +26686,6 @@ describe('CAN-9911 S-E1 core.catalog.entry delete and management read on core-da
     });
     adapter = adapterModule.createCoreCatalogAdapter({
       operations: shared,
-      dispatchWorkspacePluginsUpdate: jest.fn(),
     });
   });
 
@@ -27348,5 +28939,654 @@ describe('memory dispatcher consolidate, rebuild and restore run on core-daemon 
     ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
     for (const fn of Object.values(senders)) expect(fn).not.toHaveBeenCalled();
     inProcessUntouched(h);
+  });
+});
+
+describe('diagnostics log outbox on the daemon (CAN-9905)', () => {
+  type RouteModule = typeof DiagnosticsRouteModule;
+
+  const mockInstruction = jest.fn<
+    Promise<unknown>,
+    [string, Record<string, unknown>, unknown]
+  >();
+  const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  const mockFilesContext = jest.fn<Promise<unknown>, []>();
+  let mockLatched = false;
+  let mockPlatform = 'darwin';
+  let route: RouteModule;
+  let health: typeof DetectedPlanElectronDaemonHealth;
+  let platform: typeof DetectedPlanCorePlatform;
+  const spies: jest.SpyInstance[] = [];
+
+  beforeAll(async () => {
+    // The memory suites above leave their electron-daemon-access mock
+    // instance in the outer mockRegistry, which isolateModulesAsync would
+    // return instead of calling this suite's factory.
+    jest.resetModules();
+    jest.doMock('../electron-daemon-access', () => ({
+      getElectronDaemonConnections: (): unknown => ({
+        get: (caller: unknown, signal: unknown) => mockGet(caller, signal),
+      }),
+      getElectronDaemonFilesContext: (): Promise<unknown> => mockFilesContext(),
+    }));
+    await jest.isolateModulesAsync(async () => {
+      health = await import('../electron-daemon-health');
+      platform = await import('@canopy/core-platform');
+      route = await import('../daemon-observability-diagnostics-route');
+    });
+  });
+
+  beforeEach(() => {
+    mockInstruction.mockReset().mockResolvedValue({ appended: 0 });
+    mockGet.mockReset().mockResolvedValue({
+      client: {
+        signal: new AbortController().signal,
+        manifest: { has: (): boolean => true },
+        instruction: (
+          name: string,
+          params: Record<string, unknown>,
+          options: unknown,
+        ) => mockInstruction(name, params, options),
+      },
+    });
+    mockFilesContext
+      .mockReset()
+      .mockResolvedValue({ authorityId: 'local', canonicalDataRoot: '/data' });
+    mockLatched = false;
+    mockPlatform = 'darwin';
+    spies.push(
+      jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue({
+        isLatched: (): boolean => mockLatched,
+      } as unknown as ReturnType<typeof health.getElectronDaemonHealth>),
+      jest
+        .spyOn(platform, 'hostPlatformOperatingSystem')
+        .mockImplementation(
+          () =>
+            mockPlatform as ReturnType<
+              typeof platform.hostPlatformOperatingSystem
+            >,
+        ),
+    );
+  });
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  afterAll(() => {
+    forgetDoMock('../electron-daemon-access');
+  });
+
+  const record = (n: number): Record<string, unknown> => ({
+    version: 1,
+    timestamp: '2026-12-14T20:00:00.000Z',
+    kind: `r${n}`,
+  });
+
+  it('routes on macOS, Linux and Windows with the write grant, and never while latched', async () => {
+    expect(route.DAEMON_OBSERVABILITY_DIAGNOSTICS_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    for (const os of ['darwin', 'linux', 'win32']) {
+      mockPlatform = os;
+      expect(route.selectDaemonObservabilityDiagnostics()).toBe(true);
+    }
+    mockPlatform = 'win32';
+    await route.appendDiagnosticsOnDaemon([
+      { stream: 'session', record: record(1) },
+    ]);
+    expect(mockGet.mock.calls[0]?.[0]).toMatchObject({
+      clientInstanceId: 'electron-main:observability-diagnostics',
+      interfaceKind: 'desktop',
+      grants: ['core.observability.diagnostics.write'],
+    });
+    expect(mockInstruction.mock.calls[0]?.slice(0, 2)).toEqual([
+      'core.observability.diagnostics.append',
+      { records: [{ stream: 'session', record: record(1) }] },
+    ]);
+    expect(
+      Reflect.get(Object(mockInstruction.mock.calls[0]?.[2]), 'signal'),
+    ).toBeInstanceOf(AbortSignal);
+    mockLatched = true;
+    expect(route.selectDaemonObservabilityDiagnostics()).toBe(false);
+    await expect(route.appendDiagnosticsOnDaemon([])).rejects.toBeInstanceOf(
+      route.DiagnosticsDaemonUnavailableError,
+    );
+    expect(mockGet).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds records in a bounded outbox while the daemon is down, then sends them once, in order, after one dropped count', async () => {
+    const sent: unknown[][] = [];
+    let down = true;
+    const outbox = new route.DaemonDiagnosticsOutbox((records) => {
+      if (down)
+        return Promise.reject(
+          new route.DiagnosticsDaemonUnavailableError('test'),
+        );
+      sent.push(records.map(({ record: r }) => r.kind));
+      return Promise.resolve();
+    }, 3);
+    for (const n of [1, 2, 3, 4, 5]) outbox.enqueue('app', record(n));
+    await expect(outbox.flush()).resolves.toBe(false);
+    // Held: no busy retry until the next record.
+    expect(outbox.hasPending()).toBe(false);
+    expect(sent).toEqual([]);
+    down = false;
+    outbox.enqueue('session', record(6));
+    expect(outbox.hasPending()).toBe(true);
+    await outbox.flush();
+    expect(sent).toEqual([['diagnostics_dropped', 'r4', 'r5', 'r6']]);
+    await outbox.flush();
+    expect(sent).toHaveLength(1);
+  });
+
+  it('never sends a batch twice when the daemon refused or did not confirm it', async () => {
+    let calls = 0;
+    const outbox = new route.DaemonDiagnosticsOutbox(() => {
+      calls += 1;
+      return Promise.reject(new Error('connection lost'));
+    });
+    outbox.enqueue('app', record(1));
+    outbox.enqueue('session', record(2));
+    await expect(outbox.flush()).resolves.toBe(false);
+    await outbox.flush();
+    expect(calls).toBe(1);
+    expect(outbox.hasPending()).toBe(false);
+  });
+
+  it("drops a purged worktree's unsent session records and purges the written ones on the daemon", async () => {
+    const sent: unknown[] = [];
+    const outbox = new route.DaemonDiagnosticsOutbox((records) => {
+      sent.push(...records.map(({ record: r }) => r.kind));
+      return Promise.resolve();
+    });
+    outbox.enqueue('session', { ...record(1), worktreeId: 'wt-1' });
+    outbox.enqueue('session', { ...record(2), worktreeId: 'wt-2' });
+    outbox.enqueue('app', { ...record(3), worktreeId: 'wt-1' });
+    outbox.remove(
+      ({ stream, record: r }) =>
+        stream === 'session' && r.worktreeId === 'wt-1',
+    );
+    await outbox.flush();
+    expect(sent).toEqual(['r2', 'r3']);
+
+    await route.purgeWorktreeSessionDiagnosticsOnDaemon('proj-1', 'wt-1');
+    expect(mockInstruction).toHaveBeenCalledWith(
+      'core.observability.diagnostics.worktree.purge',
+      { projectId: 'proj-1', worktreeId: 'wt-1' },
+      expect.anything(),
+    );
+    // A daemon that cannot take the purge leaves the files to retention.
+    mockFilesContext.mockRejectedValue(new Error('down'));
+    await expect(
+      route.purgeWorktreeSessionDiagnosticsOnDaemon('proj-1', 'wt-1'),
+    ).resolves.toBeUndefined();
+    expect(mockInstruction).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('CAN-9909 H2 A: hook queue and chat claims on core-daemon', () => {
+  type Parser = { parse(value: unknown): unknown };
+  type Handler = (...args: unknown[]) => Promise<unknown>;
+  type Frame = { kind: 'item'; item: unknown };
+  type Host = {
+    reserve: jest.Mock;
+    release: jest.Mock;
+    resume: jest.Mock<
+      Promise<{ status: 'queued' }>,
+      [{ queueId: string }, { payload: unknown }, Promise<void>]
+    >;
+    reconcile: jest.Mock;
+    cancel: jest.Mock;
+    cancelled: jest.Mock;
+  };
+
+  it('round-trips a queued workflow path-free, answers each host step once and keeps claims on the daemon', async () => {
+    const { mkdtempSync, readFileSync, readdirSync, rmSync } =
+      await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const { OperationService } =
+      await import('@canopy/core-runtime/node/operations');
+    const { OperationLedger } =
+      await import('@canopy/core-runtime/node/operations/ledger');
+    const { InitiatedWorkEngine } =
+      await import('@canopy/core-runtime/node/initiated-work');
+    const { createDaemonHookQueue } =
+      await import('@canopy/core-runtime/node/initiated-work/daemon-hook-queue');
+    const { CORE_INITIATED_WORK_RUN_KIND } =
+      await import('@canopy/protocol/canopy-core');
+    const { createDaemonHookQueueRoute, DAEMON_HOOK_QUEUE_PLATFORMS } =
+      await import('../daemon-hook-queue-route');
+    type Daemon = ReturnType<typeof createDaemonHookQueue>;
+    expect(DAEMON_HOOK_QUEUE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    const dir = mkdtempSync(path.join(tmpdir(), 'h2a-route-'));
+    const worktree = path.join(dir, 'workspaces', 'p', 'worktrees', 'a');
+    const boot = (): {
+      operations: InstanceType<typeof OperationService>;
+      daemon: Daemon;
+    } => {
+      const operations = new OperationService({
+        openLedger: (): ReturnType<typeof OperationLedger.open> =>
+          OperationLedger.open(path.join(dir, 'operations.sqlite')),
+      });
+      new InitiatedWorkEngine({ operations });
+      const checkoutDir = (): Promise<string> => Promise.resolve(worktree);
+      return {
+        operations,
+        daemon: createDaemonHookQueue({
+          dataRoot: dir,
+          operations,
+          checkoutDir,
+        }),
+      };
+    };
+    let { operations, daemon } = boot();
+    const lookup = (
+      kind: 'queries' | 'instructions' | 'streams',
+      name: string,
+    ): { definition: Record<string, Parser>; handler: Handler } => ({
+      definition: (
+        daemon.module.definitions[kind] as unknown as Record<
+          string,
+          Record<string, Parser>
+        >
+      )[name],
+      handler: (
+        daemon.module.handlers[kind] as unknown as Record<string, Handler>
+      )[name],
+    });
+    /** The owner client: every call goes through the definition's strict schemas. */
+    const owner = (clientInstanceId: string): unknown => {
+      const abort = new AbortController();
+      const context = {
+        requestId: 'r',
+        caller: { principalId: 'owner', clientInstanceId },
+        metadata: {},
+        signal: abort.signal,
+      };
+      const run = async (
+        kind: 'queries' | 'instructions',
+        name: string,
+        params: unknown,
+      ): Promise<unknown> => {
+        const { definition, handler } = lookup(kind, name);
+        return definition.result.parse(
+          await handler(definition.params.parse(params), context),
+        );
+      };
+      const openStream = async (
+        name: string,
+        params: unknown,
+        options: { onFrame(frame: Frame): void },
+      ): Promise<{ close(): void }> => {
+        const { definition, handler } = lookup('streams', name);
+        await handler(definition.params.parse(params), context, {
+          emit: (item: unknown): { epoch: string; sequence: number } => {
+            queueMicrotask((): void =>
+              options.onFrame({
+                kind: 'item',
+                item: definition.item.parse(item),
+              }),
+            );
+            return { epoch: 'e', sequence: 1 };
+          },
+          end: (): void => undefined,
+        });
+        return { close: (): void => abort.abort() };
+      };
+      return {
+        signal: abort.signal,
+        query: (name: string, params: unknown): Promise<unknown> =>
+          run('queries', name, params),
+        instruction: (name: string, params: unknown): Promise<unknown> =>
+          run('instructions', name, params),
+        openStream,
+        close: (): void => abort.abort(),
+      };
+    };
+    const routeFor = (
+      clientInstanceId: string,
+    ): ReturnType<typeof createDaemonHookQueueRoute> =>
+      createDaemonHookQueueRoute({
+        client: (): Promise<never> =>
+          Promise.resolve(owner(clientInstanceId) as never),
+        base: (): Promise<string> => Promise.resolve(worktree),
+        getOperation: (operationId) => operations.get(operationId),
+        cancelQueuedPipeline: (operationId, queueId) =>
+          operations.cancelQueuedPipeline(operationId, queueId),
+        onError: (): void => undefined,
+      });
+    const settle = async (): Promise<void> => {
+      for (let i = 0; i < 30; i++)
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+    const host = (): Host => ({
+      reserve: jest.fn(),
+      release: jest.fn(),
+      resume: jest
+        .fn<
+          Promise<{ status: 'queued' }>,
+          [{ queueId: string }, { payload: unknown }, Promise<void>]
+        >()
+        .mockResolvedValue({ status: 'queued' }),
+      reconcile: jest.fn().mockResolvedValue({ status: 'lost' }),
+      cancel: jest.fn().mockResolvedValue(undefined),
+      cancelled: jest.fn(),
+    });
+    try {
+      const run = await operations.admit({
+        kind: CORE_INITIATED_WORK_RUN_KIND,
+        status: 'running',
+        origin: {
+          kind: 'hook',
+          sourceId: 'project:pr:create',
+          occurrenceKey: 'occ',
+        },
+        owner: { kind: 'principal', id: 'local' },
+        scope: { workspaceId: 'p', worktreeId: 'a' },
+      });
+      const runOperationId = run.operation.operationId;
+      const payload = {
+        identity: { operationId: runOperationId, actionIndex: 0 },
+        projectId: 'p',
+        worktreeId: 'a',
+        cwd: path.join(worktree, 'repos', 'r1'),
+        action: { type: 'pipeline', source: 'project', id: 'ship' },
+        pipelineId: 'ship',
+        pipelineName: 'Ship',
+        executionId: 'exec-1',
+        codexSpeed: 'standard',
+        triggerSource: {
+          kind: 'hook',
+          hook_key: 'project:pr:create',
+          hook_label: 'PR',
+          trigger_name: 'pr:create',
+          target: 'project',
+          action_index: 0,
+          triggered_at: '2026-12-14T22:00:00Z',
+        },
+        enqueuedAt: '2026-12-14T22:00:00Z',
+      };
+      let route = routeFor('owner-1');
+      route.queue.registerHost('pipeline', host());
+      const admission = await route.queue.enqueue({
+        kind: 'pipeline',
+        queueId: 'queued-pipeline-x',
+        runOperationId,
+        actionIndex: 0,
+        scope: { workspaceId: 'p', worktreeId: 'a', executionId: 'exec-1' },
+        payload,
+      });
+      expect(admission.status).toBe('queued');
+      const queueDir = path.join(dir, 'initiated-work', 'hook-queue');
+      expect(
+        readFileSync(path.join(queueDir, 'queued-pipeline-x.json'), 'utf8'),
+      ).not.toContain(dir);
+      // Main writes no queue file of its own.
+      expect(readdirSync(queueDir)).toEqual(['queued-pipeline-x.json']);
+
+      // Daemon restart: the step reaches main's host with paths rebuilt below the worktree.
+      route.close();
+      operations.close();
+      ({ operations, daemon } = boot());
+      route = routeFor('owner-1');
+      const recovering = host();
+      route.queue.registerHost('pipeline', recovering);
+      for (let i = 0; i < 100 && recovering.resume.mock.calls.length === 0; i++)
+        await settle();
+      expect(recovering.reserve).toHaveBeenCalledTimes(1);
+      expect(recovering.resume).toHaveBeenCalledTimes(1);
+      const [ref, entry] = recovering.resume.mock.calls[0];
+      expect(ref.queueId).toBe('queued-pipeline-x');
+      expect(entry.payload).toMatchObject({
+        cwd: path.join(worktree, 'repos', 'r1'),
+      });
+      const operationId =
+        admission.status === 'queued' ? admission.operationId : '';
+      expect(await route.queue.markStarting(operationId)).toBe('started');
+      await route.queue.finishStarted(operationId, 'queued-pipeline-x', {
+        kind: 'pipeline',
+        executionId: 'exec-1',
+        result: 'started',
+      });
+      expect(await operations.get(operationId)).toMatchObject({
+        status: 'completed',
+      });
+
+      const request = {
+        runOperationId,
+        chatId: 'chat-hook-z',
+        userMessageId: 'msg-hook-z',
+        scope: { workspaceId: 'p', worktreeId: 'a' },
+      };
+      const claim = await route.claims.claim(request);
+      expect(claim.status).toBe('claimed');
+      await route.claims.recordFailed(claim.claimOperationId, 'boom');
+      expect(await route.claims.lookup(request)).toMatchObject({
+        state: 'not_accepted',
+      });
+      route.close();
+    } finally {
+      operations.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('CAN-9911 L5: catalog source upsert and delete routed to the daemon', () => {
+  const ctx = {
+    caller: {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:1',
+      authorityId: jest.requireActual<typeof EntryIdentityModule>(
+        '../desktop-runtime-identity',
+      ).LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: ['core.catalog.read', 'core.catalog.write'],
+    },
+    signal: new AbortController().signal,
+  } as unknown as MemoryReadsRuntimeModule.CanopyHandlerContext;
+  const source = {
+    sourceId: 'tools',
+    displayName: 'acme/tools',
+    locator: { kind: 'git', repository: 'acme/tools', ref: null },
+    providers: ['claude', 'codex'],
+    enabled: true,
+    revision: 1,
+    lastRefresh: { state: 'never' },
+  };
+  const upsert = {
+    sourceId: null,
+    displayName: 'acme/tools',
+    locator: { kind: 'git', repository: 'acme/tools', ref: null },
+    providers: ['claude', 'codex'],
+    enabled: true,
+    expectedRevision: null,
+    _meta: { idempotencyKey: 'l5-upsert-key-000000000000000000' },
+  };
+  const del = {
+    sourceId: 'tools',
+    providers: ['claude', 'codex'],
+    expectedRevision: null,
+    _meta: { idempotencyKey: 'l5-delete-key-000000000000000000' },
+  };
+  let ClientError: typeof HookSourceCoreClient.CanopyClientError;
+  const refused = (kind: string, code?: string): Error =>
+    new ClientError({
+      kind,
+      ...(code === undefined ? {} : { code }),
+      message: `refused: ${kind}`,
+      retry: { kind: 'never' },
+    } as ConstructorParameters<typeof ClientError>[0]);
+
+  async function harness(
+    answer: () => Promise<unknown>,
+    over: { recorded?: boolean; pinned?: string; listed?: boolean } = {},
+  ): Promise<{
+    route: typeof SourceWriteRouteModule;
+    steps: Record<string, jest.Mock>;
+    instruction: jest.Mock;
+    inProcess: jest.Mock;
+  }> {
+    const route = await import('../daemon-catalog-source-write-route');
+    ({ CanopyClientError: ClientError } = await import('@canopy/core-client'));
+    const instruction = jest.fn(() => answer());
+    const client = {
+      instruction,
+      signal: new AbortController().signal,
+    };
+    const steps = {
+      recorded: jest.fn(() => Promise.resolve(over.recorded ?? false)),
+      pinned: jest.fn(() => Promise.resolve(over.pinned)),
+      listed: jest.fn(() => Promise.resolve(over.listed ?? false)),
+      prune: jest.fn(),
+      refreshInventory: jest.fn(),
+      afterSend: jest.fn(() => Promise.resolve()),
+      session: jest.fn(() => Promise.resolve(client)),
+    };
+    const inProcess = jest.fn(() => Promise.resolve({ inProcess: true }));
+    return { route, steps, instruction, inProcess };
+  }
+
+  it('selects the daemon source writes on macOS, Linux and Windows', async () => {
+    const { DAEMON_CATALOG_SOURCE_WRITE_PLATFORMS } =
+      await import('../daemon-catalog-source-write-route');
+    expect(DAEMON_CATALOG_SOURCE_WRITE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+
+  it('serves an upsert on the daemon, then learns the token and refreshes the inventory', async () => {
+    const h = await harness(() => Promise.resolve(source));
+    const handler = h.route.withDaemonCatalogSourceUpsert(
+      h.inProcess as never,
+      h.steps as never,
+    );
+    await expect(handler(upsert as never, ctx)).resolves.toEqual(source);
+    expect(h.instruction).toHaveBeenCalledWith(
+      'core.catalog.source.upsert',
+      upsert,
+    );
+    expect(h.inProcess).not.toHaveBeenCalled();
+    expect(h.steps.afterSend).toHaveBeenCalledTimes(1);
+    expect(h.steps.refreshInventory).toHaveBeenCalledWith(
+      'core.catalog.source.upsert',
+    );
+  });
+
+  it.each([
+    ['the daemon declines before any effect', {}, true],
+    ['main already recorded the key', { recorded: true }, false],
+  ])('runs the whole upsert in process when %s', async (_case, over, sends) => {
+    const h = await harness(
+      () => Promise.reject(refused('capability_unavailable')),
+      over,
+    );
+    const handler = h.route.withDaemonCatalogSourceUpsert(
+      h.inProcess as never,
+      h.steps as never,
+    );
+    await expect(handler(upsert as never, ctx)).resolves.toEqual({
+      inProcess: true,
+    });
+    expect(h.instruction).toHaveBeenCalledTimes(sends ? 1 : 0);
+    expect(h.steps.refreshInventory).not.toHaveBeenCalled();
+  });
+
+  it('keeps a caller main does not route in process', async () => {
+    const h = await harness(() => Promise.resolve(source));
+    const handler = h.route.withDaemonCatalogSourceUpsert(
+      h.inProcess as never,
+      h.steps as never,
+    );
+    const remote = {
+      ...ctx,
+      caller: { ...ctx.caller, principalId: 'remote-device' },
+    };
+    await handler(upsert as never, remote);
+    expect(h.steps.session).not.toHaveBeenCalled();
+    expect(h.inProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers a lost reply as retryable under the same key, never in process', async () => {
+    const lost = Object.assign(new Error('socket closed'), {
+      code: 'ECONNRESET',
+    });
+    const route = await import('../daemon-catalog-source-write-route');
+    const connection = await import('../electron-daemon-connection');
+    const h = await harness(() =>
+      Promise.reject(connection.markUnreachable(lost, 'connection_lost')),
+    );
+    const handler = route.withDaemonCatalogSourceUpsert(
+      h.inProcess as never,
+      h.steps as never,
+    );
+    await expect(handler(upsert as never, ctx)).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    expect(h.inProcess).not.toHaveBeenCalled();
+    expect(h.steps.afterSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes a daemon refusal after admission through as the op error', async () => {
+    const h = await harness(() =>
+      Promise.reject(refused('not_found', 'core.catalog.sourceNotFound')),
+    );
+    const handler = h.route.withDaemonCatalogSourceDelete(
+      h.inProcess as never,
+      h.steps as never,
+    );
+    await expect(handler(del as never, ctx)).rejects.toMatchObject({
+      payload: { kind: 'not_found', code: 'core.catalog.sourceNotFound' },
+    });
+    expect(h.inProcess).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the row is gone', false, 1],
+    ['a provider kept the row', true, 0],
+  ])(
+    'prunes saved selections after a daemon delete only when %s',
+    async (_case, listed, prunes) => {
+      const removed = {
+        sourceId: 'tools',
+        removedProviders: ['claude', 'codex'],
+        alreadyAbsent: false,
+      };
+      const h = await harness(() => Promise.resolve(removed), { listed });
+      const handler = h.route.withDaemonCatalogSourceDelete(
+        h.inProcess as never,
+        h.steps as never,
+      );
+      await expect(handler(del as never, ctx)).resolves.toEqual(removed);
+      expect(h.steps.prune).toHaveBeenCalledTimes(prunes);
+      expect(h.steps.refreshInventory).toHaveBeenCalledWith(
+        'core.catalog.source.delete',
+      );
+    },
+  );
+
+  it('keeps a delete Codex pins in process, unsent', async () => {
+    const h = await harness(() => Promise.resolve({}), {
+      pinned: 'Codex pins this marketplace.',
+    });
+    const handler = h.route.withDaemonCatalogSourceDelete(
+      h.inProcess as never,
+      h.steps as never,
+    );
+    await expect(handler(del as never, ctx)).resolves.toEqual({
+      inProcess: true,
+    });
+    expect(h.instruction).not.toHaveBeenCalled();
+    expect(h.steps.prune).not.toHaveBeenCalled();
   });
 });

@@ -445,6 +445,31 @@ export async function sendRetryThroughCommandPort(
   }
 }
 
+function retryKey(target: UsageLimitedChatTarget): string {
+  return JSON.stringify([target.projectId, target.worktreeId, target.chatId]);
+}
+
+const pairedAdmissions = new Map<string, Set<Promise<void>>>();
+
+/** Hold the last step before retry submission. The scheduler still owns cancellation. */
+export function holdTransientRetryForPairedSend(
+  target: UsageLimitedChatTarget,
+): () => void {
+  const key = retryKey(target);
+  const holds = pairedAdmissions.get(key) ?? new Set<Promise<void>>();
+  let release: () => void;
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  holds.add(hold);
+  pairedAdmissions.set(key, holds);
+  return (): void => {
+    if (!holds.delete(hold)) return;
+    if (holds.size === 0) pairedAdmissions.delete(key);
+    release();
+  };
+}
+
 async function dispatchPersistedRetry(
   target: UsageLimitedChatTarget,
   prompt: UsageLimitResumePrompt,
@@ -464,6 +489,16 @@ async function dispatchPersistedRetry(
     // import graph, as the session imports the retry service.
     const { getChatStateService } =
       await import('../services/chat-state-service');
+    // A paired send can arrive during the tab read or lazy import. Recheck
+    // overlapping admissions and Stop immediately before command submission.
+    const key = retryKey(target);
+    for (
+      let holds = pairedAdmissions.get(key);
+      holds;
+      holds = pairedAdmissions.get(key)
+    ) {
+      await Promise.all(holds);
+    }
     if (!shouldContinue()) return;
     await sendRetryThroughCommandPort(
       getChatStateService(),
@@ -548,11 +583,7 @@ export function commitRetryRuntimeState(
 ): Promise<void> {
   const { type: _type, ...state } = data;
   void _type;
-  const key = JSON.stringify([
-    target.projectId,
-    target.worktreeId,
-    target.chatId,
-  ]);
+  const key = retryKey(target);
   const commit = (retryRuntimeCommits.get(key) ?? Promise.resolve())
     .then(async () => {
       const { getChatStateService } =

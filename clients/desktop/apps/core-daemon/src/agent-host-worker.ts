@@ -21,6 +21,7 @@ import {
 import {
   DAEMON_AGENT_HOST_PROTOCOL,
   canServeLegacyDaemonTurn,
+  isPluginFreeClaudeTurn,
   isDaemonAgentHostReply,
   parseDaemonAgentHostServingMessage,
   parseDaemonAgentHostServingReply,
@@ -36,6 +37,7 @@ import {
   type DaemonAgentHostSubagentRunRequest,
   type DaemonAgentHostTurnCancelRequest,
   type DaemonAgentHostTurnRunRequest,
+  type DaemonAgentTurnAttempt,
 } from '@canopy/core-runtime/node/agent/daemon-host-protocol';
 import {
   createProcessPidFiles,
@@ -75,7 +77,7 @@ import { DAEMON_PREFERENCE_MODEL_PINS } from './preference-model-pins.generated'
 // Only bundled native IDs and their aliases qualify. Dynamic gateway-only
 // IDs need not contain an organization suffix. The session still has to
 // establish that the work owner may use the selected model.
-function isNativeClaudeModel(model: string): boolean {
+export function isNativeClaudeModel(model: string): boolean {
   const { aliases, models } = DAEMON_PREFERENCE_MODEL_PINS;
   const id = Object.prototype.hasOwnProperty.call(aliases, model)
     ? aliases[model]
@@ -194,8 +196,22 @@ export interface DaemonAgentWorkerOptions {
    * worker resolves none, so every turn is refused before a host launches.
    */
   readonly references?: TurnLaunchReferencePort;
-  readonly claudeFacts?: HostedClaudeFacts;
+  /**
+   * The hosted Claude gate's facts, read by the daemon for each run it
+   * admits (CAN-9909 G0-3b). Absent, every hosted Claude turn is refused.
+   */
+  readonly claudeFacts?: (
+    params: WorkerAgentTurnRunParams,
+    launch: WorkerAgentTurnLaunch,
+  ) => Promise<HostedClaudeFacts>;
+  /**
+   * Whether the serving host composes a Claude turn harness (G0-3b). Absent,
+   * the hosted gate admits no Claude turn, even on complete facts.
+   */
+  readonly claudeHarness?: boolean;
   readonly serveTimeoutMs?: number;
+  /** How long a run may take to post ready, then to be accepted (AQ-5b1). */
+  readonly bindTimeoutMs?: number;
   readonly idleTimeoutMs?: number;
   readonly helperCancelGraceMs?: number;
   /**
@@ -219,6 +235,26 @@ export interface DaemonAgentHelperWorker {
   ): Promise<DaemonAgentHelperResult>;
 }
 
+/**
+ * How a spent enqueue permission ended (R4, CAN-9909 AQ-5b1): the provider
+ * took the prompt; the host ended the run without it taking it; or neither
+ * is known (timeout, host lost), which never earns a second grant.
+ * `refused` spends nothing: not ready, revoked, or already granted.
+ */
+export type DaemonAgentTurnConsumeOutcome =
+  | 'accepted'
+  | 'not_accepted'
+  | 'outcome_unknown'
+  | 'refused';
+
+/** A turn prepared on the serving host, waiting for its one permission. */
+export interface DaemonAgentTurnBinding {
+  consume(): Promise<DaemonAgentTurnConsumeOutcome>;
+  /** Before consume nothing starts; after it the turn is cancelled. */
+  revoke(): { readonly consumed: boolean };
+  readonly result: Promise<WorkerAgentTurnRunResult>;
+}
+
 /** The daemon end of the agent host's owner requests (S5b-0b). */
 export interface DaemonAgentOwnerPort {
   forward(message: unknown): void;
@@ -230,6 +266,16 @@ export interface DaemonAgentOwnerPort {
  */
 export interface DaemonAgentWorker extends RuntimeService {
   readonly turns: TurnExecutionWorker;
+  /**
+   * A turn run bound to a launch attempt (AQ-5b1): resolves once the host
+   * prepared it, and rejects typed when it refused or never got ready.
+   */
+  bindTurn(
+    params: WorkerAgentTurnRunParams,
+    attempt: DaemonAgentTurnAttempt,
+    signal: AbortSignal,
+    sink: TurnEventSink,
+  ): Promise<DaemonAgentTurnBinding>;
   /** Subagent runs on the same serving host (CAN-9909). */
   readonly subagents: SubagentExecutionWorker;
   /** Structured helper runs on the same serving host (CAN-9909 B2). */
@@ -380,6 +426,15 @@ interface RunningTurn {
   readonly resolve: (result: WorkerAgentTurnRunResult) => void;
   next: number;
   terminal: boolean;
+  /** The R4 binding: no event but a terminal before the permission. */
+  phase: 'posted' | 'ready' | 'consumed' | 'revoked';
+  revoked: boolean;
+  accepted: boolean;
+  readonly onReady: () => void;
+  /** Settles a spent permission once; set while it is pending. */
+  settleConsume?: (outcome: DaemonAgentTurnConsumeOutcome) => void;
+  /** The second bound of an unspent revoke: a silent host loses the run. */
+  revokeTimer?: ReturnType<typeof setTimeout>;
   /** The sink's queue: envelopes reach it in order. */
   delivered: Promise<void>;
 }
@@ -430,6 +485,8 @@ class ServingAgentHost {
   private host: ExecutionHostProcess | null = null;
   private ready: Promise<ExecutionHostProcess> | null = null;
   private readonly running = new Map<string, RunningTurn>();
+  /** Attempt generations whose permission this worker spent (AQ-5b1). */
+  private readonly granted = new Set<string>();
   /** Running subagents (CAN-9909), each settled by its one result reply. */
   private readonly subagents = new Map<
     string,
@@ -475,11 +532,14 @@ class ServingAgentHost {
    * Admits a turn or throws its typed refusal. A projected launch is checked
    * against the current capabilities first and answers
    * `launchCapabilityUnavailable`; an unprojected Claude turn whose other
-   * references resolve meets the hosted gate, which refuses every hosted
-   * Claude turn and keeps the reason inside the worker (8a-2 R3-Val).
+   * references resolve meets the hosted gate, which keeps its reason inside
+   * the worker. The gate reads `facts`, which the daemon read for this run,
+   * and admits a projected launch only once a Claude harness is composed
+   * (G0-3b, R3-Val).
    */
   private admit(
     params: WorkerAgentTurnRunParams,
+    facts: HostedClaudeFacts | undefined,
   ): Extract<TurnLaunchResolution, { ok: true }> {
     const resolution = resolveTurnLaunchReferences(
       params,
@@ -500,57 +560,214 @@ class ServingAgentHost {
       const refusal = hostedClaudeRefusal(
         params,
         launch,
-        this.options.claudeFacts,
+        facts,
+        this.options.claudeHarness === true,
       );
       // Keep prerequisite details inside the worker. All reasons use the same
-      // non-retryable wire error.
-      throw new CanopyOperationError(
-        agentRunLaunchUnavailableError().payload,
-        refusal,
-      );
+      // non-retryable wire error. Only a projected launch can be admitted.
+      if (refusal !== null || !resolution.ok)
+        throw new CanopyOperationError(
+          agentRunLaunchUnavailableError().payload,
+          refusal ?? 'capability_unavailable',
+        );
+      return resolution;
     }
     return resolution;
   }
 
+  /**
+   * Whether the serving host can run this turn: a Claude turn only as a
+   * plugin-free projected launch, and only where a Claude harness is
+   * composed (G0-3b), as the host dispatches it; any other only on the
+   * legacy harness.
+   */
+  private servable(params: WorkerAgentTurnRunParams): boolean {
+    if (params.providerId === 'claude' || params.launch?.claude)
+      return (
+        this.options.claudeHarness === true && isPluginFreeClaudeTurn(params)
+      );
+    return canServeLegacyDaemonTurn(params, executionHarness);
+  }
+
+  /**
+   * The hosted gate's facts for this run, read by the daemon now (G0-3b).
+   * None for a run the gate never reads, or when the read fails: the gate
+   * then refuses.
+   */
+  private async claudeFactsFor(
+    params: WorkerAgentTurnRunParams,
+  ): Promise<HostedClaudeFacts | undefined> {
+    // The gate reads the run's own launch: the references only verify it.
+    const { launch } = params;
+    const read = this.options.claudeFacts;
+    if (!read || !launch || isOtherAgentTurn(params.providerId, launch))
+      return undefined;
+    return read(params, launch).catch(() => undefined);
+  }
+
+  /** An unbound run spends its permission as soon as the host is ready. */
   async run(
     input: WorkerAgentTurnRunParams,
     signal: AbortSignal,
     sink: TurnEventSink,
   ): Promise<WorkerAgentTurnRunResult> {
+    const { result } = await this.start(input, signal, sink, (turn) => {
+      void this.consume(turn, input);
+    });
+    return result;
+  }
+
+  async bind(
+    input: WorkerAgentTurnRunParams,
+    attempt: DaemonAgentTurnAttempt,
+    signal: AbortSignal,
+    sink: TurnEventSink,
+  ): Promise<DaemonAgentTurnBinding> {
+    let ready!: (prepared: boolean) => void;
+    const prepared = new Promise<boolean>((resolve) => {
+      ready = resolve;
+    });
+    const { turn, result } = await this.start(
+      input,
+      signal,
+      sink,
+      () => ready(true),
+      attempt,
+    );
+    void result.then(() => ready(false));
+    if (!turn || !(await prepared))
+      throw canopyCapabilityUnavailableError(
+        'The agent host refused the turn.',
+      );
+    return {
+      consume: () => this.consume(turn, input, attempt),
+      revoke: () => this.revoke(turn, input.turnRunId),
+      result,
+    };
+  }
+
+  /**
+   * Before consume the run can never start; after it, it is cancelled. An
+   * unspent run the host does not end within a second bound resolves lost
+   * here, so a live but silent host never keeps it running.
+   */
+  private revoke(turn: RunningTurn, turnRunId: string): { consumed: boolean } {
+    const consumed = turn.phase === 'consumed';
+    if (this.running.get(turnRunId) === turn && !turn.revoked) {
+      turn.revoked = true;
+      if (!consumed) {
+        turn.phase = 'revoked';
+        turn.revokeTimer = setTimeout(
+          () => turn.resolve(lostResult(turn, turnRunId)),
+          this.options.bindTimeoutMs ?? DAEMON_AGENT_HOST_SERVE_TIMEOUT_MS,
+        );
+        turn.revokeTimer.unref?.();
+      }
+      if (
+        !this.post(turn.host, {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.revoke',
+          turnRunId,
+        }) &&
+        !consumed
+      )
+        turn.resolve(lostResult(turn, turnRunId));
+    }
+    return { consumed };
+  }
+
+  /**
+   * Spends a ready run's single enqueue permission, at most once per attempt
+   * generation for this worker's life. Only the host's acceptance answers
+   * `accepted`; a lost host or a timeout answers `outcome_unknown`.
+   */
+  private consume(
+    turn: RunningTurn,
+    params: WorkerAgentTurnRunParams,
+    attempt?: DaemonAgentTurnAttempt,
+  ): Promise<DaemonAgentTurnConsumeOutcome> {
+    const key = attempt && `${attempt.attemptRef}#${attempt.generation}`;
+    if (
+      turn.phase !== 'ready' ||
+      this.running.get(params.turnRunId) !== turn ||
+      (key !== undefined && this.granted.has(key))
+    )
+      return Promise.resolve('refused');
+    turn.phase = 'consumed';
+    if (key !== undefined) {
+      this.granted.add(key);
+      // Bounded: the durable fence is the attempt record (AQ-5b2).
+      for (const old of this.granted)
+        if (this.granted.size > 4_096) this.granted.delete(old);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        turn.settleConsume?.('outcome_unknown');
+        this.post(turn.host, {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.cancel',
+          turnRunId: params.turnRunId,
+        });
+      }, this.options.bindTimeoutMs ?? DAEMON_AGENT_HOST_SERVE_TIMEOUT_MS);
+      timer.unref?.();
+      turn.settleConsume = (outcome): void => {
+        clearTimeout(timer);
+        turn.settleConsume = undefined;
+        resolve(outcome);
+      };
+      if (
+        !this.post(turn.host, {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.consume',
+          turnRunId: params.turnRunId,
+          generation: attempt?.generation ?? 0,
+        })
+      )
+        turn.resolve(lostResult(turn, params.turnRunId));
+    });
+  }
+
+  private async start(
+    input: WorkerAgentTurnRunParams,
+    signal: AbortSignal,
+    sink: TurnEventSink,
+    onReady: (turn: RunningTurn) => void,
+    attempt?: DaemonAgentTurnAttempt,
+  ): Promise<{
+    turn?: RunningTurn;
+    result: Promise<WorkerAgentTurnRunResult>;
+  }> {
     // The local host can call the worker without going through the dispatcher.
     // Keep the parsed copy through the awaits so the selection cannot change.
     const parsed = WorkerAgentTurnRunParamsSchema.safeParse(input);
     if (!parsed.success) throw agentRunLaunchUnavailableError();
     const params = parsed.data;
-    const resolution = this.admit(params);
-    if (!canServeLegacyDaemonTurn(params, executionHarness))
-      throw agentRunLaunchUnavailableError();
+    const resolution = this.admit(params, await this.claudeFactsFor(params));
+    if (!this.servable(params)) throw agentRunLaunchUnavailableError();
     if (this.closed || !(await this.cleanup.wait()))
       throw canopyCapabilityUnavailableError('The agent host is unavailable.');
-    if (
-      !canServeLegacyDaemonTurn(params, executionHarness) ||
-      this.running.has(params.turnRunId)
-    )
+    if (!this.servable(params) || this.running.has(params.turnRunId))
       throw agentRunLaunchUnavailableError();
     this.cancelIdle();
     const host = await this.servingHost();
+    // The facts the admission below reads, after the host is acquired.
+    const facts = await this.claudeFactsFor(params);
     if (this.closed || host !== this.host)
       throw canopyCapabilityUnavailableError('The agent host is unavailable.');
     // A run with the same id may have registered while this one awaited the
     // host; check again now that registration below is synchronous.
-    if (
-      !canServeLegacyDaemonTurn(params, executionHarness) ||
-      this.running.has(params.turnRunId)
-    ) {
+    if (!this.servable(params) || this.running.has(params.turnRunId)) {
       this.scheduleIdle();
       throw agentRunLaunchUnavailableError();
     }
     if (signal.aborted) {
       this.scheduleIdle();
       return {
-        turnRunId: params.turnRunId,
-        eventCount: 0,
-        status: 'cancelled',
+        result: Promise.resolve({
+          turnRunId: params.turnRunId,
+          eventCount: 0,
+          status: 'cancelled',
+        }),
       };
     }
     let effects: RunningTurn['effects'];
@@ -559,7 +776,7 @@ class ServingAgentHost {
       // capabilities a projected launch names may have changed. Admit again
       // after the last await, before the session-events slot, registration
       // and the synchronous turn.run post.
-      this.admit(params);
+      this.admit(params, facts);
       if (params.providerId === 'claude')
         effects = this.options.sessionEvents?.admit(
           {
@@ -572,46 +789,83 @@ class ServingAgentHost {
       this.scheduleIdle();
       throw error;
     }
-    return new Promise<WorkerAgentTurnRunResult>((resolve) => {
-      const turn: RunningTurn = {
-        ...(effects && { effects }),
-        host,
-        sink,
-        resolve: (result) => {
-          signal.removeEventListener('abort', onAbort);
-          this.running.delete(params.turnRunId);
-          effects?.release();
-          // The result waits for every envelope to reach the sink.
-          void turn.delivered.then(
-            () => resolve(result),
-            () => resolve(result),
-          );
-          this.scheduleIdle();
-        },
-        next: 0,
-        terminal: false,
-        delivered: Promise.resolve(),
-      };
-      const onAbort = (): void => {
-        const cancel: DaemonAgentHostTurnCancelRequest = {
-          protocol: DAEMON_AGENT_HOST_PROTOCOL,
-          kind: 'turn.cancel',
-          turnRunId: params.turnRunId,
-        };
-        this.post(host, cancel);
-      };
-      this.running.set(params.turnRunId, turn);
-      signal.addEventListener('abort', onAbort, { once: true });
-      const request: DaemonAgentHostTurnRunRequest = {
-        protocol: DAEMON_AGENT_HOST_PROTOCOL,
-        kind: 'turn.run',
-        turnRunId: params.turnRunId,
-        params,
-        session: resolution.session,
-      };
-      if (!this.post(host, request))
-        turn.resolve(lostResult(turn, params.turnRunId));
+    let resolve!: (result: WorkerAgentTurnRunResult) => void;
+    const done = new Promise<WorkerAgentTurnRunResult>((settle) => {
+      resolve = settle;
     });
+    const turn: RunningTurn = {
+      ...(effects && { effects }),
+      host,
+      sink,
+      phase: 'posted',
+      revoked: false,
+      accepted: false,
+      // Set before the post, so a synchronous ready is never missed. A
+      // ready run still waits a bounded time for its permission.
+      onReady: () => {
+        clearTimeout(readyTimer);
+        readyTimer = setTimeout(expire, bindTimeoutMs);
+        readyTimer.unref?.();
+        onReady(turn);
+      },
+      resolve: (result) => {
+        if (this.running.get(params.turnRunId) !== turn) return;
+        clearTimeout(readyTimer);
+        clearTimeout(turn.revokeTimer);
+        // A spent permission the run never confirmed stays unknown.
+        turn.settleConsume?.('outcome_unknown');
+        signal.removeEventListener('abort', onAbort);
+        this.running.delete(params.turnRunId);
+        effects?.release();
+        // The result waits for every envelope to reach the sink.
+        void turn.delivered.then(
+          () => resolve(result),
+          () => resolve(result),
+        );
+        this.scheduleIdle();
+      },
+      next: 0,
+      terminal: false,
+      delivered: Promise.resolve(),
+    };
+    const onAbort = (): void => {
+      const cancel: DaemonAgentHostTurnCancelRequest = {
+        protocol: DAEMON_AGENT_HOST_PROTOCOL,
+        kind: 'turn.cancel',
+        turnRunId: params.turnRunId,
+      };
+      this.post(host, cancel);
+    };
+    // A run never made ready is lost; one never spent is revoked, and lost
+    // if the host does not end it either. Neither was granted.
+    const expire = (): void => {
+      if (turn.phase === 'ready') this.revoke(turn, params.turnRunId);
+      if (turn.phase !== 'posted') return;
+      turn.phase = 'revoked';
+      this.post(host, {
+        protocol: DAEMON_AGENT_HOST_PROTOCOL,
+        kind: 'turn.revoke',
+        turnRunId: params.turnRunId,
+      });
+      turn.resolve(lostResult(turn, params.turnRunId));
+    };
+    const bindTimeoutMs =
+      this.options.bindTimeoutMs ?? DAEMON_AGENT_HOST_SERVE_TIMEOUT_MS;
+    let readyTimer = setTimeout(expire, bindTimeoutMs);
+    readyTimer.unref?.();
+    this.running.set(params.turnRunId, turn);
+    signal.addEventListener('abort', onAbort, { once: true });
+    const request: DaemonAgentHostTurnRunRequest = {
+      protocol: DAEMON_AGENT_HOST_PROTOCOL,
+      kind: 'turn.run',
+      turnRunId: params.turnRunId,
+      params,
+      session: resolution.session,
+      ...(attempt && { attempt }),
+    };
+    if (!this.post(host, request))
+      turn.resolve(lostResult(turn, params.turnRunId));
+    return { turn, result: done };
   }
 
   /**
@@ -997,15 +1251,50 @@ class ServingAgentHost {
     }
     const turn = this.running.get(reply.turnRunId);
     if (turn?.host !== host) return false;
+    if (reply.kind === 'turn.ready') {
+      if (turn.phase !== 'posted' || turn.terminal) return false;
+      turn.phase = 'ready';
+      turn.onReady();
+      return true;
+    }
+    if (reply.kind === 'turn.revoked')
+      return turn.revoked && reply.consumed === (turn.phase === 'consumed');
+    if (reply.kind === 'turn.consume.refused') {
+      // The host spent nothing. The generation stays granted here, so the
+      // run is revoked and this attempt never asks again.
+      if (turn.phase !== 'consumed' || !turn.settleConsume || turn.accepted)
+        return false;
+      turn.settleConsume('refused');
+      if (turn.revoked) turn.phase = 'revoked';
+      else {
+        turn.phase = 'ready';
+        this.revoke(turn, reply.turnRunId);
+      }
+      return true;
+    }
     if (reply.kind === 'turn.result') {
       if (!turn.terminal || reply.result.eventCount !== turn.next) return false;
       turn.resolve(reply.result);
       return true;
     }
     const { event } = reply;
-    if (turn.terminal || event.sequence !== turn.next) return false;
+    if (
+      turn.terminal ||
+      event.sequence !== turn.next ||
+      // Before its permission a run can only end; acceptance comes once.
+      (turn.phase !== 'consumed' && event.kind !== 'terminal') ||
+      (event.kind === 'accepted' && turn.accepted)
+    )
+      return false;
     turn.next += 1;
-    if (event.kind === 'terminal') turn.terminal = true;
+    if (event.kind === 'accepted') {
+      turn.accepted = true;
+      turn.settleConsume?.('accepted');
+    }
+    if (event.kind === 'terminal') {
+      turn.terminal = true;
+      if (!turn.accepted) turn.settleConsume?.('not_accepted');
+    }
     turn.delivered = turn.delivered.then(() => turn.sink(event));
     return true;
   }
@@ -1085,6 +1374,8 @@ export function createDaemonAgentWorker(
   });
   return {
     turns: { run: (params, signal, sink) => serving.run(params, signal, sink) },
+    bindTurn: (params, attempt, signal, sink) =>
+      serving.bind(params, attempt, signal, sink),
     subagents: {
       run: (params, signal) => serving.runSubagent(params, signal),
     },

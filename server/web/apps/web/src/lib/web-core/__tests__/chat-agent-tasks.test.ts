@@ -108,6 +108,19 @@ jest.mock('@/lib/cloud/cloud-service', () => ({
   }) => ({ accountId: account.coreContextAccountId, userId: account.userId }),
 }));
 jest.mock('@/lib/auth', () => ({}));
+// The REST routes (CAN-9899): user 1 signed in; `cloudRoute` adds only
+// observability.
+jest.mock('@/lib/observability/api-route', () => ({
+  cloudRoute: (_endpoint: string, handler: unknown) => handler,
+}));
+jest.mock('@/lib/session-user', () => ({
+  getCurrentSessionUser: async () => ({
+    ok: true,
+    user: { id: 1, isAnonymous: false },
+  }),
+  jsonError: (status: number, error: string) =>
+    Response.json({ error }, { status }),
+}));
 jest.mock('@/lib/agent-actions/cloud-agent-backend', () => ({}));
 jest.mock('@/lib/cloud/cloud-chat-actor', () => ({
   CloudChatActorInputError: class extends Error {},
@@ -179,8 +192,20 @@ import { CoreApiError } from '@/lib/agentic-core/core-facade';
 import {
   decodeAgentTaskTranscriptBefore,
   encodeAgentTaskTranscriptBefore,
+  readAgentTaskListPage,
+  readAgentTaskTranscriptPage,
 } from '@/lib/cloud/agent-task-reads-wire';
-import { parseCoreAgentTask } from '@/lib/cloud/core-wire';
+import { parseCoreAgentTask, parseCoreMessage } from '@/lib/cloud/core-wire';
+import {
+  isJsonRecord,
+  maskConversationChangedPayload,
+} from '@/lib/cloud/core-row-masking';
+import { parseConversationSnapshot } from '@/lib/cloud/conversation-v2-wire';
+import { WEB_CORE_CURSOR_EPOCH } from '@/lib/web-core/identity';
+import { WEB_CORE_EVENT_HANDLERS } from '../events';
+import { transcriptPageFromWire } from '@/lib/cloud-client/agent-tasks/cloud-subagent-reads';
+import { GET as listTasksRoute } from '@/app/api/cloud/chats/[chatId]/agent-tasks/route';
+import { GET as transcriptRoute } from '@/app/api/cloud/chats/[chatId]/agent-tasks/[taskId]/transcript/route';
 import {
   WEB_CORE_HANDLERS,
   webCoreGrants,
@@ -785,5 +810,522 @@ describe('cloud agent tasks, background work and wakes on the web core (CAN-6107
       ok: false,
       error: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
     });
+  });
+});
+
+// CAN-9899: the three responses that pass Core's rows on mask credentials in
+// them on the server, with the browser's rule (CAN-9881), so a token in a
+// Bash command or a subagent's prompt, title or description never leaves it.
+describe('cloud agent task reads mask credentials in Core rows (CAN-9899)', () => {
+  const token = `ghp_${'A1b2C3d4E5'.repeat(3)}xY9z8W`;
+  const curl = `curl -H "Authorization: Bearer ${token}" https://api.github.com/user`;
+  // Core's raw rows, as it stores them: the spawn call's arguments copied
+  // onto the task row, `args` as an object or as its JSON text.
+  const secretTask = {
+    ...CORE_TASK,
+    title: `Check ${token}`,
+    description: `Use token ${token}`,
+    prompt: `Run: ${curl}`,
+  };
+  const benignTask = {
+    ...CORE_TASK,
+    taskId: '00000000-0000-4000-8000-0000000000e2',
+    title: 'List files',
+    description: 'Read the tree',
+    prompt: 'Run ls -la and report',
+  };
+  const events = [
+    {
+      taskId: TASK,
+      seq: '1',
+      type: 'tool.call',
+      payload: {
+        toolCallId: 'call-1',
+        toolName: 'Bash',
+        args: { command: curl, description: 'Who am I' },
+      },
+      occurredAt: '2026-11-10T00:00:01.000Z',
+    },
+    {
+      taskId: TASK,
+      seq: '2',
+      type: 'tool.call',
+      payload: {
+        toolCallId: 'call-2',
+        toolName: 'Bash',
+        args: JSON.stringify({ command: curl }),
+      },
+      occurredAt: '2026-11-10T00:00:02.000Z',
+    },
+    {
+      taskId: TASK,
+      seq: '3',
+      type: 'tool.call',
+      payload: {
+        toolCallId: 'call-3',
+        toolName: 'Bash',
+        args: { command: 'ls -la' },
+      },
+      occurredAt: '2026-11-10T00:00:03.000Z',
+    },
+    {
+      taskId: TASK,
+      seq: '4',
+      type: 'tool.result',
+      payload: {
+        toolCallId: 'call-4',
+        toolName: 'spawn_agent',
+        result: { prompt: `Fetch with ${token}`, receiverThreadIds: ['t-1'] },
+      },
+      occurredAt: '2026-11-10T00:00:04.000Z',
+    },
+    {
+      taskId: TASK,
+      seq: '5',
+      type: 'tool.result',
+      payload: { toolCallId: 'call-3', toolName: 'Bash', result: 'a.txt' },
+      occurredAt: '2026-11-10T00:00:05.000Z',
+    },
+    {
+      taskId: TASK,
+      seq: '6',
+      type: 'task.upsert',
+      payload: { task: secretTask },
+      occurredAt: '2026-11-10T00:00:06.000Z',
+    },
+  ];
+  const messages = [
+    { id: 'message-7', seq: 7, role: 'ASSISTANT', content: 'done' },
+  ];
+
+  function transcriptPage(): unknown {
+    return {
+      task: secretTask,
+      messages,
+      events,
+      nextMessageBefore: null,
+      nextEventBefore: null,
+    };
+  }
+
+  function expectMasked(body: unknown): void {
+    expect(JSON.stringify(body)).not.toContain('ghp_');
+  }
+
+  // The shared rule masks a credential header's value to the end of the line.
+  const maskedCurl = 'curl -H "Authorization: <redacted>';
+  /** The masked task row: only its three text fields change. */
+  const maskedTask = {
+    ...secretTask,
+    title: 'Check <redacted>',
+    description: 'Use token <redacted>',
+    prompt: `Run: ${maskedCurl}`,
+  };
+
+  beforeEach(() => {
+    mockFlag.on = true;
+    mockAccess.clear();
+    mockAccess.set(`1:${CHAT}`, {
+      capabilities: ['VIEW', 'PROMPT'],
+      protocolVersion: 2,
+    });
+    for (const fn of Object.values(mockCore)) fn.mockReset();
+    mockCore.listAgentSessionTasks.mockResolvedValue({
+      tasks: [secretTask, benignTask],
+      nextCursor: null,
+      snapshotId: 'snap-1',
+    });
+    mockCore.getAgentTaskTranscriptBackward.mockResolvedValue(transcriptPage());
+  });
+
+  it('GET agent-tasks returns task rows with title, description and prompt masked', async () => {
+    const response = await listTasksRoute(
+      new Request(`https://web.test/api/cloud/chats/${CHAT}/agent-tasks`),
+      { params: Promise.resolve({ chatId: CHAT }) },
+    );
+    const body: unknown = await response.json();
+    expect(response.status).toBe(200);
+    expectMasked(body);
+    expect(body).toEqual({
+      available: true,
+      tasks: [maskedTask, benignTask],
+      nextCursor: null,
+    });
+  });
+
+  it('GET a task transcript returns its task row and tool calls masked, benign rows unchanged', async () => {
+    const response = await transcriptRoute(
+      new Request(
+        `https://web.test/api/cloud/chats/${CHAT}/agent-tasks/${TASK}/transcript`,
+      ),
+      { params: Promise.resolve({ chatId: CHAT, taskId: TASK }) },
+    );
+    const body: unknown = await response.json();
+    expect(response.status).toBe(200);
+    expectMasked(body);
+    expect(body).toEqual({
+      available: true,
+      task: maskedTask,
+      messages,
+      events: [
+        {
+          ...events[0],
+          payload: {
+            ...events[0]?.payload,
+            args: { command: maskedCurl, description: 'Who am I' },
+          },
+        },
+        {
+          ...events[1],
+          payload: {
+            ...events[1]?.payload,
+            args: JSON.stringify({ command: maskedCurl }),
+          },
+        },
+        events[2],
+        {
+          ...events[3],
+          payload: {
+            ...events[3]?.payload,
+            result: {
+              prompt: 'Fetch with <redacted>',
+              receiverThreadIds: ['t-1'],
+            },
+          },
+        },
+        events[4],
+        { ...events[5], payload: { task: maskedTask } },
+      ],
+      before: null,
+    });
+  });
+
+  it('core.chat.agentTask.transcript.page and .list send the masked rows', async () => {
+    const page = await call('core.chat.agentTask.transcript.page', {
+      chatId: CHAT,
+      taskId: TASK,
+    });
+    expect(page.ok).toBe(true);
+    expectMasked(page);
+    const list = await call('core.chat.agentTask.list', { chatId: CHAT });
+    expect(list.ok).toBe(true);
+    expectMasked(list);
+  });
+
+  it("the browser's parse of the masked rows equals its parse of Core's raw rows", async () => {
+    const response = await transcriptRoute(
+      new Request(
+        `https://web.test/api/cloud/chats/${CHAT}/agent-tasks/${TASK}/transcript`,
+      ),
+      { params: Promise.resolve({ chatId: CHAT, taskId: TASK }) },
+    );
+    const body = (await response.json()) as {
+      task: unknown;
+      messages: unknown[];
+      events: unknown[];
+    };
+    expect(parseCoreAgentTask(body.task)).toEqual(
+      parseCoreAgentTask(secretTask),
+    );
+    const masked = transcriptPageFromWire(body);
+    const raw = transcriptPageFromWire({ messages, events });
+    expect(masked.toolActivity.length).toBe(raw.toolActivity.length);
+    // Equal, except the masked prompt now shows in that result's output.
+    for (const [index, entry] of masked.toolActivity.entries()) {
+      const before = raw.toolActivity[index];
+      if (entry.activity.kind === 'result' && entry.seq === '4') {
+        expect(entry.activity.result.codexCollab).toEqual(
+          before?.activity.kind === 'result'
+            ? before.activity.result.codexCollab
+            : undefined,
+        );
+        expect(entry.activity.result.output).not.toContain('ghp_');
+      } else expect(entry).toEqual(before);
+    }
+    expect(masked.messages).toHaveLength(1);
+    expect(masked.messages).toEqual(raw.messages);
+  });
+
+  it('keeps a row with nothing to mask as the same object, in order', () => {
+    const list = readAgentTaskListPage({
+      tasks: [secretTask, benignTask],
+      nextCursor: null,
+      snapshotId: 'snap-1',
+    });
+    const page = readAgentTaskTranscriptPage(transcriptPage());
+    if (!list.supported || !page.supported) throw new Error('unsupported');
+    expect(list.tasks[1]).toBe(benignTask);
+    expect(page.messages[0]).toBe(messages[0]);
+    expect(page.events).toHaveLength(events.length);
+    expect(page.events[2]).toBe(events[2]);
+    expect(page.events[4]).toBe(events[4]);
+    expect(page.events[0]).not.toBe(events[0]);
+  });
+});
+
+describe('the conversation stream, snapshot and task transcript mask task text and subagent prompts (CAN-9901)', () => {
+  const token = `ghp_${'Q7w8E9r0T1'.repeat(3)}aB3cD4`;
+  const curl = `curl -H "Authorization: Bearer ${token}" https://api.github.com/user`;
+  const maskedCurl = 'curl -H "Authorization: <redacted>';
+  // Core's raw task rows: the spawn call's arguments copied onto the row.
+  const secretTask = {
+    ...CORE_TASK,
+    title: `Check ${token}`,
+    description: `Use token ${token}`,
+    prompt: `Run: ${curl}`,
+  };
+  const maskedTask = {
+    ...secretTask,
+    title: 'Check <redacted>',
+    description: 'Use token <redacted>',
+    prompt: `Run: ${maskedCurl}`,
+  };
+  const benignTask = {
+    ...CORE_TASK,
+    taskId: '00000000-0000-4000-8000-0000000000e2',
+    title: 'List files',
+    description: 'Read the tree',
+    prompt: 'Run ls -la and report',
+  };
+  /** A Core conversation v2 message row. */
+  const coreMessage = (
+    id: string,
+    seq: number,
+    role: string,
+    content: unknown,
+    taskId?: string,
+  ) => ({
+    id,
+    seq,
+    role,
+    content,
+    createdAt: '2026-11-10T00:00:00.000Z',
+    updatedAt: '2026-11-10T00:00:00.000Z',
+    turnId: null,
+    ...(taskId === undefined ? {} : { taskId }),
+  });
+  // The subagent's first USER message repeats the spawn prompt, as a string
+  // or as text parts; a later one is the parent agent's follow-up.
+  const spawnPrompt = coreMessage('m-1', 1, 'USER', `Run: ${curl}`, TASK);
+  const followUp = coreMessage(
+    'm-2',
+    2,
+    'USER',
+    [
+      { type: 'text', text: `Also try ${token}` },
+      { type: 'image', source: 'blob-1' },
+    ],
+    TASK,
+  );
+  const maskedSpawnPrompt = { ...spawnPrompt, content: `Run: ${maskedCurl}` };
+  const maskedFollowUp = {
+    ...followUp,
+    content: [
+      { type: 'text', text: 'Also try <redacted>' },
+      { type: 'image', source: 'blob-1' },
+    ],
+  };
+  // Out of scope: the user's own root message and a subagent's reply.
+  const rootUser = coreMessage('m-3', 3, 'USER', `my key ${token}`);
+  const subagentReply = coreMessage(
+    'm-4',
+    4,
+    'ASSISTANT',
+    `saw ${token}`,
+    TASK,
+  );
+  const benignSubagent = coreMessage('m-5', 5, 'USER', 'Run ls -la', TASK);
+
+  const changed = {
+    protocolVersion: 2,
+    sessionId: 'session-1',
+    previousStateVersion: '1',
+    stateVersion: '2',
+    changes: [
+      { type: 'task.upsert', task: secretTask },
+      { type: 'task.upsert', task: benignTask },
+      { type: 'message.upsert', message: spawnPrompt },
+      { type: 'message.upsert', message: followUp },
+      { type: 'message.upsert', message: rootUser },
+      { type: 'message.upsert', message: subagentReply },
+      { type: 'message.upsert', message: benignSubagent },
+      { type: 'session.lifecycle', sessionId: 'session-1', status: 'RUNNING' },
+    ],
+    capabilities: {},
+  };
+  const maskedChanged = {
+    ...changed,
+    changes: [
+      { type: 'task.upsert', task: maskedTask },
+      changed.changes[1],
+      { type: 'message.upsert', message: maskedSpawnPrompt },
+      { type: 'message.upsert', message: maskedFollowUp },
+      ...changed.changes.slice(4),
+    ],
+  };
+
+  /** A row in the parsed DTO shape the web sends on, with the token. */
+  function dtoRow(): Record<string, unknown> {
+    const parsed = parseCoreAgentTask(CORE_TASK);
+    if (!parsed.ok) throw new Error('CORE_TASK does not parse');
+    return {
+      ...parsed.value,
+      taskId: '00000000-0000-4000-8000-0000000000e3',
+      title: secretTask.title,
+      description: secretTask.description,
+      prompt: secretTask.prompt,
+    };
+  }
+
+  /** Core's SSE body: one `conversation.changed` frame per payload. */
+  function coreEvents(
+    payloads: readonly unknown[],
+  ): ReadableStream<Uint8Array> {
+    const text = payloads
+      .map(
+        (payload, index) =>
+          `id: ${index + 1}\nevent: conversation.changed\ndata: ${JSON.stringify(payload)}\n\n`,
+      )
+      .join('');
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+    });
+  }
+
+  /** Every item payload a `core.chat` subscription sends for Core's frames. */
+  async function streamed(payloads: readonly unknown[]): Promise<unknown[]> {
+    const session = webCoreTestSession(1);
+    const frames = WEB_CORE_EVENT_HANDLERS.frames(
+      {
+        chat: async () => ({
+          snapshot: async () => ({
+            eventAfter: '0',
+            stateVersion: '1',
+            sessionId: 'session-1',
+          }),
+          events: async () => coreEvents(payloads),
+          viewable: async () => true,
+        }),
+      },
+      {
+        session,
+        params: {
+          families: ['core.chat'],
+          scope: { workspaceId: 'w', worktreeId: 't', chatId: CHAT },
+        },
+        from: { daemonEpoch: WEB_CORE_CURSOR_EPOCH, sequence: 0 },
+        signal: new AbortController().signal,
+      },
+    );
+    const sent: unknown[] = [];
+    for await (const frame of frames) {
+      if (frame.kind === 'item' && isJsonRecord(frame.item))
+        sent.push(frame.item.payload);
+    }
+    return sent;
+  }
+
+  it('core.events.subscribe sends task.upsert rows and subagent USER messages masked, every other change as Core sent it', async () => {
+    const sent = await streamed([changed, maskedChanged]);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toEqual(maskedChanged);
+    // The user's own message and a subagent's reply are not masked here.
+    // A frame already masked passes unchanged: masking twice changes nothing.
+    expect(sent[1]).toEqual(sent[0]);
+  });
+
+  it('a snapshot from Core carries its task rows and subagent USER messages masked, in both task row shapes', () => {
+    const parsed = parseConversationSnapshot({
+      protocolVersion: 2,
+      sessionId: 'session-1',
+      stateVersion: '2',
+      sessionStatus: 'OPEN',
+      messages: [spawnPrompt, followUp, rootUser, subagentReply],
+      turns: [],
+      // Core's shape and the parsed DTO shape the web itself sends on.
+      tasks: [secretTask, dtoRow(), benignTask],
+      pendingTurnCount: 0,
+      hasMoreHistory: false,
+      historyCursor: null,
+      eventAfter: '0',
+      streamResume: 'resume-1',
+    });
+    const text = JSON.stringify(parsed.tasks);
+    expect(text).not.toContain('ghp_Q7');
+    expect(parsed.tasks?.map((task) => task.title)).toEqual([
+      'Check <redacted>',
+      'Check <redacted>',
+      'List files',
+    ]);
+    expect(parsed.tasks?.[2]?.prompt).toBe('Run ls -la and report');
+    expect(parsed.messages[0]?.content).toBe(`Run: ${maskedCurl}`);
+    expect(parsed.messages[1]?.content).toEqual(maskedFollowUp.content);
+    expect(parsed.messages[2]?.content).toBe(rootUser.content);
+    expect(parsed.messages[3]?.content).toBe(subagentReply.content);
+    // The v1 reader builds a subagent USER row's text from masked content.
+    const v1 = parseCoreMessage({
+      ...followUp,
+      contentBlocks: [{ type: 'text', text: `Also try ${token}` }],
+    });
+    expect(v1.ok && v1.value.text).toBe('Also try <redacted>');
+    expect(v1.ok && v1.value.contentBlocks).toEqual([
+      { type: 'text', text: 'Also try <redacted>' },
+    ]);
+  });
+
+  it('a task transcript sends its USER messages masked, through the route and the web core page', async () => {
+    mockFlag.on = true;
+    mockAccess.clear();
+    mockAccess.set(`1:${CHAT}`, {
+      capabilities: ['VIEW', 'PROMPT'],
+      protocolVersion: 2,
+    });
+    for (const fn of Object.values(mockCore)) fn.mockReset();
+    // Transcript rows carry no taskId: every row is the task's.
+    const { taskId: _spawnTask, ...spawnRow } = spawnPrompt;
+    const { taskId: _replyTask, ...replyRow } = subagentReply;
+    mockCore.getAgentTaskTranscriptBackward.mockResolvedValue({
+      task: secretTask,
+      messages: [spawnRow, replyRow],
+      events: [],
+      nextMessageBefore: null,
+      nextEventBefore: null,
+    });
+    const response = await transcriptRoute(
+      new Request(
+        `https://web.test/api/cloud/chats/${CHAT}/agent-tasks/${TASK}/transcript`,
+      ),
+      { params: Promise.resolve({ chatId: CHAT, taskId: TASK }) },
+    );
+    const body = (await response.json()) as { messages: unknown[] };
+    expect(response.status).toBe(200);
+    expect(body.messages).toEqual([
+      { ...spawnRow, content: `Run: ${maskedCurl}` },
+      replyRow,
+    ]);
+    const page = await call('core.chat.agentTask.transcript.page', {
+      chatId: CHAT,
+      taskId: TASK,
+    });
+    expect(page.ok).toBe(true);
+    expect(page).toMatchObject({
+      result: {
+        messages: [{ ...spawnRow, content: `Run: ${maskedCurl}` }, replyRow],
+      },
+    });
+  });
+
+  it('masking a masked or benign payload returns the same object', () => {
+    const once = maskConversationChangedPayload(changed);
+    expect(once).not.toBe(changed);
+    expect(maskConversationChangedPayload(once)).toBe(once);
+    const benign = {
+      ...changed,
+      changes: [changed.changes[1], changed.changes[4]],
+    };
+    expect(maskConversationChangedPayload(benign)).toBe(benign);
   });
 });

@@ -61,6 +61,7 @@ const checkedMint = Symbol('checked root and folder mint');
 export class CheckedFolder {
   readonly #entry: EntryFacts;
   readonly #holder: CheckedFolder | undefined;
+  readonly #platform: PlatformOperatingSystem;
   readonly #verifyAcl: VerifyDarwinDirectoryAcl | undefined;
   readonly #verifyAcls: VerifyDarwinDirectoryAcls | undefined;
 
@@ -69,12 +70,14 @@ export class CheckedFolder {
     public readonly path: string,
     holder: CheckedFolder | undefined,
     entry: EntryFacts,
+    platform: PlatformOperatingSystem,
     verifyAcl: VerifyDarwinDirectoryAcl | undefined,
     verifyAcls: VerifyDarwinDirectoryAcls | undefined,
   ) {
     if (token !== checkedMint) throw folderNotTrusted();
     this.#entry = Object.freeze({ ...entry });
     this.#holder = holder;
+    this.#platform = platform;
     this.#verifyAcl = verifyAcl;
     this.#verifyAcls = verifyAcls;
     Object.freeze(this);
@@ -85,10 +88,19 @@ export class CheckedFolder {
     path: string,
     parent: CheckedFolder | undefined,
     entry: EntryFacts,
+    platform: PlatformOperatingSystem,
     verifyAcl: VerifyDarwinDirectoryAcl | undefined,
     verifyAcls: VerifyDarwinDirectoryAcls | undefined,
   ): CheckedFolder {
-    return new CheckedFolder(token, path, parent, entry, verifyAcl, verifyAcls);
+    return new CheckedFolder(
+      token,
+      path,
+      parent,
+      entry,
+      platform,
+      verifyAcl,
+      verifyAcls,
+    );
   }
 
   public static isMinted(value: unknown): value is CheckedFolder {
@@ -103,6 +115,16 @@ export class CheckedFolder {
       throw folderNotTrusted();
     }
     return folder.#holder;
+  }
+
+  public static platformOf(
+    token: typeof checkedMint,
+    folder: CheckedFolder,
+  ): PlatformOperatingSystem {
+    if (token !== checkedMint || !CheckedFolder.isMinted(folder)) {
+      throw folderNotTrusted();
+    }
+    return folder.#platform;
   }
 
   public static aclVerifier(
@@ -197,6 +219,28 @@ export class CheckedRoot {
       throw folderNotTrusted();
     }
     return root.#plan;
+  }
+
+  public static matchesRequestedFolder(
+    root: CheckedRoot,
+    chain: readonly CheckedFolder[],
+  ): boolean {
+    if (!CheckedRoot.isMinted(root)) return false;
+    const { existing, missing } = root.#plan;
+    if (chain.length !== existing.length + missing.length) return false;
+    for (let index = 0; index < existing.length; index += 1) {
+      if (chain[index] !== existing[index]) return false;
+    }
+    let expectedPath = existing[existing.length - 1]?.path;
+    if (expectedPath === undefined) return false;
+    for (let index = 0; index < missing.length; index += 1) {
+      const name = missing[index];
+      const folder = chain[existing.length + index];
+      if (name === undefined || folder === undefined) return false;
+      expectedPath = join(expectedPath, name);
+      if (folder.path !== expectedPath) return false;
+    }
+    return true;
   }
 
   public get path(): string {
@@ -450,6 +494,7 @@ async function canonicalDirectoryPath(path: string): Promise<string> {
 async function canonicalAnchor(
   walked: readonly WalkedFolder[],
   uid: bigint,
+  platform: PlatformOperatingSystem,
   verifyAcl: VerifyDarwinDirectoryAcl | undefined,
   verifyAcls: VerifyDarwinDirectoryAcls | undefined,
 ): Promise<CheckedFolder> {
@@ -477,6 +522,7 @@ async function canonicalAnchor(
       path,
       parent,
       observed,
+      platform,
       verifyAcl,
       verifyAcls,
     );
@@ -513,6 +559,7 @@ async function checkedChild(
     canonical,
     holder,
     observed,
+    CheckedFolder.platformOf(checkedMint, holder),
     verifyAcl,
     CheckedFolder.aclBatchVerifier(checkedMint, holder),
   );
@@ -526,12 +573,15 @@ export async function checkStoreRoot(
   verifyDarwinDirectoryAcls?: VerifyDarwinDirectoryAcls,
 ): Promise<CheckedRoot> {
   refuseUnsupportedPlatform(platform);
-  if (platform === 'darwin' && verifyDarwinAcl === undefined) {
+  const supportedPlatform: PlatformOperatingSystem =
+    platform === 'darwin' ? 'darwin' : 'linux';
+  if (supportedPlatform === 'darwin' && verifyDarwinAcl === undefined) {
     throw directoryAclNotVerified();
   }
-  const verifyAcl = platform === 'darwin' ? verifyDarwinAcl : undefined;
+  const verifyAcl =
+    supportedPlatform === 'darwin' ? verifyDarwinAcl : undefined;
   const verifyAcls =
-    platform === 'darwin' ? verifyDarwinDirectoryAcls : undefined;
+    supportedPlatform === 'darwin' ? verifyDarwinDirectoryAcls : undefined;
   const uid = processUid();
   if (uid === undefined || !isLosslessAbsolutePath(dataRoot)) {
     throw folderNotTrusted();
@@ -545,6 +595,7 @@ export async function checkStoreRoot(
   const anchor = await canonicalAnchor(
     await walkConfiguredRoot(dataRoot, uid, verifyAcl),
     uid,
+    supportedPlatform,
     verifyAcl,
     verifyAcls,
   );
@@ -705,6 +756,21 @@ export async function requireSameCheckedChain(
   if (!(await isSameCheckedFolder(holder))) throw folderNotTrusted();
 }
 
+/**
+ * Verifies that `chain` reaches the exact store folder requested in `root`
+ * (refusing incomplete ancestor prefix chains) and that every directory in the
+ * chain still matches its verified identity and ACL policy.
+ */
+export async function requireCompleteCheckedChain(
+  root: CheckedRoot,
+  chain: readonly CheckedFolder[],
+): Promise<void> {
+  if (!CheckedRoot.matchesRequestedFolder(root, chain)) {
+    throw folderNotTrusted();
+  }
+  await requireSameCheckedChain(root, chain);
+}
+
 /** The flush port resolves only after sync and close both succeed. */
 export async function ensureCheckedChainDurable(
   root: CheckedRoot,
@@ -725,6 +791,24 @@ export async function ensureCheckedChainDurable(
     await flush(holder);
     if (!(await isSameCheckedFolder(folder))) throw folderNotTrusted();
     confirmed.set(folder.path, binding);
+  }
+}
+
+export async function verifyCheckedChildDirectoryAcl(
+  parent: CheckedFolder,
+  path: string,
+  expected: BigIntStats,
+): Promise<boolean> {
+  if (!CheckedFolder.isMinted(parent)) return false;
+  const verifyAcl = CheckedFolder.aclVerifier(checkedMint, parent);
+  if (verifyAcl === undefined) {
+    return CheckedFolder.platformOf(checkedMint, parent) !== 'darwin';
+  }
+  try {
+    await requireTrustedDirectoryAcl(path, entryFacts(expected), verifyAcl);
+    return true;
+  } catch {
+    return false;
   }
 }
 

@@ -108,7 +108,10 @@ import {
   DAEMON_W5_WORKER_FILE,
 } from '../apps/core-daemon/src/w5-worker-file.ts';
 import { listBrandIds, loadBrand } from './brand/load-brand.mjs';
-import { renderBrandedPipelines } from './brand/render-branded-resources.mjs';
+import {
+  renderBrandedPipelines,
+  renderBrandedSkills,
+} from './brand/render-branded-resources.mjs';
 import { prepareBrand } from './brand/prepare-brand.mjs';
 import { coreDaemonBrandAlias } from './lib/core-daemon-brand-alias.mjs';
 import {
@@ -163,6 +166,7 @@ import {
 import { bundleDaemonW5Worker } from './lib/core-daemon-w5-host.mjs';
 import { stageCodeGraphRuntime } from './lib/code-graph-runtime-staging.mjs';
 import { stageDaemonBundledPipelines } from './lib/daemon-bundled-pipelines-staging.mjs';
+import { stageDaemonBundledSkills } from './lib/daemon-bundled-skills-staging.mjs';
 import {
   coreDaemonFacts,
   daemonSecureDirectoryDefines,
@@ -462,6 +466,10 @@ try {
       __CANOPY_DAEMON_BUILD_COWORK_DIR_NAME__: JSON.stringify(
         brand.storage.projectConfigDirNames[0],
       ),
+      // CAN-9910 S1: project discovery scans each folder's pipelines.
+      __CANOPY_DAEMON_BUILD_PROJECT_CONFIG_DIR_NAMES__: JSON.stringify(
+        brand.storage.projectConfigDirNames,
+      ),
       __CANOPY_DAEMON_BUILD_TOOLS_NAMESPACE__: JSON.stringify(
         brand.tools.namespace,
       ),
@@ -560,6 +568,26 @@ try {
       renderBrandedPipelines(brand, join(rendered, 'pipelines'));
       stageDaemonBundledPipelines({
         sourceDir: join(rendered, 'pipelines'),
+        targetDir,
+      });
+    } finally {
+      rmSync(rendered, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * The bundled skills the daemon's skill list reads (CAN-4483), rendered
+   * with the brand's tokens from the current sources the way the desktop's
+   * own resources are, so the two trees match. Platform-neutral: every
+   * target stages them.
+   */
+  function stageDaemonSkillsTree(targetDir) {
+    console.log('Staging the bundled skills…');
+    const rendered = mkdtempSync(join(tmpdir(), 'core-daemon-skills-'));
+    try {
+      renderBrandedSkills(brand, join(rendered, 'skills'));
+      stageDaemonBundledSkills({
+        sourceDir: join(rendered, 'skills'),
         targetDir,
       });
     } finally {
@@ -808,6 +836,7 @@ try {
       });
       cpSync(workerPath, join(dirname(stagedPath), DAEMON_W5_WORKER_FILE));
       stageDaemonPipelineDefinitions(dirname(stagedPath));
+      stageDaemonSkillsTree(dirname(stagedPath));
       // Daemon terminals and the code graph run on macOS and Linux only
       // (CAN-5088, CAN-5089; CAN-5091). The graph runtime is platform-neutral.
       if (!stagingTarget.startsWith('win32')) {
@@ -882,6 +911,7 @@ try {
     }
     stageDaemonCodeGraphRuntime(outDir, target);
     stageDaemonPipelineDefinitions(outDir);
+    stageDaemonSkillsTree(outDir);
     await stageExecutionHostEntries(outDir);
     stageDaemonNodePty({
       root,

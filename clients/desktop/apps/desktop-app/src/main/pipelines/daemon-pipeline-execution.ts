@@ -376,11 +376,11 @@ export class DaemonPipelineExecutionHandle implements ExecutionHandle {
     void this.commitHooks?.scan(this.state);
   }
 
-  private deliver(type: ExecutionEvent['type']): void {
+  private deliver(type: ExecutionEvent['type'], state = this.state): void {
     const event: ExecutionEvent = {
-      executionId: this.id,
+      executionId: state.id,
       type,
-      state: this.state,
+      state,
       timestamp: new Date().toISOString(),
     };
     this.options.deliverEvent(event);
@@ -389,6 +389,23 @@ export class DaemonPipelineExecutionHandle implements ExecutionHandle {
   }
 
   private async onFrame(frame: DaemonPipelineEventsFrame): Promise<void> {
+    if (frame.kind === 'item' && frame.item.kind === 'child') {
+      const { item } = frame;
+      // A child has its own stored state. Never replace or settle the root
+      // handle with it, even when the child already reached a terminal state.
+      const child = await loadExecutionState(
+        item.execution.executionId,
+        this.options.executionsDir,
+      ).catch(() => null);
+      if (
+        child &&
+        child.id === item.execution.executionId &&
+        child.parent_execution_id === item.execution.parentExecutionId &&
+        child.execution_context === this.state.execution_context
+      )
+        this.deliver(eventType(item.event), child);
+      return;
+    }
     if (this.settled) {
       // Notifications already on the stream still show once the run settled.
       if (frame.kind === 'item' && frame.item.kind === 'notification')

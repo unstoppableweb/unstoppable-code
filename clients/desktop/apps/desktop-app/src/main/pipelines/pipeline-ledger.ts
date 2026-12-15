@@ -222,7 +222,7 @@ function openPipelineAgentActions(
     execute: async (key, args, context) => {
       if (!isPipelineAgentActionToolKey(key))
         return {
-          text: "This workflow step may only post a code review as the GitHub App or update its automation's shared artifact.",
+          text: "This workflow step may only post a code review as the GitHub App or update its schedule's shared artifact.",
           isError: true,
         };
       return executeCanopyInjectedTool(
@@ -415,6 +415,8 @@ function createPipelineLedgerApprovalSession(
     projectId: route.projectId,
     worktreeId: route.worktreeId,
     chatId: `pipeline:${request.executionId}`,
+    // A pipeline step, as its route declares (CAN-10162 C4).
+    chatTurn: false,
     provider,
     workspaceRoot: cwd,
     mode: request.permissionPreset === 'dangerous_all' ? 'full-access' : 'auto',
@@ -554,6 +556,8 @@ export async function openPipelineLedgerOpenCodeTools(
       projectId: route.projectId,
       worktreeId: route.worktreeId,
       chatId: `pipeline:${request.executionId}`,
+      // A step is decided by its step port, never by a chat turn's Bots.
+      chatTurn: false,
       // The worker surface lists the Ledger tools for a route whose session
       // passed the gate, and nothing else.
       toolSurface: 'claude-worker',
@@ -677,6 +681,8 @@ async function openAttempt(
       projectId: route.projectId,
       worktreeId: route.worktreeId,
       chatId: `pipeline:${request.executionId}`,
+      // A step is decided by its step port, never by a chat turn's Bots.
+      chatTurn: false,
       // The worker surface lists the Ledger tools only for a route whose
       // session passed the gate, and nothing else: no memory tools (their
       // exposure is absent) and no structured-result tool.

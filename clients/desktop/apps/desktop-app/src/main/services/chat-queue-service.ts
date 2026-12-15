@@ -35,6 +35,7 @@ import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-s
 import { isDelegationDeliveryActive } from '@canopy/core-runtime/node/agent/session';
 import { drainCurrentSessionEvents } from '@canopy/desktop-shared/node/agent/session/session-event-router';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
+import { staleCoworkChatQueue } from './cowork-chat-queue-stale';
 import { subscribePluginDefaultsRevision } from '../plugins/plugin-defaults-revision';
 import {
   getSessionPluginSelections,
@@ -238,6 +239,8 @@ async function defaultCancel(
 }
 
 function defaultBroadcast(event: ChatQueueUpdatedEvent): void {
+  // Before the window guard: controllers re-read with no window open.
+  staleCoworkChatQueue(event.projectId);
   if (typeof BrowserWindow.getAllWindows !== 'function') return;
   for (const window of BrowserWindow.getAllWindows()) {
     sendToWindow(window, IPC_CHANNELS.chatQueueUpdated, event);

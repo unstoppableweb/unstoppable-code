@@ -58,8 +58,12 @@ import {
   getWorkspaceChatTabsFilePath,
   getWorkspaceDir,
   getWorkspacesRootDir,
-  getWorkspaceTrackedPlansFilePath,
+  getDataDir,
 } from '../lib/paths';
+import {
+  trackedPlansDirUnder,
+  trackedPlansFileUnder,
+} from '@canopy/core-runtime/node/plans';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { isErrnoException, isRecord } from '../lib/type-guards';
 import { validateId } from '../lib/validation';
@@ -113,6 +117,12 @@ import type { ActiveTurnDelta } from '../lib/chat-delta-journal/active-turn';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { readWorkspaceConfigDetailed } from '../lib/workspace-persistence';
 import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
+  daemonSearchIndexForwarder,
+  daemonWritesChatSearchIndex,
+} from '../canopy-runtime/daemon-search-index-route';
+import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
+import { selectDaemonSearchRoute } from '../canopy-runtime/daemon-search-route';
 
 const DEFAULT_CATALOG_LIMIT = 2_000;
 const DEFAULT_BROADCAST_DEBOUNCE_MS = 50;
@@ -293,6 +303,25 @@ export interface ChatSearchServiceOptions {
   resolveWorkspaceOwner?: ResolveWorkspaceOwner;
   /** Injectable list of the custom Bot projects a full scan covers. */
   customBotProjectIds?: () => Promise<readonly string[]>;
+  /**
+   * Where core-daemon writes the index (CAN-9199 B1), the index changes
+   * main sends it instead of writing its own; defaults to the compiled rows.
+   */
+  daemonIndexForwarder?: ReturnType<typeof daemonSearchIndexForwarder>;
+  /** Whether core-daemon is the index's only writer; injectable for tests. */
+  daemonOwnsIndex?: () => boolean;
+}
+
+/**
+ * CAN-9199 B2 (Q1 = B): under the daemon search route, or once the
+ * rows admit core-daemon as the `chat_search_index` writer, core-daemon is the
+ * index's only writer. Main then never opens the index, never starts its
+ * index worker or a scan, and never falls back to its own copy.
+ */
+export function daemonOwnsChatSearchIndex(): boolean {
+  return (
+    selectDaemonSearchRoute() === 'daemon' || daemonWritesChatSearchIndex()
+  );
 }
 
 /**
@@ -329,7 +358,8 @@ async function resolvePersistedWorkspaceOwner(
   return authority !== 'ok' || ownerMalformed ? null : config.owner;
 }
 
-function broadcastChatSearchUpdated(): void {
+/** Tells every window the chat search index changed. */
+export function broadcastChatSearchUpdated(): void {
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed()) {
       sendToWebContents(window.webContents, IPC_CHANNELS.chatSearchUpdated);
@@ -632,8 +662,12 @@ export class ChatSearchService {
   private readonly largeQueryBodyThresholdBytes: number;
   private readonly resolveWorkspaceOwner: ResolveWorkspaceOwner;
   private readonly customBotProjectIds: () => Promise<readonly string[]>;
+  private readonly daemonIndex: ReturnType<typeof daemonSearchIndexForwarder>;
+  private readonly daemonOwnsIndex: () => boolean;
 
   constructor(options: ChatSearchServiceOptions = {}) {
+    this.daemonIndex =
+      options.daemonIndexForwarder ?? daemonSearchIndexForwarder();
     this.indexerFactory = options.indexerFactory;
     this.threadedIndexerFactory =
       options.threadedIndexerFactory ?? createThreadedChatSearchIndexer;
@@ -654,6 +688,7 @@ export class ChatSearchService {
       options.broadcastDebounceMs ?? DEFAULT_BROADCAST_DEBOUNCE_MS;
     this.broadcastUpdated =
       options.broadcastUpdated ?? broadcastChatSearchUpdated;
+    this.daemonOwnsIndex = options.daemonOwnsIndex ?? daemonOwnsChatSearchIndex;
   }
 
   /**
@@ -662,11 +697,12 @@ export class ChatSearchService {
    * That file has its own path, so this never touches the live index.
    */
   async purgeStaleStorage(): Promise<void> {
+    if (this.daemonOwnsIndex()) return;
     await removeLegacyChatSearchIndexFiles(this.legacyDbPath);
   }
 
   ensureInitialScan(): void {
-    if (this.closed) return;
+    if (this.closed || this.daemonOwnsIndex()) return;
     if (this.initialScanPromise !== null) {
       // A scan in flight or done, or one that failed too recently: callers
       // share its result instead of starting a full scan on every call.
@@ -716,7 +752,7 @@ export class ChatSearchService {
   }
 
   async scanAllSources(): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.daemonOwnsIndex()) return;
     if (this.activeScanPromise) return this.activeScanPromise;
     const scan = this.performFullScan();
     this.activeScanPromise = scan;
@@ -1423,6 +1459,15 @@ export class ChatSearchService {
     worktreeId: string,
     plans?: readonly TrackedPlanIndexEntry[],
   ): void {
+    // CAN-9199 B1: the daemon re-reads the plans file; main writes nothing.
+    if (
+      this.daemonIndex('core.search.index.refresh', {
+        workspaceId: projectId,
+        worktreeId,
+        sources: ['plan'],
+      })
+    )
+      return;
     this.reactivateScope(projectId, worktreeId);
     const generation = this.worktreeGeneration(projectId, worktreeId);
     const fileKey = this.plansFilePath(projectId, worktreeId);
@@ -1453,6 +1498,17 @@ export class ChatSearchService {
     projectId: string,
     containerId: string,
   ): Promise<void> {
+    // CAN-9199 B2: the daemon drops the worktree's rows and reads the container.
+    if (
+      this.daemonIndex('core.search.index.delete', {
+        workspaceId: projectId,
+        worktreeId: containerId,
+      })
+    ) {
+      this.forwardContainerRefresh(projectId, containerId);
+      return;
+    }
+    if (this.daemonOwnsIndex()) return;
     this.reactivateScope(projectId, containerId);
     this.hiddenLiveScopes.add(`${projectId}/${containerId}`);
     this.advanceWorktreeGeneration(projectId, containerId);
@@ -1477,6 +1533,20 @@ export class ChatSearchService {
     containerId: string,
     destinationId: string,
   ): Promise<void> {
+    if (
+      this.daemonIndex('core.search.index.delete', {
+        workspaceId: projectId,
+        containerId,
+      })
+    ) {
+      this.daemonIndex('core.search.index.refresh', {
+        workspaceId: projectId,
+        worktreeId: destinationId,
+        sources: ['live', 'archive', 'plan'],
+      });
+      return;
+    }
+    if (this.daemonOwnsIndex()) return;
     try {
       await this.worktreeContainerPurged(projectId, containerId);
     } catch (error) {
@@ -1522,6 +1592,14 @@ export class ChatSearchService {
     projectId: string,
     containerId: string,
   ): Promise<void> {
+    if (
+      this.daemonIndex('core.search.index.delete', {
+        workspaceId: projectId,
+        containerId,
+      })
+    )
+      return;
+    if (this.daemonOwnsIndex()) return;
     this.advanceWorktreeGeneration(projectId, containerId);
     this.deletedWorktrees.add(`${projectId}/${containerId}`);
     this.cancelPending(
@@ -1536,11 +1614,24 @@ export class ChatSearchService {
   }
 
   archivedContainerUpdated(projectId: string, containerId: string): void {
+    if (this.forwardContainerRefresh(projectId, containerId)) return;
     this.advanceWorktreeGeneration(projectId, containerId);
     this.cancelPending(
       (key) => key === `archived-container:${projectId}/${containerId}`,
     );
     this.indexArchivedContainer(projectId, containerId);
+  }
+
+  /** Asks the daemon to re-read one archived container (CAN-9199 B2). */
+  private forwardContainerRefresh(
+    projectId: string,
+    containerId: string,
+  ): boolean {
+    return this.daemonIndex('core.search.index.refresh', {
+      workspaceId: projectId,
+      containerId,
+      sources: ['archived_container'],
+    });
   }
 
   private async discardRemovedArchivedContainer(
@@ -1700,6 +1791,7 @@ export class ChatSearchService {
   }
 
   async deleteCoworkArchive(projectId: string, chatId: string): Promise<void> {
+    if (this.daemonOwnsIndex()) return;
     if (this.closed) return Promise.resolve();
     const workspaceId = resolveCoworkWorkspaceId(projectId);
     const key = `cowork-archive:${workspaceId}/${chatId}`;
@@ -1732,6 +1824,14 @@ export class ChatSearchService {
         (worktreeId === COWORK_HOME_WORKTREE_ID &&
           key.startsWith(`cowork-archive:${projectId}/`)),
     );
+    if (
+      this.daemonIndex('core.search.index.delete', {
+        workspaceId: projectId,
+        worktreeId,
+      })
+    )
+      return;
+    if (this.daemonOwnsIndex()) return;
     const indexer = this.getIndexer();
     await indexer.deleteWorktreeDocs(projectId, worktreeId);
     await indexer.deleteSourceFile(this.liveFilePath(projectId, worktreeId));
@@ -1764,6 +1864,11 @@ export class ChatSearchService {
         key.startsWith(`archived-container:${projectId}/`) ||
         key.startsWith(`cowork-archive:${projectId}/`),
     );
+    if (
+      this.daemonIndex('core.search.index.delete', { workspaceId: projectId })
+    )
+      return;
+    if (this.daemonOwnsIndex()) return;
     const indexer = this.getIndexer();
     await indexer.deleteWorkspaceDocs(projectId);
     const workspaceRoot = `${getWorkspaceDir(projectId)}${sep}`;
@@ -1812,6 +1917,12 @@ export class ChatSearchService {
 
   private getDatabase(): DatabaseSync {
     if (this.closed) throw new Error('Chat search service is closed');
+    if (this.daemonOwnsIndex())
+      throw new StorageWriteRefusedError(
+        'chat_search_index',
+        'electron_main',
+        'daemon_owned',
+      );
     if (this.db === null) {
       if (this.indexerFactory) {
         this.db = openChatSearchDatabase(this.dbPath);
@@ -2778,7 +2889,9 @@ export class ChatSearchService {
     inheritedWaiters: readonly PendingUpdateWaiter[] = [],
     delayMs = this.debounceMs,
   ): void {
-    if (this.closed) {
+    // Under daemon ownership an index update is the daemon's: it indexes
+    // from its own commits and disk, so nothing is queued here.
+    if (this.closed || this.daemonOwnsIndex()) {
       settleWaiters(inheritedWaiters);
       waiter?.();
       return;
@@ -2986,7 +3099,7 @@ export class ChatSearchService {
       );
       await this.enumerateFlatJsonSources(
         descriptors,
-        dirname(getWorkspaceTrackedPlansFilePath(projectId, 'placeholder')),
+        trackedPlansDirUnder(getDataDir(), projectId),
         'plan',
         projectId,
       );
@@ -3833,7 +3946,7 @@ export class ChatSearchService {
   }
 
   private plansFilePath(projectId: string, worktreeId: string): string {
-    return getWorkspaceTrackedPlansFilePath(projectId, worktreeId);
+    return trackedPlansFileUnder(getDataDir(), projectId, worktreeId);
   }
 
   private coworkArchiveDir(projectId: string, chatId: string): string {

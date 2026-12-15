@@ -11,6 +11,7 @@ type RouteFields = Omit<
   | 'projectId'
   | 'worktreeId'
   | 'chatId'
+  | 'chatTurn'
   | 'sdkSessionId'
   | 'authToken'
   | 'createdAt'
@@ -29,6 +30,7 @@ function fixture(
     projectId: 'p',
     worktreeId: 'w',
     chatId: 'c',
+    chatTurn: false,
     sdkSessionId: 's',
     authToken: `t-${name}`,
     createdAt: 0,

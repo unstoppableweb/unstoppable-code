@@ -12,7 +12,14 @@ export {
   type BotOpenOrigin,
   type BotRowStatus,
   type BotsSidebarSectionProps,
+  type BotsSidebarSuggestions,
 } from './BotsSidebarSection';
+export {
+  SuggestedBotRow,
+  type SuggestedBotHideState,
+  type SuggestedBotRowItem,
+  type SuggestedBotRowProps,
+} from './SuggestedBotRow';
 export {
   BotsListPage,
   type BotsListPageProps,
@@ -25,6 +32,7 @@ export {
 } from './bot-monitor-listing';
 export {
   BotCreatorMarkSlot,
+  useLiveCreatorBot,
   type BotCreatorMarkSlotProps,
 } from './BotCreatorMarkSlot';
 export {
@@ -57,9 +65,18 @@ export {
   type BotIdentityProject,
 } from './BotIdentityFields';
 export {
-  BotProposalAutoApplySetting,
-  type BotProposalAutoApplySettingProps,
-} from './BotProposalAutoApplySetting';
+  BotWorkAtOnceSetting,
+  type BotWorkAtOnceSettingProps,
+  type BotWorkAtOnceValue,
+} from './BotWorkAtOnceSetting';
+export {
+  BotResumeAfterUsageLimitsSetting,
+  type BotResumeAfterUsageLimitsSettingProps,
+} from './BotResumeAfterUsageLimitsSetting';
+export {
+  BotAlwaysAllowSetting,
+  type BotAlwaysAllowSettingProps,
+} from './BotAlwaysAllowSetting';
 export {
   BotPluginsSaveFailure,
   BotSettingsDialog,
@@ -70,6 +87,12 @@ export {
   type BotSettingsDialogProps,
   type ReadOnlyBotSettingsDialogProps,
 } from './BotSettingsDialog';
+export {
+  OrchestratorAvatarField,
+  OrchestratorAvatarSaveFailure,
+  OrchestratorNameField,
+  type OrchestratorAvatarFieldProps,
+} from './OrchestratorAvatarField';
 export {
   BotWorkspaceFrame,
   type BotWorkspaceFrameProps,
@@ -83,12 +106,68 @@ export {
   type BotShareExclusionRow,
   type BotShareIncludedListProps,
 } from './share/BotShareIncludedList';
+export {
+  BotShareContents,
+  BotSharePreviewBody,
+  type BotShareContentsProps,
+} from './share/BotShareContents';
+export { type BotShareFixPort } from './share/BotShareFix';
+export {
+  botShareCanShare,
+  botShareIncludedSummary,
+  botShareProblems,
+  SHARE_EVERYTHING,
+  type BotShareProblem,
+} from './share/bot-share-review';
+export {
+  BotUpdateNotice,
+  type BotUpdateNoticeProps,
+} from './share/BotUpdateNotice';
 export { BOT_SHARE_COPY } from './bots-copy';
 export type { BotArchiveStopSharing } from './BotArchiveDialog';
 export {
+  SharedBotLandingCard,
+  sharedBotLandingChips,
+  type SharedBotLandingCardProps,
+  type SharedBotLandingChip,
+} from './share/SharedBotLandingCard';
+export { SHARED_BOT_LANDING_COPY } from './bots-copy';
+export {
   SharedBotPreview,
   sharedBotNeededPlugins,
+  sharedBotNeedsReview,
   type SharedBotPreviewProps,
   type SharedBotPreviewVariant,
 } from './share/SharedBotPreview';
+export {
+  namesGitHubRepository,
+  SharedBotPluginList,
+  sharedPluginName,
+  type SharedBotPluginListProps,
+} from './share/SharedBotPluginList';
 export { SHARED_BOT_PREVIEW_COPY } from './bots-copy';
+export {
+  SharedBotWorkflowRoutineList,
+  type SharedBotWorkflowRoutineListProps,
+} from './share/SharedBotWorkflowRoutineList';
+export {
+  SharedBotTurnOnRoutines,
+  type SharedBotTurnOnRoutinesProps,
+} from './share/SharedBotTurnOnRoutines';
+export * from './bot-mode';
+export {
+  BOT_APPROVAL_LINE_IDLE,
+  deriveBotApprovalLineModel,
+  type BotApprovalLineAlwaysAllow,
+  type BotApprovalLineChoice,
+  type BotApprovalLineLocal,
+  type BotApprovalLineNow,
+  type BotApprovalLineProblem,
+  type BotApprovalLineState,
+  type BotApprovalLineView,
+} from './approvals/bot-approval-line-model';
+export {
+  BotTriggersPanel,
+  type BotTriggersPanelProps,
+} from './triggers/BotTriggersPanel';
+export { BOT_TRIGGERS_COPY } from './bots-copy';

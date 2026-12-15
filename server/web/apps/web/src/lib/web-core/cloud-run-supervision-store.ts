@@ -2,8 +2,8 @@
 // Where the run supervisor keeps its records (CAN-6619, plan CP-19):
 // `web_core_run_supervisions`, one row per admitted cloud run.
 //
-// Supervisor workers share the table the way the digest, memory and routing
-// backtest workers share theirs: a claim takes due rows whose claim lapsed
+// Supervisor workers share the table the way the digest and memory workers
+// share theirs: a claim takes due rows whose claim lapsed
 // with `FOR UPDATE SKIP LOCKED`, so two workers never step one run, and a
 // worker that dies leaves its claims to lapse for the next. A save lands
 // only while the saving worker holds the claim, so a worker whose claim

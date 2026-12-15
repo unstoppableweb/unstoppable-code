@@ -1,10 +1,20 @@
 import { z } from 'zod';
 
-import type { BotColor, BotGlyph } from '../../../bot-glyph';
+import {
+  BOT_IMAGE_MEDIA_TYPES,
+  isValidBotImageGlyph,
+  isWritableBotGlyph,
+  type BotColor,
+  type BotGlyph,
+} from '../../../bot-glyph';
 import type { BotId } from '../../../chat-targets';
 import { SIDEBAR_ITEM_GROUP_COLORS } from '../../sidebar-values';
 
-/** Name limits shared by every host that validates a Bot name. */
+/**
+ * Name limits shared by every host that validates a Bot name. The phone's
+ * Rust core keeps a copy for the Orchestrator's name in a hello
+ * (packages/mobile-core/crates/cc-domain/src/computers.rs, CAN-10102).
+ */
 export const BOT_NAME_MAX_LENGTH = 40;
 /** One line; a newline is refused rather than trimmed. */
 export const BOT_DESCRIPTION_MAX_LENGTH = 200;
@@ -32,6 +42,9 @@ export const BotIdSchema = z
 
 const IsoTimestampSchema = z.iso.datetime({ offset: true });
 
+/** The theme colors an icon or emoji avatar may use. */
+export const BOT_THEME_COLORS = SIDEBAR_ITEM_GROUP_COLORS;
+
 /**
  * User-picked identity color. A custom hex is user data in lowercase
  * `#rrggbb` form (the glyph picker normalizes to it), rendered only through
@@ -40,7 +53,7 @@ const IsoTimestampSchema = z.iso.datetime({ offset: true });
 export const BotColorSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('theme'),
-    key: z.enum(SIDEBAR_ITEM_GROUP_COLORS),
+    key: z.enum(BOT_THEME_COLORS),
   }),
   z.strictObject({
     kind: z.literal('custom'),
@@ -48,27 +61,80 @@ export const BotColorSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
+const DefaultGlyphSchema = z.strictObject({ kind: z.literal('default') });
+const IconGlyphSchema = z.strictObject({
+  kind: z.literal('icon'),
+  name: z.string().min(1).max(64),
+  color: BotColorSchema,
+});
+const EmojiGlyphSchema = z.strictObject({
+  kind: z.literal('emoji'),
+  emoji: z.string().min(1).max(32),
+  color: BotColorSchema,
+});
+/**
+ * A small square avatar image (CAN-9943). Every parse runs the one byte
+ * check, `isValidBotImageGlyph`; its message never echoes the input.
+ */
+const ImageGlyphSchema = z
+  .strictObject({
+    kind: z.literal('image'),
+    mediaType: z.enum(BOT_IMAGE_MEDIA_TYPES),
+    data: z.string(),
+  })
+  .refine(isValidBotImageGlyph, {
+    message: 'Expected a square PNG or WebP image within the size limits.',
+  });
+
 /**
  * Runtime validator for `BotGlyph` (`@canopy/protocol/bot-glyph`). The checks
  * below keep the two in agreement in both directions.
  */
 export const BotGlyphSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('default') }),
-  z.strictObject({
-    kind: z.literal('icon'),
-    name: z.string().min(1).max(64),
-    color: BotColorSchema,
-  }),
-  z.strictObject({
-    kind: z.literal('emoji'),
-    emoji: z.string().min(1).max(32),
-    color: BotColorSchema,
-  }),
+  DefaultGlyphSchema,
+  IconGlyphSchema,
+  EmojiGlyphSchema,
+  ImageGlyphSchema,
 ]);
+
+/**
+ * The glyphs an agent may propose: never image bytes (CAN-9943). A person
+ * sets an image avatar only through the Bot settings and New Bot pickers.
+ */
+export const BotAgentGlyphSchema = z.discriminatedUnion('kind', [
+  DefaultGlyphSchema,
+  IconGlyphSchema,
+  EmojiGlyphSchema,
+]);
+
+/**
+ * A stored glyph as a reader takes it (CAN-9943): a valid glyph as it is,
+ * and an image glyph this build can't verify as the default mark, so the
+ * Bot still loads. Anything else is not a glyph (`null`).
+ */
+export function readStoredBotGlyph(value: unknown): BotGlyph | null {
+  const parsed = BotGlyphSchema.safeParse(value);
+  if (parsed.success) return parsed.data;
+  const image = z.looseObject({ kind: z.literal('image') }).safeParse(value);
+  return image.success ? { kind: 'default' } : null;
+}
+
+/**
+ * A glyph a person or an agent newly brings in: an emoji must be one
+ * normalized emoji (`normalizeSingleEmoji`). Refuses, never rewrites, so a
+ * retried request keeps its bytes. Only request entry points use it; stored
+ * records, journals, proposals and share documents keep `BotGlyphSchema`.
+ */
+export const BotGlyphWriteSchema = BotGlyphSchema.refine(isWritableBotGlyph, {
+  message: 'Use a single emoji.',
+});
 
 /** A pin is placement plus context hints, never a permission. */
 export const BotPinSchema = z.strictObject({
-  /** Saved local project ID. Pins to deleted projects are kept but filtered on read. */
+  /**
+   * Saved local project ID. Pins to deleted projects are kept but filtered on
+   * read. A pin whose project can't be checked right now is returned.
+   */
   projectId: z.string().min(1),
   pinnedAt: IsoTimestampSchema,
 });
@@ -147,3 +213,229 @@ const colorAgrees: Agrees<z.output<typeof BotColorSchema>, BotColor> = true;
 const glyphAgrees: Agrees<z.output<typeof BotGlyphSchema>, BotGlyph> = true;
 void colorAgrees;
 void glyphAgrees;
+
+/**
+ * CAN-9953: shared Bot-proposal allow-list for "Always allow Bot changes",
+ * so main and core-daemon enforce one closed allow-list. Routine (schedule)
+ * changes no longer ask the person at all (headless, 2026-12-11).
+ */
+export const BOT_CREATE_ALWAYS_ALLOW_KEYS: ReadonlySet<string> = new Set([
+  'name',
+  'description',
+  'glyph',
+  'showInSidebar',
+  'pinnedToTop',
+  'instructions',
+]);
+
+export const BOT_UPDATE_ALWAYS_ALLOW_KEYS: ReadonlySet<string> = new Set([
+  'name',
+  'description',
+  'glyph',
+  'pins',
+  'showInSidebar',
+  'pinnedToTop',
+]);
+
+export type BotProposalGovernedChange =
+  | { kind: 'bot_create'; draftKeys: readonly string[] }
+  | { kind: 'bot_update'; patchKeys: readonly string[]; addsPins: boolean }
+  | {
+      kind: 'bot_instructions';
+      /** Null when the host could not tell: the change asks. */
+      targetRunsElevatedRoutine: boolean | null;
+    }
+  /** Wake checks, routine deletes and anything else: always a card. */
+  | { kind: 'other' };
+
+export interface BotChangeDecisionContext {
+  /** The person's switch, read by main; false whenever it can't be read. */
+  alwaysAllow: boolean;
+  /** The proposing turn is a routine run or watcher follow-up. */
+  unattended: boolean;
+}
+
+/** The keys of `value` that hold a value; `undefined` is no field. */
+export function definedBotChangeKeys(value: object): string[] {
+  return Object.entries(value)
+    .filter(([, field]) => field !== undefined)
+    .map(([key]) => key);
+}
+
+/** Whether a Bot-proposal governed change is on the CAN-9953 closed allow-list. */
+function botProposalChangeAllowListed(
+  change: BotProposalGovernedChange,
+): boolean {
+  switch (change.kind) {
+    case 'bot_create':
+      return change.draftKeys.every((key) =>
+        BOT_CREATE_ALWAYS_ALLOW_KEYS.has(key),
+      );
+    case 'bot_update':
+      return (
+        change.patchKeys.length > 0 &&
+        change.patchKeys.every((key) =>
+          BOT_UPDATE_ALWAYS_ALLOW_KEYS.has(key),
+        ) &&
+        !change.addsPins
+      );
+    case 'bot_instructions':
+      return change.targetRunsElevatedRoutine === false;
+    default:
+      return false;
+  }
+}
+
+export function botProposalChangeDecision(
+  change: BotProposalGovernedChange,
+  context: BotChangeDecisionContext,
+): 'apply' | 'ask' {
+  return context.alwaysAllow === true &&
+    context.unattended === false &&
+    botProposalChangeAllowListed(change)
+    ? 'apply'
+    : 'ask';
+}
+
+export function botProposalChangeOffersAlwaysAllow(
+  change: BotProposalGovernedChange,
+): boolean {
+  return (
+    botProposalChangeDecision(change, {
+      alwaysAllow: true,
+      unattended: false,
+    }) === 'apply'
+  );
+}
+
+/** CAN-9969: the parts of a proposed Bot change, in the order they are named. */
+export const BOT_PROPOSAL_PARTS = [
+  'bot',
+  'name',
+  'description',
+  'avatar',
+  'pins',
+  'sidebar',
+  'instructions',
+  'brief',
+] as const;
+export type BotProposalPart = (typeof BOT_PROPOSAL_PARTS)[number];
+
+/** CAN-9969: what a Bot change that was only partly applied did. */
+export interface BotProposalSavedPart {
+  /** Empty when it isn't known whether anything was. */
+  saved: BotProposalPart[];
+  /** What the change also set, not saved. */
+  rest: BotProposalPart[];
+  /** The rest's save never answered, so it may have landed too. */
+  restUnknown: boolean;
+}
+
+const PART_OF_KEY: Readonly<Record<string, BotProposalPart>> = {
+  name: 'name',
+  description: 'description',
+  glyph: 'avatar',
+  pins: 'pins',
+  showInSidebar: 'sidebar',
+  pinnedToTop: 'sidebar',
+  instructions: 'instructions',
+  brief: 'brief',
+};
+
+/** The parts the given fields of a Bot change belong to. */
+export function botProposalPartsOf(fields: object): BotProposalPart[] {
+  const parts = new Set(
+    definedBotChangeKeys(fields).map((key) => PART_OF_KEY[key]),
+  );
+  return BOT_PROPOSAL_PARTS.filter((part) => parts.has(part));
+}
+
+/**
+ * What a proposal's record says was saved (CAN-9969); null when nothing was,
+ * or when all of it was and the proposal is accepted. A record with an empty
+ * list was refused after an earlier try whose outcome never came back.
+ */
+export function botProposalSavedPart(record: {
+  readonly state: string;
+  readonly acceptStartedAt: string | null;
+  readonly saved?: readonly BotProposalPart[];
+  readonly change:
+    | { readonly kind: 'create'; readonly draft: object }
+    | { readonly kind: 'update'; readonly patch: object }
+    | { readonly kind: 'instructions' | 'wake_check' };
+}): BotProposalSavedPart | null {
+  const { change, saved } = record;
+  if (record.state === 'accepted' || saved === undefined) return null;
+  // A new Bot is saved whole, except its instructions and first message.
+  const parts =
+    change.kind === 'create'
+      ? botProposalPartsOf(change.draft).filter(
+          (part) => part === 'instructions' || part === 'brief',
+        )
+      : change.kind === 'update'
+        ? botProposalPartsOf(change.patch)
+        : [];
+  return {
+    saved: [...saved],
+    rest: parts.filter((part) => !saved.includes(part)),
+    restUnknown:
+      saved.length === 0 ||
+      (record.state === 'open' && record.acceptStartedAt !== null),
+  };
+}
+
+const PART_LABELS: Readonly<Record<BotProposalPart, string>> = {
+  bot: 'Bot',
+  name: 'name',
+  description: 'description',
+  avatar: 'avatar',
+  pins: 'pins',
+  sidebar: 'sidebar placement',
+  instructions: 'instructions',
+  brief: 'first message',
+};
+
+/** "name", "name and pins", "name, description and pins". */
+export function botProposalPartNames(
+  parts: readonly BotProposalPart[],
+): string {
+  const labels = parts.map((part) => PART_LABELS[part]);
+  const last = labels[labels.length - 1] ?? '';
+  const others = labels.slice(0, -1);
+  return others.length === 0 ? last : `${others.join(', ')} and ${last}`;
+}
+
+/**
+ * The one sentence about a change that was only partly applied (CAN-9969):
+ * the card, the chat's notice and the agent's result all show this.
+ */
+export function botProposalSavedSentence(
+  part: BotProposalSavedPart,
+  undone = false,
+): string {
+  const be = (parts: readonly BotProposalPart[]): 'was' | 'were' =>
+    parts.length > 1 || parts[0] === 'pins' || parts[0] === 'instructions'
+      ? 'were'
+      : 'was';
+  const { saved, rest, restUnknown } = part;
+  if (saved.length === 0) return "It isn't known whether the change was saved.";
+  const created = saved.includes('bot');
+  const done = created
+    ? 'The Bot was created'
+    : `The ${botProposalPartNames(saved)} ${be(saved)} saved`;
+  if (undone) return `${done}, then undone.`;
+  if (rest.length === 0) return `${done}.`;
+  if (!created)
+    return restUnknown
+      ? `${done}, but it isn't known whether the ${botProposalPartNames(rest)} ${be(rest)} changed.`
+      : `${done}, but the ${botProposalPartNames(rest)} ${be(rest)}n't changed.`;
+  if (restUnknown && rest.includes('instructions'))
+    return `${done}, but it isn't known whether its instructions were saved.`;
+  // The first message goes out only once the rest is saved (CAN-9952).
+  return `${done}, but ${[
+    ...(rest.includes('instructions')
+      ? ["its instructions weren't saved"]
+      : []),
+    ...(rest.includes('brief') ? ["its first message wasn't sent"] : []),
+  ].join(' and ')}.`;
+}

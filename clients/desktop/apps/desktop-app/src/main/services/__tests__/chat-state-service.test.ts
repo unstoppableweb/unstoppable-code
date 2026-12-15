@@ -1,3 +1,4 @@
+import type { ChatTabSettingsPatch } from '@canopy/desktop-shared/types';
 import { projectRemoteControlPlanReview } from '../remote-control-plan-review';
 import { subscribeDesktopSessionSnapshotInvalidation } from '../desktop-session-snapshot-invalidation';
 import { withWorkflowSettingsSelection } from '../../pipeline-editor/workflow-settings-commit';
@@ -207,6 +208,7 @@ import {
   isInitialChatTitleEligible,
   isNativeVisualToolResultEvent,
   preserveProviderVisualReferences,
+  type TrustedChatCommandExecutionOptions,
 } from '../chat-state-service';
 import {
   ChatSendAdmissionRefusedError,
@@ -340,6 +342,7 @@ import {
 } from '../../lib/workspace-target-exclusion';
 import type { PrimaryChatProtectedOperation } from '@canopy/protocol/chat-targets';
 import type * as PrimaryChatModule from '../../bots/primary-chat';
+import { liveShareQuoteMarker } from '@canopy/protocol/untrusted-quote';
 
 type PrimaryChatGuard = Pick<
   typeof PrimaryChatModule,
@@ -633,6 +636,18 @@ const mockInputDeliveryOutcomes: SessionDiagnosticRecord[] = [];
 let mockReplayViewsOpened = 0;
 let mockBeforeReplayedDescriptor: (() => Promise<void>) | undefined;
 
+import type * as InProcessPlanWrites from '../../__tests__/helpers/in-process-plan-writes';
+
+// No daemon process here: tracked-plans writes run the daemon's own writer in
+// process (CAN-9910).
+jest.mock('../../lib/daemon-plan-write-route', () =>
+  jest
+    .requireActual<
+      typeof InProcessPlanWrites
+    >('../../__tests__/helpers/in-process-plan-writes')
+    .inProcessPlanWriteRoute(),
+);
+
 jest.mock(
   '@canopy/core-runtime/node/chat/storage/chat-delta-journal/reader',
   () => {
@@ -660,6 +675,19 @@ jest.mock(
     };
   },
 );
+
+// CAN-10119: a steered send resolves an attached live share message too.
+const mockQuoteLiveShareComment = jest.fn<
+  Promise<{ commentId: string; authorName: string; text: string }>,
+  [{ projectId: string; entryId: string; chatId: string }, string]
+>(() => Promise.reject(new Error('not set')));
+jest.mock('../../canopy-runtime/daemon-live-share-comment-route', () => ({
+  quoteLiveShareCommentInDaemon: (
+    chat: { projectId: string; entryId: string; chatId: string },
+    commentId: string,
+  ): Promise<{ commentId: string; authorName: string; text: string }> =>
+    mockQuoteLiveShareComment(chat, commentId),
+}));
 
 jest.mock('../../lib/chat-input-delivery-diagnostics', () => {
   const actual = jest.requireActual<typeof InputDeliveryDiagnosticsModule>(
@@ -1149,6 +1177,60 @@ function envelope<T extends ChatCommand>(
 // and its slowest tests take 3.5-5 s. Under a loaded two-worker CI run that
 // crossed Jest's default 5 s (`preserves watcher display metadata ...`).
 jest.setTimeout(60_000);
+
+let mockAccountKey = 'initial';
+const mockPersistentModel = 'gpt-6.3-astra';
+const mockPersistentCatalog = () => ({
+  generation: 4,
+  status: 'ready',
+  fetchedAt: Date.now() - 1,
+  expiresAt: Date.now() + 300_000,
+  truncated: false,
+  denials: [],
+  models: [
+    {
+      id: mockPersistentModel,
+      model: mockPersistentModel,
+      hidden: false,
+      reasoningEfforts: ['persistent'],
+    },
+  ],
+});
+const mockPersistentSnapshot = jest.fn(mockPersistentCatalog);
+const mockReadPersistentCatalog = jest.fn(() =>
+  Promise.resolve(mockPersistentSnapshot()),
+);
+const mockPersistentRoute = jest.fn(({ model }: { model: string }) =>
+  Promise.resolve({
+    modelSelection: 'explicit',
+    runtimeModel: model,
+    equivalentModels: [],
+    modelSource: 'codex-managed',
+    harness: 'codex',
+    routeProfile: 'codex-native',
+  }),
+);
+const mockPersistentAuth = jest.fn(() =>
+  Promise.resolve({ authenticated: true }),
+);
+jest.mock('../../model-routing/codex-account-models', () => ({
+  ...jest.requireActual<object>('../../model-routing/codex-account-models'),
+  getCodexSpeedCatalogSnapshot: () => mockPersistentSnapshot(),
+  readCodexSpeedCatalog: () => mockReadPersistentCatalog(),
+}));
+jest.mock('@canopy/core-runtime/node/agent/providers/codex', () => ({
+  ...jest.requireActual<object>(
+    '@canopy/core-runtime/node/agent/providers/codex',
+  ),
+  predictCodexSpeedRouteFacts: (input: { model: string }) =>
+    mockPersistentRoute(input),
+}));
+jest.mock('../../auth/provider-auth-state', () => ({
+  ...jest.requireActual<object>('../../auth/provider-auth-state'),
+  peekFreshProviderNativeAuthAvailability: () => ({ codex: true }),
+  peekProviderAccountIdentity: () => ({ providerAccountKey: mockAccountKey }),
+  getCachedCodexAuthStatusObserved: () => mockPersistentAuth(),
+}));
 
 describe('chat state service', () => {
   const activation: McpActivationRecord = {
@@ -2687,6 +2769,402 @@ describe('chat state service', () => {
       ),
     ).resolves.toMatchObject({ outcome: 'applied', revision: 1 });
   }
+
+  describe('Persistent send admission', () => {
+    async function createCodexChat(
+      target: ChatStateService,
+      thinkingLevel: 'low' | 'persistent' = 'low',
+    ): Promise<void> {
+      await expect(
+        target.command(
+          envelope('create-codex', {
+            type: 'chat.create_tab',
+            tabId: 'chat-1',
+            title: 'Codex chat',
+            providerType: 'codex',
+            model: 'gpt-6.3-astra',
+            modelConfig: { thinkingLevel },
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+    }
+
+    const selectPersistent = () =>
+      envelope('select-persistent', {
+        type: 'chat.patch_tab_settings',
+        tabId: 'chat-1',
+        patch: { modelConfig: { thinkingLevel: 'persistent' } },
+      });
+    afterEach(() => {
+      mockAccountKey = 'initial';
+      mockPersistentSnapshot
+        .mockReset()
+        .mockImplementation(mockPersistentCatalog);
+      mockReadPersistentCatalog
+        .mockReset()
+        .mockImplementation(() => Promise.resolve(mockPersistentSnapshot()));
+      mockPersistentRoute.mockClear();
+      mockPersistentAuth.mockClear();
+    });
+    it('judges Auto on the merged nested effort, and lets a stale choice be cleared', async () => {
+      const { target } = serviceWithRepository();
+      await createCodexChat(target, 'persistent');
+      mockPersistentSnapshot.mockImplementation(() => ({
+        ...mockPersistentCatalog(),
+        models: [],
+      }));
+      const patch = (id: string, settings: ChatTabSettingsPatch) =>
+        target.command(
+          envelope(id, {
+            type: 'chat.patch_tab_settings',
+            tabId: 'chat-1',
+            patch: settings,
+          }),
+        );
+      await expect(
+        patch('auto', { thinkingLevel: 'high', modelSelectionMode: 'auto' }),
+      ).resolves.toMatchObject({ outcome: 'rejected' });
+      const saved = (await target.getState(SCOPE)).tabsFile.tabs[0];
+      expect(saved?.modelSelectionMode).toBeUndefined();
+      expect(saved?.modelConfig?.thinkingLevel).toBe('persistent');
+      await expect(
+        patch('speed', { modelConfig: { speed: 'fast' } }),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect(
+        (await target.getState(SCOPE)).tabsFile.tabs[0]?.modelConfig,
+      ).toMatchObject({ thinkingLevel: 'persistent', speed: 'fast' });
+      await expect(
+        patch('clear', {
+          modelConfig: { thinkingLevel: 'high' },
+          modelSelectionMode: 'auto',
+        }),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect((await target.getState(SCOPE)).tabsFile.tabs[0]).toMatchObject({
+        modelSelectionMode: 'auto',
+        modelConfig: { thinkingLevel: 'high', speed: 'fast' },
+      });
+    });
+    it.each([
+      'unlisted',
+      'foreign',
+      'different model',
+      'signed out',
+      'account changed',
+      'identity changed before publication',
+      'expired',
+      'revoked',
+    ] as const)(
+      'does not save Persistent when the native proof is %s',
+      async (kind) => {
+        const { target } = serviceWithRepository();
+        await createCodexChat(target);
+        const catalog = mockPersistentCatalog();
+        mockPersistentSnapshot.mockImplementation(() => catalog);
+        if (kind === 'unlisted') catalog.models[0].reasoningEfforts = ['high'];
+        if (kind === 'signed out')
+          mockPersistentAuth.mockResolvedValueOnce({ authenticated: false });
+        if (kind === 'foreign' || kind === 'different model')
+          mockPersistentRoute.mockResolvedValueOnce({
+            modelSelection: 'explicit',
+            runtimeModel:
+              kind === 'foreign' ? mockPersistentModel : 'gpt-6-sol',
+            equivalentModels: [],
+            modelSource: 'codex-managed',
+            harness: 'codex',
+            routeProfile: kind === 'foreign' ? 'account-proxy' : 'codex-native',
+          });
+        if (kind === 'account changed')
+          mockReadPersistentCatalog.mockImplementationOnce(() => {
+            catalog.generation++;
+            return Promise.resolve(catalog);
+          });
+        const result = await target.command(selectPersistent(), {
+          canCommitSettings: () => {
+            if (kind === 'identity changed before publication')
+              mockAccountKey = 'replacement';
+            if (kind === 'expired') catalog.expiresAt = Date.now() - 1;
+            if (kind === 'revoked') catalog.models = [];
+            return true;
+          },
+        });
+        expect(result.outcome).toBe('rejected');
+        expect(
+          (await target.getState(SCOPE)).tabsFile.tabs[0]?.modelConfig
+            ?.thinkingLevel,
+        ).toBe('low');
+      },
+    );
+    it('does not apply a delayed Persistent lookup to another selected model', async () => {
+      const { target } = serviceWithRepository();
+      await createCodexChat(target);
+      mockReadPersistentCatalog.mockImplementationOnce(async () => {
+        await expect(
+          target.command(
+            envelope('move-model', {
+              type: 'chat.set_model',
+              tabId: 'chat-1',
+              model: 'gpt-6-sol',
+              providerType: 'codex',
+            }),
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        return mockPersistentCatalog();
+      });
+      await expect(target.command(selectPersistent())).resolves.toMatchObject({
+        outcome: 'rejected',
+      });
+      expect((await target.getState(SCOPE)).tabsFile.tabs[0]).toMatchObject({
+        model: 'gpt-6-sol',
+        modelConfig: { thinkingLevel: 'low' },
+      });
+    });
+    it.each([
+      'create',
+      'send',
+      'same-model change',
+      'new trusted chat',
+    ] as const)(
+      'does not persist unconfirmed effort through %s',
+      async (kind) => {
+        const { target } = serviceWithRepository();
+        if (kind !== 'create' && kind !== 'new trusted chat')
+          await createCodexChat(target);
+        mockPersistentSnapshot.mockImplementation(() => ({
+          ...mockPersistentCatalog(),
+          models: [],
+        }));
+        const settings = {
+          modelConfig: { thinkingLevel: 'persistent' as const },
+        };
+        if (kind === 'new trusted chat') {
+          await expect(
+            target.ensureChatForTrustedSend({
+              ...SCOPE,
+              chatId: 'chat-1',
+              userMessageId: 'trusted',
+              text: 'Hello',
+              providerType: 'codex',
+              model: mockPersistentModel,
+              ...settings,
+            }),
+          ).rejects.toThrow('Persistent');
+        } else {
+          const command: ChatCommand =
+            kind === 'create'
+              ? {
+                  type: 'chat.create_tab',
+                  tabId: 'chat-1',
+                  model: mockPersistentModel,
+                  providerType: 'codex',
+                  ...settings,
+                }
+              : kind === 'send'
+                ? {
+                    type: 'chat.send_message',
+                    chatId: 'chat-1',
+                    userMessageId: 'send',
+                    text: 'Hello',
+                    ...settings,
+                  }
+                : {
+                    type: 'chat.set_model',
+                    tabId: 'chat-1',
+                    model: mockPersistentModel,
+                    providerType: 'codex',
+                    settings: {
+                      ...settings,
+                      thinkingLevel: 'persistent',
+                      codexFastModeEnabled: false,
+                      interfaceMode: null,
+                    },
+                  };
+          await expect(
+            target.command(envelope('unconfirmed', command)),
+          ).resolves.toMatchObject({ outcome: 'rejected' });
+        }
+        const state = await target.getState(SCOPE);
+        expect(state.tabsFile.tabs[0]?.modelConfig?.thinkingLevel).not.toBe(
+          'persistent',
+        );
+        expect(dispatched).toEqual([]);
+      },
+    );
+    it('clears stale Persistent on a model switch even when the old settings are echoed', async () => {
+      const { target } = serviceWithRepository();
+      await createCodexChat(target, 'persistent');
+      mockPersistentSnapshot.mockImplementation(() => ({
+        ...mockPersistentCatalog(),
+        models: [],
+      }));
+      await expect(
+        target.command(
+          envelope('clear-stale-model', {
+            type: 'chat.set_model',
+            tabId: 'chat-1',
+            model: 'gpt-6-sol',
+            providerType: 'codex',
+            settings: {
+              thinkingLevel: 'persistent',
+              modelConfig: { thinkingLevel: 'persistent' },
+              codexFastModeEnabled: false,
+              interfaceMode: null,
+            },
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      const saved = (await target.getState(SCOPE)).tabsFile.tabs[0];
+      expect(saved?.model).toBe('gpt-6-sol');
+      expect(saved?.thinkingLevel).toBeUndefined();
+      expect(saved?.modelConfig?.thinkingLevel).toBeUndefined();
+    });
+    it.each(['claude', 'codex'] as const)(
+      'judges a legacy slash prompt against the saved %s route',
+      async (provider) => {
+        const { target } = serviceWithRepository();
+        if (provider === 'codex') await createCodexChat(target);
+        else await createChat(target);
+        const text = '/persistent Explain this';
+        const result = await target.command(
+          envelope('legacy-slash', {
+            type: 'chat.send_message',
+            chatId: 'chat-1',
+            userMessageId: 'legacy-slash-prompt',
+            text,
+          }),
+          {
+            legacyCodexEffort: true,
+            remoteInput: true,
+            canCommitSend: () => true,
+          },
+        );
+        if (provider === 'claude') {
+          expect(result.outcome).toBe('applied');
+          expect(dispatched.map((request) => request.text)).toEqual([text]);
+        } else {
+          expect(result).toMatchObject({
+            outcome: 'rejected',
+            reason: expect.stringContaining('Persistent effort'),
+          });
+          expect(dispatched).toEqual([]);
+          const state = await target.getState(SCOPE);
+          expect(state.runtimeByChatId['chat-1']?.queuedMessages ?? []).toEqual(
+            [],
+          );
+        }
+      },
+    );
+
+    const slashSend = () =>
+      envelope('slash-send', {
+        type: 'chat.send_message',
+        chatId: 'chat-1',
+        userMessageId: 'slash-input',
+        text: '/persistent Explain this',
+      });
+
+    it('does not turn slash command text into a Live Share attachment', async () => {
+      const { target } = serviceWithRepository();
+      await createCodexChat(target);
+      const marker = liveShareQuoteMarker(
+        'cccccccc-cccc-4ccc-8ccc-000000000001',
+      );
+      await expect(
+        target.command(
+          envelope('slash-quote', {
+            type: 'chat.send_message',
+            chatId: 'chat-1',
+            userMessageId: 'slash-quote',
+            text: `/persistent ${marker}\nCheck this.`,
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'rejected' });
+      expect(dispatched).toEqual([]);
+    });
+
+    it('applies a slash prompt once without changing the saved effort', async () => {
+      const { target } = serviceWithRepository();
+      await createCodexChat(target);
+      await expect(target.command(slashSend())).resolves.toMatchObject({
+        outcome: 'applied',
+      });
+      expect(dispatched).toMatchObject([
+        {
+          text: 'Explain this',
+          modelConfig: { thinkingLevel: 'persistent' },
+          turnOverride: { modelConfig: { thinkingLevel: 'persistent' } },
+        },
+      ]);
+      const state = await target.getState(SCOPE);
+      expect(state.tabsFile.tabs[0]?.modelConfig?.thinkingLevel).toBe('low');
+    });
+
+    it('refuses a slash prompt if authorization outlives the account proof', async () => {
+      const { target } = serviceWithRepository({
+        authorizeSend: async () => {
+          mockAccountKey = 'replacement';
+        },
+      });
+      await createCodexChat(target);
+      await expect(target.command(slashSend())).resolves.toMatchObject({
+        outcome: 'rejected',
+      });
+      expect(dispatched).toEqual([]);
+    });
+
+    it('keeps an agent follow-up literal on a chat already using Persistent', async () => {
+      const validation = jest
+        .spyOn(senderContext, 'revalidateAgentSenderRequest')
+        .mockResolvedValue(undefined);
+      try {
+        const { target } = serviceWithRepository();
+        await createCodexChat(target, 'persistent');
+        const request = reviewAgentRequest('agent-input');
+        const text = '/persistent Explain this';
+        await expect(
+          target.command(
+            envelope('agent-follow-up', {
+              type: 'chat.send_message',
+              chatId: request.chatId,
+              userMessageId: request.userMessageId,
+              agentSent: request.agentSent,
+              agentSenderProvenance: request.agentSenderProvenance,
+              hiddenContext: request.hiddenContext,
+              text,
+            }),
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        expect(dispatched).toMatchObject([
+          { text, modelConfig: { thinkingLevel: 'persistent' } },
+        ]);
+        expect(dispatched[0].turnOverride).toBeUndefined();
+      } finally {
+        validation.mockRestore();
+      }
+    });
+
+    it('refuses Auto before committing an inherited Persistent send', async () => {
+      const { target } = serviceWithRepository();
+      await createCodexChat(target, 'persistent');
+      await expect(
+        target.command(
+          envelope('send-auto', {
+            type: 'chat.send_message',
+            chatId: 'chat-1',
+            userMessageId: 'auto-prompt',
+            text: 'Explain this',
+            modelSelectionMode: 'auto',
+          }),
+        ),
+      ).resolves.toMatchObject({
+        outcome: 'rejected',
+        reason: 'Choose another effort level before using Auto.',
+      });
+      const state = await target.getState(SCOPE);
+      expect(state.tabsFile.tabs[0]?.modelSelectionMode).toBeUndefined();
+      expect(state.runtimeByChatId['chat-1']?.queuedMessages ?? []).toEqual([]);
+      expect(dispatched).toEqual([]);
+    });
+  });
 
   describe('a tool call carrying a credential (CAN-9834)', () => {
     // A GitHub-shaped token and a bearer header in one Bash command line.
@@ -6780,7 +7258,16 @@ describe('chat state service', () => {
         dispatch: undefined,
       });
       chatStateServiceModule.resetChatStateServiceForTests(target);
-      await createChat(target);
+      if (firstRequest.providerType === 'codex')
+        await target.command(
+          envelope('create-codex', {
+            type: 'chat.create_tab',
+            tabId: 'chat-1',
+            providerType: 'codex',
+            model: 'gpt-6.3-astra',
+          }),
+        );
+      else await createChat(target);
       let nextId = 0;
       const queue = stateBackedQueue(
         target,
@@ -9099,6 +9586,116 @@ describe('chat state service', () => {
         ).rejects.toThrow('The queued message changed');
         expect(turn.cancels).toBe(0);
         expect(turn.dispatchedTexts).toEqual([]);
+      } finally {
+        f.queue.resetForTests();
+      }
+    });
+
+    it('keeps an admitted legacy Run now compatible while interrupting its predecessor', async () => {
+      let enteredCancel = (): void => undefined;
+      let finishCancel = (): void => undefined;
+      const cancelling = new Promise<void>((resolve) => {
+        enteredCancel = resolve;
+      });
+      const turn = {
+        live: true,
+        dispatchedTexts: [] as string[],
+        cancels: 0,
+        onCancel: (options?: { beforeInterrupt?: () => void }): void => {
+          options?.beforeInterrupt?.();
+          enteredCancel();
+        },
+        cancelGate: new Promise<void>((resolve) => {
+          finishCancel = resolve;
+        }),
+      };
+      const f = await queuedChat(turn, {
+        providerType: 'codex',
+        model: 'gpt-6.3-astra',
+      });
+      const force = f.target.command(
+        envelope('legacy-run-now', {
+          type: 'chat.force_queued_message',
+          chatId: chat.chatId,
+          queuedMessageId: 'row-1',
+        }),
+        {
+          legacyCodexEffort: true,
+          canCommitSend: () => true,
+          remoteInput: true,
+        },
+      );
+      void force.catch(() => undefined);
+      try {
+        await cancelling;
+        const choice = await f.target
+          .command(
+            envelope('select-persistent-during-run-now', {
+              type: 'chat.patch_tab_settings',
+              tabId: chat.chatId,
+              patch: { modelConfig: { thinkingLevel: 'persistent' } },
+            }),
+          )
+          .catch((error: unknown) => error);
+        turn.live = false;
+        finishCancel();
+        await expect(force).resolves.toMatchObject({ outcome: 'applied' });
+        expect(choice).toMatchObject({
+          outcome: 'rejected',
+          reason: expect.stringContaining('before selecting Persistent'),
+        });
+        expect(turn.cancels).toBe(1);
+        expect(turn.dispatchedTexts).toEqual(['First queued']);
+        expect(f.liveRows()).toEqual([{ id: 'row-2', text: 'Second queued' }]);
+        const runtime = (await f.repository.getState(SCOPE)).runtimeByChatId[
+          chat.chatId
+        ];
+        expect(runtime?.queuedMessages).toMatchObject([
+          { id: 'row-1', dispatching: true },
+          { id: 'row-2' },
+        ]);
+        await expect(
+          f.target.command(
+            envelope('select-persistent-after-run-now', {
+              type: 'chat.patch_tab_settings',
+              tabId: chat.chatId,
+              patch: { modelConfig: { thinkingLevel: 'persistent' } },
+            }),
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        turn.live = true;
+        await expect(
+          f.target.command(
+            envelope('force-after-persistent', {
+              type: 'chat.force_queued_message',
+              chatId: chat.chatId,
+              queuedMessageId: 'row-2',
+            }),
+            { legacyCodexEffort: true, canCommitSend: () => true },
+          ),
+        ).resolves.toMatchObject({ outcome: 'rejected' });
+        expect(turn.cancels).toBe(1);
+      } finally {
+        finishCancel();
+        await force.catch(() => undefined);
+        f.queue.resetForTests();
+      }
+    });
+
+    it('keeps a legacy queue editor out of the saved dispatch capabilities', async () => {
+      const f = await queuedChat();
+      try {
+        const text = '/persistent Text for an ordinary Claude turn';
+        await expect(
+          f.target.command(editFirstRow('legacy-literal-edit', text), {
+            legacyCodexEffort: true,
+            canCommitSend: () => true,
+            remoteInput: true,
+          }),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        const saved = await savedFirstRow(f);
+        expect(saved).toMatchObject({ text, remoteInput: true });
+        expect(saved?.legacyCodexEffort).toBeUndefined();
       } finally {
         f.queue.resetForTests();
       }
@@ -14289,6 +14886,25 @@ describe('chat state service', () => {
     throw new Error('Provider-history reconciliation did not settle');
   }
 
+  it("resolves an owner's attached live share message on a steered send, as at a turn's start (CAN-10119)", async () => {
+    const commentId = 'bbbbbbbb-bbbb-4bbb-8bbb-000000000001';
+    mockQuoteLiveShareComment.mockImplementation((chat, id) =>
+      chat.chatId === 'chat-1' && id === commentId
+        ? Promise.resolve({
+            commentId,
+            authorName: 'priya@example.com',
+            text: '<quoted_message author="priya@example.com">"steer-canary-41d"</quoted_message>',
+          })
+        : Promise.reject(new Error('not found')),
+    );
+    const f = await deliveryFixture({ initiationSource: 'user' });
+    f.request.text = `${liveShareQuoteMarker(commentId)}\nUse equal jitter.`;
+    await f.steer();
+    const steered = f.submittedCalls.at(-1)?.text ?? '';
+    expect(steered).toContain('steer-canary-41d');
+    expect(steered).toContain('Use equal jitter.');
+  });
+
   it('reconciles a found attempt through pickup and consumes the restored queue copy', async () => {
     const instruction = { id: 'history-instruction', text: 'Apply once' };
     const f = await deliveryFixture({
@@ -16382,6 +16998,9 @@ describe('chat state service', () => {
     content: Partial<
       Pick<
         ChatSendMessageRequest,
+        | 'model'
+        | 'providerType'
+        | 'modelConfig'
         | 'attachmentPaths'
         | 'attachmentPromptContexts'
         | 'fileReferences'
@@ -16638,6 +17257,41 @@ describe('chat state service', () => {
       { source: 'provider', mutationId: `seed-${questionId}` },
     );
   }
+
+  it('keeps an async question open when a legacy answer would start a Persistent turn', async () => {
+    const { target, repository } = serviceWithRepository();
+    await target.command(
+      envelope('codex-question-chat', {
+        type: 'chat.create_tab',
+        tabId: 'chat-1',
+        providerType: 'codex',
+        model: 'gpt-6.3-astra',
+        modelConfig: { thinkingLevel: 'persistent' },
+      }),
+    );
+    await seedAsyncAnswerQuestion(repository, 'legacy-async-question');
+    await expect(
+      target.command(
+        envelope(
+          'legacy-async-answer',
+          asyncAnswerCommand('legacy-async-question'),
+        ),
+        {
+          remoteInput: true,
+          legacyCodexEffort: true,
+          canCommitSend: () => true,
+        },
+      ),
+    ).resolves.toMatchObject({
+      outcome: 'rejected',
+      reason: expect.stringContaining('Persistent effort'),
+    });
+    const pending = (await target.getState(SCOPE)).tabsFile
+      .pendingQuestions?.[0];
+    expect(pending?.requestId).toBe('legacy-async-question');
+    expect(pending?.answeredAt).toBeUndefined();
+    expect(dispatched).toEqual([]);
+  });
 
   it.each(['pending', 'cancelled', 'unknown'] as const)(
     'deduplicates a watcher retry after %s steering admission',
@@ -25664,6 +26318,37 @@ describe('chat state service', () => {
     ).toContain('Saved without sending');
   });
 
+  it('closing a delivery editor from a legacy controller stores no dispatch capability', async () => {
+    const f = await deliveryFixture();
+    await f.steer();
+    await f.action('edit');
+    const editing = await f.getRow();
+    await expect(
+      f.target.command(
+        envelope('legacy-close-editor', {
+          type: 'chat.input_delivery_action',
+          chatId: f.scope.chatId,
+          rowId: editing.id,
+          rowRevision: editing.revision,
+          action: 'close-editor',
+          text: 'Saved draft',
+        }),
+        {
+          remoteInput: true,
+          legacyCodexEffort: true,
+          canCommitSend: () => true,
+        },
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    expect(await f.getRow()).toMatchObject({
+      draft: 'Saved draft',
+      state: 'cancelled',
+    });
+    const { payload } = await f.getRow();
+    expect(payload.remoteInput).toBe(true);
+    expect(payload.legacyCodexEffort).toBeUndefined();
+  });
+
   describe('input delivery outcomes', () => {
     const PAYLOAD_SENTINEL = 'payload-sentinel-5f2a';
     const tick = () =>
@@ -26823,6 +27508,134 @@ describe('chat state service', () => {
     await f.action('edit');
     expect(f.withdrawal).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['local resend', 'legacy resend', 'provider handoff'] as const)(
+    'keeps a Low resend out of a one-turn Persistent session at %s',
+    async (site) => {
+      let activeTurnId = 'root-1';
+      const f = await deliveryFixture(
+        {
+          model: 'gpt-6.3-astra',
+          providerType: 'codex',
+          modelConfig: { thinkingLevel: 'low' },
+        },
+        {},
+        paths,
+        {
+          getSteeringCapabilities: () => ({
+            provider: 'codex',
+            generation: 'generation-1',
+            steer: true,
+            withdraw: false,
+            interrupt: true,
+          }),
+          getSteeringTarget: () => ({
+            sessionId: 'thread-1',
+            turnId: `native-${activeTurnId}`,
+          }),
+          getAppliedCodexThinkingLevel: (turnId) =>
+            turnId === activeTurnId
+              ? turnId === 'root-1'
+                ? 'low'
+                : 'persistent'
+              : undefined,
+        },
+      );
+      await f.repository.transact(
+        f.scope,
+        [
+          {
+            type: 'tab.metadata_patched',
+            tabId: f.scope.chatId,
+            patch: {
+              model: f.request.model,
+              providerType: f.request.providerType,
+              modelConfig: f.request.modelConfig,
+            },
+          },
+        ],
+        { source: 'provider' },
+      );
+      f.submission.mockImplementationOnce(async (_text, attemptId) => ({
+        kind: 'rejected',
+        attemptId,
+        reason: 'The provider did not accept the first attempt.',
+      }));
+      await expect(f.steer()).resolves.toBe(false);
+      const retained = await f.getRow();
+      expect(retained.state).toBe('cancelled');
+      const options: TrustedChatCommandExecutionOptions =
+        site === 'legacy resend'
+          ? {
+              legacyCodexEffort: true,
+              remoteInput: true,
+              canCommitSend: () => true,
+            }
+          : {};
+      const resend = () =>
+        f.target.command(
+          envelope('effort-resend', {
+            type: 'chat.input_delivery_action',
+            chatId: f.scope.chatId,
+            rowId: retained.id,
+            rowRevision: retained.revision,
+            action: 'resend',
+          }),
+          options,
+        );
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, jest.fn(), {
+        hasActiveProviderTurn: () => true,
+      });
+      queue.holdDrainsForStartup();
+      mockedGetChatQueueService.mockReturnValue(queue);
+      try {
+        if (site === 'provider handoff') {
+          const providerWrite = jest.fn();
+          f.submission.mockImplementationOnce(
+            async (_text, attemptId, _rowId, _target, handoff) => {
+              activeTurnId = 'persistent-turn';
+              if (handoff?.canHandoff() === false)
+                return {
+                  kind: 'rejected',
+                  attemptId,
+                  reason: 'The active turn no longer accepts steering',
+                  fallback: 'ordinary',
+                };
+              providerWrite();
+              return { kind: 'accepted', attemptId };
+            },
+          );
+          await expect(resend()).resolves.toMatchObject({ outcome: 'applied' });
+          expect(providerWrite).not.toHaveBeenCalled();
+        } else {
+          activeTurnId = 'persistent-turn';
+          await f.setRuntime('streaming', activeTurnId);
+          await expect(resend()).rejects.toThrow('Use Queue');
+          expect(await f.getRow()).toEqual(retained);
+          await expect(
+            f.target.command(
+              envelope('effort-queue', {
+                type: 'chat.input_delivery_action',
+                chatId: f.scope.chatId,
+                rowId: retained.id,
+                rowRevision: retained.revision,
+                action: 'queue',
+              }),
+              options,
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          expect(f.submission).toHaveBeenCalledTimes(1);
+        }
+        const runtime = await waitForQueuedRuntime(f.target, retained.id);
+        expect(runtime.queuedMessages).toMatchObject([
+          { request: { modelConfig: { thinkingLevel: 'low' } } },
+        ]);
+      } finally {
+        queue.resetForTests();
+      }
+    },
+  );
 
   it("refuses another computer's resend of a watcher notice, which carries this computer's hidden context (CAN-8710)", async () => {
     const sessionLookup = jest.fn<Promise<AgentSession | undefined>, []>();
@@ -29112,6 +29925,61 @@ describe('chat state service', () => {
         { type: 'file_references', references: originalFiles },
         expect.objectContaining({ type: 'text', text: 'Original message' }),
       ]),
+    });
+  });
+
+  it('reserves ordinary effort before a legacy Queue withdraws pending input', async () => {
+    const f = await deliveryFixture();
+    await f.steer();
+    await f.repository.transact(
+      f.scope,
+      [
+        {
+          type: 'tab.metadata_patched',
+          tabId: f.scope.chatId,
+          patch: {
+            model: 'gpt-6.3-astra',
+            providerType: 'codex',
+            executionHarness: 'codex',
+          },
+        },
+      ],
+      { source: 'provider' },
+    );
+    const choosePersistent = (id: string) =>
+      f.target.command(
+        envelope(id, {
+          type: 'chat.patch_tab_settings',
+          tabId: f.scope.chatId,
+          patch: { modelConfig: { thinkingLevel: 'persistent' } },
+        }),
+      );
+    let choice: unknown;
+    f.withdrawal.mockImplementation(async (attemptId) => {
+      choice = await choosePersistent('while-withdrawing').catch(
+        (error: unknown) => error,
+      );
+      return { kind: 'withdrawn', attemptId, evidenceId: 'withdraw-queue' };
+    });
+    const row = await f.getRow();
+    const result = await f.target.command(
+      envelope('legacy-withdraw', {
+        type: 'chat.input_delivery_action',
+        chatId: f.scope.chatId,
+        rowId: row.id,
+        rowRevision: row.revision,
+        action: 'queue',
+      }),
+      { legacyCodexEffort: true, remoteInput: true, canCommitSend: () => true },
+    );
+    expect(choice).toMatchObject({
+      outcome: 'rejected',
+      reason: expect.stringContaining('before selecting Persistent'),
+    });
+    expect(result.outcome).toBe('applied');
+    expect(f.withdrawal).toHaveBeenCalledTimes(1);
+    await expect(choosePersistent('after-withdrawing')).resolves.toMatchObject({
+      outcome: 'applied',
     });
   });
 
@@ -32268,6 +33136,85 @@ describe('chat state service', () => {
         'local-held',
       ]);
     });
+    it('ends a held slash prompt unsent after an account change', async () => {
+      const { target, settle } = heldService();
+      await target.command(
+        envelope('create-codex', {
+          type: 'chat.create_tab',
+          tabId: CHAT.chatId,
+          providerType: 'codex',
+          model: mockPersistentModel,
+        }),
+      );
+      await expect(
+        target.command(
+          envelope('slash-setup', {
+            type: 'chat.send_message',
+            chatId: CHAT.chatId,
+            userMessageId: 'slash-wait',
+            text: '/persistent Review the changes',
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect(target.isAwaitingWorktreeSetup(turn('slash-wait'))).toBe(true);
+      mockAccountKey = 'replacement';
+      try {
+        settle('ready');
+        await released(target, 'slash-wait');
+        await settled();
+        expect(dispatched).toEqual([]);
+        await expect(target.turnOutcome(turn('slash-wait'))).resolves.toBe(
+          'failed',
+        );
+      } finally {
+        mockAccountKey = 'initial';
+      }
+    });
+
+    it.each([true, false])(
+      'does not upgrade a held ordinary send during setup (legacy controller %s)',
+      async (legacy) => {
+        const { target, settle } = heldService();
+        await target.command(
+          envelope('create-codex', {
+            type: 'chat.create_tab',
+            tabId: CHAT.chatId,
+            providerType: 'codex',
+            model: 'gpt-6.3-astra',
+          }),
+        );
+        await expect(
+          target.command(
+            envelope('send-legacy-wait', {
+              type: 'chat.send_message',
+              chatId: CHAT.chatId,
+              userMessageId: 'legacy-wait',
+              text: 'Run once the worktree exists',
+            }),
+            legacy
+              ? { legacyCodexEffort: true, canCommitSend: () => true }
+              : {},
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        expect(target.isAwaitingWorktreeSetup(turn('legacy-wait'))).toBe(true);
+        await expect(
+          target.command(
+            envelope('local-effort', {
+              type: 'chat.patch_tab_settings',
+              tabId: CHAT.chatId,
+              patch: { modelConfig: { thinkingLevel: 'persistent' } },
+            }),
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        settle('ready');
+        await released(target, 'legacy-wait');
+        await settled();
+        expect(dispatched).toEqual([]);
+        await expect(target.turnOutcome(turn('legacy-wait'))).resolves.toBe(
+          'failed',
+        );
+      },
+    );
 
     it('ends a turn stopped while its setup is pending and never dispatches it', async () => {
       const { target, notices, settle } = heldService();
@@ -38623,6 +39570,89 @@ describe('chat state service', () => {
     ).tabsFile.tabs.find((tab) => tab.id === 'fork-target');
     expect(fork?.messages.map(({ id }) => id)).toContain('source-assistant');
   });
+
+  it.each(['high', 'medium', 'persistent'] as const)(
+    'keeps Persistent on the source of a Claude continuation requesting %s',
+    async (level) => {
+      const { target, repository } = serviceWithRepository();
+      const tabId = 'chat-1';
+      const source = {
+        id: tabId,
+        title: 'Source',
+        createdAt: '2026-01-01T00:00:00Z',
+        model: mockPersistentModel,
+        providerType: 'codex' as const,
+        executionHarness: 'codex' as const,
+        thinkingLevel: 'persistent' as const,
+        modelConfig: {
+          thinkingLevel: 'persistent' as const,
+          speed: 'fast' as const,
+          fastMode: true,
+        },
+        codexFastModeEnabled: true,
+        messages: [
+          {
+            id: 'request',
+            role: 'user' as const,
+            timestamp: 1,
+            blocks: [{ type: 'text' as const, text: 'Continue me' }],
+          },
+        ],
+      };
+      await target.replaceCompatibilityTabs(
+        SCOPE,
+        { version: 1, tabs: [source], activeTabId: tabId },
+        { authoritative: true },
+      );
+      const result = await target.command(
+        envelope('continue-persistent', {
+          type: 'chat.fork_tab',
+          sourceTabId: tabId,
+          targetTabId: 'continued',
+          cloneMode: 'continuation',
+          destinationTab: {
+            id: 'continued',
+            title: 'Destination',
+            createdAt: source.createdAt,
+            messages: [],
+            model: 'claude-opus-4-6',
+            providerType: 'claude',
+            executionHarness: 'claude',
+            ...(level === 'high'
+              ? {}
+              : {
+                  thinkingLevel: level,
+                  modelConfig: { thinkingLevel: level },
+                }),
+          },
+        }),
+      );
+      const { tabs } = (
+        await repository.getState(SCOPE, {
+          chatIds: [tabId, 'continued'],
+          fullTranscript: true,
+        })
+      ).tabsFile;
+      expect(tabs.find((t) => t.id === tabId)).toMatchObject(source);
+      const continued = tabs.find((t) => t.id === 'continued');
+      if (level === 'persistent') {
+        expect(result.outcome).toBe('rejected');
+        expect(continued).toBeUndefined();
+        return;
+      }
+      expect(result.outcome).toBe('applied');
+      expect(continued).toMatchObject({
+        providerType: 'claude',
+        messages: source.messages,
+      });
+      expect(
+        continued?.modelConfig?.thinkingLevel ??
+          continued?.thinkingLevel ??
+          'high',
+      ).toBe(level);
+      expect(continued?.codexFastModeEnabled).not.toBe(true);
+    },
+  );
 
   it('continues a full canonical transcript into target-provider metadata', async () => {
     const { target, repository } = serviceWithRepository();

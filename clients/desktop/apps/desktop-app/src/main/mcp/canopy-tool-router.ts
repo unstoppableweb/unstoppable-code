@@ -184,6 +184,16 @@ export interface CanopyWorktreeSessionRoute {
    */
   pipelineAgentActions?: { readonly executionId: string };
   /**
+   * Host-only: true only for a route that serves the turns of a real chat
+   * tab, the chat a person or a Bot sends to (CAN-10162 C4). Only such a
+   * route names its chat to the Bot mode gate, which then reads the Bots
+   * that started the turn. Pipeline steps, workers, helpers and the
+   * pipeline editor register false: a step is decided by its own step port.
+   * Required, so no registration leaves it to a default. Never restored from
+   * a persisted route.
+   */
+  chatTurn: boolean;
+  /**
    * CAN-8019: host-only, from the session's options: the automation whose
    * republish grant this chat session's turn holds. Never restored from a
    * persisted route.
@@ -1208,9 +1218,21 @@ export class CanopyToolRouter {
               projectId: route.projectId,
               worktreeId: route.worktreeId,
               chatId: route.chatId,
+              chatTurn: route.chatTurn,
             },
           }
         : {}),
+      // Every call carries the route's declaration (CAN-10162 C4): only a
+      // route that serves a real chat tab's turns is decided by the Bots
+      // that started the turn. Any other route (a pipeline step, a worker,
+      // a helper) is decided by nothing outside a Bot's project; a step has
+      // its own step port.
+      botModeChat: {
+        projectId: route.projectId,
+        worktreeId: route.worktreeId,
+        chatId: route.chatId,
+        chatTurn: route.chatTurn,
+      },
       ...(isCodeGraphInjectedToolKey(canonicalKey)
         ? {
             codeGraphRuntime: {

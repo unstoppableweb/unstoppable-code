@@ -230,6 +230,8 @@ interface ProjectableChat {
   readonly capabilitySelections?: RemoteControlChatTabPluginSelections;
   /** The part of `capabilitySelections` inherited from the workspace defaults. */
   readonly inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections;
+  /** The stamp of the defaults `capabilitySelections` used (CAN-9977). */
+  readonly capabilityDefaultsRevision?: string;
   /** Producer warnings for the (pending, else active) bundle. */
   readonly capabilityWarnings?: readonly string[];
   /** The same bundle's records of capabilities it could not carry (REG-3042). */
@@ -1226,6 +1228,9 @@ function chatSummaryOf(
           inheritedPluginSelectionsDetail: chat.inheritedCapabilitySelections,
         }
       : {}),
+    ...(chat.capabilityDefaultsRevision !== undefined
+      ? { pluginDefaultsRevision: chat.capabilityDefaultsRevision }
+      : {}),
     ...(capabilityBundles !== undefined ? { capabilityBundles } : {}),
   };
 }
@@ -2194,6 +2199,9 @@ function projectedChatsOf(
                 summary.inheritedPluginSelectionsDetail,
             }
           : {}),
+        ...(summary.pluginDefaultsRevision !== undefined
+          ? { capabilityDefaultsRevision: summary.pluginDefaultsRevision }
+          : {}),
         ...(capabilityBundles !== undefined ? { capabilityBundles } : {}),
         ...(summary.capabilityBundles?.warnings !== undefined
           ? { capabilityWarnings: summary.capabilityBundles.warnings }
@@ -3018,6 +3026,11 @@ export interface CloudChatCapabilityPatch {
    * earlier value describes defaults the chat may have moved off since.
    */
   readonly inheritedSelections?: RemoteControlChatTabPluginSelections;
+  /**
+   * Replaced like every other field, with or without `selections`: an empty
+   * selection still names its defaults (CAN-9977).
+   */
+  readonly defaultsRevision?: string;
   readonly activeDigest?: string;
   readonly pendingDigest?: string;
   readonly warnings?: readonly string[];
@@ -3068,6 +3081,7 @@ export function patchShellStateWithChatCapabilities(
               patch.selections === undefined
                 ? undefined
                 : patch.inheritedSelections,
+            capabilityDefaultsRevision: patch.defaultsRevision,
             capabilityBundles,
             capabilityWarnings: patch.warnings,
             capabilityUnavailable: patch.unavailable,

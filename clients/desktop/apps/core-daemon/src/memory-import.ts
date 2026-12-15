@@ -90,6 +90,8 @@ export interface DaemonMemoryImportOptions {
   ) => Promise<boolean>;
   /** Called once per memory an import staged into. */
   readonly notifyChanged?: (target: MemoryTarget) => void;
+  /** Arms background consolidation for each memory an import re-arms (O6). */
+  readonly rearm?: (target: MemoryTarget) => void;
 }
 
 function stopping(): CanopyOperationError {
@@ -375,6 +377,8 @@ export function createDaemonMemoryImportModule(
   function announce(result: LocalMemoryImportBatchResult): void {
     for (const scope of result.changed)
       options.notifyChanged?.(asTarget(scope));
+    if (!result.disabled)
+      for (const scope of result.rearm) options.rearm?.(asTarget(scope));
   }
 
   const externals = new KeyedOutcomes<MemoryImportExternalResult>({

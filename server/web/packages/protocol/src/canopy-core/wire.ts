@@ -15,7 +15,7 @@ import {
 } from './definitions';
 import {
   CANOPY_HOST_EXECUTION_MEMBER,
-  CanopyHostExecutionSchema,
+  canopyHostExecutionSchemaForOperation,
   canopyOperationAcceptsHostExecution,
 } from './host-execution';
 import {
@@ -395,6 +395,19 @@ function withRequestMetadata(
         withRequestMetadata(option, kind),
       ),
     });
+  // Any preprocessed object gets `_meta` on its output side; today only the
+  // Ledger's size-limited params use one. The preprocess still sees the whole
+  // request, so a Ledger query's request limit counts its `_meta` too, as the
+  // Ledger commands' already does.
+  if (
+    params instanceof z.ZodPipe &&
+    params.def.in instanceof z.ZodTransform &&
+    params.def.out instanceof z.ZodObject
+  )
+    return params.clone({
+      ...params.def,
+      out: withRequestMetadata(params.def.out, kind),
+    });
   if (!(params instanceof z.ZodObject) || '_meta' in params.shape)
     return params;
   return params.extend({
@@ -424,7 +437,8 @@ function withHostExecution(name: string, params: ZodType): ZodType {
   if (!(params instanceof z.ZodObject))
     throw new Error(`${name} needs object params to accept host execution`);
   return params.extend({
-    [CANOPY_HOST_EXECUTION_MEMBER]: CanopyHostExecutionSchema.optional(),
+    [CANOPY_HOST_EXECUTION_MEMBER]:
+      canopyHostExecutionSchemaForOperation(name).optional(),
   });
 }
 

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { readDisplayPreferences } from '@/lib/mountReads';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 
 export type NativeProviderAccounts = NonNullable<
@@ -22,12 +23,17 @@ export function useNativeProviderAccounts(): NativeProviderAccounts {
     useState<NativeProviderAccounts>(lastReadAccounts);
 
   useEffect(() => {
-    let cancelled = false;
+    let revision = 0;
     const read = async (): Promise<void> => {
+      const current = ++revision;
       try {
         // Optional access throughout: lab and test mounts render the composer
         // without the full preload bridge.
-        const preferences = await window.api?.loadPreferences?.();
+        const preferences =
+          typeof window.api?.loadPreferences === 'function'
+            ? await readDisplayPreferences(current === 1 ? 'mount' : 'refresh')
+            : undefined;
+        if (current !== revision) return;
         const next = preferences?.nativeProviderAccounts ?? {};
         // The last read seeds the next mount, and an equal answer keeps the
         // held record: a switch remounts the composer, which rendered it
@@ -35,9 +41,7 @@ export function useNativeProviderAccounts(): NativeProviderAccounts {
         if (JSON.stringify(next) !== JSON.stringify(lastReadAccounts)) {
           lastReadAccounts = next;
         }
-        if (!cancelled) {
-          setAccounts(lastReadAccounts);
-        }
+        setAccounts(lastReadAccounts);
       } catch {
         // Keep the last value; a failed read must not revert routing.
       }
@@ -47,7 +51,7 @@ export function useNativeProviderAccounts(): NativeProviderAccounts {
       void read();
     });
     return (): void => {
-      cancelled = true;
+      revision++;
       unsubscribe?.();
     };
   }, []);

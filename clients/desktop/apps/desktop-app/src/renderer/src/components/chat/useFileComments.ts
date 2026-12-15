@@ -6,6 +6,7 @@ import type {
   ChatSendMessageRequest,
   FileAnnotationDocument,
   FileAnnotationsApi,
+  FileAnnotationsUpdatedEvent,
   ReviewAnnotation,
   ReviewComment,
   ReviewCommentAnchor,
@@ -385,6 +386,20 @@ export function dismissSessionAnnotation(
     });
 }
 
+export function receiveFileAnnotationUpdate(
+  session: CommentSession,
+  event: FileAnnotationsUpdatedEvent,
+): void {
+  if (
+    event.projectId === session.projectId &&
+    event.worktreeId === session.worktreeId &&
+    // Initially the tab path, then the configured spelling main publishes.
+    event.document.filePath === session.acknowledged.filePath
+  ) {
+    acknowledge(session, event.document);
+  }
+}
+
 export function useFileComments(
   projectId: string,
   worktreeId: string,
@@ -438,13 +453,7 @@ export function useFileComments(
         // loaded. A later update event can still restore the shared state.
       });
     const unsubscribe = window.api.fileAnnotations.onUpdated((event) => {
-      if (
-        event.projectId === projectId &&
-        event.worktreeId === worktreeId &&
-        event.document.filePath === filePath
-      ) {
-        acknowledge(session, event.document);
-      }
+      receiveFileAnnotationUpdate(session, event);
     });
     return (): void => {
       // Edits already queued still save; the view stops following them.

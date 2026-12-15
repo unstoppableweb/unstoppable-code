@@ -49,12 +49,12 @@ async function resolveOwnedPackage(
     throw new AutomationCatalogError(
       400,
       'INVALID_PACKAGE',
-      'Package must come from an Automation share you own',
+      'Package must come from a workflow share you own',
       [
         {
           path: 'packageDigest',
           code: 'invalid_package',
-          message: 'Select a package from one of your Automation shares',
+          message: 'Select a package from one of your workflow shares',
         },
       ],
     );
@@ -104,7 +104,7 @@ function translateUnique(error: unknown): never {
     throw new AutomationCatalogError(
       409,
       'DUPLICATE_AUTOMATION',
-      'A curated automation with this key or upstream identity already exists',
+      'A curated workflow with this key or upstream identity already exists',
     );
   }
   throw error;
@@ -125,7 +125,7 @@ async function extractMetadata(
     throw new AutomationCatalogError(
       400,
       'INVALID_AUTOMATION',
-      'Automation validation failed',
+      'Workflow validation failed',
       [
         {
           path: 'packageDigest',
@@ -149,7 +149,7 @@ async function extractMetadata(
       throw new AutomationCatalogError(
         400,
         'INVALID_AUTOMATION',
-        'Automation validation failed',
+        'Workflow validation failed',
         error.issues,
       );
     }
@@ -168,13 +168,13 @@ async function assertNotRetiredChatForm(
     throw new AutomationCatalogError(
       400,
       'INVALID_AUTOMATION',
-      'Automation validation failed',
+      'Workflow validation failed',
       [
         {
           path: 'automation.action.type',
           code: 'chat_form_retired',
           message:
-            'Use the workflow form an updated app shares for this automation',
+            'Use the workflow form an updated app shares for this schedule',
         },
       ],
     );
@@ -278,14 +278,14 @@ export async function updateCuratedAutomation(
         throw new AutomationCatalogError(
           404,
           'NOT_FOUND',
-          'Curated automation not found',
+          'Curated workflow not found',
         );
       }
       if (existing.revision !== expectedRevision) {
         throw new AutomationCatalogError(
           412,
           'REVISION_CONFLICT',
-          'This automation changed. Reload it before saving.',
+          'This workflow changed. Reload it before saving.',
           [
             {
               path: 'revision',

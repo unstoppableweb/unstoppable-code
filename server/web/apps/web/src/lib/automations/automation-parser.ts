@@ -2,6 +2,9 @@ import { createHash } from 'crypto';
 import { serializedByteLength } from '@canopy/protocol/agents';
 import {
   MAX_SHARED_AUTOMATION_BYTES,
+  SHARED_AUTOMATION_READER_VERSION,
+  SHARED_AUTOMATION_READER_VERSION_HEADER,
+  automationForReader,
   canonicalizeSharedAutomationPrompt,
   sharedAutomationPromptSpansError,
   validateSharedAutomationDocument,
@@ -14,7 +17,11 @@ import {
   type SharedAutomationTrigger,
   type SharedAutomationTriggerKind,
 } from '@canopy/protocol/automations';
-import { normalizeShareablePluginRef } from '@canopy/protocol/plugins';
+import {
+  normalizePinnedShareablePluginRef,
+  normalizeShareablePluginRef,
+  type PinnedShareablePluginRef,
+} from '@canopy/protocol/plugins';
 import type { ConfiguredPromptReference } from '@canopy/protocol/configured-prompt-references';
 
 export interface ParsedSharedAutomation {
@@ -142,8 +149,24 @@ function canonicalizePipelineDependencies(
   return canonical;
 }
 
+/**
+ * CAN-10044 rule A1: a publication keeps each valid GitHub pin; every other
+ * parse rebuilds refs unpinned, as before.
+ */
+function canonicalPlugins(
+  plugins: readonly PinnedShareablePluginRef[],
+  keepPluginPins: boolean,
+): PinnedShareablePluginRef[] {
+  return plugins.map((plugin) =>
+    keepPluginPins
+      ? normalizePinnedShareablePluginRef(plugin)
+      : normalizeShareablePluginRef(plugin),
+  );
+}
+
 function canonicalizeAction(
   action: SharedAutomationAction,
+  keepPluginPins: boolean,
 ): SharedAutomationAction {
   switch (action.type) {
     case 'app_advisor_prompt': {
@@ -162,9 +185,7 @@ function canonicalizeAction(
         ...(promptReferences !== undefined ? { promptReferences } : {}),
         ...(pipelineDependencies !== undefined ? { pipelineDependencies } : {}),
         ...(modelConfig !== undefined ? { modelConfig } : {}),
-        plugins: action.plugins.map((plugin) =>
-          normalizeShareablePluginRef(plugin),
-        ),
+        plugins: canonicalPlugins(action.plugins, keepPluginPins),
       };
     }
     case 'standalone_prompt': {
@@ -184,9 +205,7 @@ function canonicalizeAction(
         ...(promptReferences !== undefined ? { promptReferences } : {}),
         ...(pipelineDependencies !== undefined ? { pipelineDependencies } : {}),
         ...(modelConfig !== undefined ? { modelConfig } : {}),
-        plugins: action.plugins.map((plugin) =>
-          normalizeShareablePluginRef(plugin),
-        ),
+        plugins: canonicalPlugins(action.plugins, keepPluginPins),
       };
     }
     case 'worktree_prompt': {
@@ -209,9 +228,7 @@ function canonicalizeAction(
         ...(promptReferences !== undefined ? { promptReferences } : {}),
         ...(pipelineDependencies !== undefined ? { pipelineDependencies } : {}),
         ...(modelConfig !== undefined ? { modelConfig } : {}),
-        plugins: action.plugins.map((plugin) =>
-          normalizeShareablePluginRef(plugin),
-        ),
+        plugins: canonicalPlugins(action.plugins, keepPluginPins),
         ...(action.planMode !== undefined ? { planMode: action.planMode } : {}),
         ...(action.interfaceMode !== undefined
           ? { interfaceMode: action.interfaceMode }
@@ -307,13 +324,14 @@ function canonicalizePipelineRef(
 
 function canonicalizeAutomation(
   automation: SharedAutomationDocument,
+  keepPluginPins: boolean,
 ): SharedAutomationDocument {
   return {
     version: automation.version,
     name: automation.name.trim(),
     description: automation.description,
     trigger: canonicalizeTrigger(automation.trigger),
-    action: canonicalizeAction(automation.action),
+    action: canonicalizeAction(automation.action, keepPluginPins),
     ...(automation.targetRequirement !== undefined
       ? {
           targetRequirement: {
@@ -336,21 +354,51 @@ function canonicalizeAutomation(
   };
 }
 
+/**
+ * The shared automation reader version a request reads (CAN-10044): a plain
+ * decimal of at least 1, capped at this build's version. Anything else is 1,
+ * a reader that doesn't read plugin pins.
+ */
+export function automationReaderVersion(request: Request): number {
+  const value = request.headers.get(SHARED_AUTOMATION_READER_VERSION_HEADER);
+  if (value === null || !/^[1-9][0-9]{0,8}$/.test(value)) return 1;
+  return Math.min(Number(value), SHARED_AUTOMATION_READER_VERSION);
+}
+
+/**
+ * CAN-10044 rule A2: the hash never covers plugin pins, so every reader,
+ * old or new, compares one hash, and an unpinned document hashes as before.
+ */
 export function hashSharedAutomation(
   automation: SharedAutomationDocument,
 ): string {
-  return createHash('sha256').update(JSON.stringify(automation)).digest('hex');
+  return createHash('sha256')
+    .update(JSON.stringify(automationForReader(automation, 1)))
+    .digest('hex');
 }
 
-export function parseSharedAutomation(value: unknown): ParsedSharedAutomation {
-  const result = validateSharedAutomationDocument(value);
+/**
+ * Parse a shared automation. `keepPluginPins` (CAN-10044 rule A1) is for a
+ * publication through the REST routes and for a pin-reading (reader 2) read
+ * only; every other parse drops pins exactly as before.
+ */
+export function parseSharedAutomation(
+  value: unknown,
+  options: { readonly keepPluginPins?: boolean } = {},
+): ParsedSharedAutomation {
+  const keepPluginPins = options.keepPluginPins === true;
+  const result = validateSharedAutomationDocument(value, { keepPluginPins });
   if (!result.ok) {
     throw new AutomationParseError(result.error);
   }
-  const automation = canonicalizeAutomation(result.document);
-  if (serializedByteLength(automation) > MAX_SHARED_AUTOMATION_BYTES) {
+  const automation = canonicalizeAutomation(result.document, keepPluginPins);
+  // The cap measures what every reader stores and hashes, without pins.
+  if (
+    serializedByteLength(automationForReader(automation, 1)) >
+    MAX_SHARED_AUTOMATION_BYTES
+  ) {
     throw new AutomationParseError(
-      `Shared Automation document exceeds ${String(MAX_SHARED_AUTOMATION_BYTES)} bytes.`,
+      `Shared workflow document exceeds ${String(MAX_SHARED_AUTOMATION_BYTES)} bytes.`,
     );
   }
   return {

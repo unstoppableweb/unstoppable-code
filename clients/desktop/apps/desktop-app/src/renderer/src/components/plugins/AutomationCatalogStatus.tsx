@@ -6,7 +6,7 @@ import { BusyLabel, Button } from '@canopy/ui-shared/components';
 
 /** Mirrors the curated pipeline catalog's saved-copy notice. */
 function curatedAutomationStaleMessage(cloudDisplayName: string): string {
-  return `Showing saved catalog metadata. Connect to ${cloudDisplayName} to preview or add an automation.`;
+  return `Showing saved catalog metadata. Connect to ${cloudDisplayName} to preview or add a workflow.`;
 }
 
 interface AutomationCatalogStatusProps {
@@ -47,7 +47,7 @@ export function AutomationCatalogStatus({
       errorSource="plugins-curated-automations-error"
       intent="destructive"
       role="none"
-      title="Couldn't load curated automations."
+      title="Couldn't load curated workflows."
       data-testid="plugins-curated-automations-error"
       actions={
         <NoticeButton onClick={curated.onRefresh}>Try again</NoticeButton>
@@ -81,9 +81,7 @@ export function AutomationCatalogStatus({
             if (sharedNextCursor !== null) onLoadMoreShared();
           }}
         >
-          <BusyLabel busy={loadingMore === true}>
-            Show more automations
-          </BusyLabel>
+          <BusyLabel busy={loadingMore === true}>Show more workflows</BusyLabel>
         </Button>
       )}
       {notice}

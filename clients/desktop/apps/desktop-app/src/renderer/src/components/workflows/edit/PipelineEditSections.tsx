@@ -306,7 +306,7 @@ export function PipelineRunsSection({
           intent="destructive"
           data-testid="workflows-runs-error"
         >
-          Workflow runs could not be loaded. Automation runs are still listed.
+          Workflow runs could not be loaded. Scheduled runs are still listed.
         </Notice>
       )}
       {rowActions.actionFeedback}

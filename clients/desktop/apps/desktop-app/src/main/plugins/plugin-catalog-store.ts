@@ -462,16 +462,33 @@ export async function scanMarketplaceDisk(
             ),
           };
   }
-  // Assembly reads every registration only as Claude identity evidence. One
-  // that names a folder outside the admitted roots is left out and taints
-  // the evidence, so it can't refuse rows it is unrelated to. A row's own
-  // registration still crosses with the row and refuses as before.
-  if (request.phase === 'assemble') {
-    const known = request.known.filter((entry) => projects(entry, roots));
-    if (known.length < request.known.length) {
-      taintPluginCopyEvidence();
-      request = { ...request, known };
-    }
+  // A registration or Codex listing that names a folder outside the admitted
+  // roots is left out and taints the evidence, so one marketplace can't fail
+  // the whole refresh. Assembly reads every registration only as Claude
+  // identity evidence; a row's own registration still crosses with the row
+  // and refuses as before.
+  const known = request.known.filter((entry) => projects(entry, roots));
+  const listings =
+    request.phase === 'discover'
+      ? request.listings.filter((entry) => projects(entry, roots))
+      : [];
+  const omitted = [
+    ...request.known
+      .filter((entry) => !known.includes(entry))
+      .map(({ id }) => id),
+    ...(request.phase === 'discover'
+      ? request.listings
+          .filter((entry) => !listings.includes(entry))
+          .map(({ name }) => name)
+      : []),
+  ];
+  if (omitted.length > 0) {
+    taintPluginCopyEvidence();
+    request =
+      request.phase === 'discover'
+        ? { ...request, known, listings }
+        : { ...request, known };
+    reportOmittedMarketplaces(omitted);
   }
   const projected = projectPluginCacheHostPaths(request, { roots });
   const result = await daemonCatalogCacheRoute.scan(
@@ -512,6 +529,17 @@ export async function scanMarketplaceDisk(
 }
 
 let reportedClaudeConfigDir: string | null = null;
+let reportedOmittedMarketplaces = '';
+
+function reportOmittedMarketplaces(names: readonly string[]): void {
+  const key = [...names].sort().join('\n');
+  if (key === reportedOmittedMarketplaces) return;
+  reportedOmittedMarketplaces = key;
+  logMainProcessWarn(
+    'Plugin catalog: some marketplaces are in folders outside the folders the background service can write for, so they are left out.',
+    { omittedMarketplaces: [...new Set(names)] },
+  );
+}
 
 /**
  * Whether a host path is under the out-of-root config folder and under no

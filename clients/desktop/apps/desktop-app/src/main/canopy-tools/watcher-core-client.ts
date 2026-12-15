@@ -97,11 +97,20 @@ export async function listWatchersThroughCore(
   );
 }
 
+/** One tool call's create, with its runtime's declaration (CAN-10162 C4). */
+interface WatcherCreateCall {
+  toolUseId?: string;
+  invocationId?: string;
+  signal?: AbortSignal;
+  /** The calling runtime's `chatTurn`; rows are stamped only for true. */
+  chatTurn: boolean;
+}
+
 /** Creates watchers through core; the report keeps any integration failure. */
 export async function createWatcherReportThroughCore(
   destination: AppAdvisorWatcherDestination,
   request: WatcherCreateRequest,
-  call: { toolUseId?: string; invocationId?: string; signal?: AbortSignal },
+  call: WatcherCreateCall,
 ): Promise<WatcherReport> {
   const idempotencyKey = writeKey('create', destination, call.invocationId);
   return activeAgentCoreOperations('watchers').instruction(
@@ -110,6 +119,7 @@ export async function createWatcherReportThroughCore(
       recipient: watcherRecipient(destination),
       request,
       ...(call.toolUseId ? { createdBy: call.toolUseId } : {}),
+      chatTurn: call.chatTurn,
       _meta: { idempotencyKey },
     },
     {
@@ -123,7 +133,7 @@ export async function createWatcherReportThroughCore(
 export async function createWatcherThroughCore(
   destination: AppAdvisorWatcherDestination,
   request: WatcherCreateRequest,
-  call: { toolUseId?: string; invocationId?: string; signal?: AbortSignal },
+  call: WatcherCreateCall,
 ): Promise<AgentActionToolResult> {
   return toolResult(
     await createWatcherReportThroughCore(destination, request, call),

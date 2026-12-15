@@ -512,10 +512,10 @@ export function watcherTargetDisplay(
     const automation = target.automationName?.trim() || target.automationId;
     return {
       title: automation,
-      subtitle: 'Automation run',
+      subtitle: 'Scheduled run',
       details: [
-        { label: 'Automation', value: automation },
-        { label: 'Automation id', value: target.automationId },
+        { label: 'Schedule', value: automation },
+        { label: 'Schedule id', value: target.automationId },
         {
           label: 'Scope',
           value: 'Next run outcome, including its dispatched work',

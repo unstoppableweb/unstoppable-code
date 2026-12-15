@@ -1,15 +1,18 @@
 'use client';
 
-import { useState, type JSX } from 'react';
+import { useId, useState, type JSX } from 'react';
 import { Button } from '../../primitives/Button';
-import { ChoiceField } from '../../primitives/Choice';
+import { CodeBlock } from '../../primitives/CodeBlock';
 import { DialogModal } from '../../primitives/DialogModal';
 import { Fact, FactList } from '../../primitives/FactList';
 import { NoticeButton, NoticeShapeProvider } from '../../primitives/Notice';
 import { Surface } from '../../primitives/Surface';
 import { Tooltip } from '../../primitives/Tooltip';
 import { CircleCheckIcon, MaximizeIcon } from '../../icons/AppIcons';
-import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
+import {
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '../../lib/replay-privacy';
 import { DocumentProse } from '../DocumentProse';
 import { Markdown } from '../Markdown';
 import { BotGlyph } from './BotGlyph';
@@ -25,12 +28,13 @@ export interface BotProposalCardProps {
    * another computer's chat): the card then shows the proposal and its
    * state as read-only text, without buttons.
    */
-  readonly onAnswer?: (answer: 'accept' | 'decline') => void;
+  readonly onAnswer?: (answer: 'accept' | 'always_allow' | 'decline') => void;
   /**
-   * The "Don't ask again" checkbox (CAN-8702). Omit where the host can't
-   * answer; the checkbox then doesn't show.
+   * The person's Undo on a change applied without asking (CAN-9953), or Open
+   * settings on a Bot created that way. Omit
+   * where the host can't undo; the line then shows no button.
    */
-  readonly onDontAskAgainChange?: (checked: boolean) => void;
+  readonly onUndo?: () => void;
   readonly testId?: string;
 }
 
@@ -102,14 +106,16 @@ function PreviewLine({
 export function BotProposalCard({
   model,
   onAnswer,
-  onDontAskAgainChange,
+  onUndo,
   testId = 'bot-proposal-card',
 }: BotProposalCardProps): JSX.Element {
   const [open, setOpen] = useState<BotProposalCardPreview | null>(null);
+  const undoLabelId = useId();
   const dialog =
     open === null ? null : (
       <DialogModal
-        title={model.title}
+        // The title names the Bot, which is user-authored.
+        title={<span className={REPLAY_MASK_CLASS}>{model.title}</span>}
         subtitle={open.buttonLabel}
         onClose={(): void => setOpen(null)}
         maxWidth="2xl"
@@ -118,9 +124,15 @@ export function BotProposalCard({
         trapFocus
       >
         <div className={REPLAY_BLOCK_CLASS}>
-          <DocumentProse variant="preview">
-            <Markdown>{open.markdown}</Markdown>
-          </DocumentProse>
+          {'verbatim' in open ? (
+            <CodeBlock variant="tint" wrap="anywhere" overflow="visible">
+              {open.verbatim}
+            </CodeBlock>
+          ) : (
+            <DocumentProse variant="preview">
+              <Markdown>{open.markdown}</Markdown>
+            </DocumentProse>
+          )}
         </div>
       </DialogModal>
     );
@@ -128,65 +140,97 @@ export function BotProposalCard({
   if (model.variant === 'note')
     return (
       <div
-        className="flex min-w-0 max-w-xl items-center gap-1.5 pt-1 text-xs fg-secondary"
+        className="flex min-w-0 max-w-xl flex-col gap-0.5 pt-1 text-xs fg-secondary"
         role="status"
         data-testid={testId}
         data-bot-proposal-phase={model.phase}
         data-bot-proposal-variant="note"
       >
-        <CircleCheckIcon
-          size={14}
-          aria-hidden="true"
-          className="flex-shrink-0 fg-success"
-        />
-        <span className={`min-w-0 truncate ${REPLAY_BLOCK_CLASS}`}>
-          {model.title}
-        </span>
-        {model.notePreview !== null ? (
-          <PreviewButton
-            preview={model.notePreview}
-            onOpen={setOpen}
-            testId={`${testId}-note-preview`}
+        <div className="flex min-w-0 items-center gap-1.5">
+          <CircleCheckIcon
+            size={14}
+            aria-hidden="true"
+            className="flex-shrink-0 fg-success"
           />
+          <span
+            className={`min-w-0 truncate ${REPLAY_BLOCK_CLASS}`}
+            title={model.title}
+          >
+            {model.title}
+          </span>
+          {model.notePreview !== null ? (
+            <PreviewButton
+              preview={model.notePreview}
+              onOpen={setOpen}
+              testId={`${testId}-note-preview`}
+            />
+          ) : null}
+          {model.undo !== null && onUndo !== undefined ? (
+            <span id={undoLabelId} hidden className={REPLAY_MASK_CLASS}>
+              {model.undo.accessibleLabel}
+            </span>
+          ) : null}
+          {model.undo !== null && onUndo !== undefined ? (
+            <Button
+              variant="link"
+              className="flex-shrink-0"
+              // Beside the button, masked: the label can name the Bot.
+              aria-labelledby={undoLabelId}
+              // Not `disabled`: keyboard focus stays on it while it works.
+              aria-disabled={model.undo.busy}
+              aria-busy={model.undo.busy}
+              data-testid={`${testId}-undo`}
+              onClick={onUndo}
+            >
+              {model.undo.label}
+            </Button>
+          ) : null}
+        </div>
+        {model.message !== null ? (
+          <p
+            className={MESSAGE_TONE[model.intent]}
+            data-testid={`${testId}-message`}
+          >
+            {model.message}
+          </p>
         ) : null}
         {dialog}
       </div>
     );
 
-  const dontAskAgain =
-    onAnswer === undefined ||
-    onDontAskAgainChange === undefined ||
-    model.dontAskAgain === null ? null : (
-      <ChoiceField
-        label={model.dontAskAgain.label}
-        checked={model.dontAskAgain.checked}
-        disabled={model.dontAskAgain.disabled}
-        className="mr-auto"
-        data-testid={`${testId}-dont-ask-again`}
-        onChange={(event): void =>
-          onDontAskAgainChange(event.currentTarget.checked)
-        }
-      />
-    );
+  const { undo } = model;
   const actions =
-    onAnswer === undefined || model.actions.length === 0
-      ? null
-      : model.actions.map((action) => (
-          <NoticeButton
-            key={`${action.answer}:${action.label}`}
-            variant={action.answer === 'accept' ? 'primary' : 'secondary'}
-            disabled={action.disabled}
-            busy={action.busy}
-            data-testid={`${testId}-${action.answer}`}
-            onClick={(): void => onAnswer(action.answer)}
-          >
-            {action.label}
-          </NoticeButton>
-        ));
+    undo !== null && onUndo !== undefined ? (
+      // CAN-9969: a closed card takes back the part that was saved.
+      <NoticeButton
+        variant="secondary"
+        aria-label={undo.accessibleLabel}
+        // As in the line above: keyboard focus stays on it while it works.
+        aria-disabled={undo.busy}
+        aria-busy={undo.busy}
+        data-testid={`${testId}-undo`}
+        onClick={onUndo}
+      >
+        {undo.label}
+      </NoticeButton>
+    ) : onAnswer === undefined || model.actions.length === 0 ? null : (
+      model.actions.map((action) => (
+        <NoticeButton
+          key={`${action.answer}:${action.label}`}
+          variant={action.answer === 'accept' ? 'primary' : 'secondary'}
+          disabled={action.disabled}
+          busy={action.busy}
+          data-testid={`${testId}-${action.answer.replace('_', '-')}`}
+          onClick={(): void => onAnswer(action.answer)}
+        >
+          {action.label}
+        </NoticeButton>
+      ))
+    );
   return (
     <div className="pt-1">
       <Surface
-        variant="base"
+        variant="outline"
         corner="16"
         padding="compact"
         className="max-w-xl"
@@ -219,12 +263,26 @@ export function BotProposalCard({
             <FactList rowGap="0.5" columnGap="3">
               {model.rows.map((row, index) => (
                 <Fact key={row.label} label={row.label}>
-                  <PreviewLine
-                    value={row.value}
-                    preview={row.preview}
-                    onOpen={setOpen}
-                    testId={`${testId}-row-preview-${index}`}
-                  />
+                  {row.command === true ? (
+                    // CAN-9816: a command the person approves is shown whole.
+                    <CodeBlock
+                      variant="approval-preview"
+                      size="xs"
+                      wrap="anywhere"
+                      tone="primary"
+                      overflow="visible"
+                      data-testid={`${testId}-row-command-${index}`}
+                    >
+                      {row.value}
+                    </CodeBlock>
+                  ) : (
+                    <PreviewLine
+                      value={row.value}
+                      preview={row.preview}
+                      onOpen={setOpen}
+                      testId={`${testId}-row-preview-${index}`}
+                    />
+                  )}
                 </Fact>
               ))}
             </FactList>
@@ -237,10 +295,18 @@ export function BotProposalCard({
           >
             {model.message}
           </p>
-          {dontAskAgain !== null || actions !== null ? (
+          {actions !== null && model.alwaysAllowHint !== null ? (
+            // Always visible: it is what Always allow consents to.
+            <p
+              className="text-xs fg-secondary"
+              data-testid={`${testId}-always-allow-hint`}
+            >
+              {model.alwaysAllowHint}
+            </p>
+          ) : null}
+          {actions !== null ? (
             <NoticeShapeProvider shape="default" actionSize="compact">
               <div className="flex flex-wrap items-center justify-end gap-2">
-                {dontAskAgain}
                 {actions}
               </div>
             </NoticeShapeProvider>

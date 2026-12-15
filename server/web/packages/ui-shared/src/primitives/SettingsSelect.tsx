@@ -23,6 +23,7 @@ import {
   PickerOption,
   PickerOptionCheck,
   PickerOptionContent,
+  PickerOptionDescription,
   PickerOptionLabel,
   PickerSectionLabel,
 } from './PickerParts';
@@ -34,6 +35,11 @@ export interface SettingsSelectOption<Value extends string = string> {
   readonly value: Value;
   /** Plain text: the trigger shows it and typing a letter jumps to it. */
   readonly label: string;
+  /**
+   * A quieter second line under the label in the menu only ("Free", "Uses AI
+   * Credits"); the trigger shows the label alone.
+   */
+  readonly description?: string;
   readonly disabled?: boolean;
   /** A small picture before the label, such as a theme's accent dot. */
   readonly preview?: ReactNode;
@@ -265,6 +271,11 @@ export function SettingsSelect<Value extends string>({
           <PickerOptionLabel className={privacyClassName}>
             {option.label}
           </PickerOptionLabel>
+          {option.description ? (
+            <PickerOptionDescription>
+              {option.description}
+            </PickerOptionDescription>
+          ) : null}
         </PickerOptionContent>
         <PickerOptionCheck selected={selected} />
       </PickerOption>

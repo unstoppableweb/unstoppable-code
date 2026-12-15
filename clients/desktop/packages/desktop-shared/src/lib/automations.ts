@@ -910,7 +910,7 @@ export function automationPipelineSpeedError(
   config: AgentModelConfig | undefined,
 ): string | null {
   return readCodexSpeedRecord(config) === 'ultrafast'
-    ? 'Workflow automations do not support Ultra fast. Choose Regular or Fast.'
+    ? 'Workflow schedules do not support Ultra fast. Choose Regular or Fast.'
     : null;
 }
 
@@ -1136,7 +1136,7 @@ export function validateAutomationDependencies(
   }
   const pipelines: unknown[] = value.pipelines;
   if (pipelines.length > MAX_AUTOMATION_PIPELINE_DEPENDENCIES) {
-    return `An automation can list at most ${MAX_AUTOMATION_PIPELINE_DEPENDENCIES} pipelines.`;
+    return `A workflow can list at most ${MAX_AUTOMATION_PIPELINE_DEPENDENCIES} pipelines.`;
   }
   for (const pipeline of pipelines) {
     if (

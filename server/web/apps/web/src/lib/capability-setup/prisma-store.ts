@@ -387,6 +387,40 @@ export function createPrismaCapabilitySetupStore(
       }));
     },
 
+    async suggestedBotHides(userId, organizationId, botIds) {
+      const wanted = botIds.filter(isUuid);
+      if (wanted.length === 0) return [];
+      const rows = await db.suggestedBotHide.findMany({
+        where: {
+          userId,
+          organizationId,
+          customBot: { externalId: { in: wanted } },
+        },
+        select: { customBot: { select: { externalId: true } } },
+      });
+      return rows.map((row) => row.customBot.externalId);
+    },
+
+    async setSuggestedBotHide(userId, organizationId, botId, hidden) {
+      if (!isUuid(botId)) return;
+      if (!hidden) {
+        await db.suggestedBotHide.deleteMany({
+          where: { userId, organizationId, customBot: { externalId: botId } },
+        });
+        return;
+      }
+      const bot = await db.customBot.findUnique({
+        where: { externalId: botId },
+        select: { id: true },
+      });
+      if (!bot) return;
+      // The unique key keeps one row however often or concurrently it is set.
+      await db.suggestedBotHide.createMany({
+        data: [{ userId, organizationId, customBotId: bot.id }],
+        skipDuplicates: true,
+      });
+    },
+
     async writeDefaults(organizationId, defaults, expectedRevision, userId) {
       if (db === prisma)
         return prisma.$transaction((tx) =>

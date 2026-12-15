@@ -7,10 +7,7 @@ import {
   decideOrgProjectRelationship,
 } from '../services/org-project-relationship-service';
 import type {
-  OrgProjectConversionResult,
-  OrgProjectConvertWorkspaceRequest,
   OrgProjectLinksListResult,
-  OrgProjectMoveBackResult,
   OrgProjectMoveRequest,
   OrgProjectMoveResult,
   CreateOrgMemberCodeProjectRequest,
@@ -95,20 +92,6 @@ function parseSetPreferenceRequest(
   return { context, projectId: value.projectId, preference: value.preference };
 }
 
-function parseConvertRequest(
-  value: unknown,
-): OrgProjectConvertWorkspaceRequest {
-  if (!isRecord(value)) throw new Error('Invalid conversion request');
-  validateId(value.workspaceId, 'workspace id');
-  validateId(value.organizationId, 'organization id');
-  validateId(value.projectId, 'project id');
-  return {
-    workspaceId: value.workspaceId,
-    organizationId: value.organizationId,
-    projectId: value.projectId,
-  };
-}
-
 function parseMoveRequest(value: unknown): OrgProjectMoveRequest {
   if (!isRecord(value)) throw new Error('Invalid move request');
   validateId(value.workspaceId, 'workspace id');
@@ -117,12 +100,6 @@ function parseMoveRequest(value: unknown): OrgProjectMoveRequest {
     workspaceId: value.workspaceId,
     organizationId: value.organizationId,
   };
-}
-
-function parseMoveBackRequest(value: unknown): { workspaceId: string } {
-  if (!isRecord(value)) throw new Error('Invalid move back request');
-  validateId(value.workspaceId, 'workspace id');
-  return { workspaceId: value.workspaceId };
 }
 
 function parseSetupRequest(value: unknown): { projectId: string } {
@@ -438,20 +415,6 @@ export function registerOrgProjectsHandlers(): void {
     IPC_CHANNELS.orgProjectsMoveWorkspace,
     async (_event, request: unknown): Promise<OrgProjectMoveResult> =>
       getOrgProjectMover().move(parseMoveRequest(request)),
-  );
-  // CAN-3415: direct conversion stays service-level; the sidebar's Move goes
-  // through the mover above. The coordinator refuses conversion while the
-  // flag is off; moving back stays available as the rollback, like the
-  // server's detach recovery route.
-  registerIpcHandler<[unknown], OrgProjectConversionResult>(
-    IPC_CHANNELS.orgProjectsConvertWorkspace,
-    async (_event, request: unknown): Promise<OrgProjectConversionResult> =>
-      materialization.convertWorkspace(parseConvertRequest(request)),
-  );
-  registerIpcHandler<[unknown], OrgProjectMoveBackResult>(
-    IPC_CHANNELS.orgProjectsMoveBackToPersonal,
-    async (_event, request: unknown): Promise<OrgProjectMoveBackResult> =>
-      materialization.moveBackToPersonal(parseMoveBackRequest(request)),
   );
   stopMaterializationOwnershipBroadcast?.();
   stopAccessLossOwnershipBroadcast?.();

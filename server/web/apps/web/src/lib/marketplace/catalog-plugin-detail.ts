@@ -9,6 +9,7 @@ import {
   marketplacePackageGroup,
   officialMarketplaceProvider,
 } from '@canopy/ui-shared/lib/unified-plugin-entry';
+import { pluginHarnessCompatibility } from '@canopy/plugin-interop/harness-compatibility';
 import { isPublicCatalogPluginKey } from '@/lib/plugin-marketplaces/public-system-ids';
 import { loggerFor } from '@/lib/logger';
 import { pluginShareCatalogRef } from './plugin-share-catalog-ref';
@@ -77,6 +78,23 @@ export async function loadCatalogPluginDetail(
               : 0,
     )
     .slice(0, 6);
+  // The desktop's rule, with the facet its row for this listing has: the
+  // listing's own app. So the other app's Native, read from the repository's
+  // other manifest, is dropped as the desktop replaces it with a converted
+  // copy. The facet has no details: the public ones leave out hooks, so a
+  // harness only they could rate shows no support label.
+  const ownApp = officialMarketplaceProvider(marketplaceId);
+  const harnessCompatibility =
+    plugin.harnessCompatibility &&
+    pluginHarnessCompatibility({
+      facets:
+        ownApp === 'Claude'
+          ? { claude: { name: plugin.pluginKey } }
+          : ownApp === 'Codex'
+            ? { codex: { name: plugin.pluginKey } }
+            : {},
+      harnessCompatibility: plugin.harnessCompatibility,
+    });
   return {
     marketplaceId,
     marketplaceName: catalog.name,
@@ -92,6 +110,7 @@ export async function loadCatalogPluginDetail(
     homepage: plugin.homepage ?? null,
     logoUrl: publicCatalogPluginLogoUrl(plugin),
     providerSupport: plugin.providerSupport,
+    ...(harnessCompatibility ? { harnessCompatibility } : {}),
     details: plugin.details ?? {
       skills: [],
       commands: [],

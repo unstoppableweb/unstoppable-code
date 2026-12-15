@@ -662,7 +662,24 @@ const ENV_KEYS = [
  * Build the world. Call from `beforeAll`, before any production module that
  * caches a data root is imported.
  */
+/**
+ * A golden world has no daemon, so its starts run in the app's executor, as
+ * on a platform the daemon route does not serve. Every local start goes to
+ * the daemon in the app (CAN-9910 P1); the suites that check that route spy
+ * on the gateway themselves. Call from `beforeEach`: a restore drops it.
+ */
+export async function keepPipelineStartsInProcess(): Promise<void> {
+  const context = await import('../../pipelines/daemon-pipeline-route-context');
+  const route = await import('../../pipelines/daemon-pipeline-route');
+  jest
+    .spyOn(context, 'resolvePipelineDaemonRoute')
+    .mockImplementation(() =>
+      Promise.resolve({ ...route, selectDaemonPipeline: () => false }),
+    );
+}
+
 export async function createPipelineGoldenWorld(): Promise<GoldenWorld> {
+  await keepPipelineStartsInProcess();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'pipeline-golden-')));
   const dataDir = join(root, 'data');
   const originalEnv = new Map<string, string | undefined>(
@@ -724,17 +741,19 @@ export async function createPipelineGoldenWorld(): Promise<GoldenWorld> {
     ],
   });
 
-  const { saveStoredPipeline } =
-    await import('@canopy/execution-engine/pipelines/store');
+  const { seedAsDefinitionsWriter } =
+    await import('@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-seed');
   const { parsePipelineText } =
     await import('@canopy/execution-engine/pipelines/parse-pipeline');
   const content = parsePipelineText(GOLDEN_USER_PIPELINE_YAML);
-  const saved = saveStoredPipeline({
-    name: content.name,
-    description: content.description ?? '',
-    icon: '',
-    content,
-  });
+  const saved = seedAsDefinitionsWriter((seeds) =>
+    seeds.saveStoredPipeline({
+      name: content.name,
+      description: content.description ?? '',
+      icon: '',
+      content,
+    }),
+  );
   if (!saved.success || !saved.data)
     throw new Error(saved.error ?? 'Could not save the golden user pipeline');
   const userPipelineId = saved.data.id;
@@ -829,12 +848,14 @@ export async function createPipelineGoldenWorld(): Promise<GoldenWorld> {
     },
     saveUserPipeline: (yaml, token): Promise<string> => {
       const parsed = parsePipelineText(yaml);
-      const result = saveStoredPipeline({
-        name: parsed.name,
-        description: parsed.description ?? '',
-        icon: '',
-        content: parsed,
-      });
+      const result = seedAsDefinitionsWriter((seeds) =>
+        seeds.saveStoredPipeline({
+          name: parsed.name,
+          description: parsed.description ?? '',
+          icon: '',
+          content: parsed,
+        }),
+      );
       if (!result.success || !result.data)
         throw new Error(result.error ?? 'Could not save a golden pipeline');
       replacements.push({ value: result.data.id, token: `<${token}>` });

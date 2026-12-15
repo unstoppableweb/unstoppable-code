@@ -1,6 +1,7 @@
 import {
   copilotNativeOperations,
   isCopilotShellControl,
+  type CopilotNativeOperation,
 } from '@canopy/copilot-recipient/tool-input';
 import type { CopilotPreToolInput } from '@canopy/copilot-recipient/session-policy';
 import type {
@@ -11,6 +12,10 @@ import {
   approvalCheckForClaudeTool,
   guardMappedReadPath,
 } from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
+import { withBotModeCheck } from '@canopy/desktop-shared/node/approvals/bot-mode-call';
+
+const ALLOW = (): Promise<ApprovalOutcome> =>
+  Promise.resolve({ decision: 'allow' });
 
 /**
  * The raw path argument behind operation `index`, read the way
@@ -35,20 +40,38 @@ function copilotRawPaths(
   return path === undefined ? [] : [null];
 }
 
+interface CopilotNativeToolContext {
+  cwd: string;
+  approval: ApprovalSessionHandle;
+  planMode: boolean;
+  signal: AbortSignal;
+  toolUseId: string;
+}
+
 export async function authorizeCopilotNativeTool(
   input: CopilotPreToolInput,
-  context: {
-    cwd: string;
-    approval: ApprovalSessionHandle;
-    planMode: boolean;
-    signal: AbortSignal;
-    toolUseId: string;
-  },
+  context: CopilotNativeToolContext,
 ): Promise<ApprovalOutcome> {
   if (context.signal.aborted) return { decision: 'deny' };
-  if (input.toolName === 'ask_user') return { decision: 'allow' };
+  // Calls allowed before mapping still pass the Bot mode gate under a fixed
+  // Claude name (CAN-10173 R10): stopping a shell changes local state.
+  if (input.toolName === 'ask_user')
+    return withBotModeCheck(
+      context.approval,
+      [{ tool: 'AskUserQuestion', input: input.toolArgs }],
+      ALLOW,
+    );
   if (isCopilotShellControl(input.toolName, input.toolArgs))
-    return { decision: 'allow' };
+    return withBotModeCheck(
+      context.approval,
+      [
+        {
+          tool: input.toolName.startsWith('stop_') ? 'KillShell' : 'BashOutput',
+          input: input.toolArgs,
+        },
+      ],
+      ALLOW,
+    );
   const operations = copilotNativeOperations(
     input.toolName,
     input.toolArgs,
@@ -56,6 +79,18 @@ export async function authorizeCopilotNativeTool(
   );
   if (!operations?.length)
     return { decision: 'deny', message: 'This Copilot tool is not supported.' };
+  // Every op of the call passes the Bot mode gate before plan mode and any
+  // card, and again after an allow (CAN-10173 R9).
+  return withBotModeCheck(context.approval, operations, () =>
+    authorizeCopilotOperations(input, operations, context),
+  );
+}
+
+async function authorizeCopilotOperations(
+  input: CopilotPreToolInput,
+  operations: readonly CopilotNativeOperation[],
+  context: CopilotNativeToolContext,
+): Promise<ApprovalOutcome> {
   for (const [index, operation] of operations.entries()) {
     if (context.planMode && operation.mutates)
       return { decision: 'deny', message: 'Plan mode allows read-only tools.' };

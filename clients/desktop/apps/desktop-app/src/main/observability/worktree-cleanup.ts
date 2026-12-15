@@ -8,7 +8,6 @@ import {
 } from './workflow-transcripts';
 import {
   contentFreeAuditLine,
-  contentFreeSessionDiagnosticLine,
   contentFreeSnapshotRow,
 } from './workflow-audit-projection';
 import {
@@ -32,8 +31,6 @@ import {
   getAgentObservabilityTranscriptFilePath,
   getAgentObservabilityAuditDayFilePath,
   getAgentObservabilityAuditDir,
-  getAgentObservabilitySessionEventsDayFilePath,
-  getAgentObservabilitySessionEventsDir,
   getAgentObservabilitySnapshotPath,
   getAgentObservabilityTranscriptDayDir,
   getAgentObservabilityTranscriptIndexDayFilePath,
@@ -41,6 +38,7 @@ import {
   getAgentObservabilityTranscriptsDir,
 } from '../lib/paths';
 import { isPathInside } from '../lib/path-safety';
+import { purgeWorktreeSessionDiagnosticsOnDaemon } from '../canopy-runtime/daemon-observability-diagnostics-route';
 import type { TranscriptIndexRecord } from './types';
 
 interface PersistedWorktreeAuditEntry {
@@ -49,11 +47,6 @@ interface PersistedWorktreeAuditEntry {
   startedAt: string;
   projectId?: string;
   worktreeId?: string;
-}
-
-interface PersistedSessionDiagnosticRecord {
-  projectId: string;
-  worktreeId: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -151,19 +144,6 @@ function persistedValueMatchesWorktree(
     projectId,
     worktreeId,
   );
-}
-
-function normalizeSessionDiagnosticRecord(
-  value: Record<string, unknown>,
-): PersistedSessionDiagnosticRecord | null {
-  const projectId = readString(value, 'projectId');
-  const worktreeId = readString(value, 'worktreeId');
-
-  if (!projectId || !worktreeId) {
-    return null;
-  }
-
-  return { projectId, worktreeId };
 }
 
 function normalizeTranscriptIndexRecord(
@@ -516,80 +496,13 @@ export async function purgePersistedWorktreeObservabilityData(
   await purgeWorktreeEntriesFromSnapshot(projectId, worktreeId);
 }
 
-/** Removes a worktree's persisted session diagnostics only. */
+/**
+ * Removes a worktree's persisted session diagnostics only. core-daemon
+ * writes that log (CAN-9905), so it purges it too.
+ */
 export async function purgePersistedWorktreeSessionDiagnostics(
   projectId: string,
   worktreeId: string,
 ): Promise<void> {
-  const sessionEventsDir = getAgentObservabilitySessionEventsDir();
-  let sessionEventFilenames: string[] = [];
-  try {
-    sessionEventFilenames = await readdir(sessionEventsDir);
-  } catch {
-    sessionEventFilenames = [];
-  }
-
-  for (const filename of sessionEventFilenames.filter((name) =>
-    name.endsWith('.jsonl'),
-  )) {
-    const day = filename.replace(/\.jsonl$/, '');
-    const filePath = getAgentObservabilitySessionEventsDayFilePath(day);
-    let contents = '';
-    try {
-      contents = await readFile(filePath, 'utf8');
-    } catch {
-      continue;
-    }
-
-    const keptLines: string[] = [];
-    let removedEntries = false;
-    let loggedMalformedLine = false;
-    for (const line of contents.split('\n')) {
-      const trimmed = line.trim();
-      if (trimmed.length === 0) {
-        continue;
-      }
-
-      const parsed = safeJsonParse(trimmed);
-      if (!parsed) {
-        if (!loggedMalformedLine) {
-          loggedMalformedLine = true;
-          writeCleanupWarning(
-            '[observability] dropping malformed session diagnostic line during worktree purge',
-            filePath,
-          );
-        }
-        removedEntries = true;
-        continue;
-      }
-
-      const entry = normalizeSessionDiagnosticRecord(parsed);
-      if (!entry) {
-        keptLines.push(trimmed);
-        continue;
-      }
-
-      if (!entryMatchesWorktree(entry, projectId, worktreeId)) {
-        // A carried-forward workflow record is written content-free.
-        keptLines.push(contentFreeSessionDiagnosticLine(trimmed, parsed));
-        continue;
-      }
-
-      removedEntries = true;
-    }
-
-    if (!removedEntries) {
-      continue;
-    }
-
-    if (keptLines.length === 0) {
-      await rm(filePath, { force: true }).catch(() => {});
-      continue;
-    }
-
-    // Global app diagnostics are excluded here on purpose: only
-    // `session-events/` carries worktree identifiers and participates in
-    // per-worktree deletion.
-    await rewriteJsonlFile(filePath, `${keptLines.join('\n')}\n`);
-  }
+  await purgeWorktreeSessionDiagnosticsOnDaemon(projectId, worktreeId);
 }

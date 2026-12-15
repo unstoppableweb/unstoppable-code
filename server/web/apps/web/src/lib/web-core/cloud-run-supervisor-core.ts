@@ -1129,7 +1129,7 @@ export function createCloudRunSupervisorCore(
           // rather than when Core next sees no process (CAN-6739); Cowork
           // runs open none.
           if (placement.location?.kind === 'worktree')
-            return closeGitHubWindow(ref, account, sandboxId);
+            return await closeGitHubWindow(ref, account, sandboxId);
           return { ok: true };
         }
         await deps.core.deleteRunSandbox(

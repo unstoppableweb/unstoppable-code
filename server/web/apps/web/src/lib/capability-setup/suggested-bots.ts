@@ -115,26 +115,39 @@ export function suggestedBotsBlock(items: CapabilitySetupSuggestedBotItem[]): {
 export function suggestedBotsBlock(
   items: CapabilitySetupSuggestedBotItem[],
   candidates: readonly CapabilitySetupSuggestedBotItem[],
+  hiddenBotIds?: readonly string[],
 ): {
   items: CapabilitySetupSuggestedBotItem[];
   candidates: CapabilitySetupSuggestedBotItem[];
+  hiddenBotIds?: string[];
 };
 export function suggestedBotsBlock(
   items: CapabilitySetupSuggestedBotItem[],
   candidates?: readonly CapabilitySetupSuggestedBotItem[],
+  hiddenBotIds?: readonly string[],
 ):
   | { items: CapabilitySetupSuggestedBotItem[] }
   | {
       items: CapabilitySetupSuggestedBotItem[];
       candidates: CapabilitySetupSuggestedBotItem[];
+      hiddenBotIds?: string[];
     } {
   if (candidates === undefined) return { items };
+  // Rule R (CAN-9818): a hide counts only for a Bot listed in `items`, so a
+  // hide of a Bot no longer suggested is never served. Kept before the fit,
+  // like the items: at most one id per item.
+  const listed = new Set(items.map((item) => item.ref.botId));
+  const hidden = [...new Set(hiddenBotIds ?? [])].filter((botId) =>
+    listed.has(botId),
+  );
   const block = {
     items,
     candidates: candidates.slice(
       0,
       CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT,
     ),
+    // Absent when none, as from a server from before Hide.
+    ...(hidden.length === 0 ? {} : { hiddenBotIds: hidden }),
   };
   while (block.candidates.length > 0 && !fitsOlderReader(block))
     block.candidates.pop();

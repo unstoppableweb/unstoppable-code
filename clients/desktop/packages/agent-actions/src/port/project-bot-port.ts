@@ -1,4 +1,5 @@
 import type { BotAction } from '../families/bots/actions';
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import type {
   ProjectAction,
   ProjectWriteAction,
@@ -85,4 +86,6 @@ export interface PipelineTrustedCaller {
   owner: AgentProjectOwner;
   /** The agent whose rules apply to an agent-originated run (`agent_origin`). */
   agentOrigin?: AgentPipelineOriginChat;
+  /** The run's stored Bot mode origins (`bot_mode_origins`, CAN-10162), validated where read. */
+  botModeOrigins?: StoredBotModeOrigins;
 }

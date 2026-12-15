@@ -2,8 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
-  CORE_MODEL_HARNESS_OVERRIDES_INSTRUCTION_DEFINITIONS,
-  CORE_MODEL_HARNESS_OVERRIDES_QUERY_DEFINITIONS,
   CORE_MODEL_HARNESS_OVERRIDES_VERSION,
   CoreModelHarnessSchema,
   type CoreModelHarness,
@@ -11,16 +9,12 @@ import {
   type CoreModelHarnessOverridesGetResult,
 } from '@canopy/protocol/canopy-core';
 import { isSyntacticallyValidModelId } from '@canopy/protocol/models';
-import {
-  defineRuntimeModule,
-  type RuntimeModule,
-} from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
 import { damagedCopiesOf, pruneDamagedCopies } from '../damaged-copies';
 
 // ---------------------------------------------------------------------------
 // The one writer of `<data>/model-harness-overrides.json` (CAN-9905), served
-// by the core daemon as `core.model.harnessOverrides.{get,replace}`.
+// by the core daemon through `core.model.harnessAssignments.{set,reset}`.
 //
 // The store keeps the file format the desktop store has always written
 // (`{ version: 1, overrides }`, keys sorted, two-space JSON, owner-only
@@ -372,50 +366,4 @@ export function asOperationError(error: unknown): unknown {
       retry: { kind: 'never' },
     });
   return error;
-}
-
-async function refusing<T>(run: () => Promise<T>): Promise<T> {
-  try {
-    return await run();
-  } catch (error) {
-    throw asOperationError(error);
-  }
-}
-
-/**
- * `core.model.harnessOverrides.{get,replace}` over one data root's file. Pass
- * the `store` the assignments module uses, so both share one write queue.
- */
-export function createCoreModelHarnessOverridesModule(options: {
-  readonly dataRoot: string;
-  readonly platform: ModelHarnessOverridesDiskPlatform;
-  readonly now?: () => Date;
-  readonly store?: ModelHarnessOverrideFileStore;
-}): RuntimeModule {
-  const store =
-    options.store ??
-    createModelHarnessOverrideFileStore({
-      filePath: join(options.dataRoot, MODEL_HARNESS_OVERRIDES_FILE_NAME),
-      platform: options.platform,
-      ...(options.now && { now: options.now }),
-    });
-  return defineRuntimeModule({
-    name: 'core.model.harnessOverrides',
-    plane: 'core',
-    definitions: {
-      queries: CORE_MODEL_HARNESS_OVERRIDES_QUERY_DEFINITIONS,
-      instructions: CORE_MODEL_HARNESS_OVERRIDES_INSTRUCTION_DEFINITIONS,
-      streams: {},
-    },
-    handlers: {
-      queries: {
-        'core.model.harnessOverrides.get': () => refusing(() => store.get()),
-      },
-      instructions: {
-        'core.model.harnessOverrides.replace': ({ expectedHash, overrides }) =>
-          refusing(() => store.replace(expectedHash, overrides)),
-      },
-      streams: {},
-    },
-  });
 }

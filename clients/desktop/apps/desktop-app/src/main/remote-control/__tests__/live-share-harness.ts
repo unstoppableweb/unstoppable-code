@@ -23,6 +23,8 @@ import {
   readNativeRootIdentity,
 } from '@canopy/core-runtime/node';
 import {
+  createLiveShareCommentModule,
+  createLiveShareCommentStore,
   createLiveShareFileScope,
   createLiveShareHostGrantStore,
   createLiveShareHostModule,
@@ -30,6 +32,12 @@ import {
   type LiveShareChatSource,
   type LiveShareFileScopeIo,
 } from '@canopy/core-runtime/node/live-share';
+import type { RuntimeModule } from '@canopy/core-runtime';
+import {
+  filterLiveShareCommentEvents,
+  forwardLiveShareCommentCall,
+  type LiveShareCommentForwardingPorts,
+} from '../../live-share/comment-forwarding';
 import type {
   CanopyHandlerContext,
   CanopyStreamSink,
@@ -75,6 +83,9 @@ export const OWNER_ACCOUNT = 'owner-account';
 export const SHARED = '7a5c0b3e-1d2f-4e6a-8b9c-0d1e2f3a4b5c';
 export const NEIGHBOR = '8b6d1c4f-2e3a-4f7b-9c0d-1e2f3a4b5c6d';
 export const CANARY = 'recorded-agent-secret-canary-9d1f';
+/** The emails the owner entered for each grant: the names comments carry. */
+export const LABEL_A = 'priya@example.com';
+export const LABEL_B = 'sam@example.com';
 
 const context = (): CanopyHandlerContext => ({
   requestId: 'test',
@@ -185,8 +196,11 @@ function chatSource(): {
   source: LiveShareChatSource;
   push: (item: CoreChatEventsItem) => void;
   count: () => number;
+  hideSharedChat: () => void;
 } {
   const listeners = new Set<(item: CoreChatEventsItem) => void>();
+  // The shared entry's chat, until the owner hides or archives it.
+  let sharedChatListed = true;
   const message = (
     id: string,
     role: 'user' | 'assistant',
@@ -203,23 +217,25 @@ function chatSource(): {
     source: {
       listChats: (scope) =>
         Promise.resolve(
-          scope.entryId === SHARED
-            ? [
-                {
-                  chatId: 'chat-1',
-                  title: 'Fix retry backoff',
-                  state: 'running',
-                  createdAt: 'now',
-                },
-              ]
-            : [
-                {
-                  chatId: 'chat-neighbor',
-                  title: 'Neighbor',
-                  state: 'idle',
-                  createdAt: 'now',
-                },
-              ],
+          scope.entryId === SHARED && !sharedChatListed
+            ? []
+            : scope.entryId === SHARED
+              ? [
+                  {
+                    chatId: 'chat-1',
+                    title: 'Fix retry backoff',
+                    state: 'running',
+                    createdAt: 'now',
+                  },
+                ]
+              : [
+                  {
+                    chatId: 'chat-neighbor',
+                    title: 'Neighbor',
+                    state: 'idle',
+                    createdAt: 'now',
+                  },
+                ],
         ),
       page: () =>
         Promise.resolve({
@@ -260,6 +276,9 @@ function chatSource(): {
       for (const listener of listeners) listener(item);
     },
     count: () => listeners.size,
+    hideSharedChat: () => {
+      sharedChatListed = false;
+    },
   };
 }
 
@@ -274,6 +293,13 @@ export interface Harness {
   readonly watching: () => number;
   readonly chatListeners: () => number;
   readonly worktree: string;
+  /** The real `core.liveShareComment.*` module, for the owner's calls. */
+  readonly comments: RuntimeModule;
+  /** Chats the owner's windows were told to read comments of again. */
+  readonly commentChanges: string[];
+  readonly ownerContext: () => CanopyHandlerContext;
+  /** The owner hides the shared chat: viewers no longer see it. */
+  readonly hideSharedChat: () => void;
 }
 
 export interface HarnessOptions {
@@ -311,8 +337,8 @@ export async function createHarness(
     title: 'can-9912-billing-retry',
     ownerAccountId: OWNER_ACCOUNT,
   });
-  await store.putViewer(SHARE_ID, GRANT_A);
-  await store.putViewer(SHARE_ID, GRANT_B);
+  await store.putViewer(SHARE_ID, GRANT_A, LABEL_A);
+  await store.putViewer(SHARE_ID, GRANT_B, LABEL_B);
   const watchSinks = new Set<CanopyStreamSink<never>>();
   const resolveScope = await createFilesystemScopeResolver({
     canonicalDataRoot: dataRoot,
@@ -378,20 +404,51 @@ export async function createHarness(
     chats: chats.source,
     ...(readmit !== undefined && { readmitIntervalMs: readmit }),
   });
+  const commentModule = createLiveShareCommentModule({
+    admit,
+    grants: store,
+    comments: createLiveShareCommentStore({ dataRoot }),
+    ...(readmit !== undefined && { readmitIntervalMs: readmit }),
+  });
+  const commentChanges: string[] = [];
+  const commentPorts: LiveShareCommentForwardingPorts = {
+    sharedChatIds: async (viewer) => {
+      const list = await transcript.queries[
+        'core.liveShareTranscript.chats.list'
+      ]({ viewer }, context());
+      return new Set(list.chats.map((chat) => chat.chatId));
+    },
+    call: (viewer, call) => {
+      const { operation, ...params } = call;
+      const handlers = commentModule.handlers as {
+        queries: Record<string, (p: unknown, c: unknown) => unknown>;
+        instructions: Record<string, (p: unknown, c: unknown) => unknown>;
+      };
+      const handler =
+        handlers.queries[operation] ?? handlers.instructions[operation];
+      return Promise.resolve(handler?.({ ...params, viewer }, context()));
+    },
+    changed: (chatId) => {
+      commentChanges.push(chatId);
+    },
+  };
   const core: LiveShareHostCore = {
     admit,
     query: (viewer, operation, params) =>
-      Promise.resolve(
-        operation.startsWith('core.liveShareHost.')
-          ? hostModule.handlers.queries[operation](
-              { ...params, viewer },
-              context(),
-            )
-          : transcript.queries[operation as keyof typeof transcript.queries](
-              { ...params, viewer } as never,
-              context(),
-            ),
-      ),
+      operation === 'core.liveShareComment.viewer.list' ||
+      operation === 'core.liveShareComment.viewer.create' ||
+      operation === 'core.liveShareComment.viewer.delete'
+        ? forwardLiveShareCommentCall(commentPorts, viewer, operation, params)
+        : Promise.resolve(
+            operation.startsWith('core.liveShareHost.')
+              ? hostModule.handlers.queries[operation](
+                  { ...params, viewer },
+                  context(),
+                )
+              : transcript.queries[
+                  operation as keyof typeof transcript.queries
+                ]({ ...params, viewer } as never, context()),
+          ),
     subscribe: async (viewer, operation, params, onItem, onEnd) => {
       const stop =
         operation === 'core.liveShareHost.files.watch'
@@ -400,11 +457,26 @@ export async function createHarness(
               context(),
               sinkFor(onItem, onEnd),
             )
-          : await transcript.streams[operation](
-              { viewer },
-              context(),
-              sinkFor(onItem, onEnd),
-            );
+          : operation === 'core.liveShareComment.viewer.events'
+            ? await commentModule.handlers.streams[operation](
+                { viewer },
+                context(),
+                sinkFor(
+                  filterLiveShareCommentEvents(
+                    commentPorts,
+                    viewer,
+                    onItem,
+                    () =>
+                      onEnd({ code: 'core.liveShareComment.storeUnavailable' }),
+                  ),
+                  onEnd,
+                ),
+              )
+            : await transcript.streams[operation](
+                { viewer },
+                context(),
+                sinkFor(onItem, onEnd),
+              );
       // As the dispatcher does: closing a stream ends it with a cancelled
       // frame, delivered at once to the same listener.
       return (): void => {
@@ -484,6 +556,10 @@ export async function createHarness(
     watching: () => watchSinks.size,
     chatListeners: chats.count,
     worktree: shared,
+    comments: commentModule,
+    commentChanges,
+    ownerContext: context,
+    hideSharedChat: chats.hideSharedChat,
   };
 }
 

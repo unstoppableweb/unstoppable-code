@@ -1,4 +1,5 @@
 import { marketplaceTitleCase } from '@canopy/ui-shared';
+import { ROOT_APP_CONTENTS_ROW } from '@canopy/ui-shared/lib';
 import type {
   PluginContentsRow,
   PluginDetailFacetSlot,
@@ -320,19 +321,14 @@ export function customizeCatalogContents(
         });
     }
   }
+  // A root app config is found, not read, so its apps get one generic row.
+  if (preview?.rootApp || scans.some(({ details }) => details.rootApp))
+    rows.set('app:config', { key: 'app:config', ...ROOT_APP_CONTENTS_ROW });
   if (preview) {
     for (const name of preview.skills) addNamed('Skill', name);
     for (const name of preview.commands) addNamed('Command', name);
     for (const name of preview.agents) addNamed('Agent', name);
     for (const name of preview.apps ?? []) addNamed('App', name);
-    // A root app config names its apps only once added; one generic row.
-    if (preview.rootApp)
-      rows.set('app:config', {
-        key: 'app:config',
-        type: 'App',
-        name: 'Apps',
-        description: '.app.json',
-      });
     if (preview.hooks && !scannedHooks)
       rows.set('hook:Hooks', {
         key: 'hook:Hooks',

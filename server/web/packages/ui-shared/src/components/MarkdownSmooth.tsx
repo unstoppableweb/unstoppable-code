@@ -11,7 +11,10 @@ import {
 } from 'react';
 import type { MarkdownProps } from './markdown-render';
 import { useSingleDollarMathEnabled } from './use-single-dollar-math';
-import type { SmoothMarkdownTools } from './streaming-text';
+import {
+  useTextDrawingReport,
+  type SmoothMarkdownTools,
+} from './streaming-text';
 import {
   STREAMING_SOURCE_QUIET_MS,
   STREAMING_WORD_FADE_MS,
@@ -120,14 +123,19 @@ export function SmoothMarkdown({
     singleDollarMath,
     textRule,
   ]);
+  // The turn's footer waits for the text: drawn once the paced reveal has
+  // reached the whole text and its last stretch has faded in.
+  const reportDrawing = useTextDrawingReport();
+  const shownAll = children.length >= source.length;
   useLayoutEffect(() => {
     fade.commit();
+    reportDrawing(!shownAll || fade.fading);
     if (!fade.fading) return;
     const timer = window.setTimeout(
       () => setSettleRender((value) => value + 1),
       STREAMING_WORD_FADE_MS + 20,
     );
     return (): void => window.clearTimeout(timer);
-  }, [fade, rendered]);
+  }, [fade, rendered, reportDrawing, shownAll]);
   return <>{rendered}</>;
 }

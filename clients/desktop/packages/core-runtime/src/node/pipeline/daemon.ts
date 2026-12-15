@@ -9,10 +9,18 @@ export {
   createDaemonDefinitionSidecarWriter,
   createDaemonPipelineDefinitionHost,
   DAEMON_PIPELINE_DEFINITION_DEFINITIONS,
-  isDaemonPipelineDefinitionOwner,
   type DaemonDefinitionSidecarOptions,
   type DaemonPipelineDefinitionHostOptions,
   type DaemonPipelineDefinitionSources,
   type DaemonPipelineDefinitionSourcesLoader,
   type DaemonPipelineDefinitionWriter,
 } from './daemon-definitions';
+export { isDaemonPipelineDefinitionOwner } from './core-pipeline-definitions';
+// The organization copies guard and the package install ledger read are the
+// daemon's and the CLI's own in-process client's, never Electron main's, so
+// they stay off the shared barrel main loads (CAN-9910).
+export {
+  refuseOrganizationCopies,
+  RESOURCE_INSTALL_RECEIPTS_FILE_NAME,
+  type OrganizationCopyGuardOptions,
+} from './organization-copies';

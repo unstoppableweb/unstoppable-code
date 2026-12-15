@@ -113,6 +113,8 @@ export const WorkerPipelinePortableLaunchSchema = z.strictObject({
   /** Who started the run and the agent chat behind it, as the run records them. */
   initiator: CanopyJsonValueSchema.optional(),
   agentOrigin: CanopyJsonValueSchema.optional(),
+  /** The Bots that started the run (CAN-10162), as the run records them; validated where read. */
+  botModeOrigins: CanopyJsonValueSchema.optional(),
   /**
    * The delegation lease the primary granted this runner incarnation
    * (ADR 31). The runner's remote-owner timers follow its TTL (CAN-6102);
@@ -139,6 +141,9 @@ type WorkerPipelineHostOnlyLaunchMember = Exclude<
  */
 export const WORKER_PIPELINE_PORTABLE_LAUNCH_HOST_MEMBERS = Object.freeze({
   pipeline: 'Crosses as definition.snapshot, with its pin.',
+  parent: 'Local execution lineage. A remote runner places its own children.',
+  childPipelineAuthorizations:
+    'Local lookups and locators include host paths. A remote owner admits its own children.',
   cwd: 'A host path: the runner runs in its own checkout.',
   bundledActionsDir: 'A host path: the runner stages its own bundled actions.',
   repoPath: 'A host path: the runner runs in its own checkout.',

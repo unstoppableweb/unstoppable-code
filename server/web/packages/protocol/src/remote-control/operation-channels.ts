@@ -960,6 +960,7 @@ export const REMOTE_EVENT_CHANNELS = {
     requires: ['chatFailureRetry'],
     listen: [C.chatEvent],
   },
+  'chat.gatewayTurnFailed': { listen: [C.chatEvent] },
   'workspace-context.changed': { listen: [C.workspaceContextChanged] },
   'org-projects.changed': { listen: [C.orgProjectsChanged] },
   'org-projects.setup-progress': { listen: [C.orgProjectsSetupProgress] },
@@ -1081,6 +1082,11 @@ export const REMOTE_MEMBER_CHANNELS = {
       {
         when: 'a host that announces Bot archive: Archive, Unarchive and the running archive',
         invoke: [C.botsArchive, C.botsUnarchive, C.botsArchiveProgress],
+      },
+      {
+        when: "a host that announces suggested Bots: the organization's suggestions and their cue (CAN-9877)",
+        invoke: [C.organizationSuggestedBotsList],
+        listen: [C.organizationSuggestedBotsChanged],
       },
     ],
   },

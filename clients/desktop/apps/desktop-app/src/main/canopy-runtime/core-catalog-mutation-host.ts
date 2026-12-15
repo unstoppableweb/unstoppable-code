@@ -12,8 +12,6 @@ import type {
   MarketplaceInfo,
   PluginInfo,
 } from '@canopy/execution-engine/types/plugins';
-import { CanopyCloudClientError } from '../canopy-cloud/client';
-import type * as CloudMarketplaces from '../canopy-cloud/plugin-marketplaces';
 import { UnsafeExternalPluginUrlError } from '../plugins/external-plugin-url';
 import type * as PluginHandlers from '../plugins/plugin-handlers';
 import type * as PluginService from '../plugins/plugin-service';
@@ -51,12 +49,6 @@ export interface DesktopCatalogMutationDeps {
   /** CAN-9911 S4: source.delete's removal goes to the daemon first. */
   removeRoute: Pick<DaemonPluginWriteRoute, 'removeMarketplace'>;
   refreshInventory: (reason: string) => void;
-  cloud: Pick<
-    typeof CloudMarketplaces,
-    | 'addCloudPluginMarketplace'
-    | 'confirmCloudPluginMarketplace'
-    | 'resolveCloudMarketplaceCredentials'
-  >;
 }
 
 const defaultDeps: DesktopCatalogMutationDeps = {
@@ -116,24 +108,6 @@ const defaultDeps: DesktopCatalogMutationDeps = {
       (
         await import('../services/plugin-catalog-service')
       ).installRemoteControlExternalPlugin(marketplaceId, pluginName),
-  },
-  cloud: {
-    addCloudPluginMarketplace: async (source, context) =>
-      (
-        await import('../canopy-cloud/plugin-marketplaces')
-      ).addCloudPluginMarketplace(source, context),
-    confirmCloudPluginMarketplace: async (
-      marketplaceId,
-      expectedRevision,
-      context,
-    ) =>
-      (
-        await import('../canopy-cloud/plugin-marketplaces')
-      ).confirmCloudPluginMarketplace(marketplaceId, expectedRevision, context),
-    resolveCloudMarketplaceCredentials: async () =>
-      (
-        await import('../canopy-cloud/plugin-marketplaces')
-      ).resolveCloudMarketplaceCredentials(),
   },
   route: {
     refreshMarketplaces: async (input, inProcess) =>
@@ -576,90 +550,8 @@ export function createDesktopCatalogMutationHost(
     findPlugin: async (entryId) =>
       (await findCachedPlugin(entryId)) ??
       deps.runSerialized(() => findCachedPlugin(entryId)),
-    publishPlugin: async (target, options) => {
-      const cache = await deps.service.loadMarketplacesCacheOnly();
-      const marketplace = cache.success
-        ? cache.data?.marketplaces.find(
-            (candidate) => candidate.id === target.marketplaceId,
-          )
-        : undefined;
-      if (marketplace === undefined)
-        throw new CatalogHostRefusedError('plugin-not-found');
-      // Only a public GitHub marketplace is a source the cloud can fetch.
-      const repository =
-        marketplace.builtIn !== true &&
-        marketplace.curated !== true &&
-        marketplace.sourceType === 'github'
-          ? parseGitHubRepo(marketplace.sourceUrl)
-          : null;
-      if (repository === null)
-        throw new CatalogHostRefusedError('publish-source-unsupported');
-      const refusal = (error: unknown): CatalogHostRefusedError =>
-        new CatalogHostRefusedError(
-          error instanceof CanopyCloudClientError && error.status === 409
-            ? 'publish-revision-moved'
-            : error instanceof CanopyCloudClientError && error.status === 400
-              ? 'publish-source-unsupported'
-              : 'publish-remote-unavailable',
-          error,
-        );
-      let added: Awaited<
-        ReturnType<
-          DesktopCatalogMutationDeps['cloud']['addCloudPluginMarketplace']
-        >
-      >;
-      let context: Awaited<
-        ReturnType<
-          DesktopCatalogMutationDeps['cloud']['resolveCloudMarketplaceCredentials']
-        >
-      >;
-      try {
-        // One context for both requests, checked against the account the
-        // person chose, so a switch mid-publish can't send it elsewhere.
-        context = await deps.cloud.resolveCloudMarketplaceCredentials();
-      } catch (error) {
-        throw refusal(error);
-      }
-      if (
-        options?.expectedAccountId !== undefined &&
-        context.account?.id !== options.expectedAccountId
-      )
-        throw new CatalogHostRefusedError('publish-account-mismatch');
-      try {
-        added = await deps.cloud.addCloudPluginMarketplace(repository, context);
-      } catch (error) {
-        throw refusal(error);
-      }
-      let sync = added.sync;
-      if (sync.status === 'preview') {
-        try {
-          sync = await deps.cloud.confirmCloudPluginMarketplace(
-            added.marketplaceId,
-            sync.revision,
-            context,
-          );
-        } catch (error) {
-          throw refusal(error);
-        }
-      }
-      if (sync.status !== 'applied')
-        throw new CatalogHostRefusedError('publish-revision-moved');
-      const pluginKey =
-        sync.pluginKeys.find((key) => key === target.pluginName) ??
-        sync.pluginKeys.find(
-          (key) => key.toLowerCase() === target.pluginName.toLowerCase(),
-        );
-      if (pluginKey === undefined)
-        throw new CatalogHostRefusedError('plugin-not-found');
-      return {
-        publicationId: added.marketplaceId,
-        remoteEntryId: pluginEntryId({
-          marketplaceId: `marketplace:${added.marketplaceId}`,
-          pluginName: pluginKey,
-        }),
-        revision: sync.revision,
-      };
-    },
+    // CAN-9911 S-E3a: a plugin without a package is published by
+    // core-daemon (withDaemonPluginPublish); main keeps the package upload.
     publishPluginPackage: async (target, pkg, options) => {
       const cache = await deps.service.loadMarketplacesCacheOnly();
       const marketplace = cache.success

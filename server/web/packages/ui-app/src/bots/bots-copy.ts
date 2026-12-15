@@ -3,7 +3,10 @@
  * and "Bots" name the product surface, as "Orchestrator" does, so they keep
  * their capital inside a sentence.
  */
-import { SHARED_BOT_MAX_ROUTINES } from '@canopy/protocol/bots';
+import {
+  SHARED_BOT_MAX_ROUTINES,
+  type BotShareFixFailure,
+} from '@canopy/protocol/bots';
 
 export const BOTS_COPY = {
   sectionLabel: 'Bots',
@@ -118,6 +121,29 @@ export const NEW_BOT_COPY = {
 } as const;
 
 /** Why a field can't be used, as one sentence. */
+/** CAN-10100: a Bot's Work at once in Bot settings. */
+export const BOT_WORK_AT_ONCE_COPY = {
+  label: 'Work at once',
+  description:
+    'How many tasks this Bot can work on at the same time. Lowering it doesn’t stop tasks already running.',
+  /** What the skeleton announces while the value is read. */
+  loading: 'Loading Work at once',
+  loadFailed: 'Couldn’t load how many tasks this Bot works on at once.',
+  unreadable:
+    'Couldn’t save Work at once, because this Bot’s settings file couldn’t be read. Try again.',
+} as const;
+
+/** CAN-10174: a custom Bot's Resume after usage limits switch. */
+export const BOT_RESUME_AFTER_USAGE_LIMITS_COPY = {
+  label: 'Resume after usage limits',
+  description: 'Continue on its own after a usage limit clears.',
+  /** What the skeleton announces while the value is read. */
+  loading: 'Loading Resume after usage limits',
+  loadFailed: 'Couldn’t load whether this Bot resumes after usage limits.',
+  unreadable:
+    'Couldn’t save Resume after usage limits, because this Bot’s settings file couldn’t be read. Try again.',
+} as const;
+
 /**
  * Bot settings (BOTS-26): the Orchestrator's settings dialog, generalized.
  * Delete (BOTS-27, D6) is refused while the Bot has a running chat; it stops
@@ -149,40 +175,41 @@ export const BOT_SETTINGS_COPY = {
 } as const;
 
 /**
- * Bot settings' "Don't ask again" choices for agents' proposals, one per
- * kind of change (CAN-8702, CAN-8925). Only a proposal card's Apply turns
- * one on.
+ * Settings' Always allow Bot changes (CAN-9953). A consent: it names every
+ * Bot, and both lists say exactly what `botProposalChangeDecision` does.
+ * Change them together. Adding, changing, pausing and removing routines
+ * never asks, whatever this switch says, so that is said only in the
+ * description; a wake check is still a proposal and is listed.
  */
-export const BOT_PROPOSAL_AUTO_APPLY_COPY = {
-  title: 'Agent proposals',
-  failedTitle: "Couldn't turn this off",
-  scopes: {
-    placement: {
-      label: 'Apply pin and sidebar changes without asking',
-      onDescription:
-        "Agents' proposals to change only this Bot's pinned projects or sidebar placement apply at once. Turn this off to be asked again.",
-      offDescription:
-        "Agents ask before changing this Bot's pinned projects or sidebar placement. To stop asking, check Don't ask again on one of their proposals.",
-      failedBody:
-        'Pin and sidebar changes may still apply without asking. Try again.',
+export const BOT_ALWAYS_ALLOW_COPY = {
+  label: 'Always allow Bot changes',
+  description:
+    "Agents can change all your Bots without asking you each time. Adding, changing, pausing and removing routines doesn't ask either way.",
+  covered: {
+    title: 'No longer asks',
+    items: [
+      'New Bots',
+      "Any Bot's name, description, avatar, instructions and sidebar placement, and unpinning its projects",
+    ],
+  },
+  asks: {
+    title: 'Still asks every time',
+    items: [
+      'Pinning a project, and new Bots with pins or a first message',
+      'Wake checks on a routine',
+      'Instructions for a Bot whose routines have their own approval mode, plugins or permissions',
+      "Anything proposed during a routine's run",
+    ],
+  },
+  personOnly: 'Only you can delete or share a Bot.',
+  failed: {
+    load: {
+      title: "Couldn't read this setting",
+      body: 'Agents may still change Bots without asking. Restart the app and try again.',
     },
-    instructions: {
-      label: 'Apply instruction changes without asking',
-      onDescription:
-        "Agents' proposals to change this Bot's instructions apply at once. Turn this off to be asked again.",
-      offDescription:
-        "Agents ask before changing this Bot's instructions. To stop asking, check Don't ask again on one of their proposals.",
-      failedBody:
-        'Instruction changes may still apply without asking. Try again.',
-    },
-    details: {
-      label: 'Apply name, description and avatar changes without asking',
-      onDescription:
-        "Agents' proposals to change only this Bot's name, description or avatar apply at once. Turn this off to be asked again.",
-      offDescription:
-        "Agents ask before changing this Bot's name, description or avatar. To stop asking, check Don't ask again on one of their proposals.",
-      failedBody:
-        'Name, description and avatar changes may still apply without asking. Try again.',
+    save: {
+      title: "Couldn't change this setting",
+      body: 'It stays as shown. Try again.',
     },
   },
 } as const;
@@ -372,27 +399,45 @@ export const BOTS_WRITE_FAILURE_COPY = {
 
 /** Share a Bot (CAN-9525). */
 export const BOT_SHARE_COPY = {
+  // CAN-9529: a newer version of a shared Bot's copy.
+  updateAvailable: 'Update available',
+  reviewUpdate: 'Review update',
+  notNow: 'Not now',
   share: 'Share…',
   neverShared: 'Memory, chats and logins are never shared.',
   instructions: 'Instructions',
   instructionsEmpty: 'No instructions yet.',
-  plugins: 'Plugins',
   pluginCount: (count: number): string =>
     count === 1 ? '1 plugin' : `${String(count)} plugins`,
-  routines: 'Routines',
+  // With a GitHub source listed. A saved plugin list can't tell that a
+  // repository is private, so the person checks the names (CAN-9924).
+  pluginSourcesVisible:
+    'People who open this Bot can see these names and sources, including any private repository names.',
   // Neutral counts, as for plugins: adding a shared Bot's routines on the
   // other side is CAN-9833, so this copy promises nothing about them.
   routineCount: (count: number): string =>
     count === 1 ? '1 routine' : `${String(count)} routines`,
+  workflowRoutines: 'Workflow routines',
+  // The whole text travels; only the values set on the routine stay behind.
+  workflowTextShared:
+    'Each workflow’s whole text is shared, including its prompts and default values. Values you set on a routine aren’t shared, only their names.',
   notIncluded: 'Not included',
   exclusionReason: {
     'local-only': 'only on this computer',
+    // Its marketplace may be removed, or never or badly loaded: the place to
+    // look is the same, and Share never loads the list itself.
+    'not-in-catalog':
+      'not in this computer’s plugin list. Check your marketplaces in Customize',
+    'not-set-up': 'not set up yet',
     'project-target': 'sends to one task',
     'if-command': 'has a custom condition',
     'one-time': 'runs only once',
-    // Also a chat routine stored as its own pipeline: Share reads it as the
-    // workflow it runs (CAN-9550), never as a chat action.
-    workflow: 'runs as a workflow, which can’t be shared yet',
+    // A workflow routine travels (CAN-9550) unless its workflow is in a
+    // project or the cloud, came from a share, can't be read, or isn't set to
+    // this Bot. One the install check refuses says why itself.
+    workflow: 'runs a workflow that can’t be shared with the Bot',
+    'agent-limits':
+      'runs with its agent’s limits. Save the workflow yourself to share it',
     'needs-plugin': 'mentions a plugin, which isn’t added with the Bot',
     'plan-only': 'runs in plan mode, which a shared routine can’t keep',
     'approval-mode':
@@ -400,19 +445,57 @@ export const BOT_SHARE_COPY = {
     'too-many': `over the ${String(SHARED_BOT_MAX_ROUTINES)} routine limit`,
     'not-installable': 'can’t be added on another computer',
   },
-  warning: {
-    'local-path': (line: number): string =>
-      `Line ${String(line)} looks like a path on this computer. People you share with won’t have it.`,
-    email: (line: number): string =>
-      `Line ${String(line)} has an email address. Check that you want to share it.`,
+  // CAN-10029: every problem in one callout and one table, never one line
+  // each. Any problem blocks Share until it is fixed.
+  problems: (count: number): string =>
+    count === 1
+      ? '1 problem to fix before sharing'
+      : `${String(count)} problems to fix before sharing`,
+  problemsTitle: 'Problems',
+  problemWhere: 'Where',
+  problemWhat: 'Problem',
+  problemLine: (line: number): string => `Line ${String(line)}`,
+  problem: {
+    'local-path':
+      'Looks like a path on this computer. People you share with won’t have it.',
+    email: 'Has an email address. Remove it to share this Bot.',
   },
-  /** A finding outside the instructions, named by its field. */
-  fieldWarning: {
-    'local-path': (field: string): string =>
-      `${field}: looks like a path on this computer. People you share with won’t have it.`,
-    email: (field: string): string =>
-      `${field}: has an email address. Check that you want to share it.`,
-  },
+  fixProblemsFirst: 'Fix the problems below to share this Bot.',
+  // CAN-10030: AI rewrites flagged lines; nothing is saved until Apply.
+  fix: 'Fix',
+  fixAll: 'Fix all',
+  fixing: 'Fixing…',
+  fixReviewTitle: 'Suggested fixes',
+  fixBefore: 'Before',
+  fixAfter: 'After',
+  fixCouldNot: 'Couldn’t fix this line. Edit it in the Bot’s instructions.',
+  fixApply: 'Apply fixes',
+  fixDiscard: 'Discard',
+  fixChanged: 'The instructions changed. Fix again.',
+  fixSaveFailed: 'Couldn’t save the instructions.',
+  // Fixed copy: it never repeats the instructions or what the model wrote.
+  fixErrors: {
+    no_access:
+      'Fixing needs access to a model. Check your provider in Settings.',
+    policy_blocked:
+      'Your organization doesn’t allow the model used for small tasks.',
+    timeout: 'That took too long. Try again.',
+    nothing_to_fix: 'The instructions changed. Review the problems again.',
+    failed: 'Couldn’t fix that. Try again.',
+  } satisfies Readonly<
+    Record<Exclude<BotShareFixFailure, 'cancelled'>, string>
+  >,
+  review: 'Review',
+  preview: 'Preview',
+  details: 'Details',
+  previewTitle: (name: string): string => `${name} instructions`,
+  instructionLines: (count: number): string =>
+    count === 1 ? '1 line' : `${String(count)} lines`,
+  instructionsOnly: 'Instructions only',
+  sharedWithIt: 'Shared with it',
+  // CAN-9924 rule O: the repositories themselves, which may be private.
+  gitHubSources: (repos: readonly string[]): string =>
+    `People who open this Bot can see its plugin sources: ${repos.join(', ')}.`,
   field: {
     name: 'Name',
     description: 'Description',
@@ -438,8 +521,8 @@ export const BOT_SHARE_COPY = {
   archiveAnyway: 'Archive anyway',
   deleteAnywayForgets:
     'Delete anyway forgets this share on this computer. Anyone it was shared with may keep it.',
-  archiveAnywayForgets:
-    'Archive anyway forgets this share on this computer. Anyone it was shared with may keep it.',
+  archiveAnywayKeepsShare:
+    'Archive anyway leaves any sharing as it is. Anyone it was shared with may still have it.',
   loading: 'Checking what this Bot shares…',
 } as const;
 
@@ -452,8 +535,146 @@ export const SHARED_BOT_PREVIEW_COPY = {
   needs: 'Needs',
   needsNothing: 'No plugins or skills.',
   needKind: { skill: 'Skill', plugin: 'Plugin' },
+  // Where a plugin or skill comes from, when it isn't a GitHub repository.
+  source: {
+    builtIn: 'Built in',
+    codexCatalog: 'Codex catalog',
+    otherCodex: 'Another Codex marketplace',
+  },
   routines: 'Routines',
-  // Adding a shared Bot doesn't add its routines yet (CAN-9833).
-  routinesNotAdded: 'Routines aren’t added with the Bot yet.',
+  // CAN-9833 and CAN-9819: a routine runs only once the person turns it
+  // on, in the Add dialog's "Turn on routines" or later in the app.
+  routinesArrivePaused: 'Each routine runs only after you turn it on.',
+  // CAN-9550: what a workflow routine runs, the same in Share, in Add and on
+  // the Bot's page.
+  workflowRoutines: 'Workflow routines',
+  workflowSteps: (steps: readonly string[]): string =>
+    `Uses: ${steps.join(', ')}`,
+  workflowStep: {
+    startChat: 'Start a chat',
+    sendMessage: 'Send a message',
+    agentPrompt: 'Run an agent prompt',
+  },
+  workflowInputs: (names: readonly string[]): string =>
+    `Inputs set by its creator: ${names.join(', ')}`,
+  showWorkflow: 'Show workflow',
+  workflowRoutinesArriveOff:
+    'They’re added turned off. Review each workflow, then turn its routine on. Times are in your time zone, and inputs start with the workflow’s defaults.',
+  // Next to "Turn on routines", which covers chat routines only.
+  turnOnRoutinesNotWorkflows:
+    'This doesn’t turn on the workflow routines. Each stays off until you review it.',
   neverIncluded: 'Never included',
+  // CAN-9819: the Add dialog's consent, ticked by default.
+  turnOnRoutines: 'Turn on routines',
+  turnOnRoutinesOn: 'They run on their schedules once the Bot is added.',
+  turnOnRoutinesOff:
+    'They’re added turned off. Review and turn on each one in the Bot’s routines.',
+  // After Add: the shared plugins and skills it couldn't install, and which
+  // of them were pinned to a commit that couldn't be downloaded (CAN-10045).
+  notInstalled: (
+    names: readonly string[],
+    reviewedUnavailable: readonly string[],
+  ): string => {
+    const them = names.length === 1 ? 'it' : 'them';
+    const reviewed =
+      reviewedUnavailable.length === 0
+        ? ''
+        : names.length === 1
+          ? ' The reviewed version of this plugin could not be downloaded.'
+          : ` The reviewed ${reviewedUnavailable.length === 1 ? 'version' : 'versions'} of ${reviewedUnavailable.join(', ')} could not be downloaded.`;
+    return `Couldn’t install ${names.join(', ')}.${reviewed} The Bot works without ${them}. Install from Plugins or Skills to use ${them}.`;
+  },
+} as const;
+
+/**
+ * A shared Bot's landing card on the web (CAN-10052): one line of chips that
+ * sums up what it carries; each chip opens a dialog with that part in full.
+ */
+export const SHARED_BOT_LANDING_COPY = {
+  chipInstructions: 'Instructions',
+  chipPlugins: (count: number): string =>
+    count === 1 ? '1 plugin' : `${count} plugins`,
+  chipSkills: (count: number): string =>
+    count === 1 ? '1 skill' : `${count} skills`,
+  chipRoutines: (count: number): string =>
+    count === 1 ? '1 routine' : `${count} routines`,
+  pluginsTitle: 'Plugins',
+  skillsTitle: 'Skills',
+  sharedWithTeam: 'Shared with your team',
+  sharedWithOrganization: 'Shared with your organization',
+  // Said above Add, which names the app.
+  addConsent: (addLabel: string): string =>
+    `By clicking “${addLabel}”, you get your own copy.`,
+  terms: 'Terms',
+} as const;
+
+/**
+ * An organization's suggested Bot in the member's Bots list (CAN-9818). The
+ * row names who suggests it; Turn on opens the normal Add dialog, and Hide
+ * takes the row away for this member only.
+ */
+export const SUGGESTED_BOT_COPY = {
+  suggestedBy: (organizationName: string | null): string =>
+    organizationName === null || organizationName.trim() === ''
+      ? 'Suggested by your organization'
+      : `Suggested by ${organizationName}`,
+  turnOn: 'Turn on',
+  hide: 'Hide',
+  /** Read with the Bot's name after it. */
+  hideSuggestion: 'Hide suggestion',
+  hideFailed: 'Couldn’t hide this Bot. Try again.',
+} as const;
+
+/** A custom Bot's Triggers tab (CAN-10216). */
+export const BOT_TRIGGERS_COPY = {
+  tab: 'Triggers',
+  tabsLabel: 'Trigger source',
+  sources: { linear: 'Linear', github: 'GitHub', webhook: 'Webhook' },
+  notSetUp: {
+    linear: 'Linear isn’t set up',
+    github: 'GitHub isn’t set up',
+    webhook: 'Webhook isn’t set up',
+  },
+  setUpLine: {
+    linear:
+      'Hand Linear issues to this Bot by assigning, mentioning or labelling them.',
+    github: 'Let this Bot react to your pull requests in its pinned projects.',
+    githubNoPins: 'Pin a project to this Bot first.',
+    webhook: 'Give this Bot a URL that any service can call.',
+  },
+  setUpAction: {
+    linear: 'Install Linear app',
+    github: 'Turn on',
+    webhook: 'Create URL',
+  },
+  events: {
+    assigned: 'Assigned',
+    mentioned: 'Mentioned',
+    labelled: 'Labelled',
+    ci_failed: 'CI failed',
+    pr_merged: 'PR merged',
+    review_requested: 'Review requested',
+    call: 'Webhook call',
+  },
+  /** GitHub's event lines, before any project is pinned. */
+  pinnedProjects: 'its pinned projects',
+  webhookAvailableSoon: 'Available soon',
+  moreActions: 'More actions',
+  changeLabel: 'Change label',
+  labelPicker: 'Label',
+  remove: 'Remove',
+  removeTitle: {
+    linear: 'Remove the Linear trigger?',
+    github: 'Remove the GitHub trigger?',
+    webhook: 'Remove the webhook trigger?',
+  },
+  removeBody: 'Events from it stop reaching this Bot.',
+  copied: 'Copied',
+  clickToCopy: 'Click to copy',
+  copyFailed: 'Couldn’t copy',
+  loading: 'Loading triggers',
+  loadFailed: 'Couldn’t load this Bot’s triggers.',
+  unreadable:
+    'Couldn’t save, because this Bot’s settings file couldn’t be read. Try again.',
+  saveFailed: 'The change wasn’t saved. Try again.',
 } as const;

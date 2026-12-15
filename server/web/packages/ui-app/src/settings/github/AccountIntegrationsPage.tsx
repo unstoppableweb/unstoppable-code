@@ -1,29 +1,29 @@
 'use client';
 
 import type { JSX } from 'react';
-import { SettingsRowsSection } from '@canopy/ui-shared/components';
 import {
   isMessagingChannelId,
   type MessagingChannelId,
 } from '@canopy/protocol/messaging-channels';
+import { EmptyState, SettingsRowsSection } from '@canopy/ui-shared/components';
+import { PluginsIcon } from '@canopy/ui-shared/icons/AppIcons';
 import type { SettingsPageProps } from '../pages/page-props';
 import { MessagingAppsSettings } from '../messaging/MessagingAppsSettings';
 import { WebhooksSection } from '../webhook/WebhooksSection';
 import { SlackSectionAbsent } from '../slack/SlackLinkSettings';
 import { GitHubCloudSettings } from './GitHubCloudSettings';
+import { GitHubOnGitPageSection } from './GitHubOnGitPageSection';
 
 /**
  * `/account/integrations` (Connections): the apps a person messages their
  * computer from, then Webhooks (message and workflow webhooks, each with its
- * own Add), then the accounts agents use. Messaging apps (CAN-9004)
- * lists each offered channel under one heading, in two lists: Connected
- * then Available. Accounts holds GitHub for cloud work, driven by the
- * single page-level connection controller, which also handles a GitHub
- * callback that landed on this page (`github_cloud=...`).
+ * own Add). Messaging apps (CAN-9004) lists each offered channel under one
+ * heading, in two lists: Connected then Available. GitHub has its own page,
+ * Git (`/account/git`). A server with that page sends `gitPage`, and this
+ * page then only links to it; from an older server it keeps the GitHub card.
  *
  * Each section shows only where it is offered. The page data's flags are
- * optional for version skew: a missing `githubCloud` means on (the page had
- * only GitHub before), a missing `slack` means off, and a missing
+ * optional for version skew: a missing `slack` means off, and a missing
  * `messagingChannels` means Slack alone where `slack` is on. The page's own
  * gate stays with each host's loader: web redirects to `/account`,
  * `settings.pageData` answers `not_found` when nothing is offered. Web still
@@ -33,7 +33,20 @@ import { GitHubCloudSettings } from './GitHubCloudSettings';
 export function AccountIntegrationsPage({
   page,
 }: SettingsPageProps<'account.integrations'>): JSX.Element {
-  const { userId, githubCloud, slack, messagingChannels } = page.data;
+  const { userId, githubCloud, gitPage, slack, messagingChannels } = page.data;
+  // A server with the Git page sends `gitPage`: Connections then only points
+  // there. An older server without it still serves GitHub here, so the card
+  // stays (a missing `githubCloud` means on, as before the Git page).
+  const github =
+    gitPage === true ? (
+      githubCloud === false ? null : (
+        <GitHubOnGitPageSection />
+      )
+    ) : githubCloud === false ? null : (
+      <SettingsRowsSection title="Accounts" dataTestId="connections-accounts">
+        <GitHubCloudSettings userId={userId} />
+      </SettingsRowsSection>
+    );
   const channels: readonly MessagingChannelId[] =
     messagingChannels?.filter(isMessagingChannelId) ??
     (slack === true ? ['slack'] : []);
@@ -50,12 +63,19 @@ export function AccountIntegrationsPage({
       <WebhooksSection
         userId={userId}
         messageOffered={channels.includes('webhook')}
+        // Never a blank page: with no messaging app, webhook or GitHub row
+        // offered, the page says so.
+        whenAbsent={
+          messagingApps.length === 0 && github === null ? (
+            <EmptyState
+              testId="connections-empty"
+              art={PluginsIcon}
+              title="Messaging apps and webhooks aren't available for your account."
+            />
+          ) : null
+        }
       />
-      {githubCloud === false ? null : (
-        <SettingsRowsSection title="Accounts" dataTestId="connections-accounts">
-          <GitHubCloudSettings userId={userId} />
-        </SettingsRowsSection>
-      )}
+      {github}
     </div>
   );
 }

@@ -259,7 +259,7 @@ export async function loadAutomationPipelineDocument(
       }
     }
     if (!cwd)
-      return { error: 'Workflow cannot be read from this automation target' };
+      return { error: 'Workflow cannot be read from this schedule target' };
     const discovered = await port.pipelines.discoverProject(cwd);
     if (!discovered.success) return { error: DEFAULT_LOAD_ERROR };
     const matches = discovered.data?.filter(
@@ -289,7 +289,7 @@ export async function loadAutomationPipelineDocument(
         }
       : result;
   }
-  return { error: 'Workflow cannot be read from this automation target' };
+  return { error: 'Workflow cannot be read from this schedule target' };
 }
 
 /**

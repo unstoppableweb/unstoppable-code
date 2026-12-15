@@ -104,6 +104,7 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
     | 'core.worktree.settings.daemonUnavailable'
     | 'worker.terminal.daemonUnavailable'
     | 'worker.terminal.daemonOutcomeUnknown'
+    | 'worker.pipeline.daemonUnavailable'
     | 'worker.filesystem.daemonUnavailable'
     | 'core.pullRequest.write.daemonUnavailable'
     | 'core.pullRequest.lifecycleWrite.daemonUnavailable'
@@ -121,6 +122,9 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
   // A terminal start sent before the connection was lost (CAN-10135): the
   // daemon may still start it. Restarting runs the orphan sweep.
   'worker.terminal.daemonOutcomeUnknown': daemonOutage('never', 'unknown'),
+  // A local workflow start refused while the daemon is latched or
+  // unreachable (CAN-9910 P1): nothing ran, in the daemon or in process.
+  'worker.pipeline.daemonUnavailable': daemonOutage('same_request'),
   'worker.filesystem.daemonUnavailable': daemonOutage('same_request'),
   'core.pullRequest.write.daemonUnavailable': daemonOutage('same_request'),
   'core.pullRequest.lifecycleWrite.daemonUnavailable': daemonOutage(

@@ -1,3 +1,4 @@
+import { useLiveShareCommentActions } from '@/live-share/live-share-comments';
 import { RevertedTurnSurface } from '@canopy/ui-shared/components/chat';
 import { TurnHoverScope } from '@canopy/ui-shared/components/chat/TurnHoverScope';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -21,6 +22,7 @@ import { displayMessageHasVisual } from '@canopy/desktop-shared/lib/display-mess
 import { collectTurnFiles } from '@canopy/desktop-shared/lib/turn-files';
 import { useBotProposalRows } from './bot-proposal-rows';
 import { useWorkStartRows } from './work-start-rows';
+import { useBotApprovalRows } from './bot-approval-rows';
 import { useBotDecisionRows } from './bot-decision-rows';
 import { collapsedTurnMessages, keepsToolRow } from './collapsed-turn-messages';
 import {
@@ -79,11 +81,11 @@ import {
   useChatDetail,
   useTurnCollapse,
   RevertedTurnHeader,
+  Button,
 } from '@canopy/ui-shared/components';
 import {
   memo,
   useCallback,
-  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -101,7 +103,6 @@ import {
   workCardStackRow,
   WorkCardStackContext,
 } from './work-card-stack';
-import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { AutoArchiveToggleButton } from './AutoArchiveToggleButton';
 import { ChatMessageItem, type SpawningCallTarget } from './ChatMessageItem';
@@ -121,7 +122,7 @@ import { ResetToPointDialog } from './ResetToPointDialog';
 import { TurnMoreActions } from './TurnMoreActions';
 import { DesktopAgentActivitySection } from './DesktopAgentActivitySection';
 import { RunCommentsButton } from './RunCommentsButton';
-import { StickyTurnHeaderSlotContext } from './sticky-turn-header-slot';
+import { StickyTurnHeaderPortal } from './sticky-turn-header-slot';
 import { CleanToolStepGroup } from './ToolStepGroup';
 import { TurnDiffSummary } from './TurnDiffSummary';
 import {
@@ -795,7 +796,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
    * sticky section header and renders it there itself. The group then skips
    * its own user bubble so the message appears exactly once, and renders its
    * "Working for" / "Worked for" header into the head's slot under that
-   * prompt (`StickyTurnHeaderSlotContext`), so the two pin as one box. Never
+   * prompt (`StickyTurnHeaderPortal`), so the two pin as one box. Never
    * combined with `isReverted` — reverted turns keep their internal
    * collapsed rendering and are not hoisted. Other turns in the section
    * (watcher-fired follow-ups) keep their header in place.
@@ -812,7 +813,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
    */
   revealRequest?: { messageId: string };
 }): JSX.Element {
-  const headerSlot = useContext(StickyTurnHeaderSlotContext);
   const forkTab = useChatStore((s) => s.forkTab);
   const turnFiles = useMemo(
     () =>
@@ -1403,9 +1403,10 @@ const TurnGroupContent = memo(function TurnGroupContent({
 
   // Bot proposals that wait for an answer keep their row (CAN-8163).
   // Started work keeps its card in view too, and so does a Bot's Decided
-  // row with its Override (CAN-10156).
-  const keepsOwnRow = useBotDecisionRows(
-    useWorkStartRows(useBotProposalRows(chatId)),
+  // row with its Override (CAN-10156), and a held call's "Waiting for you"
+  // row (CAN-10159).
+  const keepsOwnRow = useBotApprovalRows(
+    useBotDecisionRows(useWorkStartRows(useBotProposalRows(chatId))),
   );
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const needsCollapsedMessages =
@@ -1881,6 +1882,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
   // Branch, Share and Run comments act on a local session, so they ride
   // only with the local fork; a cloud chat's whole-chat fork shows Fork alone.
   const showLocalTurnActions = showForkAction && !forksWholeChat;
+  const liveShareCommentActions = useLiveShareCommentActions();
   const cloudForkTarget =
     forksWholeChat &&
     chatId !== undefined &&
@@ -2010,6 +2012,14 @@ const TurnGroupContent = memo(function TurnGroupContent({
   // Comments affordance rides next to the share control, but only once the
   // session is actually shared as a run (CAN-397) — an unshared session has no
   // comment surface, so the footer stays exactly as it was.
+  // A live share viewer's Reply (CAN-10119): their next message answers
+  // this turn's reply.
+  const liveShareReply = liveShareCommentActions?.reply;
+  const liveShareReplyTarget =
+    [...group.assistantMessages]
+      .reverse()
+      .find((message) => message.blocks.some((block) => block.type === 'text'))
+      ?.id ?? group.userMessage.id;
   const commentsButton =
     !isActiveTimer &&
     showLocalTurnActions &&
@@ -2024,6 +2034,15 @@ const TurnGroupContent = memo(function TurnGroupContent({
         title={shareTabState.title}
         unreadCount={shareTabState.sharedRun.unreadCommentCount ?? 0}
       />
+    ) : !isActiveTimer && liveShareReply !== undefined ? (
+      <Button
+        variant="ghost"
+        size="compact"
+        data-testid="live-share-reply"
+        onClick={(): void => liveShareReply(liveShareReplyTarget)}
+      >
+        Reply
+      </Button>
     ) : undefined;
 
   // Clean chat look: the reply row is Copy, Fork, then "•••" with Branch,
@@ -2237,11 +2256,11 @@ const TurnGroupContent = memo(function TurnGroupContent({
 
   // The head's slot exists from its first commit, before paint.
   const placeHeader = (header: JSX.Element): ReactNode =>
-    !pinnedHeader
-      ? header
-      : headerSlot
-        ? createPortal(header, headerSlot)
-        : null;
+    pinnedHeader ? (
+      <StickyTurnHeaderPortal>{header}</StickyTurnHeaderPortal>
+    ) : (
+      header
+    );
 
   return wrapReverted(
     <ToolApprovalWaitProvider value={approvalWait}>
@@ -2537,7 +2556,8 @@ const TurnGroupContent = memo(function TurnGroupContent({
             (readAloudAction !== null && !textDrawing) ||
             forkHandler !== undefined ||
             moreMenu !== undefined ||
-            feedbackControl !== undefined) && (
+            feedbackControl !== undefined ||
+            (liveShareReply !== undefined && commentsButton !== undefined)) && (
             <TurnFooterRow variant="actions" data-testid="turn-feedback-row">
               {/* Like the timer row's, Copy and Read aloud wait until the
                   reply has finished typing in. */}

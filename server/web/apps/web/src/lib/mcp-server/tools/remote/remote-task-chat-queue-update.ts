@@ -559,7 +559,7 @@ async function run(
       input,
     );
     if (!resolved.ok) {
-      return failBeforeStep(
+      return await failBeforeStep(
         context,
         operationKey,
         claimToken,
@@ -568,7 +568,7 @@ async function run(
       );
     }
     if (input.action === 'edit' && input.text === undefined) {
-      return failBeforeStep(
+      return await failBeforeStep(
         context,
         operationKey,
         claimToken,
@@ -581,7 +581,7 @@ async function run(
     }
     const address = connectedChatAddress(resolved.target.loaded);
     if (address === null) {
-      return failBeforeStep(
+      return await failBeforeStep(
         context,
         operationKey,
         claimToken,
@@ -598,7 +598,7 @@ async function run(
       resumed,
     );
     if (!queued.ok) {
-      return failBeforeStep(
+      return await failBeforeStep(
         context,
         operationKey,
         claimToken,
@@ -608,7 +608,7 @@ async function run(
     }
     const refusal = entryRefusal(input, queued);
     if (refusal !== null) {
-      return failBeforeStep(
+      return await failBeforeStep(
         context,
         operationKey,
         claimToken,
@@ -624,7 +624,7 @@ async function run(
       queued.localId,
     );
     if (queuedMessageId === null) {
-      return failBeforeStep(
+      return await failBeforeStep(
         context,
         operationKey,
         claimToken,
@@ -676,7 +676,7 @@ async function run(
       // Never retried: a refused step replays its saved outcome.
     });
     if (step.kind === 'pending') {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -693,7 +693,7 @@ async function run(
     if (input.action === 'steer' && step.kind === 'failed') {
       const refusal = connectedChatRefusal(step.response);
       if (refusal !== undefined) {
-        return complete(
+        return await complete(
           input,
           context,
           resolved.target,
@@ -708,7 +708,7 @@ async function run(
     if (step.kind === 'undelivered' || step.kind === 'failed') {
       // Keep the receipt: a retry with the same key replays this outcome.
       const error = refusedStepError(step);
-      return releasePending(context, operationKey, claimToken, {
+      return await releasePending(context, operationKey, claimToken, {
         ...error,
         receiptId: connectedChatWriteReceiptId(
           context,
@@ -721,14 +721,14 @@ async function run(
       input.action !== 'steer' &&
       (!isQueueStepResponse(step.response) || !step.response.ok)
     ) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
         connectedChatWriteUnknownError(context, OPERATION, operationKey),
       );
     }
-    return complete(
+    return await complete(
       input,
       context,
       resolved.target,

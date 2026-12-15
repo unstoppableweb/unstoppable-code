@@ -28,7 +28,7 @@ function metaForKind(kind: PublicProfileReusableSharedItem['kind']): {
     case 'pipeline':
       return { Icon: Workflow, label: WORKFLOW_ITEM_LABEL };
     case 'automation':
-      return { Icon: CalendarClock, label: 'Automation' };
+      return { Icon: CalendarClock, label: WORKFLOW_ITEM_LABEL };
     case 'agent':
       return { Icon: Bot, label: MODEL_PRESET_LABEL };
     case 'collection':

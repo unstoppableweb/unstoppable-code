@@ -64,10 +64,14 @@ import {
 } from './ipc/bot-proposals';
 import { isBotsExperimentEnabled } from './bots/gate';
 import { isBotModesEnabled } from './bots/bot-modes-rollout';
+import { isBotTriggersEnabled } from './bots/bot-triggers-rollout';
 import { registerBotDecisionOverrideHandler } from './ipc/bot-decision-override';
+import { registerBotApprovalHandlers } from './ipc/bot-approvals';
 import {
+  answerBotApprovalInDaemon,
   disposeDaemonBotsRoute,
   getLegacyTaskMigrationInDaemon,
+  listBotApprovalsInDaemon,
   listLegacyTaskMigrationsInDaemon,
   notifyBotDeliveriesStartupUnlocked,
   readBotAlwaysAllow,
@@ -149,7 +153,6 @@ import {
   handleProtocolArgv,
   handleProtocolUrl,
   notifyDeepLinkStartupUnlocked,
-  queueApprovalsSettingsOpen,
   queueWorkflowDraftOpen,
   setBillingReturnSender,
   setDeepLinkSender,
@@ -496,6 +499,7 @@ import {
   stopSettingsWriteRefreshRetries,
 } from './ipc/settings';
 import { cancelAllDiscoveries } from './ipc/worktree-discovery';
+import { startLedgerHostResponder } from './ledger/core-ledger-adapter';
 import { whenLedgerLifecycleIdle } from './ledger/lifecycle';
 import {
   enqueueDesktopPendingTitle,
@@ -675,7 +679,7 @@ import {
 import { validateId } from './lib/validation';
 import { runRequestedW5Recovery } from './lib/w5-recovery-startup';
 import { admitDesktopW5Host } from './lib/w5-host-admission';
-import { disposeLinuxDaemonStartDiagnostics } from './canopy-runtime/electron-daemon-host';
+import { disposeDaemonStartDiagnostics } from './canopy-runtime/electron-daemon-host';
 import {
   cancelPendingW5FlipHandoff,
   disposeW5FlipHandoff,
@@ -760,10 +764,6 @@ import { buildShutdownCleanupError } from './lifecycle/runtime-cleanup-errors';
 import { createUnsavedCloseGuard } from './lifecycle/unsaved-close-guard';
 import { getMcpHttpProxyService } from './mcp/http-proxy-service';
 import { startCuratedMcpRefresh } from './mcp/refresh-scheduler';
-import {
-  startLocalMemoryConsolidationScheduler,
-  stopLocalMemoryConsolidationScheduler,
-} from './memory/local/consolidation-scheduler';
 import { flushPendingUsage as flushPendingLocalMemoryUsage } from './memory/local/usage';
 import {
   broadcastModelRegistryUpdated,
@@ -1753,6 +1753,7 @@ async function installE2eChatEventIngestor(): Promise<void> {
         sessionKey,
         ...destination,
         chatId: 'seed-chat',
+        chatTurn: false,
         cwd: app.getPath('userData'),
         sdkSessionId: sessionKey,
         authToken,
@@ -1828,6 +1829,8 @@ async function installE2eChatEventIngestor(): Promise<void> {
           projectId: input.projectId,
           worktreeId: input.worktreeId,
           chatId: input.chatId,
+          // As the fixture's route declares (CAN-10162 C4).
+          chatTurn: false,
           provider: 'claude',
           workspaceRoot,
           mode,
@@ -2104,7 +2107,17 @@ function unlockStartupWork(): void {
     })
     // CAN-4174: the window reaction listens before the first run is sent.
     .then((): Promise<void> => whenInitiatedPresentationReady())
-    .then((): Promise<void> => getAutomationsService().start())
+    .then(
+      (): Promise<void> =>
+        getAutomationsService()
+          .start()
+          .catch((error: unknown): Promise<void> => {
+            // The scheduler retries on its own (the daemon may still be
+            // starting); conversion waits for the start that succeeds.
+            reportStartupStepFailure('service.automations', error);
+            return getAutomationsService().whenStarted();
+          }),
+    )
     .then((): void => {
       recordRealisticStartupPerformanceEvent('startup:automations:completed');
       // CAN-5479: converts the remaining chat automations once released.
@@ -2409,7 +2422,7 @@ async function cleanupRuntimeResources(
   // Set before any await: the usage-analytics opt-out ping reads it before
   // every step, so no new request starts once quit begins.
   appIsQuitting = true;
-  disposeLinuxDaemonStartDiagnostics();
+  disposeDaemonStartDiagnostics();
   workspaceStartup.cancel();
   stopPreferencesGenerationStamp();
   stopSettingsWriteRefreshRetries();
@@ -2463,7 +2476,6 @@ async function cleanupRuntimeResources(
         ]),
       ),
     );
-    stopLocalMemoryConsolidationScheduler();
     stopSuggestionsGateHydration();
     stopSkillSuggestions();
     await settleBestEffortCleanup(
@@ -4610,7 +4622,12 @@ function createWindowWithState(preferences: PreferencesData): void {
   mainWindow.on('hide', broadcastAppAdvisorWindowState);
   mainWindow.on('show', broadcastAppAdvisorWindowState);
 
-  mainWindow.on('ready-to-show', () => {
+  // Once: Electron also emits `ready-to-show` on this window for the first
+  // paint of every page in a view attached to it (Browser tabs, the floating
+  // Orchestrator, overlay layers). Showing again then is
+  // `activateIgnoringOtherApps:YES` on macOS, which pulled the app in front
+  // of the one the person was using whenever an agent loaded a page.
+  mainWindow.once('ready-to-show', () => {
     // Linux is already mapped; do not undo a user's hide during startup.
     // Under UI automation, keep the window hidden so the suite runs truly
     // headless. Hidden Linux automation uses an offscreen compositor so
@@ -5081,27 +5098,10 @@ const ensureMainWindowFromPreferences = mainWindowRecreation.ensureMainWindow;
 const handleGlobalFocusShortcutTrigger =
   mainWindowRecreation.handleFocusShortcutTrigger;
 
-async function openAppAdvisorApprovalsSettings(
-  sender: WebContents,
-): Promise<void> {
-  if (sender !== getAppAdvisorRendererSurface()?.webContents) {
-    throw new Error('Unexpected Orchestrator Settings request sender');
-  }
-  // Queue before yielding so newer navigation wins during window transitions.
-  queueApprovalsSettingsOpen();
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    await ensureMainWindowFromPreferences();
-  }
-  // A floating view sits above the main renderer, including its Settings.
-  if (appAdvisorHost?.placement === 'floating') {
-    await closeAppAdvisorWindow({ minimize: true });
-  }
-}
-
 /**
  * The Orchestrator window's Workflows panel opens a new workflow draft for
- * its Bot in the main window, where the editor lives (CAN-7371). Same window
- * handling as the Approvals route above.
+ * its Bot in the main window, where the editor lives (CAN-7371). Queue before
+ * yielding so newer navigation wins during window transitions.
  */
 async function openAppAdvisorWorkflowDraft(
   sender: WebContents,
@@ -5114,6 +5114,7 @@ async function openAppAdvisorWorkflowDraft(
   if (!mainWindow || mainWindow.isDestroyed()) {
     await ensureMainWindowFromPreferences();
   }
+  // A floating view sits above the main renderer.
   if (appAdvisorHost?.placement === 'floating') {
     await closeAppAdvisorWindow({ minimize: true });
   }
@@ -5599,7 +5600,6 @@ void app.whenReady().then(async (): Promise<void> => {
       });
     });
   setAutoArchiveResultListener(publishAutoArchiveNotification);
-  startLocalMemoryConsolidationScheduler();
   // Repeat-task skill suggestions (CAN-385): recording taps, idle scans and
   // the live kill switch. Nothing scans at startup.
   void initializeSuggestionsGate();
@@ -5877,6 +5877,9 @@ void app.whenReady().then(async (): Promise<void> => {
     workspaceServices: createDesktopW5CachedWorkspaceServices(),
   });
   setDesktopCanopyRuntime(desktopCanopyRuntime);
+  // CAN-9905 LG-3a: answer the daemon's Ledger host requests and relay its
+  // changes; the streams reattach on their own until quit.
+  startLedgerHostResponder();
   // CAN-8885: main's unwired hook pauses go to the daemon where selected.
   registerDesktopDaemonHookPauseRoute();
   // CAN-3820: main's unwired branch renames go to the daemon where selected.
@@ -5979,7 +5982,6 @@ void app.whenReady().then(async (): Promise<void> => {
         (appAdvisorViewContents !== null &&
           contents === appAdvisorViewContents),
       getAppAdvisorWindow,
-      openAppAdvisorApprovalsSettings,
       openAppAdvisorWorkflowDraft,
       openAppAdvisorWindow,
       ensureAppAdvisorWindow,
@@ -6113,7 +6115,7 @@ void app.whenReady().then(async (): Promise<void> => {
       : sender;
   });
   registerPipelineHandlers();
-  registerExecutionHandlers(() => mainWindow, getAppAdvisorRendererSurface);
+  registerExecutionHandlers(() => mainWindow);
   registerPluginHandlers();
   registerSkillHandlers();
   // CAN-8133: the Bot proposal card answers only from this computer's own
@@ -6135,6 +6137,14 @@ void app.whenReady().then(async (): Promise<void> => {
   registerBotDecisionOverrideHandler({
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: () => isBotsExperimentEnabled() && isBotModesEnabled(),
+  });
+  // CAN-10159: a Bot chat's "Waiting for you" rows.
+  registerBotApprovalHandlers({
+    isTrustedSender: isOwnAppWindowSender,
+    isEnabled: () => isBotsExperimentEnabled() && isBotModesEnabled(),
+    list: (chat) => listBotApprovalsInDaemon({ chat }),
+    listAll: () => listBotApprovalsInDaemon({}),
+    answer: (params, chat) => answerBotApprovalInDaemon(params, chat),
   });
   registerDaemonBotOwnerHandler();
   registerBotCreateHandler({
@@ -6228,6 +6238,7 @@ void app.whenReady().then(async (): Promise<void> => {
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
     runtime: getDesktopCanopyRuntime,
+    isTriggersEnabled: isBotTriggersEnabled,
     readAlwaysAllow: readBotAlwaysAllow,
     setAlwaysAllow: setBotAlwaysAllow,
   });

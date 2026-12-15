@@ -7,12 +7,23 @@ import {
 import {
   CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS,
+  MCP_ACCOUNT_AUTHORIZATION_URL_MAX_CHARS,
+  McpScopeAccountsListSchema,
+  planMcpAccountCopySlots,
+  type CORE_CATALOG_MCP_ACCOUNT_COPY_CODES,
+  type McpAccountCopyDeviceServerParams,
+  type McpAccountCopyDeviceServerResult,
+  type McpAccountListResult,
 } from '@canopy/protocol/canopy-core';
 import {
+  ACCOUNT_MCP_CLIENT_CREDENTIALS_REQUIRED,
   ACCOUNT_MCP_CONNECTION_EDIT_CAPABILITY,
   ACCOUNT_MCP_TOOLS_REAUTH_REQUIRED,
+  isAccountMcpSignInPath,
+  parseMcpExtraHeaders,
   type AccountMcpConnection,
   type AccountMcpUpstreamTool,
+  type McpServerData,
 } from '@canopy/protocol/mcp-servers';
 import {
   applyCloudAccountHeader,
@@ -70,10 +81,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-// The three MCP account writes. Credential-bearing start/update, account-bound
-// await and MCP reference rewriting are not core operations: they stay Electron
-// main IPC paths, so no credential crosses the socket (CAN-3166 security fix).
+// The MCP account writes. A start or update with credentials a person typed,
+// account-bound await and MCP reference rewriting are not core operations:
+// they stay Electron main IPC paths, so no credential crosses the socket
+// (CAN-3166 security fix). Copying a device server (CAN-10237) is a start
+// whose secrets the daemon reads from its own MCP server store, so none
+// crosses the socket either way.
 const {
+  'core.catalog.mcpAccount.copyDeviceServer': DAEMON_COPY_DEF,
   'core.catalog.mcpAccount.remove': DAEMON_REMOVE_DEF,
   'core.catalog.mcpAccount.disconnect': DAEMON_DISCONNECT_DEF,
   'core.catalog.mcpAccount.tools.set': DAEMON_TOOLS_SET_DEF,
@@ -209,6 +224,8 @@ function notFoundError(): CanopyOperationError {
 
 type CloudCredentials = {
   readonly apiKey: string;
+  /** The custody account and credential generation the list cache keys on. */
+  readonly cacheKey: string;
   /** Throws unless the credential this request started with is still held. */
   readonly assertCurrent: () => Promise<void>;
   /** Fences a 401 to the credential generation the request used. */
@@ -241,6 +258,7 @@ async function requireApiKey(
   const { credentialGeneration } = read;
   return {
     apiKey,
+    cacheKey: JSON.stringify([read.record.accountId, credentialGeneration]),
     assertCurrent: async () => {
       const current = await authority.read();
       if (
@@ -505,6 +523,231 @@ function projectConnectionSummary(raw: unknown): ConnectionSummary {
   };
 }
 
+/** How long a full list answers main's readers (as main's own cache). */
+const LIST_CACHE_TTL_MS = 60_000;
+
+type CachedList = {
+  readonly rows: AccountMcpConnection[];
+  readonly scopeAccounts?: McpAccountListResult['scopeAccounts'];
+  readonly fetchedAt: number;
+};
+
+/** The claims a list carries; none when the cloud sent none or bad ones. */
+function readScopeAccounts(
+  body: Record<string, unknown>,
+): McpAccountListResult['scopeAccounts'] {
+  const parsed = McpScopeAccountsListSchema.safeParse(body.scopeAccounts);
+  return parsed.success ? parsed.data : undefined;
+}
+
+type CopyCode = (typeof CORE_CATALOG_MCP_ACCOUNT_COPY_CODES)[number];
+
+function copyRefused(
+  kind:
+    | 'invalid_argument'
+    | 'failed_precondition'
+    | 'conflict'
+    | 'resource_exhausted',
+  code: CopyCode,
+  message: string,
+): CanopyOperationError {
+  return new CanopyOperationError({
+    kind,
+    code,
+    message,
+    retry: { kind: 'never' },
+  });
+}
+
+function sameUrl(left: string | undefined, right: string): boolean {
+  if (left === undefined) return false;
+  try {
+    return new URL(left).href === new URL(right).href;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The consented slots' values from the daemon's own store, as the cloud start
+ * takes them (CAN-6176 D15). Refuses, before anything is sent, a server or
+ * configuration that is gone, a server that no longer connects to the URL the
+ * person saw, path included, and a slot that is another configuration's or
+ * no longer stored. OAuth tokens, the OAuth client secret and a command
+ * server's environment have no slot and are never sent (D16, 3.7).
+ */
+function resolveCopySecrets(
+  server: McpServerData | null,
+  params: McpAccountCopyDeviceServerParams,
+): { headers?: Record<string, string>; bearerToken?: string } {
+  const config = server?.configs.find((item) => item.id === params.configId);
+  if (!server || config === undefined)
+    throw copyRefused(
+      'failed_precondition',
+      'core.catalog.mcpAccount.secretSlotRefused',
+      'This server or its configuration is no longer on this computer.',
+    );
+  const { definition } = server;
+  if (definition.type !== 'http' || !sameUrl(definition.url, params.customUrl))
+    throw copyRefused(
+      'failed_precondition',
+      'core.catalog.mcpAccount.secretSlotRefused',
+      'This server no longer connects where its saved secrets were saved for. Check its URL.',
+    );
+  const stored = new Map<string, string>([
+    ...Object.entries(definition.headers ?? {}).map(
+      ([name, value]): [string, string] => [
+        `definition/headers/${name}`,
+        value,
+      ],
+    ),
+    ...Object.entries(config.extraHeaders).map(
+      ([name, value]): [string, string] => [
+        `config/${config.id}/extraHeaders/${name}`,
+        value,
+      ],
+    ),
+    ...(config.authToken === undefined
+      ? []
+      : [[`config/${config.id}/authToken`, config.authToken] as const]),
+  ]);
+  const slotRefused = (): CanopyOperationError =>
+    copyRefused(
+      'failed_precondition',
+      'core.catalog.mcpAccount.secretSlotRefused',
+      'A saved secret changed or was removed. Reload and choose again.',
+    );
+  const plan = planMcpAccountCopySlots(params.configId, params.secretSlots);
+  if (plan === null) throw slotRefused();
+  // Every consented slot, before header precedence drops an overridden one:
+  // a removed definition header still refuses under a same-name override.
+  if (params.secretSlots.some((slot) => !stored.has(slot))) throw slotRefused();
+  const value = (slot: string): string => {
+    const found = stored.get(slot);
+    if (found === undefined) throw slotRefused();
+    return found;
+  };
+  const bearerToken =
+    plan.bearerTokenSlot === undefined
+      ? undefined
+      : value(plan.bearerTokenSlot);
+  const token = bearerToken === undefined ? {} : { bearerToken };
+  if (plan.headers.length === 0) return token;
+  const headers = parseMcpExtraHeaders(
+    Object.fromEntries(
+      plan.headers.map(({ slot, name }): [string, string] => [
+        name,
+        value(slot),
+      ]),
+    ),
+  );
+  if (headers === null)
+    throw copyRefused(
+      'invalid_argument',
+      'core.catalog.mcpAccount.invalidHeaders',
+      "This server's saved headers can't be copied to your cloud account.",
+    );
+  return { headers, ...token };
+}
+
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/;
+
+/**
+ * The cloud's refusal of a copy's start, by its code, as main words a start's
+ * (`startAccountMcpConnection`): fixed copy, never the cloud's own text, and
+ * only a header name the cloud named. An answer without a code is a plain
+ * failure.
+ */
+function copyStartRefusal(body: unknown): CanopyOperationError {
+  const nested = isRecord(body) && isRecord(body.error) ? body.error : null;
+  const serverCode =
+    typeof nested?.code === 'string'
+      ? nested.code
+      : isRecord(body) && typeof body.code === 'string'
+        ? body.code
+        : undefined;
+  switch (serverCode) {
+    case undefined:
+      return connectionFailedError();
+    case ACCOUNT_MCP_CLIENT_CREDENTIALS_REQUIRED:
+    case 'registration_unavailable':
+      return copyRefused(
+        'failed_precondition',
+        'core.catalog.mcpAccount.oauthClientRequired',
+        'This server needs its OAuth client ID. Connect again.',
+      );
+    case 'connection_limit_reached':
+      return copyRefused(
+        'resource_exhausted',
+        'core.catalog.mcpAccount.connectionLimitReached',
+        'Your cloud account has reached its server limit. Disconnect one to add another.',
+      );
+    case 'invalid_headers': {
+      const header =
+        isRecord(body) &&
+        typeof body.header === 'string' &&
+        HEADER_NAME.test(body.header)
+          ? body.header
+          : null;
+      return copyRefused(
+        'invalid_argument',
+        'core.catalog.mcpAccount.invalidHeaders',
+        header === null
+          ? "Your cloud account couldn't store this server's headers. Check them and try again."
+          : `Your cloud account couldn't store the ${header} header. Check it and try again.`,
+      );
+    }
+    case 'connection_busy':
+      return copyRefused(
+        'conflict',
+        'core.catalog.mcpAccount.busy',
+        'Could not connect. Try again.',
+      );
+    default:
+      return copyRefused(
+        'failed_precondition',
+        'core.catalog.mcpAccount.connectRefused',
+        'Could not connect. Try again.',
+      );
+  }
+}
+
+/**
+ * A copy's acknowledgement: the connection, or the cloud's sign-in for an
+ * OAuth server. The cloud already acted, so one the daemon can't read leaves
+ * the result unknown, never failed.
+ */
+function copyStartAnswer(body: unknown): McpAccountCopyDeviceServerResult {
+  if (isRecord(body) && typeof body.authorizationUrl === 'string') {
+    let url: URL;
+    try {
+      url = new URL(body.authorizationUrl);
+    } catch {
+      throw outcomeUnknownError();
+    }
+    const authorizationUrl = url.toString();
+    // Measured after normalization, which can lengthen it.
+    if (
+      url.protocol !== 'https:' ||
+      url.username ||
+      url.password ||
+      authorizationUrl.length > MCP_ACCOUNT_AUTHORIZATION_URL_MAX_CHARS
+    )
+      throw outcomeUnknownError();
+    return {
+      authorizationUrl,
+      ...(isAccountMcpSignInPath(body.signInPath)
+        ? { signInPath: body.signInPath }
+        : {}),
+    };
+  }
+  try {
+    return { connection: readConnectionFromPayload(body) };
+  } catch {
+    throw outcomeUnknownError();
+  }
+}
+
 export function createDaemonMcpAccountOps(options?: {
   authority?: McpAccountAuthority;
   cloud?: DaemonCloudEndpoint | null;
@@ -512,13 +755,29 @@ export function createDaemonMcpAccountOps(options?: {
     input: string | URL | Request,
     init?: RequestInit,
   ) => Promise<Response>;
+  /**
+   * A device server from the daemon's own MCP server store, secret values
+   * included; null when it is not stored (CAN-10237).
+   */
+  readDeviceServer?: (serverId: string) => Promise<McpServerData | null>;
 }): RuntimeModule {
   const authority = options?.authority;
   const cloud = options?.cloud ?? null;
-  const fetcher: (
+  const readDeviceServer = options?.readDeviceServer;
+  const cloudFetch: (
     input: string | URL | Request,
     init?: RequestInit,
   ) => Promise<Response> = options?.fetch ?? fetch;
+  // Every cloud write (remove, disconnect, tools.set) drops main's list
+  // cache before it is sent and again once the cloud answered (CAN-9911 S2).
+  const fetcher = (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ): Promise<Response> => {
+    if ((init?.method ?? 'GET') === 'GET') return cloudFetch(input, init);
+    dropListCache();
+    return cloudFetch(input, init).finally(dropListCache);
+  };
 
   async function requireCloud(context: CanopyHandlerContext): Promise<{
     credentials: CloudCredentials;
@@ -541,12 +800,97 @@ export function createDaemonMcpAccountOps(options?: {
     return { credentials, baseUrl: cloud.baseUrl, capabilities };
   }
 
+  // Main's 60 s per-account list cache, kept here for main's own readers
+  // (CAN-9911 S2): one entry and one in-flight read for the custody account.
+  // Every mcpAccount write, and a read under another account or credential,
+  // drops it; a read started before a drop is neither kept nor shared.
+  let listGeneration = 0;
+  let listCache: { key: string; expiresAt: number; list: CachedList } | null =
+    null;
+  let listPending: {
+    key: string;
+    generation: number;
+    promise: Promise<CachedList>;
+  } | null = null;
+  function dropListCache(): void {
+    listGeneration += 1;
+    listCache = null;
+    listPending = null;
+  }
+
+  /**
+   * One cloud read. A shared read (`call` undefined) is bound by the cloud's
+   * own timeout, not by the caller that started it, so no caller's cancel
+   * fails another's; a caller's own read runs on its signal and deadline.
+   */
+  async function fetchList(
+    cloud: DaemonCloudEndpoint,
+    credentials: CloudCredentials,
+    call?: CallBounds,
+  ): Promise<CachedList> {
+    const generation = listGeneration;
+    const capabilities = await discoverCapabilities(
+      fetcher,
+      cloud.baseUrl,
+      cloud.wellKnownNamespace,
+      credentials,
+      call,
+    );
+    if (!capabilities.includes(MCP_CONNECTIONS_CAPABILITY))
+      throw capabilityUnavailableError();
+    const { status, body } = await cloudJson(
+      fetcher,
+      cloud.baseUrl,
+      credentials,
+      call,
+      { path: CONNECTIONS_PATH, expectJson: true },
+    );
+    if (status < 200 || status > 299) throw connectionFailedError();
+    if (!isRecord(body) || !Array.isArray(body.connections))
+      throw accountUnavailableError();
+    const scopeAccounts = readScopeAccounts(body);
+    const list: CachedList = {
+      rows: body.connections.map(projectConnection),
+      ...(scopeAccounts ? { scopeAccounts } : {}),
+      fetchedAt: Date.now(),
+    };
+    if (generation === listGeneration)
+      listCache = {
+        key: credentials.cacheKey,
+        expiresAt: list.fetchedAt + LIST_CACHE_TTL_MS,
+        list,
+      };
+    return list;
+  }
+
+  /** Single flight per account: callers share one cloud read. */
+  function cachedList(
+    cloud: DaemonCloudEndpoint,
+    credentials: CloudCredentials,
+  ): Promise<CachedList> {
+    const key = credentials.cacheKey;
+    if (listCache && listCache.key !== key) dropListCache();
+    if (listCache && listCache.expiresAt > Date.now())
+      return Promise.resolve(listCache.list);
+    if (listPending?.key === key && listPending.generation === listGeneration)
+      return listPending.promise;
+    const promise = fetchList(cloud, credentials);
+    const pending = { key, generation: listGeneration, promise };
+    listPending = pending;
+    const settle = (): void => {
+      if (listPending === pending) listPending = null;
+    };
+    promise.then(settle, settle);
+    return promise;
+  }
+
   return defineRuntimeModule({
     name: 'core.catalog.mcpAccount',
     plane: 'core',
     definitions: {
       queries: CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS,
       instructions: {
+        'core.catalog.mcpAccount.copyDeviceServer': DAEMON_COPY_DEF,
         'core.catalog.mcpAccount.remove': DAEMON_REMOVE_DEF,
         'core.catalog.mcpAccount.disconnect': DAEMON_DISCONNECT_DEF,
         'core.catalog.mcpAccount.tools.set': DAEMON_TOOLS_SET_DEF,
@@ -555,21 +899,30 @@ export function createDaemonMcpAccountOps(options?: {
     },
     handlers: {
       queries: {
-        'core.catalog.mcpAccount.list': async (_params, context) => {
-          const { credentials, baseUrl } = await requireCloud(context);
-          const { status, body } = await cloudJson(
-            fetcher,
-            baseUrl,
-            credentials,
-            callBounds(context),
-            { path: CONNECTIONS_PATH, expectJson: true },
-          );
-          if (status < 200 || status > 299) throw connectionFailedError();
-          if (!isRecord(body) || !Array.isArray(body.connections))
-            throw accountUnavailableError();
-          return {
-            connections: body.connections.map(projectConnectionSummary),
-          };
+        'core.catalog.mcpAccount.list': async ({ full, fresh }, context) => {
+          if (!authority || !cloud) throw hostUnattached();
+          const credentials = await requireApiKey(authority, context.metadata);
+          assertCallLive(callBounds(context));
+          if (!full) {
+            // The settings window's refresh reads the cloud on its own call,
+            // as version 1 did, and renews the cache main's readers take.
+            dropListCache();
+            const { rows } = await fetchList(
+              cloud,
+              credentials,
+              callBounds(context),
+            );
+            return { connections: rows.map(projectConnectionSummary) };
+          }
+          if (fresh) dropListCache();
+          const list = await cachedList(cloud, credentials);
+          return structuredClone({
+            connections: list.rows,
+            ...(list.scopeAccounts
+              ? { scopeAccounts: list.scopeAccounts }
+              : {}),
+            fetchedAt: list.fetchedAt,
+          });
         },
         'core.catalog.mcpAccount.get': async ({ id }, context) => {
           const { credentials, baseUrl } = await requireCloud(context);
@@ -637,6 +990,46 @@ export function createDaemonMcpAccountOps(options?: {
         },
       },
       instructions: {
+        // CAN-10237: copies a device server to the daemon's own cloud account
+        // with the consented secrets it reads from its own store; the caller
+        // names the server, configuration and slots, never a value.
+        'core.catalog.mcpAccount.copyDeviceServer': async (params, context) => {
+          if (!readDeviceServer) throw hostUnattached();
+          const { credentials, baseUrl } = await requireCloud(context);
+          let server: McpServerData | null;
+          try {
+            server = await readDeviceServer(params.serverId);
+          } catch {
+            throw copyRefused(
+              'failed_precondition',
+              'core.catalog.mcpAccount.secretSlotRefused',
+              "This server's saved settings couldn't be read. Nothing was sent.",
+            );
+          }
+          const secrets = resolveCopySecrets(server, params);
+          const { status, body } = await cloudJson(
+            fetcher,
+            baseUrl,
+            credentials,
+            callBounds(context),
+            {
+              path: CONNECTIONS_PATH,
+              method: 'POST',
+              body: JSON.stringify({
+                customUrl: params.customUrl,
+                ...(params.displayName === undefined
+                  ? {}
+                  : { displayName: params.displayName }),
+                ...secrets,
+                configId: params.configId,
+              }),
+              expectJson: true,
+              effect: true,
+            },
+          );
+          if (status < 200 || status > 299) throw copyStartRefusal(body);
+          return copyStartAnswer(body);
+        },
         'core.catalog.mcpAccount.remove': async (
           { id, unlessConnected },
           context,

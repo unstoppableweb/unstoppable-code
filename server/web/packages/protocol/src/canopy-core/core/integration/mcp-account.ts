@@ -1,6 +1,9 @@
 import { z } from 'zod';
 
-import { CanopyRequestMetadataSchema } from '../../common';
+import {
+  CanopyQueryRequestMetadataSchema,
+  CanopyRequestMetadataSchema,
+} from '../../common';
 import { boundedRecord } from '../../bounded-record';
 import {
   defineCanopyInstruction,
@@ -9,17 +12,26 @@ import {
 import { keyedOperationErrorSchema } from '../shared';
 import { CORE_INTEGRATION_GRANTS } from './operations';
 
-const HttpsUrlSchema = z
-  .string()
-  .min(1)
-  .max(4096)
-  .refine((value) => {
-    try {
-      return new URL(value).protocol === 'https:';
-    } catch {
-      return false;
-    }
-  }, 'Use an https URL.');
+const httpsUrlSchema = (max: number): z.ZodString =>
+  z
+    .string()
+    .min(1)
+    .max(max)
+    .refine((value) => {
+      try {
+        return new URL(value).protocol === 'https:';
+      } catch {
+        return false;
+      }
+    }, 'Use an https URL.');
+const HttpsUrlSchema = httpsUrlSchema(4096);
+
+/**
+ * A provider sign-in URL's cap on a connect or copy result, as the
+ * `shared-connections` sign-in fields (CAN-10237): a long state or PKCE query
+ * must not reject a reply the cloud already saved a pending sign-in for.
+ */
+export const MCP_ACCOUNT_AUTHORIZATION_URL_MAX_CHARS = 8192;
 
 const ConfigIdSchema = z.string().regex(/^[a-zA-Z0-9._-]{1,128}$/);
 const SECRET_INPUT = {
@@ -61,6 +73,73 @@ export const McpAccountFromDeviceServerSchema = z.strictObject({
   /** Empty copies no secret, which is valid for a server that needs none. */
   secretSlots: z.array(McpAccountSecretSlotSchema).max(64),
 });
+
+/**
+ * What a copy's slots send (CAN-6176 D15): each header slot's header name and
+ * the bearer-token slot, and the secret names the consent dialog shows. The
+ * definition's headers apply first, so the configuration's header wins over
+ * one of the same name, case-insensitively, as the server's own requests send
+ * it, whatever order the slots came in. Null when a slot is not one of
+ * `configId`'s own copyable slots. Values are never part of the plan: the
+ * daemon resolves them from its own MCP server store (CAN-10237).
+ */
+export interface McpAccountCopySlotPlan {
+  readonly headers: readonly { readonly slot: string; readonly name: string }[];
+  readonly bearerTokenSlot?: string;
+  readonly secretNames: readonly string[];
+}
+
+export function planMcpAccountCopySlots(
+  configId: string,
+  secretSlots: readonly string[],
+): McpAccountCopySlotPlan | null {
+  const configSlot = `config/${configId}/`;
+  const ordered = [...new Set(secretSlots)].sort(
+    (left, right) =>
+      Number(left.startsWith('config/')) - Number(right.startsWith('config/')),
+  );
+  const headers = new Map<string, { slot: string; name: string }>();
+  let bearerTokenSlot: string | undefined;
+  for (const slot of ordered) {
+    const name = slot.startsWith('definition/headers/')
+      ? slot.slice('definition/headers/'.length)
+      : slot.startsWith(`${configSlot}extraHeaders/`)
+        ? slot.slice(`${configSlot}extraHeaders/`.length)
+        : null;
+    if (name === null) {
+      if (slot !== `${configSlot}authToken`) return null;
+      bearerTokenSlot = slot;
+      continue;
+    }
+    headers.delete(name.toLowerCase());
+    headers.set(name.toLowerCase(), { slot, name });
+  }
+  const planned = [...headers.values()];
+  return {
+    headers: planned,
+    ...(bearerTokenSlot === undefined ? {} : { bearerTokenSlot }),
+    secretNames: [
+      ...planned.map(({ name }) => `${name} header`),
+      ...(bearerTokenSlot === undefined ? [] : ['bearer token']),
+    ],
+  };
+}
+
+/**
+ * `core.catalog.mcpAccount.copyDeviceServer` (CAN-10237): which device server
+ * and configuration to copy, the slots the person agreed to send, and the
+ * URL they saw. The daemon reads every value itself; none is a param.
+ */
+export const McpAccountCopyDeviceServerParamsSchema = z.strictObject({
+  ...McpAccountFromDeviceServerSchema.shape,
+  /** The URL the person saw; the stored server must connect exactly there. */
+  customUrl: HttpsUrlSchema,
+  displayName: z.string().trim().min(1).max(120).optional(),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type McpAccountCopyDeviceServerParams = z.output<
+  typeof McpAccountCopyDeviceServerParamsSchema
+>;
 
 /**
  * Start or reconnect an MCP account connection on Canopy Cloud (CAN-6176
@@ -146,7 +225,8 @@ export const McpAccountConnectionSummarySchema = z.strictObject({
 export const McpAccountConnectResultSchema = z.union([
   z.strictObject({ connection: McpAccountConnectionSummarySchema }),
   z.strictObject({
-    authorizationUrl: HttpsUrlSchema.pipe(z.string().max(2048)),
+    // As a copy's: main already opened sign-in for this URL.
+    authorizationUrl: httpsUrlSchema(MCP_ACCOUNT_AUTHORIZATION_URL_MAX_CHARS),
   }),
 ]);
 export type McpAccountConnectResult = z.output<

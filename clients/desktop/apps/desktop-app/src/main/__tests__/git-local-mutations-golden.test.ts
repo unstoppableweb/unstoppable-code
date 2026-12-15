@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -99,8 +100,15 @@ import * as fileSystemListing from '../lib/file-system-listing';
 import * as filesService from '../services/files-service';
 import { buildFileGlobMatcher } from '../lib/file-glob-matcher';
 import { listIgnoredPathEntries } from '../lib/git';
-import { getWorkspaceWorktreeDir } from '../lib/paths';
-import { createDefaultFileIndexingPreferences } from '@canopy/protocol/file-indexing';
+import {
+  getCoworkWorkspaceRootDir,
+  getWorkspaceWorktreeDir,
+} from '../lib/paths';
+import { desktopWorkspaceConfigNormalizer } from '../lib/workspace-persistence';
+import {
+  createDefaultFileIndexingPreferences,
+  type FileIndexingPreferences,
+} from '@canopy/protocol/file-indexing';
 import type { FileIndexResponse } from '@canopy/desktop-shared/types';
 
 jest.setTimeout(30_000);
@@ -271,6 +279,78 @@ async function developBaselineFiles(
     globMatcher: buildFileGlobMatcher(createDefaultFileIndexingPreferences()),
   });
 }
+/**
+ * CAN-9912 (Ruling 08:25): core-daemon's own Cowork file index handler and
+ * folder reader over `dataRoot` (main's data dir unless a test respells it).
+ * Loaded on first use.
+ */
+function coworkIndexHandler(
+  options: {
+    pageFiles?: number;
+    dataRoot?: string;
+    fileIndexing?: FileIndexingPreferences;
+  } = {},
+): (params: object, caller?: CanopyCallerDescriptor) => Promise<unknown> {
+  let handler:
+    | ((params: object, context: object) => Promise<unknown>)
+    | undefined;
+  const reader: CanopyCallerDescriptor = {
+    ...daemonIndexCaller,
+    grants: [...daemonIndexCaller.grants, 'worker.filesystem.read'],
+  };
+  return (params, caller = reader) => {
+    if (!handler) {
+      const cowork = jest.requireActual<{
+        createCoworkFileIndexHandler: (
+          ports: object,
+          limits: object,
+        ) => (params: object, context: object) => Promise<unknown>;
+        createCoworkFolderReader: (options: object) => unknown;
+      }>('@canopy/core-runtime/node/workspace/cowork-file-index');
+      handler = cowork.createCoworkFileIndexHandler(
+        {
+          folder: cowork.createCoworkFolderReader({
+            dataRoot: options.dataRoot ?? data,
+            normalizer: desktopWorkspaceConfigNormalizer,
+          }),
+          inputs: () =>
+            Promise.resolve({
+              matcher: buildFileGlobMatcher(
+                options.fileIndexing ?? createDefaultFileIndexingPreferences(),
+              ),
+            }),
+        },
+        options.pageFiles === undefined ? {} : { pageFiles: options.pageFiles },
+      );
+    }
+    return handler(params, {
+      requestId: 'golden',
+      caller,
+      metadata: {},
+      signal: new AbortController().signal,
+    });
+  };
+}
+/** Develop's `buildCoworkFileIndex` for the folder main resolved. */
+async function developCoworkIndex(
+  folder: string,
+  fileIndexing = createDefaultFileIndexingPreferences(),
+): Promise<FileIndexResponse> {
+  return {
+    repos: [
+      {
+        repoId: 'cowork',
+        repoName: basename(folder),
+        absolutePath: folder,
+        rootKind: 'standalone',
+        files: await fileSystemListing.buildFileIndex(folder, {
+          gitAware: false,
+          globMatcher: buildFileGlobMatcher(fileIndexing),
+        }),
+      },
+    ],
+  };
+}
 beforeAll(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'git-local-golden-')));
   data = join(root, 'data');
@@ -386,6 +466,9 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
     refuse?: (repoId: string | undefined) => CanopyErrorPayload | undefined;
     /** G3: a small page, so an index takes several (Ruling 08:25 Q8). */
     pageFiles?: number;
+    /** Cowork: the daemon's own spelling of the data root. */
+    dataRoot?: string;
+    fileIndexing?: FileIndexingPreferences;
   }
   interface Sent {
     name: string;
@@ -467,16 +550,20 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
       undefined,
       daemon.pageFiles === undefined ? {} : { pageFiles: daemon.pageFiles },
     );
+    const queries: Record<string, (params: object) => Promise<unknown>> = {
+      'core.workspace.baselineFileIndex.get': daemonIndex,
+      'core.workspace.coworkFileIndex.get': coworkIndexHandler(daemon),
+    };
     const client = {
       query: async (
         name: string,
         params: { workspaceId: string; repoId?: string },
       ): Promise<unknown> => {
-        if (name !== 'core.workspace.baselineFileIndex.get')
-          throw new Error(`unexpected ${name}`);
+        const query = queries[name];
+        if (!query) throw new Error(`unexpected ${name}`);
         queried.push(params);
         try {
-          return await daemonIndex(params);
+          return await query(params);
         } catch (error) {
           throw error instanceof CanopyOperationError
             ? new CanopyClientError(error.payload)
@@ -868,7 +955,8 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
   // CAN-9912 G3 (Rulings 08:12, 08:20 option d): home:file-index leaves main
   // for its worktree and baseline targets. The worktree target is
   // `file-index:get`'s own projection, scoped before the cap; the baseline is
-  // core.workspace.baselineFileIndex.get. The cowork folder stays in main.
+  // core.workspace.baselineFileIndex.get. The cowork folder is
+  // core.workspace.coworkFileIndex.get (Ruling 08:25).
   describe('Home file index on core-daemon (CAN-9912 G3)', () => {
     /** Main's direct index walks: none may run for these targets. */
     function mainWalks(): { calls: () => number; restore: () => void } {
@@ -1191,6 +1279,225 @@ describe('Home baselines through core-daemon from windows and paired devices (CA
       await expect(
         index({ workspaceId: workspace, cursor: first.nextCursor }),
       ).resolves.toMatchObject({ repos: [{ repoId: 'baseline' }] });
+    });
+
+    // Ruling 08:25 (Q1, Q5, Q6): the Cowork folder is one uncapped root
+    // walked on core-daemon as develop walked it in main, joined from pages.
+    describe('Cowork folder (CAN-9912 Ruling 08:25)', () => {
+      const cowork = { kind: 'cowork' as const };
+      const coworkId = 'cowork-golden';
+      /** Nested and unicode names, the managed folder, excluded and linked dirs. */
+      function coworkFolder(folder: string): void {
+        for (const [path, body] of [
+          ['b.md', 'b'],
+          ['A.md', 'a'],
+          ['äpfel.md', 'u'],
+          ['run.log', 'l'],
+          ['src/index.ts', 'i'],
+          ['src/deep/x.ts', 'x'],
+          ['.canopy/notes/note.md', 'n'],
+          ['.canopy/prompts/prompt.md', 'p'],
+          ['.canopy/attachments/shot.png', 's'],
+          ['node_modules/pkg/index.js', 'm'],
+        ]) {
+          mkdirSync(join(folder, path, '..'), { recursive: true });
+          writeFileSync(join(folder, path), body);
+        }
+        symlinkSync(join(folder, 'src'), join(folder, 'linked-src'));
+        symlinkSync(folder, join(folder, 'src', 'loop'));
+      }
+      function query(
+        daemon: Daemon,
+        workspaceId: string,
+      ): Promise<{ answered: unknown; queried: object[]; walks: number }> {
+        const walks = mainWalks();
+        const fake = fakeDaemon(daemon, {});
+        return fileIndex(window, 7, workspaceId, cowork)
+          .then((answered) => ({
+            answered,
+            queried: fake.queried,
+            walks: walks.calls(),
+          }))
+          .finally(() => {
+            fake.restore();
+            walks.restore();
+          });
+      }
+      beforeAll(() => {
+        coworkFolder(getCoworkWorkspaceRootDir(coworkId));
+      });
+
+      it('answers the managed folder byte-equal with develop, one page or many, walking nothing in main', async () => {
+        const folder = getCoworkWorkspaceRootDir(coworkId);
+        const logs: FileIndexingPreferences = {
+          disabledBuiltinGlobIds: [],
+          customGlobs: [{ id: 'logs', pattern: '**/*.log', enabled: true }],
+        };
+        const develop = await developCoworkIndex(folder);
+        const files = develop.repos[0]?.files.map((f) => f.relativePath);
+        // The managed notes, prompts and attachments are files of the one
+        // root; excluded and linked folders are not walked.
+        expect(files).toEqual(
+          expect.arrayContaining([
+            '.canopy/notes/note.md',
+            '.canopy/prompts/prompt.md',
+            '.canopy/attachments/shot.png',
+            'src/deep/x.ts',
+            'äpfel.md',
+            'run.log',
+          ]),
+        );
+        expect(
+          files?.some((path) => /node_modules|linked-src|loop/.test(path)),
+        ).toBe(false);
+        const cases: [string, Daemon, FileIndexResponse, number][] = [
+          ['one page', {}, develop, 1],
+          [
+            'two files a page',
+            { pageFiles: 2 },
+            develop,
+            Math.ceil((files?.length ?? 0) / 2),
+          ],
+          [
+            'custom exclude',
+            { fileIndexing: logs },
+            await developCoworkIndex(folder, logs),
+            1,
+          ],
+        ];
+        for (const [label, daemon, expected, pages] of cases) {
+          const { answered, queried, walks } = await query(daemon, coworkId);
+          expect([label, reply(answered)]).toEqual([label, reply(expected)]);
+          expect([label, walks]).toEqual([label, 0]);
+          expect([label, queried.length]).toEqual([label, pages]);
+          expect(queried[0]).toEqual({ workspaceId: coworkId });
+          for (const later of queried.slice(1))
+            expect(Object.keys(later).sort()).toEqual([
+              'cursor',
+              'workspaceId',
+            ]);
+        }
+        expect(
+          (await developCoworkIndex(folder, logs)).repos[0]?.files.some(
+            (f) => f.relativePath === 'run.log',
+          ),
+        ).toBe(false);
+      });
+
+      it('answers an attached folder from the recorded externalPath, as develop walked it', async () => {
+        const id = 'cowork-attached';
+        const attached = join(root, `attached-${serial++}`);
+        coworkFolder(attached);
+        const indexPath = join(data, 'workspaces', 'index.json');
+        const saved = readFileSync(indexPath, 'utf8');
+        json(indexPath, {
+          version: 1,
+          workspaces: [
+            { id: workspace, name: workspace, type: 'single-repo', order: 0 },
+            {
+              id,
+              name: 'Attached',
+              type: 'cowork',
+              color: '#336699',
+              order: 1,
+            },
+          ],
+        });
+        json(join(data, 'workspaces', id, 'workspace.json'), {
+          version: 1,
+          type: 'cowork',
+          externalPath: attached,
+          repos: [],
+        });
+        try {
+          const { answered, walks } = await query({}, id);
+          expect(reply(answered)).toBe(
+            reply(await developCoworkIndex(attached)),
+          );
+          expect(walks).toBe(0);
+        } finally {
+          writeFileSync(indexPath, saved);
+        }
+      });
+
+      // Q6: a missing project (and one that is not Cowork) answers the
+      // managed home folder with no files, exactly as develop did.
+      it('answers a missing or non-Cowork project byte-equal with develop: the managed home, no files', async () => {
+        for (const id of ['no-such-cowork', workspace]) {
+          const folder = getCoworkWorkspaceRootDir(id);
+          const { answered, walks } = await query({}, id);
+          expect(answered).toEqual({
+            repos: [
+              {
+                repoId: 'cowork',
+                repoName: 'home',
+                absolutePath: folder,
+                rootKind: 'standalone',
+                files: [],
+              },
+            ],
+          });
+          expect(reply(answered)).toBe(reply(await developCoworkIndex(folder)));
+          expect(walks).toBe(0);
+        }
+      });
+
+      it("keeps main's data-root spelling when the daemon's differs", async () => {
+        const alias = join(root, `data-alias-${serial++}`);
+        symlinkSync(data, alias);
+        const { answered } = await query({ dataRoot: alias }, coworkId);
+        expect(reply(answered)).toBe(
+          reply(await developCoworkIndex(getCoworkWorkspaceRootDir(coworkId))),
+        );
+      });
+
+      it('fails closed with no daemon or a latched one, walking nothing in main', async () => {
+        const walks = mainWalks();
+        try {
+          await expect(
+            fileIndex(window, 7, coworkId, cowork),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          const latched = fakeDaemon({ latched: true }, {});
+          try {
+            await expect(
+              fileIndex(window, 7, coworkId, cowork),
+            ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          } finally {
+            latched.restore();
+          }
+          expect(latched.queried).toEqual([]);
+          expect(walks.calls()).toBe(0);
+        } finally {
+          walks.restore();
+        }
+      });
+
+      it('serves only a Files reader, and a cursor only to the caller that opened it', async () => {
+        const index = coworkIndexHandler({ pageFiles: 1 });
+        await expect(
+          index({ workspaceId: coworkId }, daemonIndexCaller),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        const first = (await index({ workspaceId: coworkId })) as {
+          nextCursor: string | null;
+        };
+        expect(first.nextCursor).toEqual(expect.any(String));
+        const reader = {
+          ...daemonIndexCaller,
+          grants: ['worker.filesystem.read'],
+        } as CanopyCallerDescriptor;
+        await expect(
+          index(
+            { workspaceId: coworkId, cursor: first.nextCursor },
+            { ...reader, clientInstanceId: 'someone-else' },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
+        await expect(
+          index({ workspaceId: 'another-project', cursor: first.nextCursor }),
+        ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
+        await expect(
+          index({ workspaceId: coworkId, cursor: first.nextCursor }),
+        ).resolves.toMatchObject({ repos: [{ repoId: 'cowork' }] });
+      });
     });
   });
 });

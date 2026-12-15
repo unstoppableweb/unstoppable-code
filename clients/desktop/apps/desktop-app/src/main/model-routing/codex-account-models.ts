@@ -32,6 +32,7 @@ import {
 import { logMainProcessInfo } from '../lib/main-process-logging';
 import { isRecord } from '../lib/type-guards';
 import { allowsAutomaticCall } from '../local-only/policy';
+import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
 
 /**
  * Models the signed-in Codex account can run natively, and the service tiers
@@ -117,6 +118,7 @@ const consumers = new Set<string>();
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 const listeners = new Set<(catalog: CodexSpeedCatalog) => void>();
 let lastBroadcastKey: string | null = null;
+let lastPersistentCatalogKey: string | undefined;
 let unsubscribeAccountUpdates: (() => void) | null = null;
 let unsubscribeRuntimeReplacement: (() => void) | null = null;
 
@@ -436,7 +438,37 @@ function buildSnapshot(): CodexSpeedCatalog {
   };
 }
 
+function stalePersistentCatalogIfChanged(): void {
+  const cached = currentEntry();
+  const support = new Map<string, boolean>();
+  if (
+    cached &&
+    !cached.truncated &&
+    !currentFailure() &&
+    cached.expiresAt > Date.now()
+  ) {
+    for (const row of cached.models) {
+      support.set(
+        row.model,
+        support.get(row.model) !== false &&
+          !row.hidden &&
+          row.reasoningEfforts?.includes('persistent') === true,
+      );
+    }
+  }
+  const eligible = Array.from(support.keys())
+    .filter((model) => support.get(model))
+    .sort();
+  // Tiers, timestamps and proxy-only changes leave native Persistent proof
+  // alone, so a scoped snapshot read cannot keep staling its own result.
+  const key = JSON.stringify([generation, eligible]);
+  if (key === lastPersistentCatalogKey) return;
+  lastPersistentCatalogKey = key;
+  requestDesktopSessionSnapshotInvalidation('model-catalog.codex-persistent');
+}
+
 function broadcast(): void {
+  stalePersistentCatalogIfChanged();
   if (listeners.size === 0) return;
   const snapshot = buildSnapshot();
   const key = JSON.stringify(snapshot);
@@ -478,26 +510,47 @@ function routeDueAt(state: RouteCatalogState, now: number): number | null {
 }
 
 /**
- * Arm the ONE shared refresh timer, only while a surface is active. Missing,
- * expired, or due data is fetched right away instead.
+ * Only active surfaces refresh. A paired snapshot can outlive the last
+ * local surface: expire its proof on the same timer, without fetching.
  */
 function scheduleRefresh(): void {
   clearRefreshTimer();
-  if (consumers.size === 0) return;
   const now = Date.now();
-  pruneDenials(now);
-  const due = [nativeDueAt(now), routeDueAt(accountProxyCatalog, now)].filter(
-    (at): at is number => at !== null,
-  );
-  if (due.length === 0) return;
-  const delay = Math.min(...due) - now;
-  if (delay <= 0) {
-    refreshDue(false);
-    return;
+  const active = consumers.size > 0;
+  const automatic =
+    active && allowsAutomaticCall('models.codex-account-refresh');
+  let delay: number;
+  if (active) {
+    pruneDenials(now);
+    const due = [nativeDueAt(now), routeDueAt(accountProxyCatalog, now)].filter(
+      (at): at is number => at !== null,
+    );
+    if (due.length === 0) return;
+    delay = Math.min(...due) - now;
+    if (delay <= 0) {
+      refreshDue(false);
+      return;
+    }
+  } else {
+    delay = 0;
   }
-  // A local-only build fetches when a surface opens, never on a timer.
-  if (!allowsAutomaticCall('models.codex-account-refresh')) return;
-  refreshTimer = setTimeout(onRefreshTimer, delay);
+  if (!automatic) {
+    const cached = currentEntry();
+    if (
+      !cached ||
+      cached.expiresAt <= now ||
+      !cached.models.some(
+        (row) => !row.hidden && row.reasoningEfforts?.includes('persistent'),
+      )
+    )
+      return;
+    delay = cached.expiresAt - now;
+  }
+  refreshTimer = setTimeout(
+    automatic ? onRefreshTimer : stalePersistentCatalogIfChanged,
+    delay,
+  );
+  refreshTimer.unref?.();
 }
 
 /**
@@ -524,6 +577,7 @@ function refreshDue(revalidateNative: boolean): boolean {
 
 function onRefreshTimer(): void {
   refreshTimer = null;
+  stalePersistentCatalogIfChanged();
   if (consumers.size === 0) return;
   // Expiry revalidates positive and negative results, failed lookups (after
   // backoff), and definitive denials that just lapsed.
@@ -832,7 +886,7 @@ export function subscribeCodexSpeedCatalog(
  * Mark one mounted, visible speed surface active or inactive. Keys must be
  * unique across windows. The first active consumer arms the single expiry
  * refresh (fetching immediately when nothing current is cached); the last
- * inactive consumer disarms it.
+ * inactive consumer stops refreshes but can still expire a paired hint.
  */
 export function setCodexSpeedConsumerActive(
   consumerKey: string,
@@ -846,7 +900,7 @@ export function setCodexSpeedConsumerActive(
     return;
   }
   if (consumers.delete(consumerKey) && consumers.size === 0) {
-    clearRefreshTimer();
+    scheduleRefresh();
   }
 }
 
@@ -996,6 +1050,7 @@ export function resetCodexSpeedCatalogForTests(): void {
   consumers.clear();
   listeners.clear();
   lastBroadcastKey = null;
+  lastPersistentCatalogKey = undefined;
   Object.assign(accountProxyCatalog, {
     source: null,
     requested: false,

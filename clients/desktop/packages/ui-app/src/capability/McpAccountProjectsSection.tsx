@@ -1,23 +1,31 @@
 'use client';
 
-import { useId, useMemo, useState, type JSX } from 'react';
-import { WORKSPACE_LABEL, WORKSPACE_LABEL_PLURAL } from '@canopy/protocol';
+import { useEffect, useId, useMemo, useRef, useState, type JSX } from 'react';
+import { createPortal } from 'react-dom';
+import { WORKSPACE_LABEL_PLURAL } from '@canopy/protocol';
 import {
-  Badge,
   Button,
   ChoiceField,
-  ChoiceList,
   ConfirmDialog,
   ErrorBanner,
-  Notice,
-  SearchField,
+  Picker,
+  PickerOption,
+  PickerOptionCheck,
+  PickerFooter,
+  PickerOptionContent,
+  PickerOptionLabel,
+  PickerOptionTrailing,
+  Stack,
+  useAccountRowSlots,
 } from '@canopy/ui-shared/components';
+import { ChevronDownIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   mcpAccountHoldsScope,
   mcpAccountProjectChecked,
   mcpAccountProjectsChangeCount,
   mcpAccountProjectsDraft,
+  mcpAccountProjectsDraftForSave,
   mcpAccountProjectsCurrentDraft,
   mcpAccountProjectsDraftRows,
   planMcpAccountProjectsSave,
@@ -34,8 +42,8 @@ import {
 import { MCP_WORKSPACE_DEFAULTS_HINT } from './accountMcpRows';
 
 const PROJECTS_NOUN = WORKSPACE_LABEL_PLURAL.toLowerCase();
-/** Lists longer than this get a search field. */
-const SEARCH_THRESHOLD = 8;
+/** The menu scrolls past this height (about eight rows). */
+const MENU_HEIGHT = 320;
 
 /**
  * The host's writes. Each resolves once saved and throws when refused; the
@@ -74,8 +82,8 @@ export interface McpAccountProjectsSectionProps<
 
 const LABEL_TEXT: Record<NonNullable<McpAccountProjectLabel>, string> = {
   'all-projects': `All ${PROJECTS_NOUN}`,
-  'other-account': 'Uses another account',
-  'shared-chat': 'Has a shared chat',
+  'other-account': 'Another account',
+  'shared-chat': 'Shared chat',
   unavailable: "Can't change now",
 };
 
@@ -89,9 +97,10 @@ function defaultErrorText(): string {
 
 /**
  * Where an account is used across the selected scope's projects (CAN-8553):
- * "All projects in <scope>" or specific ones, then each project with what it
- * uses. Changes are staged against the read they were made on and saved
- * together; a save refused part way shows what is left.
+ * a menu of the scope's projects, ticked where they use it, and whether new
+ * projects get it (the scope's claim, CAN-8552). Changes are staged against
+ * the read they were made on and saved together as the menu closes; a save
+ * refused part way shows what is left.
  */
 export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
   target,
@@ -111,16 +120,25 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
   const [staged, setStaged] = useState<McpAccountProjectsStaged<D> | null>(
     null,
   );
-  const [query, setQuery] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirmReplace, setConfirmReplace] = useState(false);
-  const policyName = useId();
+  // The plan waiting on Replace, when it claims over another account.
+  const [confirmReplace, setConfirmReplace] =
+    useState<McpAccountProjectsDraft<D> | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const listId = useId();
 
   const live = useMemo(
     () => mcpAccountProjectsDraft(target, scope, projects, newClaimId()),
     [projects, scope, target],
   );
+  // The newest read, for a save planned after reading again: set before the
+  // host's reread resolves, which it does from its own effect.
+  const latest = useRef(live);
+  useEffect(() => {
+    latest.current = live;
+  }, [live]);
   const draft = mcpAccountProjectsCurrentDraft(staged, live);
   const current = draft !== live;
   const rows = useMemo(
@@ -132,11 +150,6 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
     ? mcpAccountProjectsChangeCount(draft, target)
     : 0;
   const locked = pending || loading || loadError !== null;
-  const needle = query.trim().toLowerCase();
-  const visible = needle
-    ? rows.filter((row) => row.name.toLowerCase().includes(needle))
-    : rows;
-  const used = rows.filter((row) => row.uses);
   const anotherHolds = scope?.claim != null && !held;
 
   const stage = (
@@ -146,13 +159,26 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
     setStaged({ scopeKey, draft: change(draft), rebase: false });
   };
 
-  const run = async (): Promise<void> => {
-    const effects = planMcpAccountProjectsSave(draft, target);
+  const run = async (stagedPlan: McpAccountProjectsDraft<D>): Promise<void> => {
     setPending(true);
     setError(null);
+    // Read again first, so a fill that landed since the staged read is saved
+    // over (CAN-10136). Without that read the save plans from what was staged.
+    const reread = await Promise.resolve()
+      .then(onSaved)
+      .then(
+        () => true,
+        () => false,
+      );
+    const plan = reread
+      ? mcpAccountProjectsDraftForSave(stagedPlan, latest.current, target)
+      : stagedPlan;
     let failure: unknown = null;
     try {
-      await runMcpAccountProjectsSave(effects, writer);
+      await runMcpAccountProjectsSave(
+        planMcpAccountProjectsSave(plan, target),
+        writer,
+      );
     } catch (refused) {
       failure = refused;
     }
@@ -167,239 +193,155 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
     if (failure === null) setStaged(null);
     else {
       setError(describeError(failure));
-      setStaged({ scopeKey, draft, rebase: true });
+      setStaged({ scopeKey, draft: plan, rebase: true });
     }
     setPending(false);
   };
 
-  const save = (): void => {
-    if (draft.allProjects && anotherHolds) setConfirmReplace(true);
-    else void run();
+  const save = (plan: McpAccountProjectsDraft<D> = draft): void => {
+    if (plan.allProjects && anotherHolds) setConfirmReplace(plan);
+    else void run(plan);
   };
 
+  // The trigger says what the account reaches: all projects (and how many
+  // are left out), or how many projects tick it.
+  const ticked = rows.filter((row) => mcpAccountProjectChecked(row, draft));
+  const leftOut = rows.length - ticked.length;
+  const summary = loading
+    ? `Checking ${PROJECTS_NOUN}…`
+    : rows.length > 0 && leftOut === 0
+      ? `All ${PROJECTS_NOUN}`
+      : ticked.length === 0
+        ? `No ${PROJECTS_NOUN}`
+        : `${String(ticked.length)}/${String(rows.length)} ${PROJECTS_NOUN}`;
+  // New projects on or off, from the checkbox under the list: saved with
+  // the rest as the menu closes, and the projects keep their ticks.
+  const toggleNewProjects = (): void =>
+    stage((next) => ({
+      ...next,
+      allProjects: !next.allProjects,
+      checked: Object.fromEntries(
+        rows.map((row) => [row.id, mcpAccountProjectChecked(row, next)]),
+      ),
+    }));
+  // The menu's changes are saved once, as it closes.
+  const closeMenu = (): void => {
+    setMenuOpen(false);
+    if (changeCount > 0) save();
+  };
+
+  // The menu's button says how many projects use the account; in an
+  // account's row it sits beside the name (CAN-8552).
+  const rowSlots = useAccountRowSlots();
+  const trigger = (
+    <Button
+      ref={anchorRef}
+      size="xs"
+      variant="ghost"
+      aria-haspopup="listbox"
+      aria-expanded={menuOpen}
+      aria-controls={menuOpen ? listId : undefined}
+      aria-label={`${WORKSPACE_LABEL_PLURAL}: ${summary}`}
+      disabled={locked}
+      data-testid={`${testId}-trigger`}
+      onClick={(): void => (menuOpen ? closeMenu() : setMenuOpen(true))}
+    >
+      {pending ? 'Saving…' : summary}
+      <ChevronDownIcon size={12} aria-hidden="true" className="fg-tertiary" />
+    </Button>
+  );
+
   return (
-    <section
-      className="grid grid-cols-[9rem_minmax(0,1fr)] items-start gap-x-4"
+    <Stack
+      as="section"
+      gap="tight"
+      className="min-w-0 empty:hidden"
       aria-label={WORKSPACE_LABEL_PLURAL}
       data-testid={testId}
     >
-      <span className="flex min-h-7 items-center text-s fg-secondary">
-        {WORKSPACE_LABEL_PLURAL}
-      </span>
-      <div className="flex min-w-0 flex-col gap-3 pt-1">
-        <p className="text-s" data-testid={`${testId}-status`}>
-          {loading ? (
-            <span className="fg-secondary">{`Checking ${PROJECTS_NOUN}…`}</span>
-          ) : held ? (
-            <span className="font-medium fg-primary">
-              {`Used in all ${PROJECTS_NOUN} in `}
-              <span className={REPLAY_MASK_CLASS}>{scopeLabel}</span>.
-            </span>
-          ) : used.length === 0 ? (
-            <>
-              <span className="font-medium fg-primary">
-                {`Not in any ${WORKSPACE_LABEL.toLowerCase()} yet.`}
-              </span>{' '}
-              <span className="fg-tertiary">{MCP_WORKSPACE_DEFAULTS_HINT}</span>
-            </>
-          ) : (
-            <span className="font-medium fg-primary">
-              {`Used in ${String(used.length)} of ${String(rows.length)} ${PROJECTS_NOUN}.`}
-            </span>
-          )}
+      {rowSlots?.projects ? createPortal(trigger, rowSlots.projects) : trigger}
+      {rows.length === 0 && !scope && !loading ? (
+        <p className="text-pretty text-s fg-tertiary">
+          {MCP_WORKSPACE_DEFAULTS_HINT}
         </p>
-        <ErrorBanner
-          className=""
-          error={loadError}
-          errorSource="mcp-account-projects-load"
-          testId={`${testId}-load-error`}
-          {...(onRetryLoad ? { onRetry: onRetryLoad } : {})}
-        />
-        {scope ? (
-          <fieldset
-            className="flex flex-col gap-1"
-            disabled={locked}
-            data-testid={`${testId}-policy`}
-          >
-            <legend className="text-s fg-secondary">Use this account in</legend>
-            <ChoiceField
-              kind="radio"
-              name={policyName}
-              checked={draft.allProjects}
-              onChange={(): void =>
-                stage((next) => ({ ...next, allProjects: true, checked: {} }))
-              }
-              label={
-                <>
-                  {`All ${PROJECTS_NOUN} in `}
-                  <span className={REPLAY_MASK_CLASS}>{scopeLabel}</span>
-                </>
-              }
-              description={
-                anotherHolds && holderName ? (
-                  <>
-                    {'Replaces '}
-                    <span className={REPLAY_MASK_CLASS}>{holderName}</span>
-                    {` where it was added for all ${PROJECTS_NOUN}. Includes new ${PROJECTS_NOUN}.`}
-                  </>
-                ) : (
-                  `Includes new ${PROJECTS_NOUN}. Scheduled runs keep the accounts they have.`
-                )
-              }
-              data-testid={`${testId}-policy-all`}
-            />
-            <ChoiceField
-              kind="radio"
-              name={policyName}
-              checked={!draft.allProjects}
-              onChange={(): void =>
-                stage((next) => ({ ...next, allProjects: false, checked: {} }))
-              }
-              label={`Specific ${PROJECTS_NOUN}`}
-              data-testid={`${testId}-policy-specific`}
-            />
-          </fieldset>
-        ) : null}
-        {held && !draft.allProjects ? (
-          <Notice intent="attention" data-testid={`${testId}-stop-notice`}>
-            {`New ${PROJECTS_NOUN} stop getting this account. ${WORKSPACE_LABEL_PLURAL} ticked below keep it.`}
-          </Notice>
-        ) : null}
-        {draft.allProjects && rows.some((row) => row.sharedChat) ? (
-          <Notice intent="neutral" data-testid={`${testId}-shared-notice`}>
-            {`${WORKSPACE_LABEL_PLURAL} with a shared chat don't get this account unless you tick them.`}
-          </Notice>
-        ) : null}
+      ) : null}
+      <Picker
+        open={menuOpen && !locked}
+        onOpenChange={(open): void => (open ? setMenuOpen(true) : closeMenu())}
+        anchorRef={anchorRef}
+        placement="bottom-left"
+        interaction="listbox"
+        closeOnSelect={false}
+        heightLimit={MENU_HEIGHT}
+        role="listbox"
+        aria-multiselectable="true"
+        id={listId}
+        aria-label={WORKSPACE_LABEL_PLURAL}
+      >
         {rows.length > 0 ? (
           <>
-            <div className="flex flex-wrap items-center gap-2">
-              {rows.length > SEARCH_THRESHOLD ? (
-                <SearchField
-                  value={query}
-                  onValueChange={setQuery}
-                  aria-label={`Search ${PROJECTS_NOUN}`}
-                  size="sm"
-                  fieldTestId={`${testId}-search`}
-                />
-              ) : null}
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={locked || visible.length === 0}
-                onClick={(): void =>
-                  stage((next) => ({
-                    ...next,
-                    checked: {
-                      ...next.checked,
-                      ...Object.fromEntries(
-                        visible
-                          .filter(
-                            (row) =>
-                              row.writable && (!row.sharedChat || row.uses),
-                          )
-                          .map((row) => [row.id, true]),
-                      ),
-                    },
-                  }))
-                }
-                data-testid={`${testId}-select-all`}
-              >
-                Select all
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={locked || visible.length === 0}
-                onClick={(): void =>
-                  stage((next) => ({
-                    ...next,
-                    checked: {
-                      ...next.checked,
-                      ...Object.fromEntries(
-                        visible
-                          .filter((row) => row.writable)
-                          .map((row) => [row.id, false]),
-                      ),
-                    },
-                  }))
-                }
-                data-testid={`${testId}-clear`}
-              >
-                Clear
-              </Button>
-            </div>
-            <ChoiceList
-              aria-label={WORKSPACE_LABEL_PLURAL}
-              height="bounded"
-              data-testid={`${testId}-list`}
-            >
-              {visible.map((row) => {
-                const checked = mcpAccountProjectChecked(row, draft);
-                return (
-                  <ChoiceField
-                    key={row.id}
-                    layout="row"
-                    checked={checked}
-                    disabled={locked || !row.writable}
-                    onChange={(): void =>
-                      stage((next) => ({
-                        ...next,
-                        checked: { ...next.checked, [row.id]: !checked },
-                      }))
-                    }
-                    end={
-                      row.label === null ? undefined : (
-                        <Badge tone="neutral">{LABEL_TEXT[row.label]}</Badge>
-                      )
-                    }
-                    // Positional: a project id is user-derived, and replay
-                    // records attributes.
-                    data-testid={`${testId}-row-${String(rows.indexOf(row))}`}
-                    label={
+            {rows.map((row, index) => {
+              const checked = mcpAccountProjectChecked(row, draft);
+              const note = row.label === null ? null : LABEL_TEXT[row.label];
+              return (
+                <PickerOption
+                  key={row.id}
+                  role="option"
+                  aria-selected={checked}
+                  selected={checked}
+                  disabled={!row.writable}
+                  onClick={(): void =>
+                    stage((next) => ({
+                      ...next,
+                      checked: { ...next.checked, [row.id]: !checked },
+                    }))
+                  }
+                  // Positional: a project id is user-derived, and replay
+                  // records attributes.
+                  data-testid={`${testId}-row-${String(index)}`}
+                >
+                  <PickerOptionContent>
+                    <PickerOptionLabel>
                       <span className={REPLAY_MASK_CLASS}>{row.name}</span>
-                    }
-                  />
-                );
-              })}
-            </ChoiceList>
+                    </PickerOptionLabel>
+                  </PickerOptionContent>
+                  {note ? (
+                    <PickerOptionTrailing>{note}</PickerOptionTrailing>
+                  ) : null}
+                  <PickerOptionCheck selected={checked} />
+                </PickerOption>
+              );
+            })}
           </>
         ) : null}
-        <ErrorBanner
-          className=""
-          error={error}
-          errorSource="mcp-account-projects-save"
-          testId={`${testId}-error`}
-        />
-        <div className="flex items-center gap-2">
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={locked || changeCount === 0}
-            onClick={save}
-            data-testid={`${testId}-save`}
-          >
-            {pending
-              ? 'Saving…'
-              : changeCount > 0
-                ? `Save ${String(changeCount)} ${changeCount === 1 ? 'change' : 'changes'}`
-                : 'Save'}
-          </Button>
-          {changeCount > 0 ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={pending}
-              onClick={(): void => {
-                setError(null);
-                setStaged(null);
-              }}
-              data-testid={`${testId}-discard`}
-            >
-              Discard
-            </Button>
-          ) : null}
-        </div>
-      </div>
+        {scope ? (
+          // Whether new projects get the account: checked while it is the
+          // scope's (the claim).
+          <PickerFooter>
+            <div className="px-2 py-1">
+              <ChoiceField
+                label={`Add to new ${PROJECTS_NOUN}`}
+                checked={draft.allProjects}
+                onChange={toggleNewProjects}
+                data-testid={`${testId}-new-projects`}
+              />
+            </div>
+          </PickerFooter>
+        ) : null}
+      </Picker>
+      <ErrorBanner
+        className=""
+        error={loadError}
+        errorSource="mcp-account-projects-load"
+        testId={`${testId}-load-error`}
+        {...(onRetryLoad ? { onRetry: onRetryLoad } : {})}
+      />
+      <ErrorBanner
+        className=""
+        error={error}
+        errorSource="mcp-account-projects-save"
+        testId={`${testId}-error`}
+      />
       {confirmReplace ? (
         <ConfirmDialog
           title={`Use this account in all ${PROJECTS_NOUN}?`}
@@ -419,12 +361,15 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
           dataTestId={`${testId}-replace-dialog`}
           confirmTestId={`${testId}-replace-confirm`}
           onConfirm={(): void => {
-            setConfirmReplace(false);
-            void run();
+            setConfirmReplace(null);
+            void run(confirmReplace);
           }}
-          onCancel={(): void => setConfirmReplace(false)}
+          onCancel={(): void => {
+            setConfirmReplace(null);
+            setStaged(null);
+          }}
         />
       ) : null}
-    </section>
+    </Stack>
   );
 }

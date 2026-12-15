@@ -4,6 +4,7 @@ import {
   type Range,
 } from '@tanstack/react-virtual';
 import {
+  Component,
   createContext,
   useCallback,
   useContext,
@@ -491,6 +492,113 @@ function BlockRows({ blockKey }: { readonly blockKey: string }): ReactNode {
   return useContext(BlockRowsContext).get(blockKey) ?? null;
 }
 
+interface GroupedScrollAnchorProps {
+  readonly children: ReactNode;
+  readonly listRef: RefObject<HTMLDivElement | null>;
+  readonly scroller: HTMLElement | null | undefined;
+  readonly short: boolean;
+  readonly items: readonly GroupedItem[];
+}
+
+interface GroupedScrollSnapshot {
+  readonly scroller: HTMLElement;
+  readonly anchor: HTMLElement;
+  readonly top: number;
+  readonly scrollTop: number;
+}
+
+class GroupedScrollAnchor extends Component<GroupedScrollAnchorProps> {
+  // Read the old geometry before React changes the rows to normal flow.
+  override getSnapshotBeforeUpdate({
+    scroller,
+    items,
+    short: prevShort,
+  }: GroupedScrollAnchorProps): GroupedScrollSnapshot | null {
+    const { listRef, short } = this.props;
+    const list = listRef.current;
+    if (prevShort || !short || !scroller || !list) return null;
+
+    const bounds = scroller.getBoundingClientRect();
+    const scrollTop = scroller.scrollTop;
+    const survivors = new Set(this.props.items.map(({ key }) => key));
+    const focused = list.ownerDocument.activeElement;
+    const selected = list.querySelector('[data-sidebar-selected-item]');
+    let preferred: GroupedScrollSnapshot | null = null;
+    let first: GroupedScrollSnapshot | null = null;
+    for (const wrapper of list.querySelectorAll<HTMLElement>(
+      ':scope > [data-head-index], :scope > [data-head-index] [data-sidebar-block-rows] > [data-index]',
+    )) {
+      const item =
+        items[Number(wrapper.dataset['headIndex'] ?? wrapper.dataset['index'])];
+      if (!item?.focusStop || !survivors.has(item.key)) continue;
+      const anchor =
+        item.kind === 'head'
+          ? (wrapper.querySelector<HTMLElement>(
+              '[data-sidebar-item-group-header]',
+            ) ?? wrapper)
+          : wrapper;
+      const rect = anchor.getBoundingClientRect();
+      if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) continue;
+      const snapshot = {
+        scroller,
+        anchor,
+        top: rect.top - bounds.top,
+        scrollTop,
+      };
+      if (anchor.contains(focused)) return snapshot;
+      if (anchor.contains(selected)) preferred = snapshot;
+      first ??= snapshot;
+    }
+    return preferred ?? first;
+  }
+
+  override componentDidUpdate(
+    _props: GroupedScrollAnchorProps,
+    _state: unknown,
+    snapshot: GroupedScrollSnapshot | null,
+  ): void {
+    if (!snapshot || !this.props.listRef.current?.contains(snapshot.anchor))
+      return;
+    const { anchor, scroller, top } = snapshot;
+    const maxScrollTop = Math.max(
+      0,
+      scroller.scrollHeight - scroller.clientHeight,
+    );
+    const clampedAtBottom =
+      scroller.scrollTop < snapshot.scrollTop &&
+      scroller.scrollTop >= maxScrollTop - 1;
+    if (scroller.scrollTop !== snapshot.scrollTop && !clampedAtBottom) return;
+    const delta =
+      anchor.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top -
+      top;
+    if (delta !== 0 && (!clampedAtBottom || delta < 0))
+      scroller.scrollTop += delta;
+  }
+
+  override render(): ReactNode {
+    return this.props.children;
+  }
+}
+
+function GroupedScrollMargin({
+  listRef,
+  scroller,
+  setMargin,
+}: {
+  readonly listRef: RefObject<HTMLDivElement | null>;
+  readonly scroller: HTMLElement;
+  readonly setMargin: (margin: number) => void;
+}): null {
+  const [measured, setMeasured] = useState(false);
+  const margin = useScrollMargin(listRef, scroller);
+  useLayoutEffect(() => {
+    if (measured) setMargin(margin);
+    else setMeasured(true);
+  }, [measured, margin, setMargin]);
+  return null;
+}
+
 /**
  * A grouped list windowed by its rows, not its blocks (CAN-8136): one
  * virtualizer runs over every group's head, each of its row units and its
@@ -498,8 +606,8 @@ function BlockRows({ blockKey }: { readonly blockKey: string }): ReactNode {
  * viewport. A block renders, header included, while any of its items does;
  * its rows sit at their offsets inside its content, which keeps the height of
  * every row. The 30-row threshold counts group headers as rows, so a list of
- * many collapsed groups windows too. Below it, or with `renderAll`, every
- * item renders through the same path, so nothing remounts across it.
+ * many collapsed groups windows too. Short lists use ordinary flow. Both
+ * layouts keep the same keyed rows, including when `renderAll` changes.
  */
 export function SidebarGroupedRowsList({
   blocks,
@@ -545,19 +653,53 @@ export function SidebarGroupedRowsList({
       setFocusedKey(null);
   });
 
-  const [scrollElement, setScrollElement] = useState<
-    HTMLElement | null | undefined
-  >(undefined);
+  const focusStops = items.filter((item) => item.focusStop).length;
+  const short = focusStops <= WINDOWED_SIDEBAR_ROWS_MIN;
+  const [scroller, setScroller] = useState<HTMLElement | null>();
+  const [margin, setMargin] = useState<number>();
+  const scrollElement = short || margin === undefined ? undefined : scroller;
+  const scrollMargin = margin ?? 0;
+  const shortItems = useRef<readonly GroupedItem[] | undefined>(undefined);
+  const flowSizes = useRef(new Map<string, number>());
+  const itemGapPx = ROW_GAP_PX[itemGap];
   useLayoutEffect(() => {
     const list = listRef.current;
-    setScrollElement(list === null ? null : findScrollableAncestor(list));
-  }, []);
-  const scrollMargin = useScrollMargin(listRef, scrollElement ?? null);
+    setScroller(short ? undefined : list && findScrollableAncestor(list));
+    if (short) setMargin(undefined);
+  }, [short]);
+  useLayoutEffect(() => {
+    if (short) flowSizes.current.clear();
+    const list = listRef.current;
+    if (short || scroller !== undefined || !shortItems.current || list === null)
+      return;
+    const wrappers = list.querySelectorAll<HTMLElement>(
+      ':scope > [data-head-index]',
+    );
+    for (const wrapper of wrappers) {
+      const head = Number(wrapper.dataset['headIndex']);
+      const header = items[head];
+      const units = header && blocks[header.block]?.unitKeys;
+      const rows = wrapper.querySelector('[data-sidebar-block-rows]');
+      if (!header || !units || rows === null) continue;
+      const outer = wrapper.getBoundingClientRect();
+      if (outer.height === 0) continue;
+      const inner = rows.getBoundingClientRect();
+      for (const row of rows.querySelectorAll<HTMLElement>(
+        ':scope > [data-index]',
+      )) {
+        const item = items[Number(row.dataset['index'])];
+        if (item === undefined) continue;
+        const padding = item.unit < units.length - 1 ? itemGapPx : 0;
+        flowSizes.current.set(item.key, row.offsetHeight - padding);
+      }
+      const tail = items[head + units.length + 1];
+      flowSizes.current.set(header.key, inner.top - outer.top);
+      if (tail?.kind === 'tail')
+        flowSizes.current.set(tail.key, outer.bottom - inner.bottom);
+    }
+  }, [short, scroller, items, blocks, itemGapPx]);
   const count = items.length;
   const rowGapPx = ROW_GAP_PX[rowGap];
-  const itemGapPx = ROW_GAP_PX[itemGap];
-  const focusStops = items.filter((item) => item.focusStop).length;
-  const short = renderAll || focusStops <= WINDOWED_SIDEBAR_ROWS_MIN;
   const focusedIndex =
     focusedKey === null
       ? -1
@@ -572,7 +714,8 @@ export function SidebarGroupedRowsList({
     })
     .join(',');
   const alwaysRendered = useMemo(() => {
-    if (short) return new Set(items.map((_, index) => index));
+    if (short) return new Set<number>();
+    if (renderAll) return new Set(items.map((_, index) => index));
     const stops = items.flatMap((item, index) =>
       item.focusStop ? [index] : [],
     );
@@ -592,7 +735,7 @@ export function SidebarGroupedRowsList({
     for (const index of keptIndexes === '' ? [] : keptIndexes.split(','))
       indexes.add(Number(index));
     return indexes;
-  }, [short, items, focusedIndex, keptIndexes]);
+  }, [short, renderAll, items, focusedIndex, keptIndexes]);
   const visibleRef = useRef({ start: 0, end: -1 });
   const rangeExtractor = useCallback(
     (range: Range): number[] => {
@@ -607,12 +750,18 @@ export function SidebarGroupedRowsList({
     (index: number): number => {
       const item = items[index];
       if (item === undefined) return ESTIMATED_ROW_HEIGHT_PX;
+      const flowSize = flowSizes.current.get(item.key);
       const grouped = blocks[item.block]?.header === true;
-      if (item.kind === 'head') return grouped ? ESTIMATED_GROUP_HEAD_PX : 0;
-      if (item.kind === 'tail') return grouped ? ESTIMATED_GROUP_TAIL_PX : 0;
+      if (item.kind === 'head')
+        return flowSize ?? (grouped ? ESTIMATED_GROUP_HEAD_PX : 0);
+      if (item.kind === 'tail')
+        return flowSize ?? (grouped ? ESTIMATED_GROUP_TAIL_PX : 0);
       if (item.kind === 'gap') return rowGapPx;
       const units = blocks[item.block]?.unitKeys.length ?? 0;
-      return ESTIMATED_ROW_HEIGHT_PX + (item.unit < units - 1 ? itemGapPx : 0);
+      return (
+        (flowSize ?? ESTIMATED_ROW_HEIGHT_PX) +
+        (item.unit < units - 1 ? itemGapPx : 0)
+      );
     },
     [items, blocks, rowGapPx, itemGapPx],
   );
@@ -648,8 +797,8 @@ export function SidebarGroupedRowsList({
   const measured = useRef({ virtualizer, items });
   measured.current = { virtualizer, items };
   const blockObserver = useMemo(() => {
-    const view = typeof window === 'undefined' ? undefined : window;
-    if (view === undefined || !('ResizeObserver' in view)) return null;
+    const view = scrollElement?.ownerDocument.defaultView;
+    if (view == null || !('ResizeObserver' in view)) return null;
     return new view.ResizeObserver((entries) => {
       const current = measured.current;
       for (const entry of entries) {
@@ -679,7 +828,7 @@ export function SidebarGroupedRowsList({
         }
       }
     });
-  }, []);
+  }, [scrollElement]);
   useLayoutEffect(
     () => (): void => blockObserver?.disconnect(),
     [blockObserver],
@@ -723,12 +872,33 @@ export function SidebarGroupedRowsList({
         (item.end >= viewportTop - OVERSCAN_PX &&
           item.start <= viewportBottom + OVERSCAN_PX),
     );
+  const transitionKeys =
+    !short && scroller !== null && rendered.length === 0 && shortItems.current
+      ? new Set([
+          ...shortItems.current.map((item) => item.key),
+          ...keepRenderedKeys.flatMap((key) => [`head:${key}`, `unit:${key}`]),
+        ])
+      : undefined;
+  const flow = short || scroller === null || transitionKeys !== undefined;
+  useLayoutEffect(() => {
+    if (short) {
+      shortItems.current = items;
+      virtualizer.elementsCache.clear();
+    } else if (!flow) shortItems.current = undefined;
+  }, [flow, items, short, virtualizer]);
   const renderedUnits = new Map<number, number[]>();
-  for (const virtual of rendered) {
-    const item = items[virtual.index];
+  const indexes = transitionKeys
+    ? items.flatMap((item, index) =>
+        index === focusedIndex || transitionKeys.has(item.key) ? [index] : [],
+      )
+    : flow
+      ? items.keys()
+      : rendered.map((item) => item.index);
+  for (const index of indexes) {
+    const item = items[index];
     if (item === undefined) continue;
     const units = renderedUnits.get(item.block) ?? [];
-    if (item.kind === 'unit') units.push(virtual.index);
+    if (item.kind === 'unit') units.push(index);
     renderedUnits.set(item.block, units);
   }
 
@@ -785,38 +955,6 @@ export function SidebarGroupedRowsList({
   const unitPadding = (block: number, unit: number): number =>
     unit < (blocks[block]?.unitKeys.length ?? 0) - 1 ? itemGapPx : 0;
 
-  if (scrollElement === null) {
-    return (
-      <SidebarList
-        ref={listRef}
-        role="presentation"
-        className={className}
-        rowGap={rowGap}
-        onFocus={handleFocus}
-        onBlur={handleBlur}
-      >
-        {blocks.map((block, blockIndex) => (
-          <div key={block.key}>
-            {renderBlock(
-              blockIndex,
-              <div data-sidebar-block-rows="">
-                {block.unitKeys.map((key, unitIndex) => (
-                  <div
-                    key={key}
-                    style={{
-                      paddingBottom: unitPadding(blockIndex, unitIndex),
-                    }}
-                  >
-                    {renderUnit(blockIndex, unitIndex)}
-                  </div>
-                ))}
-              </div>,
-            )}
-          </div>
-        ))}
-      </SidebarList>
-    );
-  }
   const measurements = virtualizer.measurementsCache;
   const placedBlocks: {
     readonly blockIndex: number;
@@ -831,10 +969,10 @@ export function SidebarGroupedRowsList({
       (item) => item.kind === 'head' && item.block === blockIndex,
     );
     const head = measurements[headIndex];
-    if (block === undefined || head === undefined) continue;
+    if (block === undefined || (!flow && head === undefined)) continue;
     const firstUnit = measurements[headIndex + 1];
     const lastUnit = measurements[headIndex + block.unitKeys.length];
-    const contentTop = head.end;
+    const contentTop = head?.end ?? 0;
     const contentHeight =
       block.unitKeys.length === 0 || lastUnit === undefined
         ? 0
@@ -843,28 +981,31 @@ export function SidebarGroupedRowsList({
       blockIndex,
       key: block.key,
       headIndex,
-      top: head.start - scrollMargin,
+      top: (head?.start ?? 0) - scrollMargin,
     });
     blockRows.set(
       block.key,
       <div
         data-sidebar-block-rows=""
         className="relative"
-        style={{ height: contentHeight }}
+        style={flow ? undefined : { height: contentHeight }}
       >
         {unitIndexes.map((index) => {
           const item = items[index];
           const unit = measurements[index];
-          if (item === undefined || unit === undefined) return null;
+          if (item === undefined || (!flow && unit === undefined)) return null;
           return (
             <div
               key={item.key}
-              ref={virtualizer.measureElement}
+              ref={flow ? undefined : virtualizer.measureElement}
               data-index={index}
               onFocus={portalFocus(item.key)}
-              className="absolute inset-x-0"
+              className={flow ? 'relative' : 'absolute inset-x-0'}
               style={{
-                top: unit.start - contentTop,
+                top:
+                  flow || unit === undefined
+                    ? undefined
+                    : unit.start - contentTop,
                 paddingBottom: unitPadding(blockIndex, item.unit),
               }}
             >
@@ -875,39 +1016,57 @@ export function SidebarGroupedRowsList({
       </div>,
     );
   }
-  return (
+  const list = (
     <SidebarList
       ref={listRef}
       role="presentation"
       className={className === undefined ? 'relative' : `${className} relative`}
       rowGap={rowGap}
       style={{
-        height:
-          scrollElement === undefined
+        height: flow
+          ? undefined
+          : scrollElement === undefined
             ? items.reduce((sum, _, index) => sum + estimateSize(index), 0)
             : virtualizer.getTotalSize(),
       }}
       onFocus={handleFocus}
       onBlur={handleBlur}
     >
+      {!short && scroller && (
+        <GroupedScrollMargin
+          listRef={listRef}
+          scroller={scroller}
+          setMargin={setMargin}
+        />
+      )}
       <BlockRowsContext.Provider value={blockRows}>
-        {scrollElement === undefined
+        {!flow && scrollElement === undefined
           ? null
           : placedBlocks.map(({ blockIndex, key, headIndex, top }) => (
               <div
                 key={key}
-                ref={blockRef(key)}
+                ref={flow ? undefined : blockRef(key)}
                 data-head-index={headIndex}
                 onFocus={portalFocus(`head:${key}`)}
                 // `top`, not a transform: the desktop rail finds the selected
                 // row by its offsetTop, which a transform would not move.
-                className="absolute inset-x-0"
-                style={{ top }}
+                className={flow ? 'relative' : 'absolute inset-x-0'}
+                style={flow ? undefined : { top }}
               >
                 {blockNode(blockIndex)}
               </div>
             ))}
       </BlockRowsContext.Provider>
     </SidebarList>
+  );
+  return (
+    <GroupedScrollAnchor
+      scroller={scrollElement}
+      items={items}
+      listRef={listRef}
+      short={short}
+    >
+      {list}
+    </GroupedScrollAnchor>
   );
 }

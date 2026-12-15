@@ -2,6 +2,7 @@ import type {
   CurrentCanopyApiUser,
   ResourceAccessMode,
 } from '@/lib/canopy-api-auth';
+import { pluginPinsKey, servedAgentDocument } from './agent-parser';
 import {
   canManageSharedResource,
   type SharedResourceOwnerRecord,
@@ -56,6 +57,8 @@ export const CUSTOM_AGENT_INCLUDE = {
     select: {
       externalId: true,
       pinnedContentHash: true,
+      // CAN-10044 P5: what the link pins is compared with the Agent's pins.
+      pinnedAgent: true,
       createdAt: true,
       updatedAt: true,
     },
@@ -146,7 +149,10 @@ function toAgentPublicShareInfo(
   return {
     externalId: agent.publicShare.externalId,
     pinnedContentHash: agent.publicShare.pinnedContentHash,
-    upToDate: agent.publicShare.pinnedContentHash === agent.contentHash,
+    upToDate:
+      agent.publicShare.pinnedContentHash === agent.contentHash &&
+      pluginPinsKey(agent.publicShare.pinnedAgent) ===
+        pluginPinsKey(agent.rawAgent),
     sharePath: agentSharePath(agent.externalId),
     createdAt: agent.publicShare.createdAt.toISOString(),
     updatedAt: agent.publicShare.updatedAt.toISOString(),
@@ -185,7 +191,10 @@ export function toSharedAgentDetail(
   agent: CustomAgentRecord,
   currentUser: CurrentCanopyApiUser,
   accessMode: ResourceAccessMode = 'standard',
-  options: { clientPackageVersion?: number | null } = {},
+  options: {
+    clientPackageVersion?: number | null;
+    readerVersion?: number;
+  } = {},
 ): SharedAgentDetail {
   const packageSummary = toPipelinePackageSummary(agent.packageLink);
   const readable =
@@ -198,7 +207,10 @@ export function toSharedAgentDetail(
   const includePackage = packageSummary !== undefined && readable;
   return {
     ...toSharedAgentSummary(agent, currentUser, accessMode),
-    agent: readAgentDocument(agent),
+    agent: servedAgentDocument(
+      readAgentDocument(agent),
+      options.readerVersion ?? 1,
+    ),
     distributionMode: includePackage ? 'package' : 'definition_only',
     ...(includePackage ? { package: packageSummary } : {}),
   };

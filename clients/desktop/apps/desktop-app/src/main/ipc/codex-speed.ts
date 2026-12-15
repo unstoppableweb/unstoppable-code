@@ -23,6 +23,7 @@ import {
 import { registerCodexAccountModelRegistrySync } from '../model-routing/codex-account-model-registry';
 import { sendToAllWindows } from '../lib/window-send';
 import { registerIpcHandler } from './register';
+import { resolveChatMessagingRoute } from '../canopy-runtime/daemon-chat-messaging-route';
 
 const DESKTOP_WINDOW_REQUIRED =
   'Codex speed capabilities require a desktop window.';
@@ -180,7 +181,12 @@ export function registerCodexSpeedHandlers(): void {
           ? {}
           : { modelSelection: request.modelSelection }),
       };
-      return readCodexSpeedRouteFacts(parsed);
+      const route = await readCodexSpeedRouteFacts(parsed);
+      // The daemon launch intent does not carry the account admission proof.
+      return context.kind === 'chat' &&
+        resolveChatMessagingRoute()() === 'daemon'
+        ? { ...route, persistentUnavailable: true }
+        : route;
     },
   );
 

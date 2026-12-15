@@ -7,7 +7,9 @@ import {
   type StoredAnnotationCommentThread,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
+import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import { isStorageOutcomeUnknownError } from '../../storage/outcome-unknown';
+import { annotationDataRootPaths } from './data-root-paths';
 import {
   emptyFileAnnotationDocument,
   normalizeFileAnnotationDocument,
@@ -42,6 +44,8 @@ export interface FileAnnotationEngineOptions {
   statePath(this: void, scope: AnnotationScope): string;
   /** The data root holding that file; a write makes its folders durable up to it. */
   dataRoot(this: void): string;
+  /** The host's operating system (`PlatformServices.os`); paths under the data root project off Windows. */
+  platform: PlatformOperatingSystem;
   /**
    * The host's folder flush (default: POSIX `fsync`). A Windows host must pass
    * one; the desktop passes core-platform's `flushDirectory`.
@@ -284,11 +288,33 @@ export function createFileAnnotationEngine(
   const stateVersion = options.stateVersion ?? 1;
   const randomId = options.randomId ?? ((): string => randomUUID());
 
+  type Paths = ReturnType<typeof annotationDataRootPaths>;
+
+  // The host's spelling is the lookup key, including for CAS, thread-only
+  // operations and in-process reads of a daemon-written state file.
+  async function projectState(
+    state: FileAnnotationsStateV1,
+    paths: Paths,
+  ): Promise<FileAnnotationsStateV1> {
+    const files = await Promise.all(
+      state.files.map((file) => paths.document(file)),
+    );
+    if (new Set(files.map((file) => file.filePath)).size !== files.length)
+      throw damagedStateError(
+        new Error('Ambiguous annotation document paths.'),
+      );
+    return { ...state, files };
+  }
+
   const readState = async (
     scope: AnnotationScope,
+    paths = annotationDataRootPaths(options.dataRoot(), options.platform),
   ): Promise<FileAnnotationsStateV1> =>
-    parseFileAnnotationsState(
-      await readAnnotationStateText(options.statePath(scope)),
+    projectState(
+      parseFileAnnotationsState(
+        await readAnnotationStateText(options.statePath(scope)),
+      ),
+      paths,
     );
 
   /** The digest of the bytes last copied aside, per state file. */
@@ -362,16 +388,25 @@ export function createFileAnnotationEngine(
   /** Runs one read-modify-write under the state file's lock. */
   const mutate = async <Result>(
     scope: AnnotationScope,
-    change: (state: FileAnnotationsStateV1) => {
+    change: (
+      state: FileAnnotationsStateV1,
+      paths: Paths,
+    ) => Promise<{
       document: StoredFileAnnotationDocument;
       result: Result;
-    },
+    }>,
   ): Promise<Result> => {
     await options.admitWrite?.(scope);
     const statePath = options.statePath(scope);
     return withAnnotationStateLock(statePath, async () => {
-      const { state, upgrading } = await readForWrite(statePath);
-      const { document, result } = change(state);
+      const { state: stored, upgrading } = await readForWrite(statePath);
+      const dataRoot = options.dataRoot();
+      const paths = annotationDataRootPaths(dataRoot, options.platform);
+      const state = await projectState(stored, paths);
+      const { document, result } = await change(state, paths);
+      // The daemon supplies its canonical root. Retained v1 stores keep
+      // main's configured spelling so older readers still find their keys.
+      const persisted = replaceDocument(state, document);
       // A version 1 file the owner flip didn't back up (a link repaired since,
       // a project saved later) is copied aside first, once the change is
       // accepted, so a refused save leaves no copy.
@@ -387,10 +422,7 @@ export function createFileAnnotationEngine(
       try {
         await writeAnnotationStateText(
           statePath,
-          serializeFileAnnotationsState(
-            replaceDocument(state, document),
-            stateVersion,
-          ),
+          serializeFileAnnotationsState(persisted, stateVersion),
           options.dataRoot(),
           options.flushDirectory,
         );
@@ -405,18 +437,22 @@ export function createFileAnnotationEngine(
 
   return {
     async readDocument(scope, filePath): Promise<StoredFileAnnotationDocument> {
-      const state = await readState(scope);
-      return (
-        findDocument(state, filePath) ?? emptyFileAnnotationDocument(filePath)
+      const paths = annotationDataRootPaths(
+        options.dataRoot(),
+        options.platform,
       );
+      const state = await readState(scope, paths);
+      const key = await paths.project(normalize(filePath));
+      return findDocument(state, key) ?? emptyFileAnnotationDocument(key);
     },
 
     saveDocument(input): Promise<StoredFileAnnotationDocument> {
-      return mutate(input.scope, (state) => {
-        const incoming = normalizeFileAnnotationDocument(input.document);
-        if (!incoming) {
+      return mutate(input.scope, async (state, paths) => {
+        const parsed = normalizeFileAnnotationDocument(input.document);
+        if (!parsed) {
           throw new Error('Invalid file annotation document.');
         }
+        const incoming = await paths.document(parsed);
         const stored = findDocument(state, incoming.filePath);
         // A save without an expected revision (only pre-CAN-4104 remote
         // controllers send one) merges as before and can still undo another
@@ -447,11 +483,16 @@ export function createFileAnnotationEngine(
     },
 
     appendAnnotations(input): Promise<StoredFileAnnotationDocument> {
-      return mutate(input.scope, (state) => {
+      return mutate(input.scope, async (state, paths) => {
         if (typeof input.filePath !== 'string') {
           throw new Error('Invalid file annotation append request.');
         }
-        const filePath = normalize(input.filePath);
+        const incoming = await paths.document({
+          ...emptyFileAnnotationDocument(input.filePath),
+          annotations: validFileAnnotations(input.annotations),
+          commentThreads: validAnnotationCommentThreads(input.commentThreads),
+        });
+        const { filePath } = incoming;
         const stored =
           findDocument(state, filePath) ??
           emptyFileAnnotationDocument(filePath);
@@ -467,13 +508,13 @@ export function createFileAnnotationEngine(
           revision: stored.revision + 1,
           annotations: [
             ...stored.annotations,
-            ...validFileAnnotations(input.annotations).filter(
+            ...incoming.annotations.filter(
               (annotation) => !annotationIds.has(annotation.id),
             ),
           ],
           commentThreads: [
             ...stored.commentThreads,
-            ...validAnnotationCommentThreads(input.commentThreads).filter(
+            ...incoming.commentThreads.filter(
               (thread) => !threadIds.has(thread.id),
             ),
           ],
@@ -483,10 +524,11 @@ export function createFileAnnotationEngine(
     },
 
     dismissAnnotation(input): Promise<StoredFileAnnotationDocument> {
-      return mutate(input.scope, (state) => {
+      return mutate(input.scope, async (state, paths) => {
+        const filePath = await paths.project(normalize(input.filePath));
         const stored =
-          findDocument(state, input.filePath) ??
-          emptyFileAnnotationDocument(input.filePath);
+          findDocument(state, filePath) ??
+          emptyFileAnnotationDocument(filePath);
         assertExpectedRevision(stored, input.expectedRevision);
         const document: StoredFileAnnotationDocument = {
           ...stored,
@@ -542,7 +584,10 @@ export function createFileAnnotationEngine(
               : thread,
           ),
         };
-        return { document, result: { document, resolved: input.resolve } };
+        return Promise.resolve({
+          document,
+          result: { document, resolved: input.resolve },
+        });
       });
     },
 

@@ -43,7 +43,7 @@ export function TranscriptEventSheet(): JSX.Element {
       <SpecimenGrid min={260}>
         <SpecimenCell label="Marker">
           <TranscriptEventMarker icon={<TimeFliesIcon size="sm" />}>
-            Started by automation · 9:41 PM
+            Started by a schedule · 9:41 PM
           </TranscriptEventMarker>
         </SpecimenCell>
         <SpecimenCell label="Row without details">
@@ -446,7 +446,7 @@ export function TranscriptOriginMarkersSheet(): JSX.Element {
           <ChatHookStartedBanner hookName={LONG_NAME} timestamp={MARKER_AT} />
         </div>
       </SpecimenCell>
-      <SpecimenCell label="Automation start, named and unnamed" wide>
+      <SpecimenCell label="Schedule start, named and unnamed" wide>
         <div className="flex w-full flex-col gap-2">
           <ChatAutomationStartedMarker
             activityName="Nightly triage"

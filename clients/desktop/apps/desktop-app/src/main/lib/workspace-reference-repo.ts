@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { IPC_CHANNELS, type SidebarItem } from '@canopy/desktop-shared/types';
 import type {
   CoreWorkspaceBaselineFileIndexGetResult,
+  CoreWorkspaceCoworkFileIndexGetResult,
   CoreWorkspaceSettingsGetResult,
   WorkerGitRepoShadowEnsureResult,
   WorkerGitRepoShadowPurpose,
@@ -17,6 +18,7 @@ import {
 } from '../canopy-runtime/daemon-checkout-write-route';
 import { daemonGitRequestExecution } from '../canopy-runtime/daemon-git-environment';
 import { getRepoRootFromWorktree } from './git';
+import { getCoworkWorkspaceRootDir, getDataDir } from './paths';
 import { getRepoShadowDir } from './repo-shadow';
 import { sendToWindow, type SendableBrowserWindow } from './window-send';
 
@@ -123,36 +125,74 @@ export function readWorkspaceSettingsInDaemon(
   );
 }
 
+interface FileIndexPage {
+  'core.workspace.baselineFileIndex.get': CoreWorkspaceBaselineFileIndexGetResult;
+  'core.workspace.coworkFileIndex.get': CoreWorkspaceCoworkFileIndexGetResult;
+}
+
+/** Reads a Home file index to its last page, joining each repo's files. */
+async function readFileIndexPages<Operation extends keyof FileIndexPage>(
+  operation: Operation,
+  params: { workspaceId: string; repoId?: string; force?: boolean },
+): Promise<Pick<FileIndexPage[Operation], 'repos'>> {
+  const read = (
+    pageParams: typeof params & { cursor?: string },
+  ): Promise<FileIndexPage[Operation]> =>
+    sendShadow(operation, (client, _authorityId, signal) =>
+      client.query(operation, pageParams as never, { signal }),
+    ) as Promise<FileIndexPage[Operation]>;
+  let page = await read(params);
+  const { repos } = page;
+  while (page.nextCursor !== null) {
+    page = await read({
+      workspaceId: params.workspaceId,
+      cursor: page.nextCursor,
+    });
+    page.repos.forEach((repo, index) =>
+      repos[index]?.files.push(...repo.files),
+    );
+  }
+  return { repos };
+}
+
 /** Home's baseline file index (CAN-9912 G3): main only joins the pages. */
-export async function readBaselineFileIndexInDaemon(
+export function readBaselineFileIndexInDaemon(
   workspaceId: string,
   repoId: string | undefined,
   force: boolean,
 ): Promise<Pick<CoreWorkspaceBaselineFileIndexGetResult, 'repos'>> {
-  const read = (params: {
-    repoId?: string;
-    force?: boolean;
-    cursor?: string;
-  }): Promise<CoreWorkspaceBaselineFileIndexGetResult> =>
-    sendShadow(
-      'core.workspace.baselineFileIndex.get',
-      (client, _authorityId, signal) =>
-        client.query(
-          'core.workspace.baselineFileIndex.get',
-          { workspaceId, ...params },
-          { signal },
-        ),
-    );
-  let page = await read({
+  return readFileIndexPages('core.workspace.baselineFileIndex.get', {
+    workspaceId,
     ...(repoId !== undefined && { repoId }),
     ...(force && { force }),
   });
-  const { repos } = page;
-  while (page.nextCursor !== null) {
-    page = await read({ cursor: page.nextCursor });
-    page.repos.forEach((repo, index) =>
-      repos[index]?.files.push(...repo.files),
-    );
+}
+
+/**
+ * Home's Cowork file index (CAN-9912, Ruling 08:25): the daemon walks the
+ * folder; main joins the pages and keeps its own spelling of the data root
+ * for the managed folder. Nothing is walked here.
+ */
+export async function readCoworkFileIndexInDaemon(
+  workspaceId: string,
+): Promise<Pick<CoreWorkspaceCoworkFileIndexGetResult, 'repos'>> {
+  const { repos } = await readFileIndexPages(
+    'core.workspace.coworkFileIndex.get',
+    { workspaceId },
+  );
+  const [repo] = repos;
+  const from = repo.absolutePath;
+  const folder = getCoworkWorkspaceRootDir(workspaceId);
+  const dataRoot = getDataDir();
+  // Only the same managed folder under the daemon's realpath of the root.
+  if (
+    from !== folder &&
+    folder.startsWith(dataRoot) &&
+    from.endsWith(folder.slice(dataRoot.length))
+  ) {
+    repo.absolutePath = folder;
+    for (const file of repo.files)
+      file.absolutePath = folder + file.absolutePath.slice(from.length);
   }
   return { repos };
 }

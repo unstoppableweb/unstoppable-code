@@ -542,7 +542,7 @@ async function resumeChildSaga(
           childChatId,
         );
         if (!found.exists) return failed(error);
-        if (found.state === 'closed') return closed();
+        if (found.state === 'closed') return await closed();
         created = found;
       } catch (lookupError) {
         return failed(lookupError);

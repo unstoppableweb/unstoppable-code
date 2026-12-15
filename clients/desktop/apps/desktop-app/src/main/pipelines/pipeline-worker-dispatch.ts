@@ -13,7 +13,7 @@ import {
 } from '../services/split-lock-service';
 import { authorizePipelineReplay } from './pipeline-replay-authorization';
 import {
-  claimDaemonPipelineRoute,
+  claimRemoteControlPipelineStart,
   resolvePipelineDaemonRoute,
 } from './daemon-pipeline-route-context';
 import {
@@ -172,19 +172,27 @@ export async function startPipelineThroughLocalWorker(
   },
 ): Promise<ExecutionHandle> {
   const { executionId, executionContext, secretBindings } = options;
-  const grant = getDesktopExecutionSecrets().stage(
-    { operation: 'worker.pipeline.execution.start', key: executionId },
-    secretBindings,
-  );
-  // CAN-5086: only a start the `pipelines:execute` handler routed may go to the daemon.
-  const route = claimDaemonPipelineRoute()
-    ? await resolvePipelineDaemonRoute()
+  // CAN-9910 P1: every local start goes to the daemon. A Remote Control one
+  // (the bridge's `pipelines:execute`, Portal) stays in process (CAN-8398),
+  // and a latched daemon refuses the start before anything is staged.
+  const gateway = await resolvePipelineDaemonRoute();
+  const remoteControl =
+    claimRemoteControlPipelineStart() ||
+    options.initiationSource === 'portal' ||
+    options.portalCommandId !== undefined;
+  const route = gateway.selectDaemonPipeline({ remoteControl })
+    ? gateway
     : null;
   const built = route
     ? await route.buildDaemonPipelineLaunch(pipeline, options)
     : null;
   if (route && built && !built.ok)
     route.noteDaemonPipelineIneligible(built.reason);
+  // Admission may refuse a launch. Do not leave an unredeemed grant behind.
+  const grant = getDesktopExecutionSecrets().stage(
+    { operation: 'worker.pipeline.execution.start', key: executionId },
+    secretBindings,
+  );
   const staged = stagePipelineLaunch(executionId, {
     pipeline,
     options,
@@ -348,7 +356,15 @@ export async function controlPipelineThroughLocalWorker(
       controlling.delete(executionId);
       held = false;
     }
-    const inDaemon = marked && !appOnly && route.selectDaemonPipelineControl();
+    // A run the daemon has is never taken over because the daemon is latched
+    // (CAN-9910 P1): the control is refused and nothing runs in the app.
+    if (marked && !appOnly && !route.selectDaemonPipelineControl())
+      throw route.daemonPipelineUnavailable('latched');
+    const inDaemon = marked && !appOnly;
+    // A start over is a run of its own: its source is never taken over.
+    const rerun =
+      control.operation === 'worker.pipeline.execution.retry' &&
+      control.params.newExecutionId !== undefined;
     // A marked run the app takes over is the app's once its own control went
     // through: its mark goes then, so no later control sends it back, and a
     // refused control leaves it. A rerun leaves its source alone.
@@ -454,18 +470,16 @@ export async function controlPipelineThroughLocalWorker(
               return { ...settled, resumeAfterCancel: true };
             if (settled) return settled;
             // Either the refreshed model needs the app or the daemon no
-            // longer holds the run. Nothing executes it, so take it over.
+            // longer holds the run. A start over then starts in the app, as
+            // a start the daemon can't run does; anything else is taken over.
+            if (rerun) return launch(dispatched, signal, secrets);
             await route.drainDaemonCommitHooksBeforeTakeover(
               executionId,
               executionsDir,
             );
             return takeOver(dispatched, signal, secrets);
           }
-        : marked &&
-            !(
-              control.operation === 'worker.pipeline.execution.retry' &&
-              control.params.newExecutionId !== undefined
-            )
+        : marked && !rerun
           ? takeOver
           : launch;
     const staged = stagePipelineControl(requestId, routed);
@@ -571,7 +585,10 @@ async function withDaemonControlStartGates<T, P>(
       releaseSplitStarts = holdSplitStartsForWorkflowControl(
         projectId,
         worktreeId,
-        SPLIT_LOCKED_CONTROL[control.operation],
+        control.operation === 'worker.pipeline.execution.retry' &&
+          control.params.newExecutionId !== undefined
+          ? 'starting over a workflow execution'
+          : SPLIT_LOCKED_CONTROL[control.operation],
       );
     const settled =
       projectId && worktreeId

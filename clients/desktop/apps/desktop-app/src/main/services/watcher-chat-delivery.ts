@@ -15,6 +15,7 @@ import { getEffectiveClaudeChatInterfaceMode } from '../lib/claude-tui-chats';
 import { assertChatScopeAcceptsTurns } from '../lib/retired-chat-scope-guard';
 import { validateId } from '../lib/validation';
 import type { ChatScopeKey } from './chat-state-contracts';
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 
 export interface WatcherChatDelivery {
   projectId: string;
@@ -25,6 +26,8 @@ export interface WatcherChatDelivery {
   text: string;
   hiddenContextText?: string;
   watcherFired?: { kind: string };
+  /** The watcher row's stamp of its arming turn's Bots (CAN-10162 C3). */
+  botModeOrigins?: StoredBotModeOrigins;
 }
 
 interface GeneratedWatcherMessageDelivery {
@@ -37,6 +40,7 @@ interface GeneratedWatcherMessageDelivery {
   watcherFired?: { kind: string };
   watcherDeliveryId?: string;
   delegationNoticeBatchId?: string;
+  botModeOrigins?: StoredBotModeOrigins;
 }
 
 export type WatcherChatDeliveryOutcome =
@@ -315,6 +319,9 @@ async function deliverWithinScope(
     ...(delivery.delegationNoticeBatchId !== undefined
       ? { delegationNoticeBatchId: delivery.delegationNoticeBatchId }
       : {}),
+    ...(delivery.botModeOrigins !== undefined
+      ? { botModeOrigins: delivery.botModeOrigins }
+      : {}),
     ...(pendingSystemInstructions ? { pendingSystemInstructions } : {}),
     ...(isBotProjectId(delivery.projectId)
       ? { assistantMode: 'app-advisor' }
@@ -438,6 +445,9 @@ export async function deliverWatcherMessageToChat(
       : {}),
     ...(delivery.watcherFired !== undefined
       ? { watcherFired: delivery.watcherFired }
+      : {}),
+    ...(delivery.botModeOrigins !== undefined
+      ? { botModeOrigins: delivery.botModeOrigins }
       : {}),
     watcherDeliveryId: delivery.deliveryId,
   });

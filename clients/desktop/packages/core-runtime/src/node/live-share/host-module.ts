@@ -31,6 +31,8 @@ import {
 export interface LiveShareHostModuleOptions {
   readonly store: LiveShareHostGrantStore;
   readonly files: LiveShareFileScope;
+  /** Shared with the comment module; built from `store` and `files` if absent. */
+  readonly admit?: LiveShareAdmit;
   readonly now?: () => number;
   /** How often an open stream is admitted again; 15 seconds by default. */
   readonly readmitIntervalMs?: number;
@@ -121,13 +123,22 @@ function createReadLimiter(now: () => number): (key: string) => boolean {
   };
 }
 
-export function createLiveShareHostModule(
-  options: LiveShareHostModuleOptions,
-): RuntimeModule {
-  const { store, files } = options;
-  const allowRead = createReadLimiter(options.now ?? Date.now);
+/** Admits a viewer by the relay's attestation; refuses with `notAdmitted`. */
+export type LiveShareAdmit = (
+  viewer: LiveShareViewerIdentity,
+) => Promise<LiveShareHostScope>;
 
-  /** Whether each entry still exists, rechecked at most once a second. */
+/**
+ * Admission against the host's grant list, refused too once the shared
+ * entry is gone (existence rechecked at most once a second). Every
+ * `core.liveShareHost.*` and `core.liveShareComment.*` viewer call runs it.
+ */
+export function createLiveShareAdmission(options: {
+  readonly store: LiveShareHostGrantStore;
+  readonly files: Pick<LiveShareFileScope, 'exists'>;
+  readonly now?: () => number;
+}): LiveShareAdmit {
+  const { store, files } = options;
   const existence = new Map<string, { at: number; exists: boolean }>();
   const clock = options.now ?? Date.now;
   const entryExists = async (scope: LiveShareHostScope): Promise<boolean> => {
@@ -140,14 +151,21 @@ export function createLiveShareHostModule(
     if (existence.size > 256) existence.clear();
     return exists;
   };
-
-  const admit = async (
-    viewer: LiveShareViewerIdentity,
-  ): Promise<LiveShareHostScope> => {
+  return async (viewer) => {
     const scope = await store.admit(viewer);
     if (!(await entryExists(scope))) throw liveShareNotAdmitted();
     return scope;
   };
+}
+
+export function createLiveShareHostModule(
+  options: LiveShareHostModuleOptions,
+): RuntimeModule {
+  const { store, files } = options;
+  const allowRead = createReadLimiter(options.now ?? Date.now);
+  const admit =
+    options.admit ??
+    createLiveShareAdmission({ store, files, now: options.now });
 
   const limited = (viewer: LiveShareViewerIdentity): void => {
     if (!allowRead(`${viewer.grantId}\0${viewer.deviceId}`))
@@ -203,8 +221,8 @@ export function createLiveShareHostModule(
         'core.liveShareHost.share.remove': async ({ shareId }) => ({
           removed: await store.removeShare(shareId),
         }),
-        'core.liveShareHost.viewer.put': ({ shareId, viewerId }) =>
-          store.putViewer(shareId, viewerId),
+        'core.liveShareHost.viewer.put': ({ shareId, viewerId, label }) =>
+          store.putViewer(shareId, viewerId, label),
         'core.liveShareHost.viewer.remove': async ({ shareId, viewerId }) => ({
           removed: await store.removeViewer(shareId, viewerId),
         }),

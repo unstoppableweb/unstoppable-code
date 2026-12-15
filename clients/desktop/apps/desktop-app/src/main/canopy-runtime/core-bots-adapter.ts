@@ -19,10 +19,8 @@ import {
   BotMonitorError,
   toMonitorStartError,
 } from '@canopy/core-runtime/node/bots/monitor-store';
-import type { BotMonitorService } from '@canopy/core-runtime/node/bots/monitors';
 import { toProposalOperationError } from '@canopy/core-runtime/node/bots/proposal-store';
 import { normalizeArchiveRetentionDays } from '@canopy/protocol/archive-retention';
-import { isBotLive } from '@canopy/protocol/bot-liveness';
 import {
   APP_ADVISOR_BOT_ID,
   projectIdForBotId,
@@ -158,8 +156,6 @@ export interface CoreBotsHost {
    * stops sharing waits in their per-Bot queue.
    */
   share?: Pick<BotShareHandlers, 'stopThenRun'>;
-  /** BOTS-21; defaults to the main monitor service on first use. */
-  monitors?: Pick<BotMonitorService, 'list' | 'stop'>;
   /** BOTS-21; defaults to the `bots` Labs experiment. */
   isEnabled?: () => boolean;
   /**
@@ -306,13 +302,9 @@ export function createCoreBotsAdapter(
     if (deletion === undefined) throw new BotRegistryError('storage_failed');
     return deletion;
   };
-  const monitorService = async (): Promise<
-    NonNullable<CoreBotsHost['monitors']>
-  > =>
-    currentHost().monitors ??
-    (await loadDaemonBotsRoute()).getFallbackBotMonitorService();
-  // BOTS-21: monitors are read and stopped only while Bots is on, and only
-  // through the slice 1 monitor service; a refusal maps to the Bot errors.
+  // BOTS-21: monitors are read and stopped only while Bots is on. CAN-9910
+  // S-A: core-daemon is their only writer for every caller; a refusal maps
+  // to the Bot errors.
   const withMonitorErrors = <Value>(
     operation: () => Promise<Value>,
   ): Promise<Value> =>
@@ -432,6 +424,7 @@ export function createCoreBotsAdapter(
               botMode: stored.botMode,
               botModeIntroSeenAt: stored.botModeIntroSeenAt,
               resumeAfterUsageLimits: stored.resumeAfterUsageLimits,
+              triggers: stored.triggers,
             };
           };
           return routeLocalWrite(context, inProcess, (r) =>
@@ -485,29 +478,9 @@ export function createCoreBotsAdapter(
         }),
       // A monitor of an archived, deleted or unknown Bot is not listed.
       'core.bots.monitors.list': async (): Promise<BotMonitorsListResult> =>
-        withMonitorErrors(async () => {
-          const inProcess = async (): Promise<BotMonitorsListResult> => {
-            const service = await monitorService();
-            const bots = (
-              await currentHost().visibility.readVisibleBots()
-            ).filter(isBotLive);
-            const monitors: BotMonitorsListResult['monitors'] = [];
-            for (const bot of bots)
-              for (const record of await service.list(bot.botId))
-                monitors.push({
-                  botId: record.botId,
-                  projectId: record.projectId,
-                  taskId: record.taskId,
-                  title: record.title,
-                  startedBy: record.startedBy,
-                  startedAt: record.startedAt,
-                });
-            return { monitors };
-          };
-          return routeToDaemon
-            ? (await loadDaemonBotsRoute()).listBotMonitorsInDaemon(inProcess)
-            : inProcess();
-        }),
+        withMonitorErrors(async () =>
+          (await loadDaemonBotsRoute()).listBotMonitorsInDaemon(),
+        ),
       // CAN-9529: a copy of a shared Bot, never the default Bot. The checker
       // answers nothing while Bots is off in Labs. CAN-9910 B4b: core-daemon
       // checks, reading each share through main's owner cloud transport.
@@ -788,6 +761,17 @@ export function createCoreBotsAdapter(
                     resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
                   };
                 });
+              // CAN-10216: one change to the Bot's triggers; no
+              // settings_changed (no Bot session reads them).
+              case 'triggers':
+                return handleSettingsWriteRefusal(async () => {
+                  const saved = await getBotSettingsStore().update(
+                    botId,
+                    { triggersChange: params.change },
+                    { durable: true },
+                  );
+                  return { kind: 'triggers', triggers: saved.triggers };
+                });
               // CAN-10161: the one-time Autopilot card showed; first wins.
               case 'botModeIntroSeen':
                 return handleSettingsWriteRefusal(async () => ({
@@ -943,11 +927,9 @@ export function createCoreBotsAdapter(
           requireDesktopBotsEnabledForDaemon();
           const enabled = currentHost().isEnabled ?? isBotsExperimentEnabled;
           if (!enabled()) throw new BotMonitorError('experiment_off');
-          const route = await loadDaemonBotsRoute();
-          if (!routeToDaemon) {
-            return await route.getFallbackBotMonitorService().start(params);
-          }
-          return await route.startBotMonitorInDaemon(params);
+          return await (
+            await loadDaemonBotsRoute()
+          ).startBotMonitorInDaemon(params);
         } catch (error) {
           throw toMonitorStartError(error);
         }
@@ -957,53 +939,14 @@ export function createCoreBotsAdapter(
       'core.bots.monitors.stop': (
         params: BotMonitorStopParams,
       ): Promise<BotMonitorStopResult> =>
-        withMonitorErrors(async () => {
-          const inProcess = async (): Promise<BotMonitorStopResult> => {
-            const bot = await currentHost().visibility.readVisibleBot(
-              params.botId,
-            );
-            if (!isBotLive(bot)) throw new BotRegistryError('unknown_bot');
-            return (await monitorService()).stop({
-              botId: bot.botId,
-              projectId: params.projectId,
-              taskId: params.taskId,
-            });
-          };
-          return routeToDaemon
-            ? (await loadDaemonBotsRoute()).stopBotMonitorInDaemon(
-                params,
-                inProcess,
-              )
-            : inProcess();
-        }),
+        withMonitorErrors(async () =>
+          (await loadDaemonBotsRoute()).stopBotMonitorInDaemon(params),
+        ),
       'core.bots.monitors.notify': (
         params: BotMonitorNotifyParams,
       ): Promise<BotMonitorNotifyResult> =>
         withBotErrors(async () => {
-          const route = await loadDaemonBotsRoute();
-          if (!routeToDaemon) {
-            const service = route.getFallbackBotMonitorService();
-            switch (params.kind) {
-              case 'chat_terminal':
-                await service.noteChatTerminal(params.event);
-                return { accepted: true };
-              case 'scope_ended':
-                await service.noteScopeEnded(
-                  params.scopeProjectId,
-                  params.worktreeId,
-                );
-                return { accepted: true };
-              case 'project_ended':
-                await service.noteProjectEnded(params.scopeProjectId);
-                return { accepted: true };
-              case 'bot_ended':
-                await service.endForBot(params.botId);
-                return { accepted: true };
-              case 'flush_notices':
-                return { accepted: true };
-            }
-          }
-          await route.notifyBotMonitorsInDaemon(params);
+          await (await loadDaemonBotsRoute()).notifyBotMonitorsInDaemon(params);
           return { accepted: true };
         }),
       'core.bots.proposals.create': async (

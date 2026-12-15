@@ -1223,7 +1223,7 @@ const defaultDependencies: AutoArchiveDependencies = {
 
 export type WorkspaceTargetBusyReason =
   | 'watcher'
-  | 'scheduled automation'
+  | 'scheduled workflow'
   | 'split operation'
   | 'background work'
   | 'agent'
@@ -1273,7 +1273,7 @@ export async function workspaceTargetBusyReasons(
       key,
     )
   )
-    reasons.push('scheduled automation');
+    reasons.push('scheduled workflow');
   if (
     isSplitLocked(candidate.workspaceId, candidate.targetId) ||
     isSplitDestinationWorktreeClaimed(candidate.workspaceId, candidate.targetId)

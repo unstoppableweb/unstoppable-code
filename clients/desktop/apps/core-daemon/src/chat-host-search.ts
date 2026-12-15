@@ -16,11 +16,15 @@ import {
   ChatScopePathEscapeError,
   validateChatWorktreeId,
 } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
+import { ActiveTurnSearchText } from '@canopy/core-runtime/node/chat/search/active-turn-text';
 import {
   buildChatChildSearchDoc,
   buildChatSearchDoc,
   ChatSearchIndexer,
+  committedTranscriptFingerprint,
   configureSearchIndexer,
+  extractChatSearchBody,
+  type ChatSearchDoc,
 } from '@canopy/core-runtime/node/chat/search/indexer';
 import {
   createMemoryChatsHandlers,
@@ -33,6 +37,7 @@ import {
 import {
   CHAT_SEARCH_SCHEMA_VERSION,
   openChatSearchDatabase,
+  removeLegacyChatSearchIndexFiles,
 } from '@canopy/core-runtime/node/chat/search/schema';
 import {
   isSqliteRow,
@@ -50,7 +55,11 @@ import type {
 } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import { IdentifierValidationError } from '@canopy/core-runtime/node/identifiers';
 import { CoreWorkspaceRecordsWorkspaceIdSchema } from '@canopy/core-runtime/node/w5/record-image-repositories';
-import { worktreeIdOfRow } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import {
+  worktreeIdOfRow,
+  worktreeStorageKey,
+  worktreeStorageKeyOfRow,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
 import { workspaceOwnerMatchesContext } from '@canopy/core-runtime/node/workspace/workspace-owner-normalization';
 import {
@@ -61,6 +70,7 @@ import {
 } from '@canopy/core-runtime/storage';
 import {
   CORE_SEARCH_DESCRIPTION_MAX,
+  CORE_SEARCH_INSTRUCTION_DEFINITIONS,
   CORE_SEARCH_PROVIDER_MAX,
   CORE_SEARCH_QUERY_DEFINITIONS,
   CORE_SEARCH_SNIPPET_MAX,
@@ -69,9 +79,14 @@ import {
   type CanopyQueryParams,
   type CanopyQueryResult,
   type CoreSearchHit,
+  type CoreSearchIndexDeleteParams,
+  type CoreSearchIndexRefreshParams,
 } from '@canopy/protocol/canopy-core';
 import {
+  APP_ADVISOR_PROJECT_ID,
   CHAT_SCOPE_UNSERVED_CODES,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  COWORK_HOME_WORKTREE_ID,
   PIPELINE_EDITOR_PROJECT_ID,
   classifyChatScopeProject,
   isLegacyWorkflowArchiveScopeId,
@@ -83,9 +98,20 @@ import {
   type PersistedWorkspaceOrganizationOwner,
 } from '@canopy/protocol/workspace-owner';
 import {
+  ARCHIVED_CONTAINER_RECONCILE_MS,
+  createArchivedContainerSearchSource,
+} from './chat-host-search-containers';
+import {
   assertDerivedChatStorageConfined,
   DerivedChatStorageConfinementTransientError,
 } from './chat-host-reads';
+import { readDaemonCodeReviewScope } from './chat-code-review-registry';
+import {
+  type ConfinedSearchSourceReader,
+  listRowlessChatScopeKeys,
+  readCoworkArchivesForIndex,
+  readTrackedPlansForIndex,
+} from './chat-host-search-sources';
 import { getProviderForModel } from './chat-repository-port';
 import {
   DaemonWorkspacePathConfinementError,
@@ -94,6 +120,7 @@ import {
 import {
   DaemonWorkspacePathTransientError,
   DaemonWorkspaceScopeUnservedError,
+  readNodeW5FileSync,
 } from './chat-workspace-port';
 
 /** The `core.search.*` queries this module registers on the daemon chat host. */
@@ -102,9 +129,14 @@ export const DAEMON_CHAT_SEARCH_OPERATIONS = [
   'core.search.query',
   'core.memory.chats.search',
   'core.memory.chats.excerpt',
+  // CAN-9199 B1: the desktop peer's index writes.
+  'core.search.index.refresh',
+  'core.search.index.delete',
 ] as const;
 
 export const DAEMON_CHAT_SEARCH_INDEX_DIR = 'derived';
+/** CAN-9199 B2: index writes within this window share one change notice. */
+export const DAEMON_CHAT_SEARCH_CHANGED_DEBOUNCE_MS = 50;
 export const DAEMON_CHAT_SEARCH_INDEX_FILENAME = 'chat-search-v11.sqlite';
 
 const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
@@ -182,6 +214,22 @@ function hasSearchableMetadataPatch(patch: object): boolean {
   );
 }
 
+/** Chats whose only changes in `mutations` are message upserts. */
+function upsertOnlyChatIds(
+  mutations: readonly ChatCommitMutation[],
+): Set<string> {
+  const upserted = new Set<string>();
+  const other = new Set<string>();
+  for (const mutation of mutations) {
+    if (mutation.type === 'message.upserted') upserted.add(mutation.chatId);
+    else if ('chatId' in mutation) other.add(mutation.chatId);
+    else if ('tabId' in mutation) other.add(mutation.tabId);
+    else if (mutation.type === 'tab.created') other.add(mutation.tab.id);
+  }
+  for (const chatId of other) upserted.delete(chatId);
+  return upserted;
+}
+
 interface CommitSearchDelta {
   readonly dirtyLiveIds: ReadonlySet<string>;
   readonly removedLiveIds: ReadonlySet<string>;
@@ -244,6 +292,7 @@ function collectCommitSearchDelta(
 }
 
 type UnservedSearchScopeCode =
+  | 'app_advisor_scope_parked'
   | 'bot_scope_unserved'
   | 'code_review_scope_unserved'
   | 'cowork_scope_unserved'
@@ -251,6 +300,8 @@ type UnservedSearchScopeCode =
   | 'workspace_scope_unverified';
 
 const UNSERVED_SCOPE_MESSAGES: Record<UnservedSearchScopeCode, string> = {
+  // CAN-4735 (Val) parks the default Bot's turns and commits.
+  app_advisor_scope_parked: 'The default Bot is not indexed by the daemon.',
   code_review_scope_unserved:
     'Code review chat scopes are not served by the daemon.',
   bot_scope_unserved: 'Bot chat scopes are not served by the daemon.',
@@ -655,12 +706,12 @@ function assertServedSentinel(projectId: string): void {
 }
 
 function isUnservedSentinelProjectId(projectId: string): boolean {
-  try {
-    assertServedSentinel(projectId);
-    return false;
-  } catch {
-    return true;
-  }
+  const kind = classifyChatScopeProject(projectId);
+  return !(
+    kind === 'workspace' ||
+    kind === 'code_review' ||
+    (kind === 'bot' && projectId !== APP_ADVISOR_PROJECT_ID)
+  );
 }
 
 function assertValidWorkspaceId(workspaceId: string): void {
@@ -676,6 +727,8 @@ interface VerifiedWorkspaceScope {
   readonly owner:
     | Pick<PersistedWorkspaceOrganizationOwner, 'type' | 'organizationId'>
     | undefined;
+  /** A cowork workspace; only an `admitCowork` read returns one. */
+  readonly cowork?: true;
 }
 
 async function readConfinedUtf8File(filePath: string): Promise<string> {
@@ -699,6 +752,7 @@ async function readConfinedUtf8File(filePath: string): Promise<string> {
 export async function readConfinedWorkspaceManifest(
   dataRoot: string,
   workspaceId: string,
+  admitCowork = false,
 ): Promise<VerifiedWorkspaceScope> {
   assertServedSentinel(workspaceId);
   assertValidWorkspaceId(workspaceId);
@@ -756,10 +810,10 @@ export async function readConfinedWorkspaceManifest(
     throw new UnservedSearchScopeError('workspace_scope_unverified');
   }
   const type = ownProperty(parsed, 'type');
-  if (type === 'cowork') {
+  if (type === 'cowork' && !admitCowork) {
     throw new UnservedSearchScopeError('cowork_scope_unserved');
   }
-  if (type !== 'single-repo' && type !== 'multi-repo') {
+  if (type !== 'single-repo' && type !== 'multi-repo' && type !== 'cowork') {
     throw new UnservedSearchScopeError('workspace_scope_unverified');
   }
   const ownerClassification = classifyPersistedWorkspaceOwner(
@@ -773,6 +827,81 @@ export async function readConfinedWorkspaceManifest(
       ownerClassification.kind === 'organization'
         ? { ...ownerClassification.owner }
         : undefined,
+    ...(type === 'cowork' && { cowork: true as const }),
+  };
+}
+
+/**
+ * A scope the index covers (CAN-9199 B1): a workspace (cowork too; standalone
+ * chats are its `home`), a custom Bot (shown in every context, as main does)
+ * or a registered code review (never shown: it has no owner). App Advisor is
+ * parked with Val's CAN-4735.
+ */
+interface SearchScope {
+  readonly owner: VerifiedWorkspaceScope['owner'];
+  readonly visibility: 'owner' | 'always' | 'never';
+  readonly cowork?: true;
+}
+
+async function readSearchScope(
+  dataRoot: string,
+  projectId: string,
+  worktreeId?: string,
+): Promise<SearchScope> {
+  if (projectId === APP_ADVISOR_PROJECT_ID)
+    throw new UnservedSearchScopeError('app_advisor_scope_parked');
+  const kind = classifyChatScopeProject(projectId);
+  if (kind === 'bot') {
+    assertValidWorkspaceId(projectId);
+    return { owner: undefined, visibility: 'always' };
+  }
+  if (kind === 'code_review') {
+    if (
+      worktreeId !== undefined &&
+      !readDaemonCodeReviewScope(dataRoot, worktreeId, readNodeW5FileSync)
+        .served
+    )
+      throw new UnservedSearchScopeError('code_review_scope_unserved');
+    return { owner: undefined, visibility: 'never' };
+  }
+  const verified = await readConfinedWorkspaceManifest(
+    dataRoot,
+    projectId,
+    true,
+  );
+  return { ...verified, visibility: 'owner' };
+}
+
+/** Reads under the data root that refuse any symlink or escape. */
+function createConfinedSourceReader(
+  canonicalDataRoot: string,
+): ConfinedSearchSourceReader {
+  const present = async (
+    segments: readonly string[],
+    kind: 'file' | 'directory',
+  ): Promise<boolean> =>
+    assertNoSymlinkChainAsync(
+      canonicalDataRoot,
+      segments,
+      kind,
+      await realpath(canonicalDataRoot),
+    );
+  return {
+    readText: async (segments) =>
+      (await present(segments, 'file'))
+        ? readConfinedUtf8File(join(canonicalDataRoot, ...segments))
+        : null,
+    list: async (segments, kind) => {
+      if (!(await present(segments, 'directory'))) return null;
+      const entries = await readdir(join(canonicalDataRoot, ...segments), {
+        withFileTypes: true,
+      });
+      return entries
+        .filter((entry) =>
+          kind === 'file' ? entry.isFile() : entry.isDirectory(),
+        )
+        .map((entry) => entry.name);
+    },
   };
 }
 
@@ -781,23 +910,43 @@ interface ServedWorkspaceDiscovery {
     readonly projectId: string;
     readonly worktreeId: string;
   }>;
+  /** Tracked plans files, by worktree storage key (CAN-9199 B1). */
+  readonly plans: ReadonlyArray<{
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly storageKey: string;
+  }>;
+  /** Workspaces whose legacy cowork archives are indexed. */
+  readonly coworkWorkspaceIds: readonly string[];
   readonly unservedWorkspaceIds: ReadonlySet<string>;
   readonly incompleteWorkspaceIds: ReadonlySet<string>;
   readonly rootDiscoveryIncomplete: boolean;
+  /** Workspaces whose manifest the daemon serves, with or without worktrees. */
+  readonly servedWorkspaceIds?: readonly string[];
+}
+
+/** The rowless scopes main indexes besides workspaces (CAN-9199 B1). */
+interface RowlessScopeSources {
+  readonly customBotProjectIds?: () => Promise<readonly string[]>;
 }
 
 async function listServedWorkspaceWorktrees(
   canonicalDataRoot: string,
   backedOffWorkspaceIds: ReadonlySet<string> = new Set(),
+  rowless: RowlessScopeSources = {},
 ): Promise<ServedWorkspaceDiscovery> {
   const unservedWorkspaceIds = new Set<string>();
   const incompleteWorkspaceIds = new Set<string>(backedOffWorkspaceIds);
+  const plans: Array<ServedWorkspaceDiscovery['plans'][number]> = [];
+  const coworkWorkspaceIds: string[] = [];
   let realDataRoot: string;
   try {
     realDataRoot = await realpath(canonicalDataRoot);
   } catch (error) {
     return {
       scopes: [],
+      plans,
+      coworkWorkspaceIds,
       unservedWorkspaceIds,
       incompleteWorkspaceIds,
       rootDiscoveryIncomplete: errorCodeOf(error) !== 'ENOENT',
@@ -815,6 +964,8 @@ async function listServedWorkspaceWorktrees(
     if (error instanceof ChatScopePathEscapeError) throw error;
     return {
       scopes: [],
+      plans,
+      coworkWorkspaceIds,
       unservedWorkspaceIds,
       incompleteWorkspaceIds,
       rootDiscoveryIncomplete: true,
@@ -823,6 +974,8 @@ async function listServedWorkspaceWorktrees(
   if (!workspacesExists) {
     return {
       scopes: [],
+      plans,
+      coworkWorkspaceIds,
       unservedWorkspaceIds,
       incompleteWorkspaceIds,
       rootDiscoveryIncomplete: false,
@@ -834,6 +987,8 @@ async function listServedWorkspaceWorktrees(
   } catch (error) {
     return {
       scopes: [],
+      plans,
+      coworkWorkspaceIds,
       unservedWorkspaceIds,
       incompleteWorkspaceIds,
       rootDiscoveryIncomplete: errorCodeOf(error) !== 'ENOENT',
@@ -843,12 +998,42 @@ async function listServedWorkspaceWorktrees(
     readonly projectId: string;
     readonly worktreeId: string;
   }> = [];
+  const servedWorkspaceIds: string[] = [];
+  const reader = createConfinedSourceReader(canonicalDataRoot);
+  const addRowlessScopes = async (
+    projectId: string,
+    chatRoot: readonly string[],
+    admit: (key: string) => boolean = () => true,
+  ): Promise<void> => {
+    try {
+      for (const key of await listRowlessChatScopeKeys(reader, chatRoot)) {
+        if (isWorkflowAssistantScope(projectId, key) || !admit(key)) continue;
+        try {
+          validateChatWorktreeId(key);
+        } catch {
+          continue;
+        }
+        scopes.push({ projectId, worktreeId: key });
+      }
+    } catch (error) {
+      if (error instanceof ChatScopePathEscapeError) {
+        unservedWorkspaceIds.add(projectId);
+      } else {
+        incompleteWorkspaceIds.add(projectId);
+      }
+    }
+  };
   for (const workspaceId of workspaceNames.sort()) {
     if (backedOffWorkspaceIds.has(workspaceId)) {
       continue;
     }
+    let verified: VerifiedWorkspaceScope;
     try {
-      await readConfinedWorkspaceManifest(canonicalDataRoot, workspaceId);
+      verified = await readConfinedWorkspaceManifest(
+        canonicalDataRoot,
+        workspaceId,
+        true,
+      );
     } catch (error) {
       if (
         error instanceof UnservedSearchScopeError ||
@@ -861,6 +1046,24 @@ async function listServedWorkspaceWorktrees(
       }
       continue;
     }
+    if (verified.cowork) {
+      // A Work Entry keys as itself; standalone chats are the `home` scope.
+      coworkWorkspaceIds.push(workspaceId);
+      await addRowlessScopes(workspaceId, ['workspaces', workspaceId]);
+      for (const name of (await reader
+        .list(['workspaces', workspaceId, 'plans'], 'file')
+        .catch(() => null)) ?? [])
+        if (name.endsWith('.json')) {
+          const key = name.slice(0, -'.json'.length);
+          plans.push({
+            projectId: workspaceId,
+            worktreeId: key,
+            storageKey: key,
+          });
+        }
+      continue;
+    }
+    servedWorkspaceIds.push(workspaceId);
     let worktreesExists: boolean;
     try {
       worktreesExists = await assertNoSymlinkChainAsync(
@@ -903,13 +1106,38 @@ async function listServedWorkspaceWorktrees(
         continue;
       }
       scopes.push({ projectId: workspaceId, worktreeId });
+      plans.push({
+        projectId: workspaceId,
+        worktreeId,
+        storageKey: worktreeStorageKeyOfRow(row),
+      });
     }
   }
+  let bots: readonly string[] = [];
+  try {
+    bots = (await rowless.customBotProjectIds?.()) ?? [];
+  } catch {
+    for (const workspaceId of workspaceNames)
+      if (classifyChatScopeProject(workspaceId) === 'bot')
+        incompleteWorkspaceIds.add(workspaceId);
+  }
+  for (const projectId of bots)
+    await addRowlessScopes(projectId, ['app-workspaces', projectId]);
+  await addRowlessScopes(
+    CODE_REVIEW_CHAT_PROJECT_ID,
+    ['app-workspaces', CODE_REVIEW_CHAT_PROJECT_ID],
+    (key) =>
+      readDaemonCodeReviewScope(canonicalDataRoot, key, readNodeW5FileSync)
+        .served,
+  );
   return {
     scopes,
+    plans,
+    coworkWorkspaceIds,
     unservedWorkspaceIds,
     incompleteWorkspaceIds,
     rootDiscoveryIncomplete: false,
+    servedWorkspaceIds,
   };
 }
 
@@ -1103,7 +1331,12 @@ function translateSearchError(error: unknown): never {
       {
         kind: 'capability_unavailable',
         message: UNSERVED_SCOPE_MESSAGES[error.code],
-        details: { reason: error.code },
+        details: {
+          reason: error.code,
+          ...(error.code === 'app_advisor_scope_parked' && {
+            residual: 'CAN-4735',
+          }),
+        },
         retry: { kind: 'never' },
       },
       error,
@@ -1196,6 +1429,13 @@ export interface DaemonChatSearchEngineOptions {
   readonly now?: () => number;
   /** Non-fatal background indexing error observer. */
   readonly onError?: (error: unknown, context: string) => void;
+  /** The custom Bots a sync covers (CAN-9199 B1). */
+  readonly customBotProjectIds?: () => Promise<readonly string[]>;
+  /**
+   * CAN-9199 B2: told the new `indexRevision` once per burst of index writes
+   * (debounced), so the host can publish `core.search.indexChanged`.
+   */
+  readonly onIndexChanged?: (indexRevision: number) => void;
 }
 
 /**
@@ -1259,6 +1499,12 @@ export interface DaemonChatSearchEngine {
   ): Promise<
     Array<{ readonly projectId: string; readonly worktreeId: string }>
   >;
+  /** `core.search.index.refresh` (CAN-9199 B1); resolves the index revision. */
+  refresh(params: CoreSearchIndexRefreshParams): Promise<number>;
+  /** `core.search.index.delete`: drops a deleted workspace's or worktree's rows. */
+  deleteScope(params: CoreSearchIndexDeleteParams): Promise<number>;
+  /** Deletes the pre-schema-12 index files once the daemon is the writer. */
+  purgeLegacyIndex(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -1347,6 +1593,23 @@ export function createDaemonChatSearchEngine(
   const isWriteAllowed = (): boolean =>
     evaluateStorageWrite('chat_search_index', 'daemon', options.ownership)
       .allowed;
+
+  let changedTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Advances `indexRevision` and schedules one debounced change notice. */
+  const noteRevision = (): void => {
+    indexRevision += 1;
+    if (!options.onIndexChanged || changedTimer !== null || closed) return;
+    changedTimer = setTimeout(() => {
+      changedTimer = null;
+      if (closed) return;
+      try {
+        options.onIndexChanged?.(indexRevision);
+      } catch (error) {
+        options.onError?.(error, 'chat-host:search-index-changed');
+      }
+    }, DAEMON_CHAT_SEARCH_CHANGED_DEBOUNCE_MS);
+    changedTimer.unref?.();
+  };
 
   const ensureReadDatabase = (
     present: Extract<IndexPathInspection, { state: 'present' }>,
@@ -1535,7 +1798,7 @@ export function createDaemonChatSearchEngine(
         );
       }
     }
-    indexRevision += 1;
+    noteRevision();
     indexedScopes.add(`${projectId}/${worktreeId}`);
   };
 
@@ -1544,14 +1807,241 @@ export function createDaemonChatSearchEngine(
     const indexer = openIndexer();
     indexer.replaceLiveTabs(projectId, worktreeId, EMPTY_LIVE_TABS);
     indexer.replaceWorktreeArchives(projectId, worktreeId, EMPTY_ARCHIVES);
-    indexRevision += 1;
+    noteRevision();
     indexedScopes.add(`${projectId}/${worktreeId}`);
+  };
+
+  /** In-flight row text of live chats, as Electron main's search keeps it. */
+  const activeText = new ActiveTurnSearchText((message, key) =>
+    extractChatSearchBody([message], key.slice(0, key.indexOf('/'))),
+  );
+  /**
+   * A live chat's doc with its committed prefix as the body and its
+   * in-flight rows as `activeBody`, caching those rows so the turn's next
+   * upserts re-extract only the rows they change.
+   */
+  const liveSearchDoc = (
+    projectId: string,
+    worktreeId: string,
+    tab: PersistedTab,
+  ): ChatSearchDoc => {
+    const key = `${projectId}/${worktreeId}/${tab.id}/live`;
+    const transcript = tab.transcript;
+    const committed = transcript?.committedMessageCount;
+    if (
+      !transcript?.committedDigest ||
+      committed === undefined ||
+      committed > tab.messages.length
+    ) {
+      activeText.delete(key);
+      return buildChatSearchDoc(projectId, worktreeId, 'live', tab);
+    }
+    const committedFingerprint = committedTranscriptFingerprint(transcript);
+    const activeBody = activeText.reset(
+      key,
+      {
+        committedFingerprint,
+        transcriptRevision: transcript.transcriptRevision,
+      },
+      tab.messages.slice(committed).map((message) => ({
+        id: message.id,
+        text: extractChatSearchBody([message], projectId),
+      })),
+    );
+    return {
+      ...buildChatSearchDoc(
+        projectId,
+        worktreeId,
+        'live',
+        tab,
+        undefined,
+        undefined,
+        extractChatSearchBody(tab.messages.slice(0, committed), projectId),
+      ),
+      committedFingerprint,
+      ...(activeBody ? { activeBody } : {}),
+    };
+  };
+  /**
+   * A message upsert inside a running turn: the rows it changed since the
+   * cached revision, from the repository's journal in memory, replace only
+   * the chat's in-flight row. False means the whole chat must be projected.
+   */
+  const replaceActiveText = async (
+    repository: ChatStateV2Repository,
+    projectId: string,
+    worktreeId: string,
+    tab: PersistedTab,
+  ): Promise<boolean> => {
+    const key = `${projectId}/${worktreeId}/${tab.id}/live`;
+    const cached = activeText.state(key);
+    if (!cached) return false;
+    const answer = await repository
+      .activeTurnDelta(
+        { projectId, worktreeId },
+        tab.id,
+        cached.transcriptRevision,
+      )
+      .catch(() => undefined);
+    const body =
+      answer &&
+      committedTranscriptFingerprint(answer.descriptor) ===
+        cached.committedFingerprint
+        ? activeText.apply(
+            key,
+            cached.committedFingerprint,
+            cached.transcriptRevision,
+            answer.delta,
+          )
+        : undefined;
+    if (closed || !answer || body === undefined) {
+      activeText.delete(key);
+      return false;
+    }
+    const replaced = openIndexer().replaceActiveBodyIfCommittedUnchanged({
+      ...buildChatSearchDoc(
+        projectId,
+        worktreeId,
+        'live',
+        { ...tab, transcript: answer.descriptor },
+        undefined,
+        undefined,
+        '',
+      ),
+      committedFingerprint: cached.committedFingerprint,
+      ...(body ? { activeBody: body } : {}),
+    });
+    if (!replaced) activeText.delete(key);
+    return replaced;
   };
 
   const enqueueIndexWork = (work: () => Promise<void>): Promise<void> => {
     const next = indexTail.then(work, work);
     indexTail = next.catch(() => undefined);
     return next;
+  };
+
+  const sourceReader = createConfinedSourceReader(canonicalDataRoot);
+
+  /** A worktree's tracked plans; a missing file clears them only if asked. */
+  const indexPlans = async (
+    projectId: string,
+    worktreeId: string,
+    storageKey: string,
+    clearMissing: boolean,
+  ): Promise<void> => {
+    const plans = await readTrackedPlansForIndex(
+      sourceReader,
+      projectId,
+      storageKey,
+    );
+    if (plans === null && !clearMissing) return;
+    await enqueueIndexWork(() => {
+      if (closed) return Promise.resolve();
+      openIndexer().replaceWorktreePlans(projectId, worktreeId, plans ?? []);
+      noteRevision();
+      return Promise.resolve();
+    });
+  };
+
+  /** A workspace's legacy cowork archives; an unreadable one keeps its rows. */
+  const indexCoworkArchives = async (workspaceId: string): Promise<void> => {
+    const reads = await readCoworkArchivesForIndex(
+      sourceReader,
+      canonicalDataRoot,
+      workspaceId,
+      options.ownership,
+    );
+    await enqueueIndexWork(() => {
+      if (closed) return Promise.resolve();
+      const indexer = openIndexer();
+      const listed = new Set(reads.map((read) => read.chatId));
+      const indexed: unknown[] = openWritableDatabase()
+        .prepare(
+          `SELECT chat_id FROM chat_docs WHERE project_id = ?
+           AND source = 'cowork-archive' AND document_kind != 'chat-child'`,
+        )
+        .all(workspaceId);
+      for (const row of indexed)
+        if (
+          isSqliteRow(row) &&
+          typeof row.chat_id === 'string' &&
+          !listed.has(row.chat_id)
+        )
+          indexer.deleteChatDoc(
+            workspaceId,
+            COWORK_HOME_WORKTREE_ID,
+            row.chat_id,
+            'cowork-archive',
+          );
+      for (const { chatId, doc } of reads) {
+        if (doc) indexer.upsertDoc(doc);
+        else if (doc === null)
+          indexer.deleteChatDoc(
+            workspaceId,
+            COWORK_HOME_WORKTREE_ID,
+            chatId,
+            'cowork-archive',
+          );
+      }
+      noteRevision();
+      return Promise.resolve();
+    });
+  };
+
+  const containers = createArchivedContainerSearchSource({
+    dataRoot: canonicalDataRoot,
+    ownership: options.ownership,
+    now,
+    confined: async (segments, kind) =>
+      assertNoSymlinkChainAsync(
+        canonicalDataRoot,
+        segments,
+        kind,
+        await realpath(canonicalDataRoot),
+      ),
+    isEscape: (error) => isStorageEscapeError(error),
+    ...(options.onError && { onError: options.onError }),
+  });
+  let containersCheckedAt: number | null = null;
+  /**
+   * Archived containers have no commit stream into this host, so the first
+   * read after an initial sync, and then at most every
+   * ARCHIVED_CONTAINER_RECONCILE_MS, re-checks them on disk.
+   */
+  const reconcileArchivedContainers = async (): Promise<void> => {
+    if (closed || !initialSyncDone || !isWriteAllowed()) return;
+    const at = now();
+    if (
+      containersCheckedAt !== null &&
+      at >= containersCheckedAt &&
+      at - containersCheckedAt < ARCHIVED_CONTAINER_RECONCILE_MS
+    )
+      return;
+    containersCheckedAt = at;
+    try {
+      const discovery = await listServedWorkspaceWorktrees(canonicalDataRoot);
+      if (discovery.rootDiscoveryIncomplete || closed) return;
+      await enqueueIndexWork(async () => {
+        if (closed || !isWriteAllowed()) return;
+        const db = openWritableDatabase();
+        if (
+          await containers.reconcile(
+            new ChatSearchIndexer(db),
+            db,
+            discovery.servedWorkspaceIds ?? [],
+            discovery.incompleteWorkspaceIds,
+            () => !closed,
+          )
+        )
+          noteRevision();
+      });
+    } catch (error) {
+      if (isStorageEscapeError(error)) throw error;
+      // Retried on the next read; the rows already indexed stay served.
+      containersCheckedAt = null;
+      options.onError?.(error, 'chat-host:search-archived-containers');
+    }
   };
 
   const expandTabPagedBlocks = async (
@@ -1655,17 +2145,36 @@ export function createDaemonChatSearchEngine(
     return enqueueIndexWork(async (): Promise<void> => {
       if (closed || !isWriteAllowed()) return;
       const { projectId, worktreeId } = commit;
-      if (isWorkflowAssistantScope(projectId, worktreeId)) return;
+      if (
+        isWorkflowAssistantScope(projectId, worktreeId) ||
+        projectId === APP_ADVISOR_PROJECT_ID
+      )
+        return;
       try {
-        await readConfinedWorkspaceManifest(canonicalDataRoot, projectId);
+        await readSearchScope(canonicalDataRoot, projectId, worktreeId);
         validateChatWorktreeId(worktreeId);
         const repository = options.getRepository?.();
         if (repository) {
           await assertScopeStorageConfined({ projectId, worktreeId });
         }
+        // CAN-9199 B2: in-progress turn text without re-reading the chat.
+        const activeOnly = new Set<string>();
+        if (repository)
+          for (const chatId of upsertOnlyChatIds(commit.record.mutations)) {
+            const tab = commit.state.tabsFile.tabs.find(
+              (each) => each.id === chatId,
+            );
+            if (
+              tab &&
+              (tab.kind ?? 'chat') === 'chat' &&
+              (await replaceActiveText(repository, projectId, worktreeId, tab))
+            )
+              activeOnly.add(chatId);
+            if (closed) return;
+          }
         const chatIdsToHydrate = Array.from(
           new Set([...delta.dirtyLiveIds, ...delta.dirtyArchiveIds]),
-        );
+        ).filter((chatId) => !activeOnly.has(chatId));
         const hydratedState =
           repository && chatIdsToHydrate.length > 0 && !closed
             ? await repository.getState(
@@ -1675,9 +2184,10 @@ export function createDaemonChatSearchEngine(
             : commit.state;
         if (closed) return;
         const indexer = openIndexer();
-        let mutated = false;
+        let mutated = activeOnly.size > 0;
         for (const chatId of delta.removedLiveIds) {
           if (closed) return;
+          activeText.delete(`${projectId}/${worktreeId}/${chatId}/live`);
           indexer.deleteChatDoc(projectId, worktreeId, chatId, 'live');
           mutated = true;
         }
@@ -1693,6 +2203,7 @@ export function createDaemonChatSearchEngine(
         }
         for (const chatId of delta.dirtyLiveIds) {
           if (closed) return;
+          if (activeOnly.has(chatId)) continue;
           const rawTab = hydratedState.tabsFile.tabs.find(
             (tab) => tab.id === chatId,
           );
@@ -1710,7 +2221,7 @@ export function createDaemonChatSearchEngine(
               )
             : rawTab;
           if (closed) return;
-          indexer.upsertLiveTab(projectId, worktreeId, tab);
+          indexer.upsertDoc(liveSearchDoc(projectId, worktreeId, tab));
           if (repository) {
             await reconcileParentChildDocuments(
               repository,
@@ -1770,7 +2281,7 @@ export function createDaemonChatSearchEngine(
           mutated = true;
         }
         if (mutated) {
-          indexRevision += 1;
+          noteRevision();
         }
       } catch (error) {
         if (!closed && isRetryableIndexingError(error)) {
@@ -1792,11 +2303,15 @@ export function createDaemonChatSearchEngine(
     return enqueueIndexWork(async (): Promise<void> => {
       if (closed || !isWriteAllowed()) return;
       const { projectId, worktreeId } = event.scope;
-      if (isWorkflowAssistantScope(projectId, worktreeId)) return;
+      if (
+        isWorkflowAssistantScope(projectId, worktreeId) ||
+        projectId === APP_ADVISOR_PROJECT_ID
+      )
+        return;
       const repository = options.getRepository?.();
       if (!repository) return;
       try {
-        await readConfinedWorkspaceManifest(canonicalDataRoot, projectId);
+        await readSearchScope(canonicalDataRoot, projectId, worktreeId);
         validateChatWorktreeId(worktreeId);
         await assertScopeStorageConfined({ projectId, worktreeId });
         const rawState = await repository.getState(
@@ -1827,7 +2342,7 @@ export function createDaemonChatSearchEngine(
             'live',
             liveTab,
           );
-          indexRevision += 1;
+          noteRevision();
         }
         if (
           rawArchivedEntry &&
@@ -1848,7 +2363,7 @@ export function createDaemonChatSearchEngine(
             archivedTab,
             rawArchivedEntry.archivedAt,
           );
-          indexRevision += 1;
+          noteRevision();
         }
       } catch (error) {
         if (!closed && isRetryableIndexingError(error)) {
@@ -1888,12 +2403,19 @@ export function createDaemonChatSearchEngine(
         const discoveryGenerationSnapshot = new Map(scopeGenerations);
         const {
           scopes,
+          plans,
+          coworkWorkspaceIds,
           unservedWorkspaceIds,
           incompleteWorkspaceIds,
           rootDiscoveryIncomplete,
         } = await listServedWorkspaceWorktrees(
           canonicalDataRoot,
           backedOffWorkspaceIds,
+          {
+            ...(options.customBotProjectIds && {
+              customBotProjectIds: options.customBotProjectIds,
+            }),
+          },
         );
         const activeScopeKeys = new Set(
           scopes.map((scope) => `${scope.projectId}/${scope.worktreeId}`),
@@ -2042,6 +2564,24 @@ export function createDaemonChatSearchEngine(
             scopeSyncRetries.delete(scopeKey);
           }
         }
+        // CAN-9199 B1: an unreadable plans file or archive keeps its rows.
+        for (const plan of plans) {
+          if (closed) return;
+          await indexPlans(
+            plan.projectId,
+            plan.worktreeId,
+            plan.storageKey,
+            existingIndex || writeDb !== null,
+          ).catch((error: unknown) =>
+            options.onError?.(error, 'chat-host:initial-search-sync-plans'),
+          );
+        }
+        for (const workspaceId of coworkWorkspaceIds) {
+          if (closed) return;
+          await indexCoworkArchives(workspaceId).catch((error: unknown) =>
+            options.onError?.(error, 'chat-host:initial-search-sync-cowork'),
+          );
+        }
         // Prune any previously indexed live/archive scopes whose workspace or
         // worktree was authoritatively removed before this daemon started.
         // Never prune scopes for workspaces with incomplete or failed discovery,
@@ -2126,6 +2666,15 @@ export function createDaemonChatSearchEngine(
     );
   }
 
+  function visibleScope(
+    scope: SearchScope,
+    context: WorkspaceContext,
+    linked: boolean,
+  ): boolean {
+    if (scope.visibility !== 'owner') return scope.visibility === 'always';
+    return visibleOwner(scope.owner, context, linked);
+  }
+
   function visibleWorkspace(
     context: WorkspaceContext,
     linked: readonly string[] = [],
@@ -2135,8 +2684,8 @@ export function createDaemonChatSearchEngine(
     return (id) => {
       const cached = cache.get(id);
       if (cached) return cached;
-      const check = readConfinedWorkspaceManifest(canonicalDataRoot, id).then(
-        ({ owner }) => visibleOwner(owner, context, personal.has(id)),
+      const check = readSearchScope(canonicalDataRoot, id).then(
+        (scope) => visibleScope(scope, context, personal.has(id)),
         () => false,
       );
       cache.set(id, check);
@@ -2187,6 +2736,7 @@ export function createDaemonChatSearchEngine(
       ready();
       await inspectConfinedIndexPathAsync(canonicalDataRoot);
       await ensureInitialSync();
+      await reconcileArchivedContainers();
       await indexTail;
       const inspection = await inspectConfinedIndexPathAsync(canonicalDataRoot);
       ready();
@@ -2280,11 +2830,12 @@ export function createDaemonChatSearchEngine(
       }
       try {
         const context = visibilityContext(scope);
-        let scopedWorkspace: VerifiedWorkspaceScope | undefined;
+        let scopedWorkspace: SearchScope | undefined;
         if (scope.workspaceId !== undefined) {
-          scopedWorkspace = await readConfinedWorkspaceManifest(
+          scopedWorkspace = await readSearchScope(
             canonicalDataRoot,
             scope.workspaceId,
+            scope.worktreeId,
           );
         }
         if (scope.worktreeId !== undefined) {
@@ -2303,6 +2854,7 @@ export function createDaemonChatSearchEngine(
         // Verify index path confinement before any startup scan or database read.
         await inspectConfinedIndexPathAsync(canonicalDataRoot);
         await ensureInitialSync();
+        await reconcileArchivedContainers();
         await indexTail;
         if (closed) {
           throw new CanopyOperationError({
@@ -2325,8 +2877,8 @@ export function createDaemonChatSearchEngine(
         }
         if (
           scopedWorkspace !== undefined &&
-          !visibleOwner(
-            scopedWorkspace.owner,
+          !visibleScope(
+            scopedWorkspace,
             context,
             scope.workspaceId !== undefined &&
               params.palette?.linkedPersonalWorkspaceIds.includes(
@@ -2535,14 +3087,164 @@ export function createDaemonChatSearchEngine(
     });
   };
 
+  /** The admission both index writes share; nothing is written on refusal. */
+  const admitIndexWrite = (params: CoreSearchIndexDeleteParams): void => {
+    if (closed) throw notReadyError();
+    assertStorageWriteAllowed('chat_search_index', 'daemon', options.ownership);
+    if (params.containerId !== undefined)
+      validateChatWorktreeId(params.containerId);
+    if (isWorkflowAssistantScope(params.workspaceId, params.worktreeId))
+      throw new CanopyOperationError({
+        kind: 'permission_denied',
+        message: 'Workflow assistant chats are not indexed.',
+        retry: { kind: 'never' },
+      });
+    if (params.worktreeId !== undefined)
+      validateChatWorktreeId(params.worktreeId);
+  };
+
+  const refresh = async (
+    params: CoreSearchIndexRefreshParams,
+  ): Promise<number> => {
+    const { workspaceId, worktreeId, sources } = params;
+    const wants = (
+      source: CoreSearchIndexRefreshParams['sources'][number],
+    ): boolean => sources.includes(source);
+    try {
+      admitIndexWrite(params);
+      if (
+        params.containerId !== undefined &&
+        !sources.every((source) => source === 'archived_container')
+      )
+        throw canopyInvalidArgumentError(
+          'containerId is for archived_container.',
+        );
+      const scope = await readSearchScope(
+        canonicalDataRoot,
+        workspaceId,
+        worktreeId,
+      );
+      if (
+        worktreeId === undefined &&
+        !sources.every(
+          (source) =>
+            source === 'cowork_archive' || source === 'archived_container',
+        )
+      )
+        throw canopyInvalidArgumentError('This refresh needs worktreeId.');
+      // Live and archive rows come from commits: re-read the scope at the next sync.
+      if (
+        worktreeId !== undefined &&
+        (wants('live') || wants('archive') || wants('active_turn'))
+      )
+        scheduleScopeReconciliation(`${workspaceId}/${worktreeId}`);
+      // CAN-9199 B2: containers are re-checked on disk now, not in 5 s.
+      if (wants('archived_container')) {
+        containersCheckedAt = null;
+        await reconcileArchivedContainers();
+      }
+      // A code review scope keeps no tracked plans.
+      if (
+        worktreeId !== undefined &&
+        wants('plan') &&
+        scope.visibility !== 'never'
+      )
+        await indexPlans(
+          workspaceId,
+          worktreeId,
+          worktreeStorageKey(workspaceId, worktreeId),
+          true,
+        );
+      if (wants('cowork_archive') && scope.cowork)
+        await indexCoworkArchives(workspaceId);
+      return indexRevision;
+    } catch (error) {
+      if (error instanceof ChatScopePathEscapeError) closeReadHandle();
+      return translateSearchError(error);
+    }
+  };
+
+  const deleteScope = async (
+    params: CoreSearchIndexDeleteParams,
+  ): Promise<number> => {
+    const { workspaceId, worktreeId, containerId } = params;
+    try {
+      admitIndexWrite(params);
+      // The workspace may be gone already: only its ids are checked.
+      if (workspaceId === APP_ADVISOR_PROJECT_ID)
+        throw new UnservedSearchScopeError('app_advisor_scope_parked');
+      if (classifyChatScopeProject(workspaceId) !== 'code_review')
+        assertValidWorkspaceId(workspaceId);
+      // A sync or refresh already reading the scope does not write it back.
+      const keys =
+        containerId !== undefined
+          ? []
+          : worktreeId === undefined
+            ? [
+                ...new Set([...scopeGenerations.keys(), ...indexedScopes]),
+              ].filter((key) => key.startsWith(`${workspaceId}/`))
+            : [`${workspaceId}/${worktreeId}`];
+      for (const key of keys) bumpScopeGeneration(key);
+      await enqueueIndexWork(() => {
+        if (closed) return Promise.resolve();
+        const indexer = openIndexer();
+        if (containerId !== undefined) {
+          indexer.deleteArchivedContainerDocs(workspaceId, containerId);
+          indexer.deleteSourceFile(
+            containers.manifestPath(workspaceId, containerId),
+          );
+        } else if (worktreeId === undefined)
+          indexer.deleteWorkspaceDocs(workspaceId);
+        else {
+          indexer.deleteWorktreeDocs(workspaceId, worktreeId);
+          // An archive forward deletes the old worktree id, which is also the
+          // container id, so this drops the container's rows too. Its
+          // fingerprint goes with them, or the next refresh skips it.
+          indexer.deleteSourceFile(
+            containers.manifestPath(workspaceId, worktreeId),
+          );
+        }
+        noteRevision();
+        return Promise.resolve();
+      });
+      return indexRevision;
+    } catch (error) {
+      return translateSearchError(error);
+    }
+  };
+
+  const purgeLegacyIndex = async (): Promise<void> => {
+    if (closed || !isWriteAllowed()) return;
+    // A linked `derived` directory is never followed.
+    if (
+      !(await assertNoSymlinkChainAsync(
+        canonicalDataRoot,
+        [DAEMON_CHAT_SEARCH_INDEX_DIR],
+        'directory',
+        await realpath(canonicalDataRoot),
+      ))
+    )
+      return;
+    await removeLegacyChatSearchIndexFiles(
+      join(
+        canonicalDataRoot,
+        DAEMON_CHAT_SEARCH_INDEX_DIR,
+        'chat-search.sqlite',
+      ),
+    );
+  };
+
   return {
     dbPath,
     isWriteAllowed,
+    refresh,
+    deleteScope,
+    purgeLegacyIndex,
     isClosed: () => closed,
     getIndexRevision: () => indexRevision,
     openIndexer,
     noteIndexMutation: () => {
-      indexRevision += 1;
+      noteRevision();
       return indexRevision;
     },
     indexCommit,
@@ -2553,6 +3255,8 @@ export function createDaemonChatSearchEngine(
     close: (): Promise<void> => {
       if (closePromise) return closePromise;
       closed = true;
+      if (changedTimer !== null) clearTimeout(changedTimer);
+      changedTimer = null;
       closePromise = (async (): Promise<void> => {
         await initialSyncPromise?.catch(() => undefined);
         await indexTail;
@@ -2564,6 +3268,14 @@ export function createDaemonChatSearchEngine(
       return closePromise;
     },
   };
+}
+
+function notReadyError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message: 'The daemon chat search host is not ready.',
+    retry: { kind: 'never' },
+  });
 }
 
 export interface DaemonChatSearchModuleOptions {
@@ -2653,7 +3365,12 @@ export function createDaemonChatSearchModule(
           CORE_SEARCH_QUERY_DEFINITIONS['core.search.catalog'],
         'core.search.query': CORE_SEARCH_QUERY_DEFINITIONS['core.search.query'],
       },
-      instructions: {},
+      instructions: {
+        'core.search.index.refresh':
+          CORE_SEARCH_INSTRUCTION_DEFINITIONS['core.search.index.refresh'],
+        'core.search.index.delete':
+          CORE_SEARCH_INSTRUCTION_DEFINITIONS['core.search.index.delete'],
+      },
       streams: {},
     },
     handlers: {
@@ -2685,7 +3402,18 @@ export function createDaemonChatSearchModule(
           return search.query(params, context.caller.authorityId);
         },
       },
-      instructions: {},
+      instructions: {
+        'core.search.index.refresh': async (params) => {
+          const search = options.getSearch();
+          if (!search) throw notReadyError();
+          return { indexRevision: await search.refresh(params) };
+        },
+        'core.search.index.delete': async (params) => {
+          const search = options.getSearch();
+          if (!search) throw notReadyError();
+          return { indexRevision: await search.deleteScope(params) };
+        },
+      },
       streams: {},
     },
   });

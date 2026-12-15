@@ -134,12 +134,9 @@ function electronDaemonHostNames(token: string): boolean {
   );
 }
 
-/**
- * Ruling 16:28 R1 keeps chat channels tunneled. CAN-10121 raises the protocol
- * to 33 to retire shared containers; these chat routes remain unchanged.
- */
+/** The surviving chat tunnels keep their protocol 34 contract (CAN-8398). */
 function assertR1TunnelContractFrozen(channelString: string): void {
-  expect(REMOTE_PROTOCOL_VERSION).toBe(33);
+  expect(REMOTE_PROTOCOL_VERSION).toBe(34);
   expect(getRemoteChannelDisposition(channelString)).toBe('tunnel');
 }
 
@@ -429,7 +426,7 @@ function registerB2bGolden3(): void {
   const OP = 'core.chat.sessions.active.list';
 
   describe(`B2-B Op 11 desktop route: ${OP} (CAN-9199)`, () => {
-    it('keeps Ruling 16:28 R1 RC tunnel contract frozen (REMOTE_PROTOCOL_VERSION = 33)', () => {
+    it('keeps Ruling 16:28 R1 RC tunnel contract frozen (REMOTE_PROTOCOL_VERSION = 34)', () => {
       assertR1TunnelContractFrozen('chat:active-sessions');
     });
 
@@ -512,7 +509,7 @@ function registerB2bGolden4(): void {
   const OP = 'core.chat.session.contextUsage.get';
 
   describe(`B2-B Op 12 desktop route: ${OP} (CAN-9199)`, () => {
-    it('keeps Ruling 16:28 R1 RC tunnel contract frozen (REMOTE_PROTOCOL_VERSION = 33)', () => {
+    it('keeps Ruling 16:28 R1 RC tunnel contract frozen (REMOTE_PROTOCOL_VERSION = 34)', () => {
       assertR1TunnelContractFrozen('chat:get-context-usage');
     });
 
@@ -591,10 +588,6 @@ function registerB2bGolden5(): void {
   const OP = 'core.chat.session.destroy';
 
   describe(`B2-B Op 13 desktop route: ${OP} (CAN-9199)`, () => {
-    it('keeps Ruling 16:28 R1 RC tunnel contract frozen (REMOTE_PROTOCOL_VERSION = 33)', () => {
-      assertR1TunnelContractFrozen('chat:destroy-session');
-    });
-
     it('registers core.chat.session.destroy in electron-daemon-host.ts', () => {
       // Red before B2-B: op is not yet defined on desktop client. The census
       // family is pinned by the daemon-routes census node test.
@@ -604,7 +597,7 @@ function registerB2bGolden5(): void {
       ).toBe(true);
     });
 
-    it('routes chat:destroy-session through daemon with win32: true and zero in-process fallback', async () => {
+    it('routes core.chat.session.destroy through daemon with win32: true and zero in-process fallback', async () => {
       // Red before B2-B: daemon-chat-sessions-route.ts does not exist yet.
       const routeModule = loadOptionalDesktopRouteModule(
         'daemon-chat-sessions-route.ts',
@@ -653,39 +646,6 @@ function registerB2bGolden5(): void {
         chatId: 'c1',
       });
     });
-
-    it('adds validateId, keeps assertWritableScope + deferredToolsReloadCoordinator cancel, and routes to daemon inside ipc/chat.ts', () => {
-      const block = extractIpcHandlerBlock('chatDestroySession');
-      expect(block).toContain('assertWritableScope(req.projectId)');
-      // Main keeps deferredToolsReloadCoordinator cleanup until L3 #13225 lands.
-      expect(block).toContain(
-        'deferredToolsReloadCoordinator.cancelActiveReload',
-      );
-      // Red before B2-B: develop omits validateId AND has no daemon destroy route call.
-      expect(block).toContain("validateId(req.projectId, 'projectId')");
-      expect(block).toContain("validateId(req.worktreeId, 'worktreeId')");
-      expect(block).toContain("validateId(req.chatId, 'chatId')");
-      expect(block).toMatch(/destroyDaemonChatSession|DaemonChatSession/);
-    });
-
-    it("cancels main's transient retry before any daemon destroy inside ipc/chat.ts (CQ-2b-2, win32: true)", () => {
-      // Main owns every transient retry (Ruling 17:38 OQ2), so a daemon-routed
-      // destroy must not return before main's retry is cancelled.
-      const routeModule = loadOptionalDesktopRouteModule(
-        'daemon-chat-sessions-route.ts',
-      );
-      expect(routeModule?.DAEMON_CHAT_SESSIONS_PLATFORMS).toMatchObject({
-        win32: true,
-      });
-      const block = extractIpcHandlerBlock('chatDestroySession');
-      const cancel = block.indexOf(
-        "cancelTransientRetryForChat(req, 'destroy-session')",
-      );
-      expect(cancel).toBeGreaterThan(-1);
-      expect(cancel).toBeLessThan(
-        block.indexOf('destroyDaemonChatSession(req)'),
-      );
-    });
   });
 }
 
@@ -693,7 +653,7 @@ function registerB2bGolden6(): void {
   const OP = 'core.chat.transientRetry.snapshot.get';
 
   describe(`B2-B Op 15 desktop route: ${OP} (CAN-9199)`, () => {
-    it('keeps Ruling 16:28 R1 RC tunnel contract frozen (REMOTE_PROTOCOL_VERSION = 33)', () => {
+    it('keeps Ruling 16:28 R1 RC tunnel contract frozen (REMOTE_PROTOCOL_VERSION = 34)', () => {
       assertR1TunnelContractFrozen('chat:transient-retry-get-snapshot');
     });
 
@@ -732,7 +692,7 @@ function registerB2bGolden7(): void {
   const OP = 'core.chat.transientRetry.cancel';
 
   describe(`B2-B Op 16 desktop route: ${OP} (CAN-9199)`, () => {
-    it('keeps Ruling 16:28 R1 RC tunnel contract frozen (REMOTE_PROTOCOL_VERSION = 33)', () => {
+    it('keeps Ruling 16:28 R1 RC tunnel contract frozen (REMOTE_PROTOCOL_VERSION = 34)', () => {
       assertR1TunnelContractFrozen('chat:transient-retry-cancel');
     });
 

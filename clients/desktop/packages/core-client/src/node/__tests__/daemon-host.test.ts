@@ -643,6 +643,66 @@ describe('daemon host', () => {
       }
     }
 
+    // CAN-9912 L6: the external project presence probe also reads the T3 Code
+    // home and the OpenCode database, so both follow the same contract.
+    const storeOut = join(root, 'provider-store-env.json');
+    const customT3 = join(root, 'custom t3');
+    const customOpenCode = join(root, 'custom opencode', 'opencode.db');
+    for (const testCase of [
+      {
+        overrides: {
+          T3CODE_HOME: ` ${customT3} `,
+          OPENCODE_DB: relative(process.cwd(), customOpenCode),
+        },
+        expected: {
+          T3CODE_HOME: resolve(customT3),
+          OPENCODE_DB: resolve(customOpenCode),
+        },
+      },
+      {
+        overrides: {
+          T3CODE_HOME: `${customT3}\nbad`,
+          OPENCODE_DB: '  ',
+        },
+        expected: { T3CODE_HOME: undefined, OPENCODE_DB: undefined },
+      },
+    ]) {
+      const { supervisor: storeSupervisor } = host({
+        environmentSource: {
+          ...(windows
+            ? {
+                SystemRoot: process.env.SystemRoot,
+                USERPROFILE: root,
+                APPDATA: root,
+              }
+            : { HOME: root }),
+          ...testCase.overrides,
+          SENTINEL_SECRET: 'must-not-leak',
+        },
+      }).ports;
+      const storeChild = await storeSupervisor.spawnDaemon({
+        executable: node,
+        args: ['-e', script, storeOut],
+        signal,
+      });
+      try {
+        await expect(storeChild.exited).resolves.toEqual({
+          code: 0,
+          signal: null,
+        });
+        const environment: unknown = JSON.parse(
+          await fs.readFile(storeOut, 'utf8'),
+        );
+        for (const [key, value] of Object.entries(testCase.expected)) {
+          if (value === undefined) expect(environment).not.toHaveProperty(key);
+          else expect(environment).toHaveProperty(key, value);
+        }
+        expect(environment).not.toHaveProperty('SENTINEL_SECRET');
+      } finally {
+        await storeSupervisor.terminateDaemon(storeChild, signal);
+      }
+    }
+
     // CAN-9909: forward proxy env vars and branded speech-model dev override URLs;
     // preserve control-bearing proxy URLs as a fail-closed invalid sentinel.
     const speechOut = join(root, 'env-speech.json');

@@ -21,6 +21,8 @@ import {
   botIdForProjectId,
   classifyChatScopeProject,
   type BotId,
+  isBotId,
+  projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
 
 /**
@@ -86,6 +88,12 @@ export interface DaemonBotStorageAuthority {
   /** The registry's records, or `undefined` before its first load. */
   records(): readonly BotPrimaryRecord[] | undefined;
   /**
+   * The custom Bots the chat search index covers (CAN-9199 B1), as main's
+   * full scan lists them (`registeredCustomBotProjectIds`): none while the
+   * `bots` experiment is off, never a deleted Bot or the default Bot.
+   */
+  customBotProjectIds(): Promise<readonly string[]>;
+  /**
    * A custom Bot's home for a Git file revert (CAN-9912 L6, Ruling 13:58):
    * only a live Bot with the `bots` experiment on (the entry guard), else
    * `bot_storage_unavailable`. The default Bot has no home here (CAN-4735).
@@ -142,6 +150,20 @@ export function daemonBotStorageAuthority(
       }
     },
     records: () => (loaded ? store.snapshot() : undefined),
+    customBotProjectIds: async () => {
+      if (!(await gate.refresh())) return [];
+      await store.loadForRead();
+      loaded = true;
+      return store
+        .snapshot()
+        .filter(
+          ({ botId, deletedAt }) =>
+            deletedAt === null &&
+            botId !== APP_ADVISOR_BOT_ID &&
+            isBotId(botId),
+        )
+        .map(({ botId }) => projectIdForBotId(botId));
+    },
     gitHome: async (projectId) => {
       const botId = customBot(projectId);
       if (botId === undefined)

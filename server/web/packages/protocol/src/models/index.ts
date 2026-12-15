@@ -154,6 +154,8 @@ export interface ModelCatalogOption {
   harness?: AgentExecutionHarness;
   /** Omitted on older peers; never infer additional runtimes from a model name. */
   harnessChoices?: readonly ModelCatalogHarnessChoice[];
+  /** The paired host confirmed Persistent for this chat's native Codex route. */
+  codexPersistentAvailable?: boolean;
   /** Capabilities after resolving a per-chat choice. */
   supportsImages?: boolean;
   /** `provider-key`: a web cloud chat row on the person's own API key. */
@@ -165,6 +167,14 @@ export interface ModelCatalogOption {
    * on older hosts; the picker then shows the generic gateway glyph.
    */
   gatewayPresetId?: string;
+  /**
+   * For an `org-gateway` row, the owner's gateway that serves it (CAN-10012),
+   * so a picker gives each gateway its own tab. Absent where the owner has
+   * only one gateway and on older hosts.
+   */
+  aiGatewayId?: string;
+  /** False for a gateway other than its owner's default. */
+  defaultAiGateway?: boolean;
   /** True when this exact model has a host-declared Fast-mode route. */
   supportsFastMode?: boolean;
   /** `'model'` for a plain provider model, `'agent'` for a custom Agent. */

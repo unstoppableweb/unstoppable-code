@@ -13,43 +13,27 @@ import type {
   RecommendedConnectorScopeEntry,
 } from '@canopy/protocol/canopy-core';
 import {
-  CustomizeInstalledList,
   CustomizeRowFailureStatus,
-  CustomizeRowFrame,
-  customizeRowDomId,
-  CustomizeRowName,
   type CustomizeRowSplitAction,
-  CustomizeRowSplitButton,
-  CustomizeRowStatusLine,
-  CustomizeRowSubtitle,
-  CustomizeSection,
-  Dot,
-  EntrySurfaceIcon,
   ErrorBanner,
   type McpServerLogoProps,
-  Tooltip,
 } from '@canopy/ui-shared/components';
-import {
-  recordSurfacedError,
-  type UnifiedPluginEntry,
-} from '@canopy/ui-shared/lib';
-import {
-  REPLAY_BLOCK_CLASS,
-  REPLAY_MASK_CLASS,
-} from '@canopy/ui-shared/lib/replay-privacy';
-import {
-  ScopeMetadata,
-  summarizeUseHere,
-  type McpNeedsYouHost,
-} from './McpNeedsYouSection';
-import { CUSTOMIZE_INSTALLED_PREVIEW_LIMIT } from './customizeSections';
+import { recordSurfacedError } from '@canopy/ui-shared/lib';
+import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { summarizeUseHere, type McpNeedsYouHost } from './McpNeedsYouSection';
 import { recommendedScopeKey } from './mcp-needs-you-model';
 import {
-  recommendedConnectorsOwner,
   recommendedConnectorsToConnect,
   useRecommendedConnectorsRead,
   type RecommendedConnectorToConnect,
 } from './recommended-connector-cues';
+import { cachedRecommendedConnectors } from './recommended-connectors-read-cache';
+import {
+  RecommendedConnectorsBand,
+  RecommendedConnectorsSetAside,
+  RecommendedConnectorTile,
+  type RecommendedConnectorEntryFor,
+} from './RecommendedConnectorTile';
 
 /** The DOM id the sidebar's Customize dot scrolls to. */
 export const RECOMMENDED_CONNECTORS_SECTION_ID = 'customize-recommended';
@@ -71,13 +55,7 @@ export interface RecommendedConnectorsSectionProps {
   readonly onRevealSettled?: () => void;
   readonly McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
   /** The connector's own catalog entry, whose page the card opens. */
-  readonly entryFor?: (serverKey: string) =>
-    | {
-        readonly value: UnifiedPluginEntry;
-        readonly open: () => void;
-        readonly href?: string;
-      }
-    | undefined;
+  readonly entryFor?: RecommendedConnectorEntryFor;
 }
 
 const EMPTY_FILTER = {};
@@ -96,51 +74,45 @@ const FAILURES = {
     label: 'Couldn’t open',
     reason: 'Couldn’t open this connector. Try again.',
   },
+  undo: {
+    label: 'Couldn’t undo',
+    reason: 'Couldn’t undo Not now. Try again.',
+  },
 } as const;
 
-/** Who a connector is recommended for, on one line; a tooltip names several. */
-function ScopeLine({
-  scopes,
-}: {
-  readonly scopes: readonly RecommendedConnectorScopeEntry[];
-}): JSX.Element {
-  const [only] = scopes;
-  if (scopes.length === 1 && only !== undefined)
-    return (
-      <span className="min-w-0 truncate">
-        <ScopeMetadata scope={only} />
-      </span>
-    );
-  const organizations = new Set(scopes.map((scope) => scope.organizationId));
-  const whole = scopes.find((scope) => scope.kind === 'organization');
-  return (
-    <Tooltip
-      label={
-        <span className={`flex flex-col ${REPLAY_BLOCK_CLASS}`}>
-          {scopes.map((scope) => (
-            <span key={recommendedScopeKey(scope)}>
-              {scope.kind === 'project'
-                ? scope.projectName
-                : `All ${scope.organizationName} projects`}
-            </span>
-          ))}
-        </span>
-      }
-      clamp={false}
-      allowShrink
-      className="pointer-events-auto"
-    >
-      <span className="min-w-0 truncate">
-        {whole === undefined ? (
-          `Recommended for ${scopes.length} projects`
-        ) : organizations.size === 1 ? (
-          <ScopeMetadata scope={whole} />
-        ) : (
-          `Recommended for projects in ${organizations.size} organizations`
-        )}
-      </span>
-    </Tooltip>
-  );
+/** The scopes the member set aside, with only those scopes, as on MCP servers. */
+function recommendedConnectorsSetAside(
+  read: CatalogRecommendedConnectorsListResult,
+): RecommendedConnectorToConnect[] {
+  return read.items.flatMap((item) => {
+    const scopes = item.scopes.filter((scope) => scope.dismissed);
+    return scopes.length === 0 ? [] : [{ ...item, scopes }];
+  });
+}
+
+/** `read` with `serverKey`'s `scopes` set aside, or no longer. */
+function withDismissal(
+  read: CatalogRecommendedConnectorsListResult,
+  serverKey: string,
+  scopes: readonly RecommendedConnectorScopeEntry[],
+  dismissed: boolean,
+): CatalogRecommendedConnectorsListResult {
+  const keys = new Set(scopes.map(recommendedScopeKey));
+  return {
+    ...read,
+    items: read.items.map((item) =>
+      item.serverKey !== serverKey
+        ? item
+        : {
+            ...item,
+            scopes: item.scopes.map((scope) =>
+              keys.has(recommendedScopeKey(scope))
+                ? { ...scope, dismissed }
+                : scope,
+            ),
+          },
+    ),
+  };
 }
 
 /**
@@ -179,19 +151,28 @@ function RecommendedConnectorsConnected({
     undefined,
     { forWrites: true },
   );
-  // A Not now drops the read (the port says it changed) until the next one
-  // lands. Meanwhile the rows it started from stay, so the list doesn't
-  // blink; once it lands they go without that connector.
+  // A Not now or Undo drops the read (the port says it changed) until the
+  // next one lands. Meanwhile the read it started from stays, with what it
+  // saved applied, so the list doesn't blink.
   const [held, setHeld] = useState<{
     readonly from: CatalogRecommendedConnectorsListResult;
-    readonly items: readonly RecommendedConnectorToConnect[];
+    readonly value: CatalogRecommendedConnectorsListResult;
   } | null>(null);
+  // Until this section's own read lands, or if it fails, what the sidebar's
+  // dot last read: the dot shows exactly when this lists a card (CAN-10195).
+  // Not now waits for the section's own read, which binds its account.
+  const cueRead =
+    read === null && held === null && port !== undefined
+      ? cachedRecommendedConnectors(port, 'peek', EMPTY_FILTER)
+      : null;
+  const shown = read ?? held?.value ?? cueRead;
   const items = useMemo(
-    () =>
-      read !== null
-        ? recommendedConnectorsToConnect(read)
-        : (held?.items ?? null),
-    [read, held],
+    () => (shown !== null ? recommendedConnectorsToConnect(shown) : null),
+    [shown],
+  );
+  const setAside = useMemo(
+    () => (shown !== null ? recommendedConnectorsSetAside(shown) : []),
+    [shown],
   );
   const [pending, setPending] = useState<string | null>(null);
   // Once a Not now has finished, a newer read replaces the rows it held, and
@@ -220,7 +201,6 @@ function RecommendedConnectorsConnected({
       textIsSensitive: false,
     });
   };
-  const [expanded, setExpanded] = useState(false);
   // One idempotency key per Not now intent, reused by its retry until it lands.
   const intents = useRef(new Map<string, string>());
   // A Connect opening, so a second click doesn't open it twice.
@@ -267,17 +247,25 @@ function RecommendedConnectorsConnected({
   }, [reveal, answered, listed, hidden, onRevealSettled]);
 
   const finished = host?.connectFinish?.result ?? null;
-  if (items === null || (items.length === 0 && finished === null)) return null;
+  if (
+    items === null ||
+    (items.length === 0 && setAside.length === 0 && finished === null)
+  )
+    return null;
 
-  const notNow = async (item: RecommendedConnectorToConnect): Promise<void> => {
+  /** Not now (`dismissed`) or its Undo, for every scope `item` lists. */
+  const changeDismissal = async (
+    item: RecommendedConnectorToConnect,
+    dismissed: boolean,
+  ): Promise<void> => {
     if (!port || read === null || pending !== null) return;
     setPending(item.serverKey);
     setFailed(null);
-    host?.connectFinish?.stop(item.serverKey);
-    setHeld({ from: read, items });
+    if (dismissed) host?.connectFinish?.stop(item.serverKey);
+    setHeld({ from: read, value: read });
     try {
       for (const scope of item.scopes) {
-        const intent = `${item.serverKey}:${recommendedScopeKey(scope)}`;
+        const intent = `${item.serverKey}:${recommendedScopeKey(scope)}:${String(dismissed)}`;
         let idempotencyKey = intents.current.get(intent);
         if (idempotencyKey === undefined) {
           idempotencyKey = crypto.randomUUID();
@@ -289,7 +277,7 @@ function RecommendedConnectorsConnected({
               ? { kind: 'project', projectId: scope.projectId }
               : { kind: 'organization', organizationId: scope.organizationId },
           serverKey: item.serverKey,
-          dismissed: true,
+          dismissed,
           idempotencyKey,
         });
         intents.current.delete(intent);
@@ -301,15 +289,18 @@ function RecommendedConnectorsConnected({
             ? null
             : {
                 ...current,
-                items: current.items.filter(
-                  (candidate) => candidate.serverKey !== item.serverKey,
+                value: withDismissal(
+                  current.value,
+                  item.serverKey,
+                  item.scopes,
+                  dismissed,
                 ),
               },
         );
     } catch {
       // The rows stay (from the read, or the held ones until it lands), with
       // the failure under this one.
-      if (mounted.current) fail(item.serverKey, 'dismiss');
+      if (mounted.current) fail(item.serverKey, dismissed ? 'dismiss' : 'undo');
     } finally {
       if (mounted.current) setPending(null);
     }
@@ -342,7 +333,6 @@ function RecommendedConnectorsConnected({
     }
   };
 
-  const owner = recommendedConnectorsOwner(items);
   // Log in and Review act on an account the host itself lists. The server can
   // know one the host's list doesn't have yet; the row offers Connect then,
   // which opens the connector instead of doing nothing.
@@ -352,15 +342,16 @@ function RecommendedConnectorsConnected({
     true;
 
   const renderRow = (item: RecommendedConnectorToConnect): JSX.Element => {
-    // Apart from the same connector's own card further down.
-    const rowId = `recommended:${item.serverKey}`;
     const canConnect =
       host !== undefined &&
       host.canConnect?.(item.serverKey, item.desktopOnly) !== false;
     // The catalog loaded without this connector, or no host can connect it.
     const unavailable =
       host === undefined || (!canConnect && host.connectorsLoaded === true);
-    const rowFailure = failed?.serverKey === item.serverKey ? failed : null;
+    const rowFailure =
+      failed?.serverKey === item.serverKey && failed.action !== 'undo'
+        ? failed
+        : null;
     // An account the server says needs signing in again: Log in to it rather
     // than connect another, as Needs you does.
     const expired = item.accounts.find(
@@ -421,98 +412,102 @@ function RecommendedConnectorsConnected({
                 primaryTestId: 'recommended-connector-connect',
               };
     const busy = pending === item.serverKey;
-    const domId = customizeRowDomId('recommended', item.serverKey);
-    const surface =
-      entry?.value.surface ?? (item.desktopOnly ? 'desktop' : null);
     return (
-      <CustomizeRowFrame
-        entryId={rowId}
-        domId={domId}
+      <RecommendedConnectorTile
+        sectionId="recommended"
+        serverKey={item.serverKey}
+        name={item.name}
+        logoUrl={item.logoUrl}
+        desktopOnly={item.desktopOnly}
+        scopes={item.scopes}
+        entry={entry}
+        McpServerLogoComponent={McpServerLogoComponent}
         testId="recommended-connector-row"
-        primaryTestId={`customize-row-${rowId}`}
-        logo={
-          McpServerLogoComponent ? (
-            <McpServerLogoComponent
-              curatedKey={item.serverKey}
-              logoUrl={item.logoUrl ?? undefined}
+        menuTestId={`customize-row-menu-recommended:${item.serverKey}`}
+        status={
+          rowFailure !== null || unavailable ? (
+            <CustomizeRowFailureStatus
+              entryId={`recommended:${item.serverKey}`}
               name={item.name}
-              size={28}
-              fallback="monogram"
-              shape="tile"
-              plate
-              fit="contain"
+              failure={
+                rowFailure !== null
+                  ? {
+                      ...FAILURES[rowFailure.action],
+                      tone: 'attention',
+                      retry: (): void => {
+                        void (rowFailure.action === 'dismiss'
+                          ? changeDismissal(item, true)
+                          : connect(item));
+                      },
+                    }
+                  : {
+                      label: UNAVAILABLE,
+                      reason: UNAVAILABLE,
+                      tone: 'attention',
+                    }
+              }
             />
           ) : undefined
         }
-        title={
-          <CustomizeRowName
-            entryId={rowId}
-            name={item.name}
-            description={entry?.value.description}
-            type={{ kind: 'app', label: 'MCP' }}
-          >
-            {surface !== null && (
-              <EntrySurfaceIcon
-                surface={surface}
-                testId={`plugins-surface-${rowId}`}
-              />
-            )}
-          </CustomizeRowName>
-        }
-        lines={
-          <span className="flex min-w-0 flex-col gap-0.5">
-            <CustomizeRowSubtitle entryId={rowId}>
-              <ScopeLine scopes={item.scopes} />
-            </CustomizeRowSubtitle>
-            {(rowFailure !== null || unavailable) && (
-              <CustomizeRowStatusLine entryId={rowId}>
-                <CustomizeRowFailureStatus
-                  entryId={rowId}
-                  name={item.name}
-                  failure={
-                    rowFailure !== null
-                      ? {
-                          ...FAILURES[rowFailure.action],
-                          tone: 'attention',
-                          retry: (): void => {
-                            void (rowFailure.action === 'dismiss'
-                              ? notNow(item)
-                              : connect(item));
-                          },
-                        }
-                      : {
-                          label: UNAVAILABLE,
-                          reason: UNAVAILABLE,
-                          tone: 'attention',
-                        }
-                  }
-                />
-              </CustomizeRowStatusLine>
-            )}
-          </span>
-        }
-        onSelect={entry?.open}
-        href={entry?.href}
-        description={entry?.value.description}
-        controls={
-          <CustomizeRowSplitButton
-            entryName={item.name}
-            idPrefix={domId}
-            action={busy ? { ...main, busy, label: 'Saving…' } : main}
-            items={[
-              {
-                id: 'not-now',
-                label: 'Not now',
-                // Held rows can't be set aside again until the re-read lands.
-                disabled: pending !== null || read === null,
-                onSelect: (): void => {
-                  void notNow(item);
+        action={busy ? { ...main, busy, label: 'Saving…' } : main}
+        menuItems={[
+          {
+            id: 'not-now',
+            label: 'Not now',
+            // Held rows can't be set aside again until the re-read lands.
+            disabled: pending !== null || read === null,
+            onSelect: (): void => {
+              void changeDismissal(item, true);
+            },
+          },
+        ]}
+      />
+    );
+  };
+
+  // Set aside: the same cards with Undo, as on MCP servers.
+  const renderSetAside = (item: RecommendedConnectorToConnect): JSX.Element => {
+    const undoFailed =
+      failed?.serverKey === item.serverKey && failed.action === 'undo';
+    return (
+      <RecommendedConnectorTile
+        sectionId="recommended-set-aside"
+        serverKey={item.serverKey}
+        name={item.name}
+        logoUrl={item.logoUrl}
+        desktopOnly={item.desktopOnly}
+        scopes={item.scopes}
+        entry={entryFor?.(item.serverKey)}
+        McpServerLogoComponent={McpServerLogoComponent}
+        testId="recommended-connector-set-aside-row"
+        menuTestId={`customize-row-menu-recommended-set-aside:${item.serverKey}`}
+        status={
+          undoFailed ? (
+            <CustomizeRowFailureStatus
+              entryId={`recommended-set-aside:${item.serverKey}`}
+              name={item.name}
+              failure={{
+                ...FAILURES.undo,
+                tone: 'attention',
+                retry: (): void => {
+                  void changeDismissal(item, false);
                 },
-              },
-            ]}
-            testId={`customize-row-menu-${rowId}`}
-          />
+              }}
+            />
+          ) : undefined
         }
+        action={{
+          label: pending === item.serverKey ? 'Saving…' : 'Undo',
+          accessibleName: `Undo Not now for ${item.name}`,
+          // Held rows can't change again until the re-read lands.
+          disabled: pending !== null || read === null,
+          busy: pending === item.serverKey,
+          onPrimary: (): void => {
+            void changeDismissal(item, false);
+          },
+          primaryTestId: 'recommended-connector-undo',
+        }}
+        menuItems={[]}
       />
     );
   };
@@ -529,41 +524,15 @@ function RecommendedConnectorsConnected({
       // The margin keeps the heading clear of desktop's pinned title bar.
       className="scroll-mt-12 outline-none"
     >
-      <CustomizeSection
+      <RecommendedConnectorsBand
         domId={BAND_ID}
-        title={
-          <>
-            <Dot tone="attention" />
-            <span className="truncate">
-              Recommended by{' '}
-              {owner.name !== null ? (
-                <span className={REPLAY_MASK_CLASS}>{owner.name}</span>
-              ) : owner.several ? (
-                'your organizations'
-              ) : (
-                'your organization'
-              )}
-            </span>
-          </>
-        }
-        count={items.length > 0 ? items.length : undefined}
+        sectionId="recommended"
+        owners={items.length > 0 ? items : setAside}
+        count={items.length}
         description="Connect these with your own account to use them in your chats."
+        items={items.map((item) => ({ ...item, id: item.serverKey }))}
+        renderTile={renderRow}
       >
-        {items.length > 0 && (
-          // What an organization recommends stays out of session replay: the
-          // names are in the cards' text and in their buttons' labels.
-          <div className={REPLAY_MASK_CLASS}>
-            <CustomizeInstalledList
-              sectionId="recommended"
-              entries={items.map((item) => ({ ...item, id: item.serverKey }))}
-              previewLimit={
-                expanded ? undefined : CUSTOMIZE_INSTALLED_PREVIEW_LIMIT
-              }
-              onShowAll={(): void => setExpanded(true)}
-              renderRow={renderRow}
-            />
-          </div>
-        )}
         {finished &&
           (finished.result ? (
             <p role="status" className="pt-3 text-xs fg-secondary text-pretty">
@@ -578,7 +547,13 @@ function RecommendedConnectorsConnected({
               />
             </div>
           ))}
-      </CustomizeSection>
+        <RecommendedConnectorsSetAside
+          sectionId="recommended-set-aside"
+          testId="recommended-connectors-set-aside"
+          items={setAside.map((item) => ({ ...item, id: item.serverKey }))}
+          renderTile={renderSetAside}
+        />
+      </RecommendedConnectorsBand>
     </div>
   );
 }

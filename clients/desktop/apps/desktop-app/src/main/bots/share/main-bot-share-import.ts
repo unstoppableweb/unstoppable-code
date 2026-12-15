@@ -126,7 +126,7 @@ async function installSharedBotPlugins(
       {
         addMarketplace: (repo) => handlers.addMarketplaceForCaller(repo),
         installPlugin: (marketplaceId, pluginName, sourceUrl, revision) =>
-          handlers.installPluginForCaller({
+          handlers.installPluginForImport({
             marketplaceId,
             pluginName,
             sourceUrl,

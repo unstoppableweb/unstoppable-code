@@ -494,10 +494,6 @@ function normalizeDomainPreferenceFields(
         ? data.claudeModsDisabled
         : DEFAULT_PREFERENCES.claudeModsDisabled,
     globalApprovalRules: normalizeApprovalRules(data?.globalApprovalRules),
-    approvalsUpgradeNoticeDismissed:
-      typeof data?.approvalsUpgradeNoticeDismissed === 'boolean'
-        ? data.approvalsUpgradeNoticeDismissed
-        : DEFAULT_PREFERENCES.approvalsUpgradeNoticeDismissed,
     onboardingTipsDismissed: normalizeOnboardingTipDismissals(
       data?.onboardingTipsDismissed,
     ),

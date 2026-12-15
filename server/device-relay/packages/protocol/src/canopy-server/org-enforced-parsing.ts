@@ -1,6 +1,7 @@
 import type {
   CanopyAccountResponse,
   OrganizationModelGatewayConfig,
+  OrganizationModelGatewayFingerprint,
   PersonalModelGatewayConfig,
 } from './index';
 import { normalizePersonalOrganizationId } from '../workspace-context';
@@ -198,6 +199,8 @@ export function normalizeOrgEnforcedPolicy(
     }
     // A kind this client doesn't know reads as none: the URL decides.
     const gatewayKind = parseAiGatewayKind(value.gatewayKind);
+    // The gateway row's UUID; anything else is dropped.
+    const gatewayId = normalizeUuid(value.gatewayId);
     return {
       kind: 'model-gateway',
       ...(gatewayKind ? { gatewayKind } : {}),
@@ -210,6 +213,7 @@ export function normalizeOrgEnforcedPolicy(
       models,
       enforced: value.enforced,
       promptCachePassthrough: value.promptCachePassthrough !== false,
+      ...(gatewayId ? { gatewayId } : {}),
     };
   }
   if (value.kind === 'usage-data') {
@@ -380,6 +384,7 @@ export function normalizeOrgEnforcedSettingsWithStatus(value: unknown): {
 
 export interface ModelGatewayAccountFields {
   personalModelGateway?: CanopyAccountResponse['personalModelGateway'];
+  personalModelGateways?: CanopyAccountResponse['personalModelGateways'];
   personalModelGatewayEnforcementUnavailable?: true;
   personalModelGatewayConfig?: PersonalModelGatewayConfig;
   organizationModelGatewayConfigs?: OrganizationModelGatewayConfig[];
@@ -470,14 +475,45 @@ function organizationGatewayConfigsField(
       !GATEWAY_URL_FINGERPRINT.test(entry.baseUrlFingerprint)
     )
       return undefined;
+    const gateways = organizationGatewayFingerprints(entry.gateways);
     configs.push({
       organizationId,
       enabled: entry.enabled,
       configured: true,
       baseUrlFingerprint: entry.baseUrlFingerprint,
+      ...(gateways ? { gateways } : {}),
     });
   }
   return configs;
+}
+
+/**
+ * Every gateway of an organization, the default first (CAN-10011). One
+ * malformed entry drops the list, so a gateway missing from it is never read
+ * as removed; the fields beside it still describe the default.
+ */
+function organizationGatewayFingerprints(
+  raw: unknown,
+): OrganizationModelGatewayFingerprint[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const gateways: OrganizationModelGatewayFingerprint[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry) || typeof entry.enabled !== 'boolean')
+      return undefined;
+    const gatewayId = normalizeUuid(entry.gatewayId);
+    if (
+      gatewayId === null ||
+      typeof entry.baseUrlFingerprint !== 'string' ||
+      !GATEWAY_URL_FINGERPRINT.test(entry.baseUrlFingerprint)
+    )
+      return undefined;
+    gateways.push({
+      gatewayId,
+      enabled: entry.enabled,
+      baseUrlFingerprint: entry.baseUrlFingerprint,
+    });
+  }
+  return gateways;
 }
 
 function personalGatewayRouteFields(
@@ -502,9 +538,52 @@ function personalGatewayRouteFields(
       ? {}
       : { personalModelGatewayEnforcementUnavailable: true };
   }
+  const personalModelGateways = personalGatewayRoutes(value, policy.gatewayId);
   return {
     personalModelGateway: { ...policy, organizationId: raw.organizationId },
+    ...(personalModelGateways ? { personalModelGateways } : {}),
   };
+}
+
+/**
+ * Every switched-on Personal gateway, the default first (CAN-10011). Read
+ * only beside a valid `personalModelGateway`, whose gateway it must start
+ * with; any malformed entry drops the list, and routing keeps the default.
+ */
+function personalGatewayRoutes(
+  value: Record<string, unknown>,
+  defaultGatewayId: string | undefined,
+): CanopyAccountResponse['personalModelGateways'] {
+  const raw = value.personalModelGateways;
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const organizationId = normalizePersonalOrganizationId(
+    value.personalOrganizationId,
+  );
+  const routes: NonNullable<CanopyAccountResponse['personalModelGateways']> =
+    [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!isRecord(entry) || typeof entry.organizationId !== 'string')
+      return undefined;
+    const policy = normalizeOrgEnforcedPolicy(entry);
+    if (
+      policy?.kind !== 'model-gateway' ||
+      policy.gatewayId === undefined ||
+      seen.has(policy.gatewayId) ||
+      normalizePersonalOrganizationId(entry.organizationId) !== organizationId
+    )
+      return undefined;
+    seen.add(policy.gatewayId);
+    routes.push({ ...policy, organizationId: entry.organizationId });
+  }
+  // Every consumer (routing, the key store's legacy slot) reads the first
+  // entry as the default, so a list that disagrees is dropped here.
+  if (
+    defaultGatewayId === undefined ||
+    routes[0]?.gatewayId !== defaultGatewayId
+  )
+    return undefined;
+  return routes;
 }
 
 /** Preserve uncertainty before the tolerant shared normalizer drops bad rows. */

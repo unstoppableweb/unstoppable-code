@@ -28,6 +28,7 @@ import {
   type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
 import {
+  CORE_CHAT_MESSAGE_ADMITTED_SINCE_CHANGED,
   CORE_INSTRUCTION_DEFINITIONS,
   type CanopyInstructionParams,
   type CanopyInstructionResult,
@@ -54,6 +55,16 @@ import {
   unwrapCauseChain,
 } from './chat-host-reads';
 import { DaemonRepositoryPortRefusalError } from './chat-repository-port';
+import {
+  readChatTurnLaunchReceipt,
+  type DaemonChatTurnAttempts,
+  type DaemonChatTurnAttemptsOptions,
+  type DaemonChatTurnLaunchReceipt,
+} from './chat-turn-launch';
+import {
+  assertSendLiveShareQuote,
+  type DaemonLiveShareQuotes,
+} from './chat-live-share-quotes';
 import {
   DaemonWorkspacePathTransientError,
   DaemonWorkspaceScopeUnservedError,
@@ -89,6 +100,9 @@ import {
  *   no admitted message is ever left without its end, even across a crash.
  * - A send to a chat whose runtime shows an unfinished turn (which would
  *   queue or steer) is refused `execution_uncomposed` before any write.
+ *   With turn attempts composed (CAN-9909 D3, AQ-6) it queues instead: its
+ *   row and its attempt, minted with the row's queueEntryId, commit in ONE
+ *   transaction and it answers `applied` + `launchReceipt`.
  * - Keyed idempotency: scope-partitioned command keys bind
  *   `[operation, params]` (without `_meta`); settled outcomes replay as
  *   `already_applied`, and the repository's durable receipt replays after a
@@ -149,29 +163,31 @@ type InputLedgerRow = NonNullable<
 >['rows'][number];
 type RetainedRequest = InputLedgerRow['payload'];
 
-/** What the module hands a standard send's turn to. */
-export interface DaemonChatTurnLaunchPort {
-  /**
-   * Starts the turn of an admitted send. Resolves to the portable reason the
-   * turn did not start, or `null` when a provider accepted it.
-   */
-  launch(request: {
-    readonly scope: ScopeKey;
-    readonly chatId: string;
-    readonly messageId: string;
-    readonly tab: PersistedTab;
-    readonly context: CanopyHandlerContext;
-  }): Promise<string | null>;
-}
-
 export interface DaemonChatMessagingModuleOptions {
   readonly getRepository: () => ChatStateV2Repository | undefined;
   readonly getTurns: () => CoreChatTurnRuns | undefined;
   readonly dataRoot: string;
   readonly ownership: readonly StorageOwnershipRow[];
   readonly now?: () => number;
-  /** Test seam; production hands turns to the host's `CoreChatTurnRuns`. */
-  readonly launch?: DaemonChatTurnLaunchPort;
+  /**
+   * The chat turn attempts (CAN-9909 8-C D2). Composed, a standard send
+   * commits its message with a minted launch receipt and starts no turn;
+   * `core.chat.turn.launch` claims it. Absent (production until D5a), the
+   * send keeps its `applied` + `turnDispatch: 'failed'` end.
+   */
+  readonly turnAttempts?: DaemonChatTurnAttempts;
+  /**
+   * CAN-9909 D3 (AQ-6): puts a send queued behind a running turn into the
+   * daemon queue's memory once its row committed.
+   */
+  readonly admitQueued?: (
+    scope: ScopeKey,
+    row: NonNullable<NonNullable<ChatRuntime>['queuedMessages']>[number],
+  ) => void;
+  /** The chat queue's admitted user sends, for row 34's `admittedSince`. */
+  readonly admittedUserMessageIds?: (
+    target: ScopeKey & { readonly chatId: string },
+  ) => ReadonlySet<string> | undefined;
   /**
    * The chat host's command-key store shared with the lifecycle and queue
    * modules, so a command id reused across chat write instructions conflicts
@@ -186,6 +202,21 @@ export interface DaemonChatMessagingModuleOptions {
    * send is counted while it runs so a new fence waits for it to drain.
    */
   readonly admit?: (module: RuntimeModule) => RuntimeModule;
+  /**
+   * CAN-10172: this daemon's live share comments. A standard send whose text
+   * quotes one (Attach to prompt) is admitted only when the comment is in
+   * this chat's own store; absent, such a send is refused.
+   */
+  readonly liveShareQuotes?: DaemonLiveShareQuotes;
+}
+
+function admittedSinceChanged(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: CORE_CHAT_MESSAGE_ADMITTED_SINCE_CHANGED,
+    message: 'The chat queue admitted other sends since they were read.',
+    retry: { kind: 'never' },
+  });
 }
 
 function unavailable(
@@ -453,14 +484,20 @@ function carriesAgentSenderMetadata(request: RetainedRequest): boolean {
 }
 
 /**
- * The production launch port: hands the turn to the host's
- * `CoreChatTurnRuns`. The daemon builds no portable launch yet, so every
- * worker refuses the run with `worker.agent.runLaunchUnavailable`; the ledger
- * records the refused run.
+ * A standard send's turn when no turn attempts are composed: handed to the
+ * host's `CoreChatTurnRuns` without a launch, so every worker refuses the run
+ * with `worker.agent.runLaunchUnavailable` and the ledger records it.
+ * Resolves to the portable reason the turn did not start, or `null`.
  */
-export function createCoreChatTurnLaunchPort(
-  getTurns: () => CoreChatTurnRuns | undefined,
-): DaemonChatTurnLaunchPort {
+function dispatchUnattachedTurn(getTurns: () => CoreChatTurnRuns | undefined): {
+  launch(request: {
+    readonly scope: ScopeKey;
+    readonly chatId: string;
+    readonly messageId: string;
+    readonly tab: PersistedTab;
+    readonly context: CanopyHandlerContext;
+  }): Promise<string | null>;
+} {
   return {
     launch: async ({ scope, chatId, messageId, tab, context }) => {
       const turns = getTurns();
@@ -500,7 +537,7 @@ export function createCoreChatTurnLaunchPort(
 }
 
 /** The unaccepted `failed` end Electron main records for a send no provider accepted. */
-function failedSendMutations(
+export function failedSendMutations(
   tab: PersistedTab,
   runtime: ChatRuntime | undefined,
   messageId: string,
@@ -560,6 +597,40 @@ function failedSendMutations(
       },
     },
   ];
+}
+
+/**
+ * The turn attempts' unaccepted turn end (CAN-9909 8-C D5a, Ruling 16:34
+ * Q5), as main records it: a refused claim ends `failed` (a failed send),
+ * a Stop before hand-off ends `cancelled`.
+ */
+export function createDaemonChatTurnEnd(
+  now: () => number = Date.now,
+): DaemonChatTurnAttemptsOptions['endTurn'] {
+  return (current, chatId, messageId, outcome) => {
+    const tab = current.tabsFile.tabs.find(({ id }) => id === chatId);
+    if (!tab) return [];
+    if (outcome === 'cancelled')
+      return [
+        {
+          type: 'tab.metadata_patched',
+          tabId: tab.id,
+          patch: {
+            unacceptedTurnEnds: {
+              ...tab.unacceptedTurnEnds,
+              [messageId]: 'cancelled',
+            },
+          },
+        },
+      ];
+    return failedSendMutations(
+      tab,
+      current.runtimeByChatId[chatId],
+      messageId,
+      DAEMON_CHAT_TURN_LAUNCH_UNAVAILABLE_REASON,
+      now(),
+    );
+  };
 }
 
 /** Receipt reasons this module may echo; anything else is replaced. */
@@ -626,8 +697,7 @@ export function createDaemonChatMessagingModule(
   options: DaemonChatMessagingModuleOptions,
 ): RuntimeModule {
   const now = options.now ?? Date.now;
-  const launchPort =
-    options.launch ?? createCoreChatTurnLaunchPort(options.getTurns);
+  const launchPort = dispatchUnattachedTurn(options.getTurns);
   const bindings = new Map<string, CommandBinding>();
 
   const requireDaemonWriter = (): void => {
@@ -688,7 +758,10 @@ export function createDaemonChatMessagingModule(
     revision: number,
     outcome: SendResult['outcome'],
     details: Partial<
-      Pick<SendResult, 'reason' | 'entityId' | 'messageId' | 'turnDispatch'>
+      Pick<
+        SendResult,
+        'reason' | 'entityId' | 'messageId' | 'turnDispatch' | 'launchReceipt'
+      >
     > = {},
   ): SendResult => ({
     commandId: params.commandId,
@@ -696,6 +769,22 @@ export function createDaemonChatMessagingModule(
     outcome,
     ...details,
   });
+
+  /** Row 34: the queue's admitted sends are still exactly those the caller read. */
+  const admittedSinceHolds = (params: SendParams): boolean => {
+    if (!params.admittedSince) return true;
+    const admitted = options.admittedUserMessageIds?.({
+      projectId: params.scope.workspaceId,
+      worktreeId: params.scope.worktreeId,
+      chatId: params.chatId,
+    });
+    const wanted = new Set(params.admittedSince.userMessageIds);
+    return (
+      admitted !== undefined &&
+      admitted.size === wanted.size &&
+      Array.from(wanted).every((id) => admitted.has(id))
+    );
+  };
 
   /** Refuses what this core does not serve, before any I/O. */
   const refuseUnserved = (params: SendParams): void => {
@@ -819,11 +908,21 @@ export function createDaemonChatMessagingModule(
             ? REASON_NOT_SAVED
             : undefined;
     const applied = stored.outcome === 'applied';
+    const launchReceipt =
+      applied && reason === undefined && options.turnAttempts
+        ? await readChatTurnLaunchReceipt(
+            repository,
+            scope,
+            params.chatId,
+            params.messageId,
+          )
+        : undefined;
     return receipt(
       params,
       stored.revision,
       applied ? 'already_applied' : stored.outcome,
       {
+        ...(launchReceipt && { launchReceipt }),
         ...(stored.entityId !== undefined && { entityId: stored.entityId }),
         ...(stored.messageId !== undefined && { messageId: stored.messageId }),
         ...(reason !== undefined && { reason }),
@@ -995,22 +1094,39 @@ export function createDaemonChatMessagingModule(
         'already_applied',
         ids,
       );
+    // CAN-10172: an attached live share message must be this chat's own,
+    // checked here before anything is written; the launch resolves it by id.
+    await assertSendLiveShareQuote(options.liveShareQuotes, {
+      scope,
+      chatId: params.chatId,
+      text: params.text,
+    });
     const runtime = state.runtimeByChatId[params.chatId];
-    if (runtime && UNFINISHED_RUNTIME_STATUSES.has(runtime.status))
+    const attempts = options.turnAttempts;
+    if (!attempts && runtime && UNFINISHED_RUNTIME_STATUSES.has(runtime.status))
       throw unavailable(
         'execution_uncomposed',
         'Sending while a turn runs requires live turn execution, which is not composed on this daemon.',
       );
-    // Hand-off before the single admission commit: the turn's outcome is
-    // known before anything is written, so the message and its end land
-    // together or not at all.
-    const reason = await launchPort.launch({
-      scope,
-      chatId: params.chatId,
-      messageId: params.messageId,
-      tab,
-      context,
-    });
+    if (!admittedSinceHolds(params)) throw admittedSinceChanged();
+    // With turn attempts composed (CAN-9909 8-C D2) the send commits its
+    // message with a minted launch receipt and core.chat.turn.launch starts
+    // the turn. Without them the hand-off runs before the single admission
+    // commit: the turn's outcome is known before anything is written, so the
+    // message and its end land together or not at all.
+    let queuedRow:
+      | NonNullable<NonNullable<ChatRuntime>['queuedMessages']>[number]
+      | undefined;
+    let launchReceipt: DaemonChatTurnLaunchReceipt | undefined;
+    const reason = attempts
+      ? undefined
+      : await launchPort.launch({
+          scope,
+          chatId: params.chatId,
+          messageId: params.messageId,
+          tab,
+          context,
+        });
     if (reason === null)
       throw new CanopyOperationError({
         kind: 'internal',
@@ -1024,10 +1140,15 @@ export function createDaemonChatMessagingModule(
       | 'already_applied'
       | 'rejected'
       | 'conflict'
+      | 'admitted_since'
       | undefined;
     const commit = await repository.transactWith(
       scope,
       (current, _revision, transaction) => {
+        if (!admittedSinceHolds(params)) {
+          precommit = 'admitted_since';
+          return [];
+        }
         const latest = current.tabsFile.tabs.find(
           (candidate) => candidate.id === params.chatId,
         );
@@ -1053,8 +1174,56 @@ export function createDaemonChatMessagingModule(
           latestRuntime &&
           UNFINISHED_RUNTIME_STATUSES.has(latestRuntime.status)
         ) {
-          precommit = 'conflict';
-          return [];
+          if (!attempts) {
+            precommit = 'conflict';
+            return [];
+          }
+          // AQ-6: queue behind it, with its attempt bound to the row.
+          const rows = latestRuntime.queuedMessages ?? [];
+          if (
+            rows.some(
+              ({ request }) => request.userMessageId === params.messageId,
+            )
+          ) {
+            precommit = 'already_applied';
+            return [];
+          }
+          queuedRow = {
+            id: randomUUID(),
+            request: {
+              projectId: scope.projectId,
+              worktreeId: scope.worktreeId,
+              chatId: params.chatId,
+              userMessageId: params.messageId,
+              text: params.text,
+            },
+            origin: 'desktop',
+            enqueuedAtMs: timestamp,
+          };
+          launchReceipt = attempts.mint(transaction, {
+            key: {
+              scope,
+              chatId: params.chatId,
+              messageId: params.messageId,
+              eventNamespace: 'initial',
+              admissionGeneration: 1,
+            },
+            queueEntryId: queuedRow.id,
+          });
+          return [
+            {
+              type: 'runtime.patched',
+              chatId: params.chatId,
+              runtime: {
+                ...latestRuntime,
+                queuedMessageIds: [
+                  ...latestRuntime.queuedMessageIds,
+                  queuedRow.id,
+                ],
+                queuedMessages: [...rows, queuedRow],
+              },
+            },
+          ];
         }
         const mutations: ChatMutation[] = [];
         if (
@@ -1081,14 +1250,25 @@ export function createDaemonChatMessagingModule(
               timestamp,
             ),
           },
-          ...failedSendMutations(
-            latest,
-            latestRuntime,
-            params.messageId,
-            reason,
-            timestamp,
-          ),
+          ...(reason === undefined
+            ? []
+            : failedSendMutations(
+                latest,
+                latestRuntime,
+                params.messageId,
+                reason,
+                timestamp,
+              )),
         );
+        launchReceipt = attempts?.mint(transaction, {
+          key: {
+            scope,
+            chatId: params.chatId,
+            messageId: params.messageId,
+            eventNamespace: 'initial',
+            admissionGeneration: 1,
+          },
+        });
         return mutations;
       },
       {
@@ -1098,12 +1278,13 @@ export function createDaemonChatMessagingModule(
           commandId: params.commandId,
           outcome: 'applied',
           ...ids,
-          reason,
+          ...(reason !== undefined && { reason }),
           sendRequestFingerprint: fingerprint,
         },
         chatIds: [params.chatId],
       },
     );
+    if (precommit === 'admitted_since') throw admittedSinceChanged();
     if (precommit === 'rejected')
       return receipt(params, commit.revision, 'rejected', {
         ...ids,
@@ -1114,6 +1295,7 @@ export function createDaemonChatMessagingModule(
         reason: REASON_CHAT_CHANGED,
       });
     if (precommit) return receipt(params, commit.revision, precommit, ids);
+    if (commit.applied && queuedRow) options.admitQueued?.(scope, queuedRow);
     // Another write committed under this key meanwhile: its receipt answers.
     if (!commit.applied) {
       const replayed = await replayDurable(
@@ -1128,7 +1310,11 @@ export function createDaemonChatMessagingModule(
       params,
       commit.revision,
       commit.applied ? 'applied' : 'already_applied',
-      { ...ids, turnDispatch: 'failed', reason },
+      {
+        ...ids,
+        ...(reason !== undefined && { turnDispatch: 'failed', reason }),
+        ...(launchReceipt && { launchReceipt }),
+      },
     );
   };
 

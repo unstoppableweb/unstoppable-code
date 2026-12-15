@@ -1475,6 +1475,7 @@ describe('relay client', () => {
 describe('controller connection and pairing against a desktop host', () => {
   interface HostOptions {
     features?: HelloResult['features'];
+    chatState?: unknown;
     servesPairHello?: boolean;
     pairingSecret?: Buffer;
     /** The host holds each hello until `releaseHello`. */
@@ -1593,6 +1594,8 @@ describe('controller connection and pairing against a desktop host', () => {
               const channel = String(call.channel);
               const args = Array.isArray(call.args) ? call.args : [];
               invokes.push({ channel, args });
+              if (channel === 'chat:get-state' && options.chatState)
+                return options.chatState;
               if (channel === 'slow') {
                 await new Promise<void>((resolve) => {
                   releases.push(resolve);
@@ -1667,6 +1670,7 @@ describe('controller connection and pairing against a desktop host', () => {
         version: { protocolVersion: 17, appVersion: '1.0.0' },
         controller: { kind: 'browser', minVersion: 17 },
         secretRequestSettleReason: true,
+        codexPersistentEffort: true,
         expiries: true,
       },
     ]);
@@ -1680,6 +1684,99 @@ describe('controller connection and pairing against a desktop host', () => {
     expect(harness.invokes).toHaveLength(0);
     harness.controllerSessions.dispose();
     harness.host.dispose();
+  });
+
+  it('does not forward Persistent commands to an older host without support', async () => {
+    const harness = await hostHarness({
+      features: fullFeatures,
+      chatState: {
+        tabsFile: {
+          tabs: [
+            { id: 'first', providerType: 'claude' },
+            { id: 'second', providerType: 'codex', executionHarness: 'codex' },
+          ],
+        },
+      },
+    });
+    const connection = new RemoteControllerConnection({
+      sessions: harness.controllerSessions,
+      host: {
+        deviceId: harness.hostKey.deviceId,
+        publicKey: harness.hostKey.publicKey,
+      },
+      controller: harness.profile,
+      scheduler: harness.scheduler,
+    });
+    try {
+      await connection.connect();
+      await expect(
+        connection.transport.invoke('chat:command', {
+          command: {
+            type: 'chat.send_message',
+            providerType: 'codex',
+            text: '/persistent Run the task',
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'remote_arguments_refused' });
+      await expect(
+        connection.transport.invoke('chat:command', {
+          command: {
+            type: 'chat.patch_tab_settings',
+            patch: { modelConfig: { thinkingLevel: 'persistent' } },
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'remote_arguments_refused' });
+      expect(harness.invokes).toHaveLength(0);
+      await connection.transport.invoke('chat:command', {
+        command: {
+          type: 'chat.send_message',
+          providerType: 'claude',
+          text: '/persistent Keep this text',
+          modelConfig: { thinkingLevel: 'high' },
+        },
+      });
+      expect(harness.invokes).toMatchObject([
+        {
+          channel: 'chat:command',
+          args: [
+            {
+              command: {
+                text: '/persistent Keep this text',
+              },
+            },
+          ],
+        },
+      ]);
+
+      const scope = { projectId: 'project', worktreeId: 'task' };
+      const send = (chatId: string, text: string): Promise<unknown> =>
+        connection.transport.invoke('chat:command', {
+          ...scope,
+          command: { type: 'chat.send_message', chatId, text },
+        });
+      await expect(
+        send('second', '/persistent Fix this'),
+      ).rejects.toMatchObject({
+        code: 'remote_arguments_refused',
+      });
+      await send('first', '/persistent Keep this literal');
+      await send('second', 'An ordinary send');
+      expect(harness.invokes.slice(1)).toMatchObject([
+        { channel: 'chat:get-state', args: [scope] },
+        { channel: 'chat:get-state', args: [scope] },
+        {
+          channel: 'chat:command',
+          args: [{ command: { text: '/persistent Keep this literal' } }],
+        },
+        {
+          channel: 'chat:command',
+          args: [{ command: { text: 'An ordinary send' } }],
+        },
+      ]);
+    } finally {
+      harness.controllerSessions.dispose();
+      harness.host.dispose();
+    }
   });
 
   it('requires hostedDelegation when a delegation is sent', async () => {
@@ -2837,6 +2934,7 @@ describe("a paired host's failure reference on the controlling desktop (CAN-8606
         controllerDeviceId: 'controller',
         controllerKind: 'desktop',
         exactWorktreeBaseBranch: true,
+        supportsCodexPersistentEffort: true,
         preloadPath: 'remote-bridge.js',
         isAuthorized: () => true,
         oneWindow: false,
@@ -3033,6 +3131,7 @@ it("carries a bridged failure's app error code over remote-bridge:result", async
       controllerDeviceId: 'controller',
       controllerKind: 'desktop',
       exactWorktreeBaseBranch: true,
+      supportsCodexPersistentEffort: true,
       preloadPath: 'remote-bridge.js',
       isAuthorized: () => true,
       oneWindow: false,

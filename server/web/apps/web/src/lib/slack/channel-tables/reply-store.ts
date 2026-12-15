@@ -12,6 +12,12 @@
 import 'server-only';
 import { z } from 'zod';
 import { Prisma } from '../../../../generated/client';
+import {
+  AAD_FIELD_SEPARATOR,
+  decryptSecret,
+  encryptSecret,
+} from '@/lib/crypto/envelope-encryption';
+import { loggerFor } from '@/lib/logger';
 import type {
   ChannelAmbientLimits,
   ChannelAmbientReservation,
@@ -49,6 +55,57 @@ const where = slackChannelEventKey;
 
 function keyed(key: SlackEventKey) {
   return { channel_realm_eventKey: slackChannelEventKey(key) };
+}
+
+// The final post's text (CAN-10212): an envelope whose AAD binds it to the
+// row's event, so it can't be replayed onto another row. Kept only while the
+// row can still edit its card; `complete` drops it.
+function cardBaseAadOf(key: SlackEventKey): string {
+  return ['slack-card-base', key.teamId, key.appId, key.eventId].join(
+    AAD_FIELD_SEPARATOR,
+  );
+}
+
+function warnCardBase(event: string, key: SlackEventKey, error: unknown): void {
+  loggerFor('slack/reply-store').warn(event, {
+    teamId: key.teamId,
+    appId: key.appId,
+    eventId: key.eventId,
+    errorName: error instanceof Error ? error.name : typeof error,
+  });
+}
+
+/**
+ * The envelope for a final post's text, or nulls when it can't be sealed: a
+ * post Slack accepted is still confirmed, and its edits read the card back.
+ */
+function sealCardBase(
+  key: SlackEventKey,
+  cardBase: string | undefined,
+): { envelope: string | null; keyVersion: string | null } {
+  if (cardBase === undefined) return { envelope: null, keyVersion: null };
+  try {
+    return encryptSecret(cardBase, cardBaseAadOf(key));
+  } catch (error) {
+    warnCardBase('slack.reply.card_base_unsealed', key, error);
+    return { envelope: null, keyVersion: null };
+  }
+}
+
+/** A stored base, or null when there is none or it can't be decrypted. */
+function cardBaseOf(
+  key: SlackEventKey,
+  envelope: string | null,
+  keyVersion: string | null,
+): string | null {
+  if (envelope === null || keyVersion === null) return null;
+  try {
+    return decryptSecret(envelope, keyVersion, cardBaseAadOf(key));
+  } catch (error) {
+    // The edit reads the card back instead.
+    warnCardBase('slack.reply.card_base_unreadable', key, error);
+    return null;
+  }
 }
 
 function realmSql(key: SlackEventKey): Prisma.Sql {
@@ -200,6 +257,8 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
         finalReservedAt: true,
         finalPostedAt: true,
         finalMessageRef: true,
+        finalCardBaseEnc: true,
+        finalCardBaseKeyVersion: true,
         approvalReservedAt: true,
         pendingMarkedAt: true,
         approvalPostedAt: true,
@@ -252,6 +311,11 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       finalReservedAt: row.finalReservedAt,
       finalPostedAt: row.finalPostedAt,
       finalMessageTs: row.finalMessageRef,
+      finalCardBase: cardBaseOf(
+        key,
+        row.finalCardBaseEnc,
+        row.finalCardBaseKeyVersion,
+      ),
       approvalReservedAt: row.approvalReservedAt,
       pendingMarkedAt: row.pendingMarkedAt,
       approvalPostedAt: row.approvalPostedAt,
@@ -358,13 +422,20 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       { finalKind: { not: null }, finalPostedAt: null },
       { finalReservedAt: now },
     ),
-  confirmFinal: (key, token, messageTs, now) =>
-    guardedWrite(
+  confirmFinal: (key, token, messageTs, now, cardBase) => {
+    const sealed = sealCardBase(key, cardBase);
+    return guardedWrite(
       key,
       token,
       { finalKind: { not: null } },
-      { finalPostedAt: now, finalMessageRef: messageTs },
-    ),
+      {
+        finalPostedAt: now,
+        finalMessageRef: messageTs,
+        finalCardBaseEnc: sealed.envelope,
+        finalCardBaseKeyVersion: sealed.keyVersion,
+      },
+    );
+  },
   clearFinal: (key, token, reservedAt) =>
     guardedWrite(
       key,
@@ -520,6 +591,8 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
                  "reply_outcome" = ${outcome},
                  "reply_claim_token" = NULL,
                  "reply_claimed_at" = NULL,
+                 "final_card_base_enc" = NULL,
+                 "final_card_base_key_version" = NULL,
                  "tracking_state" = CASE
                    WHEN "tracking_state" IS NULL THEN NULL
                    WHEN ${end}::text IS NOT NULL THEN ${end}::text

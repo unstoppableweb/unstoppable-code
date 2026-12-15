@@ -55,10 +55,12 @@ import {
   WorktreeRecoveryResolveResultSchema,
   WorktreeRecoveryFinishResultSchema,
   WorktreeRecoverySetAsideResultSchema,
+} from '@canopy/protocol/canopy-core/core/worktree/recovery';
+import {
   CORE_SHARED_MULTI_REPO_INSTRUCTIONS,
   CORE_SHARED_MULTI_REPO_QUERIES,
-  WorkerFilesystemDirectoryListResultSchema,
-} from '@canopy/protocol/canopy-core';
+} from '@canopy/protocol/canopy-core/core/workspace/shared-multi-repo';
+import { WorkerFilesystemDirectoryListResultSchema } from '@canopy/protocol/canopy-core/worker/filesystem';
 import {
   COWORK_HOME_WORKTREE_ID,
   STANDALONE_CHAT_PROJECT_ID,
@@ -152,7 +154,10 @@ import { createChannelWorkflowRunClient } from './workflow-runs';
 import { createChannelSlackInterestTermsClient } from './slack-interest-terms';
 import { createChannelVoiceCallClient } from './voice-calls';
 import { createChatEventSource, subscribeChatMessages } from './chat-messages';
-import { subscribeTransientRetry } from './chat-recovery';
+import {
+  subscribeGatewayTurnFailed,
+  subscribeTransientRetry,
+} from './chat-recovery';
 import { createWorktreeActivityHandlers } from './worktree-activity';
 import {
   anyPayload,
@@ -562,6 +567,9 @@ class PortableIpcCanopyClient implements CanopyClient {
         ...(ports.botsArchiveSupport !== undefined
           ? { botsArchiveSupport: ports.botsArchiveSupport }
           : {}),
+        ...(ports.suggestedBotsSupported !== undefined
+          ? { suggestedBotsSupported: ports.suggestedBotsSupported }
+          : {}),
       });
     const editTokensSupported = ports.deliveryEditTokensSupported;
     if (editTokensSupported !== undefined) {
@@ -761,6 +769,13 @@ class PortableIpcCanopyClient implements CanopyClient {
           handler,
           filter,
         ),
+      'chat.gatewayTurnFailed': (handler, filter): Unsubscribe =>
+        subscribeGatewayTurnFailed(
+          this.subscribeChatEvents,
+          this.now,
+          handler,
+          filter,
+        ),
     };
   }
 
@@ -900,14 +915,20 @@ class PortableIpcCanopyClient implements CanopyClient {
       args.worktreeId,
       args.fileRootLocalId ?? args.repoId,
     );
-    const absolutePath = joinRootPath(root.absolutePath, args.relativePath);
+    // A host that takes `file` alone (`features.rootRelativeFiles`) gets no
+    // host path. The root's path still picks the separator: a Windows host
+    // splits on '\', a POSIX one keeps it literal.
+    const rootRelative =
+      catalog && this.ports.rootRelativeFilesSupported?.() === true;
     const segments = rootRelativeSegments(args.relativePath, root.absolutePath);
     const response = await this.channels.invoke(
       C.fileReadContent,
       isFileContent,
       {
         // Kept for hosts that predate `file` (remote control); newer read `file`.
-        absolutePath,
+        ...((!rootRelative || segments.length === 0) && {
+          absolutePath: joinRootPath(root.absolutePath, args.relativePath),
+        }),
         workspaceTarget: {
           projectId: args.projectId,
           worktreeId: args.worktreeId,
@@ -2688,7 +2709,10 @@ class PortableIpcCanopyClient implements CanopyClient {
     terminal: TerminalHandlers,
   ): Omit<
     SubscribeHandlers,
-    'appAdvisor.changed' | 'worktree.activityChanged' | 'chat.transientRetry'
+    | 'appAdvisor.changed'
+    | 'worktree.activityChanged'
+    | 'chat.transientRetry'
+    | 'chat.gatewayTurnFailed'
   > {
     const channels = this.channels;
     return {

@@ -205,7 +205,18 @@ export function MarketplacesManagePage({
               onSelect: () => setPendingRemoval(source),
             },
           ]
-        : []),
+        : source.actions.removeBlockedReason !== undefined
+          ? [
+              {
+                id: 'remove',
+                label: 'Remove…',
+                destructive: true,
+                disabled: true,
+                disabledReason: source.actions.removeBlockedReason,
+                onSelect: () => undefined,
+              },
+            ]
+          : []),
     ];
   };
 

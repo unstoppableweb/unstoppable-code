@@ -7,7 +7,7 @@ type SharingPolicy = {
   enforceSyncSummaries: boolean | null;
 } | null;
 
-export function sharingPolicyProhibitsArtifactTransfer(
+function sharingPolicyProhibitsArtifactTransfer(
   config: SharingPolicy,
 ): boolean {
   return Boolean(

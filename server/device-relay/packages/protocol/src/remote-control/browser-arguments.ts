@@ -7,6 +7,7 @@ import {
   SlackInterestTermRemoveRequestSchema,
   SlackInterestTermsListRequestSchema,
 } from './slack-interest-terms';
+import { RemoteSuggestedBotsRequestSchema } from './suggested-bots';
 import {
   BROWSER_SIGN_IN_MAX_COLUMNS,
   BROWSER_SIGN_IN_MAX_ROWS,
@@ -500,6 +501,12 @@ export function browserInvocationAllowed(
             target.chatIds.every(isArchiveScheduleScopeId)))
       );
     }
+    case REMOTE_IPC_CHANNELS.organizationSuggestedBotsList:
+      // The suggested Bots (CAN-9877): the organization and account only.
+      return (
+        args.length === 1 &&
+        RemoteSuggestedBotsRequestSchema.safeParse(args[0]).success
+      );
     case REMOTE_IPC_CHANNELS.slackInterestListTerms:
       // An agent's Slack interest terms (CAN-9847): the agent only.
       return (

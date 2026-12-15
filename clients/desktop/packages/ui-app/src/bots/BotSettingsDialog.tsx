@@ -92,6 +92,8 @@ export interface BotSettingsDialogProps {
   readonly projects: readonly BotIdentityProject[];
   /** The host's plugin picker for this Bot, under the identity fields. */
   readonly plugins?: ReactNode;
+  /** CAN-10216: the Bot's Triggers tab; absent, no tab. */
+  readonly triggers?: ReactNode;
   /**
    * CAN-9525: the host stops the Bot's share as part of Delete. Absent
    * where the host can't share Bots.
@@ -289,6 +291,7 @@ function EditableBotSettings({
   settingsClient,
   projects,
   plugins,
+  triggers,
   deleteStopSharing,
   generateAvatar,
   onClose,
@@ -315,6 +318,7 @@ function EditableBotSettings({
       defaultsLabel={BOT_SETTINGS_COPY.generalTab}
       testIdPrefix={PREFIX}
       slackAgent={slackAgent}
+      {...(triggers === undefined ? {} : { triggers })}
       formLayout="stack"
       defaults={
         <Stack gap="item">

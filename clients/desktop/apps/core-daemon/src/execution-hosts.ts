@@ -36,6 +36,18 @@ export function daemonExecutionHostEntries(): ExecutionHostShellEntries {
   };
 }
 
+/**
+ * The agent worker the daemon executable offers (CAN-9909 G0-2). It composes
+ * only where the ownership rows hand the daemon every agent namespace, so
+ * the compiled rows keep it inert. Its hosts are served in process (8a-H),
+ * so it names no shell, and its launch references are the chat turn
+ * hand-off's (AQ-5b2). Defaults stand for the reap and idle timeouts.
+ */
+export const DAEMON_AGENT_WORKER: Readonly<{
+  readonly reapTimeoutMs?: number;
+  readonly idleTimeoutMs?: number;
+}> = Object.freeze({});
+
 /** The code-graph runtime `build:core-daemon` stages beside the executable. */
 export function daemonCodeGraphResourcesDir(): string {
   return isSea()
@@ -316,6 +328,10 @@ class InProcessAgentHost extends ReportedExecutionHost {
 export function createDaemonAgentHostPort(
   options: Omit<DaemonExecutionHostPortOptions, 'environment'> & {
     readonly os: PlatformOperatingSystem;
+    /** How turns resolve their worker root; absent, no turn harness. */
+    readonly resolveCwd?: Parameters<
+      typeof launchInProcessDaemonAgentHost
+    >[0]['resolveCwd'];
   },
 ): DaemonAgentHostPort {
   const hosts = new Set<InProcessAgentHost>();
@@ -329,6 +345,7 @@ export function createDaemonAgentHostPort(
           dataRoot: options.cwd,
           os: options.os,
           environment,
+          ...(options.resolveCwd && { resolveCwd: options.resolveCwd }),
           ...(composition && { composition }),
         }),
       );

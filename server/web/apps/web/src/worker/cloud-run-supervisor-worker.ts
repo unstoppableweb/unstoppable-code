@@ -16,10 +16,10 @@ import { CLOUD_RUN_TELEMETRY_EVENTS } from '@/lib/web-core/cloud-run-telemetry';
  * leases and steps each through its state machine
  * (`lib/web-core/cloud-run-supervisor.ts`); a run whose runner relay client
  * lives in this process stays claimed by it, and its claim is extended while
- * it does. Same lease and shutdown shape as the memory, digest and routing
- * backtest workers. On shutdown the relay clients close and the held claims
- * lapse at once, so another worker takes the runs over: the runners keep
- * running and reattach, which is routine.
+ * it does. Same lease and shutdown shape as the memory and digest workers.
+ * On shutdown the relay clients close and the held claims lapse at once, so
+ * another worker takes the runs over: the runners keep running and reattach,
+ * which is routine.
  *
  * Beside it, the retention loop (CAN-6870, plan CP-53) sweeps what cloud
  * runs leave behind on its own slower cadence

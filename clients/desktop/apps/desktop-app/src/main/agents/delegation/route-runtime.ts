@@ -181,6 +181,7 @@ import type { CodexDelegationPreparation } from '@canopy/desktop-shared/node/age
 import { getMcpHttpProxyService } from '../../mcp/http-proxy-service';
 import { getCodexRuntimeService } from '../../codex/runtime-service';
 import { getDesktopCodexCapabilityStore } from '@canopy/core-runtime/node/agent/providers/codex';
+import { DELEGATE_CHAT_TURN } from './gate';
 
 /** Process-level Codex arguments for the restricted delegation worker. No
  * Windows sandbox level is selected: on Windows the worker runs without an OS
@@ -532,6 +533,11 @@ export function liveSessionRuleApproval(
     reevaluatePendingApprovals: (mode, previousMode): Promise<void> =>
       handle.reevaluatePendingApprovals(mode, previousMode),
     invalidatePending: (): void => handle.invalidatePending?.(),
+    botModeToolRefusal: (
+      tool,
+      input,
+    ): ReturnType<ApprovalSessionHandle['botModeToolRefusal']> =>
+      handle.botModeToolRefusal(tool, input),
     dispose: (): void => handle.dispose(),
   };
 }
@@ -1021,7 +1027,7 @@ export class DelegationRouteRuntime {
           const supported = (
             openCodeSelection?.supportedThinkingLevels ??
             model.supportedThinkingLevels
-          ).filter((level) => level !== 'ultra');
+          ).filter((level) => level !== 'ultra' && level !== 'persistent');
           const runtimeVersion =
             harness === 'antigravity'
               ? ANTIGRAVITY_RUNTIME_VERSION
@@ -1588,6 +1594,8 @@ export class DelegationRouteRuntime {
           projectId: parent.projectId,
           worktreeId: parent.worktreeId,
           chatId: parent.chatId,
+          // The root chat's declaration (CAN-10162 C4).
+          chatTurn: DELEGATE_CHAT_TURN,
           provider:
             route.harnessId === 'antigravity'
               ? 'antigravity'

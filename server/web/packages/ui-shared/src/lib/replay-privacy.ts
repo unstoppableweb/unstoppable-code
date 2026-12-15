@@ -14,9 +14,10 @@ export const REPLAY_BLOCK_CLASS = 'ph-no-capture';
  * element carrying this class with `*`, keeping spaces, and replaces the
  * attributes that can carry that content (`placeholder`, `title`,
  * `aria-label`, `data-value` and the like) with a fixed mask. Put it on the
- * text element of a user-authored project, chat, tab, or worktree title,
- * never on the row, tab, or button around it, or around a field whose
- * placeholder is conversation content. */
+ * text element of a user-authored project, chat, tab, or worktree title or a
+ * Bot's name, never on the row, tab, or button around it, or around a field
+ * whose placeholder is conversation content. An icon-only control whose
+ * accessible name holds one sits in a masked `contents` wrapper. */
 export const REPLAY_MASK_CLASS = 'ph-mask';
 
 /** Sensitive element marker for click capture. The SDK may still capture the

@@ -217,7 +217,9 @@ export function composerThinkingLevel(
   level: ThinkingLevel,
   levels: readonly ThinkingLevel[],
 ): ThinkingLevel {
-  return clampModelThinkingLevel(level, levels);
+  return level === 'persistent'
+    ? level
+    : clampModelThinkingLevel(level, levels);
 }
 
 export function resolveComposerModelView(
@@ -257,6 +259,9 @@ export function resolveComposerModelView(
     input.canSelectModel &&
     ((availableModels?.length ?? 0) > 0 || input.hasModelNotice === true) &&
     !input.commandsDisabled;
+  if (input.autoSelected || isGuest) {
+    levels = levels.filter((effort) => effort !== 'persistent');
+  }
   const level = composerThinkingLevel(thinkingLevel, levels);
   return {
     model: {

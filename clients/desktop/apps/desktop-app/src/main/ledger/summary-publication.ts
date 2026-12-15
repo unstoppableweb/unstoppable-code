@@ -1,31 +1,24 @@
 import {
-  LEDGER_GRANTS,
   LEDGER_LIMITS,
-  type CanopyCallerDescriptor,
   type LedgerAuthorDetails,
   type LedgerContainer,
   type LedgerPublishSummaryParams,
 } from '@canopy/protocol/canopy-core';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import { LEDGER_COMMAND_OPERATIONS } from '@canopy/core-runtime/node/ledger/store/requests';
 import type {
   WorktreeSummaryProvenance,
   WorktreeSummarySnapshot,
 } from '@canopy/desktop-shared/types';
-import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import type { WorktreeSummaryWriteAbortReason } from '../lib/worktree-summary-persistence';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
-import { DESKTOP_LEDGER_TOOLS_HOST } from '../canopy-tools/ledger-tools-runtime';
 import { getFeatureFlagService } from '../feature-flags';
 import { getObservabilityService } from '../observability';
-import {
-  getLedgerCallerBindingRegistry,
-  type LedgerCallerBindingRegistration,
-} from './caller-bindings';
 import { resolveDesktopLedgerScope } from './core-ledger-adapter';
 import { resolveLedgerContainerCreatedAt } from './scope-bindings';
-import { getLedgerStoreClient } from './storage-client';
+import {
+  listLedgerPublishedKeysOnDaemon,
+  publishLedgerSummaryOnDaemon,
+} from './daemon-ledger-lifecycle-route';
 import { ledgerContainerForViewScope } from './view-scope';
 
 /*
@@ -36,28 +29,18 @@ import { ledgerContainerForViewScope } from './view-scope';
  * publishable, publishing is keyed by `summary:<ledgerId>:<snapshotId>`, and
  * startup reconciliation replays any publication a crash or a lost response
  * left unfinished. Publishing never blocks the Summary panel; the Summary
- * helper itself never gets Ledger tools.
+ * helper itself never gets Ledger tools. Since CAN-9905 sumpub the daemon
+ * binds the Summary helper for each publication; main sends the snapshot.
  */
 
-/** The display name of the helper actor that authors Summary entries. */
-const SUMMARY_HELPER_DISPLAY_NAME = 'Summary';
-/** A publication's caller binding outlives its command by at most this. */
-const PUBLICATION_BINDING_TTL_MS = 60_000;
 const ELLIPSIS = '…';
 
 /** What publication needs from the app; tests substitute their own. */
 export interface SummaryPublicationHost {
   /** `canopy-ledger-enabled`. */
   readonly isEnabled: () => boolean;
-  /** The already-running desktop dispatcher, or null at shutdown. */
-  readonly dispatcher: () => Pick<
-    DesktopCanopyDispatcher,
-    'instruction'
-  > | null;
-  readonly registry: () => {
-    register(registration: LedgerCallerBindingRegistration): string;
-    revoke(bindingId: string): boolean;
-  };
+  /** Publishes one snapshot as the Summary helper the daemon binds. */
+  readonly publish: typeof publishLedgerSummaryOnDaemon;
   /** The Ledger container of a Summary scope, or null when it has none. */
   readonly container: (
     projectId: string,
@@ -104,19 +87,14 @@ export function summaryLedgerContainer(
 
 export const DESKTOP_SUMMARY_PUBLICATION_HOST: SummaryPublicationHost = {
   isEnabled: isLedgerFlagEnabled,
-  dispatcher: () => DESKTOP_LEDGER_TOOLS_HOST.dispatcher(),
-  registry: getLedgerCallerBindingRegistry,
+  publish: publishLedgerSummaryOnDaemon,
   container: summaryLedgerContainer,
   containerCreatedAt: (container): Promise<string | null> =>
     resolveLedgerContainerCreatedAt(container),
   ledgerId: async (container, containerCreatedAt): Promise<string> =>
     (await resolveDesktopLedgerScope(container, containerCreatedAt)).ledgerId,
   publishedKeys: (ledgerId, keys): Promise<string[]> =>
-    getLedgerStoreClient().listReceiptKeys({
-      ledgerId,
-      operation: LEDGER_COMMAND_OPERATIONS.publishSummary,
-      idempotencyKeys: keys,
-    }),
+    listLedgerPublishedKeysOnDaemon(ledgerId, keys),
   recordGap: (reason): void =>
     getObservabilityService().recordAppDiagnostic({
       version: 1,
@@ -259,17 +237,6 @@ function helperAuthorDetails(
   };
 }
 
-function publisherCaller(bindingId: string): CanopyCallerDescriptor {
-  return {
-    principalId: bindingId,
-    clientInstanceId: 'desktop-main',
-    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-    // A trusted in-process host call, like the chats' Ledger tools.
-    interfaceKind: 'daemon',
-    grants: [LEDGER_GRANTS.publishSummary],
-  };
-}
-
 /**
  * Whether a snapshot generated now in the scope is to be published: the
  * Ledger is on and the scope has a Ledger container. Recorded on the
@@ -291,7 +258,7 @@ export function isSummaryScopePublishable(
 /** How a publication attempt ended. */
 export type SummaryPublicationOutcome =
   | 'published'
-  /** The Ledger is off or the runtime is not running; a later pass retries. */
+  /** The Ledger is off; a later pass retries. */
   | 'unavailable'
   /** The command failed; a later pass retries it. */
   | 'failed'
@@ -366,41 +333,20 @@ async function publishOnce(
   idempotencyKey: string,
   host: SummaryPublicationHost,
 ): Promise<SummaryPublicationOutcome> {
-  const dispatcher = host.dispatcher();
-  if (dispatcher === null || !host.isEnabled()) return 'unavailable';
-  const registry = host.registry();
-  let bindingId: string;
+  if (!host.isEnabled()) return 'unavailable';
   try {
-    bindingId = registry.register({
-      container: scopeLedger.container,
-      containerCreatedAt: scopeLedger.containerCreatedAt,
-      actor: {
-        kind: 'background',
-        originKey: `summary:${snapshot.provenance.generationId}`,
-        displayName: SUMMARY_HELPER_DISPLAY_NAME,
-      },
-      role: 'summary_publisher',
-      authorDetails: helperAuthorDetails(snapshot.provenance),
-      runtimeGeneration: 0,
-      ttlMs: PUBLICATION_BINDING_TTL_MS,
-    });
-  } catch {
-    return 'failed';
-  }
-  try {
-    await dispatcher.instruction(
-      'core.ledger.summary.publish',
-      { ...projectSummaryForLedger(snapshot), _meta: { idempotencyKey } },
+    await host.publish(
       {
-        caller: publisherCaller(bindingId),
-        metadata: { idempotencyKey },
+        container: scopeLedger.container,
+        containerCreatedAt: scopeLedger.containerCreatedAt,
       },
+      helperAuthorDetails(snapshot.provenance),
+      projectSummaryForLedger(snapshot),
+      idempotencyKey,
     );
     return 'published';
   } catch (error) {
     return isPermanentRejection(error) ? 'rejected' : 'failed';
-  } finally {
-    registry.revoke(bindingId);
   }
 }
 

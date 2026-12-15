@@ -90,13 +90,105 @@ function sourcesOf(config: Config, repoId: string | undefined): Source[] {
   return [...root, ...config.repos.map(child)];
 }
 
-interface Open {
+type File = Repo['files'][number];
+interface Open<R extends { files: File[] }> {
   readonly owner: string;
   readonly workspaceId: string;
-  readonly repos: Repo[];
+  readonly repos: R[];
   repo: number;
   file: number;
   at: number;
+}
+/** A walked index's pages, each below one frame. */
+export interface FileIndexPages<R extends { files: File[] }> {
+  /** Opens a cursor for the caller over walked repos; answers page one. */
+  readonly first: (
+    context: Context,
+    workspaceId: string,
+    repos: R[],
+  ) => { repos: R[]; nextCursor: string | null };
+  /** The next page, only for the caller and project that opened it. */
+  readonly next: (
+    context: Context,
+    workspaceId: string,
+    cursor: string,
+  ) => { repos: R[]; nextCursor: string | null };
+}
+
+/**
+ * Pages of a walked file index for core-daemon's Home reads (CAN-9912):
+ * whole repos in order, at most the page's files and bytes, the cursor kept
+ * 60 s and owned by the caller that opened it.
+ */
+export function createFileIndexPages<R extends { files: File[] }>(
+  limits: { pageFiles?: number; pageBytes?: number } = {},
+): FileIndexPages<R> {
+  const open = new Map<string, Open<R>>();
+  const ownerOf = ({ caller }: Context): string =>
+    `${caller.principalId}\0${caller.clientInstanceId}`;
+  const page = (
+    state: Open<R>,
+    key: string,
+  ): { repos: R[]; nextCursor: string | null } => {
+    let budget = limits.pageBytes ?? PAGE_BYTES;
+    const most =
+      limits.pageFiles ?? CORE_WORKSPACE_BASELINE_FILE_INDEX_PAGE_FILES;
+    let count = 0;
+    const repos = state.repos.map((repo) => ({
+      ...repo,
+      files: [] as File[],
+    }));
+    for (; state.repo < repos.length; state.repo++, state.file = 0) {
+      const files = state.repos[state.repo].files;
+      for (; state.file < files.length; state.file++, count++) {
+        const size = Buffer.byteLength(JSON.stringify(files[state.file])) + 1;
+        if (count > 0 && (count >= most || size > budget))
+          return { repos, nextCursor: key };
+        repos[state.repo].files.push(files[state.file]);
+        budget -= size;
+      }
+    }
+    open.delete(key);
+    return { repos, nextCursor: null };
+  };
+  const sweep = (now: number): void =>
+    open.forEach((entry, key) => {
+      if (now - entry.at >= TTL_MS) open.delete(key);
+    });
+  return {
+    first: (context, workspaceId, repos) => {
+      sweep(Date.now());
+      const oldest = open.keys().next();
+      if (open.size >= MAX_OPEN && !oldest.done) open.delete(oldest.value);
+      const key = randomUUID();
+      const state: Open<R> = {
+        owner: ownerOf(context),
+        workspaceId,
+        repos,
+        repo: 0,
+        file: 0,
+        at: Date.now(),
+      };
+      open.set(key, state);
+      return page(state, key);
+    },
+    next: (context, workspaceId, cursor) => {
+      const now = Date.now();
+      sweep(now);
+      const state = open.get(cursor);
+      if (
+        state?.owner !== ownerOf(context) ||
+        state.workspaceId !== workspaceId
+      )
+        throw new CanopyOperationError({
+          kind: 'failed_precondition',
+          message: 'This file index page has expired.',
+          retry: { kind: 'never' },
+        });
+      state.at = now;
+      return page(state, cursor);
+    },
+  };
 }
 
 /**
@@ -114,13 +206,10 @@ export function createBaselineFileIndexHandler(
   context: Context,
 ) => Promise<Result> {
   const listings = new Map<string, { at: number; files: Repo['files'] }>();
-  const open = new Map<string, Open>();
-  const sweep = <T extends { at: number }>(
-    map: Map<string, T>,
-    now: number,
-  ): void =>
-    map.forEach((entry, key) => {
-      if (now - entry.at >= TTL_MS) map.delete(key);
+  const pages = createFileIndexPages<Repo>(limits);
+  const sweep = (now: number): void =>
+    listings.forEach((entry, key) => {
+      if (now - entry.at >= TTL_MS) listings.delete(key);
     });
 
   const listing = async (
@@ -147,7 +236,7 @@ export function createBaselineFileIndexHandler(
         isIgnored: isIgnored(relativePath),
       }),
     );
-    sweep(listings, Date.now());
+    sweep(Date.now());
     listings.set(path, { at: Date.now(), files });
     return files;
   };
@@ -196,64 +285,16 @@ export function createBaselineFileIndexHandler(
     };
   };
 
-  const page = (state: Open, key: string): Result => {
-    let budget = limits.pageBytes ?? PAGE_BYTES;
-    const most =
-      limits.pageFiles ?? CORE_WORKSPACE_BASELINE_FILE_INDEX_PAGE_FILES;
-    let count = 0;
-    const repos = state.repos.map((repo) => ({
-      ...repo,
-      files: [] as Repo['files'],
-    }));
-    for (; state.repo < repos.length; state.repo++, state.file = 0) {
-      const files = state.repos[state.repo].files;
-      for (; state.file < files.length; state.file++, count++) {
-        const size = Buffer.byteLength(JSON.stringify(files[state.file])) + 1;
-        if (count > 0 && (count >= most || size > budget))
-          return { repos, nextCursor: key };
-        repos[state.repo].files.push(files[state.file]);
-        budget -= size;
-      }
-    }
-    open.delete(key);
-    return { repos, nextCursor: null };
-  };
-
   return async (params, context) => {
-    const { principalId, clientInstanceId } = context.caller;
-    const owner = `${principalId}\0${clientInstanceId}`;
-    const now = Date.now();
-    sweep(open, now);
-    if (params.cursor !== undefined) {
-      const state = open.get(params.cursor);
-      if (state?.owner !== owner || state.workspaceId !== params.workspaceId)
-        throw new CanopyOperationError({
-          kind: 'failed_precondition',
-          message: 'This file index page has expired.',
-          retry: { kind: 'never' },
-        });
-      state.at = now;
-      return page(state, params.cursor);
-    }
+    if (params.cursor !== undefined)
+      return pages.next(context, params.workspaceId, params.cursor);
     const config = await ports.config(params.workspaceId);
     const entries = await Promise.all(
       sourcesOf(config, params.repoId).map((source) =>
         entry(params.workspaceId, source, params.force === true, context),
       ),
     );
-    const oldest = open.keys().next();
-    if (open.size >= MAX_OPEN && !oldest.done) open.delete(oldest.value);
-    const key = randomUUID();
     const repos = entries.filter((repo): repo is Repo => repo !== null);
-    const state: Open = {
-      owner,
-      workspaceId: params.workspaceId,
-      repos,
-      repo: 0,
-      file: 0,
-      at: now,
-    };
-    open.set(key, state);
-    return page(state, key);
+    return pages.first(context, params.workspaceId, repos);
   };
 }

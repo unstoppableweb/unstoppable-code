@@ -51,8 +51,6 @@ import {
   type StandaloneChatListResponse,
   type StandaloneChatMeta,
   type StandaloneChatMetaFile,
-  type StandaloneChatReadSummaryRequest,
-  type StandaloneChatReadSummaryResponse,
   type StandaloneProjectExportRequest,
   type StandaloneProjectExportResponse,
   type StandaloneProjectFile,
@@ -148,10 +146,7 @@ import { chooseDirectoryForEvent } from '../lib/dialog-window';
 import { registerIpcHandler } from './register';
 import { isRecord } from '../lib/type-guards';
 import { slugify } from '../lib/string-utils';
-import {
-  recordStandaloneFeatureTelemetry,
-  recordStandaloneProjectCrudTelemetry,
-} from '../lib/desktop-telemetry';
+import { recordStandaloneFeatureTelemetry } from '../lib/desktop-telemetry';
 import {
   settleAll,
   trackDetachedWork,
@@ -514,13 +509,6 @@ export async function generateChatSummaryForProject(
   });
 }
 
-async function readSummary(
-  chatId: string,
-  projectId?: string,
-): Promise<string> {
-  return readArchiveSummary(resolveChatProjectId(projectId), chatId);
-}
-
 function sanitizeResumedTab(
   snapshotTab: PersistedChatTab,
   mode: StandaloneArchiveResumeRequest['mode'],
@@ -860,10 +848,11 @@ async function readCoworkWorkspaceExportManifest(
     .catch(() => null);
 }
 
-async function exportProject(
+export async function exportProject(
   event: IpcMainInvokeEvent | undefined,
   req: StandaloneProjectExportRequest,
 ): Promise<StandaloneProjectExportResponse> {
+  validateId(req.projectId, 'projectId');
   const workspaceId = resolveCoworkWorkspaceId(req.projectId);
   const [indexEntry, workspaceConfig] = await settleAll([
     readWorkspaceIndexEntry(workspaceId),
@@ -1329,7 +1318,7 @@ async function importLegacyProjectBundle(
   return { project: await findImportedChatProject(created.id) };
 }
 
-async function importProject(
+export async function importProject(
   event: IpcMainInvokeEvent | undefined,
   req: StandaloneProjectImportRequest,
 ): Promise<StandaloneProjectImportResponse> {
@@ -1405,18 +1394,6 @@ export function registerStandaloneChatHandlers(): void {
   );
 
   registerIpcHandler<
-    [StandaloneChatReadSummaryRequest],
-    StandaloneChatReadSummaryResponse
-  >(IPC_CHANNELS.standaloneChatReadSummary, async (_event, req) => {
-    const resolvedProjectId = resolveChatProjectId(req.projectId);
-    validateId(req.chatId, 'chatId');
-    validateId(resolvedProjectId, 'projectId');
-    return {
-      summary: await readSummary(req.chatId, resolvedProjectId),
-    };
-  });
-
-  registerIpcHandler<
     [StandaloneArchiveReadRequest],
     StandaloneArchiveReadResponse
   >(IPC_CHANNELS.standaloneChatReadArchive, async (_event, req) => {
@@ -1436,44 +1413,6 @@ export function registerStandaloneChatHandlers(): void {
       action: 'resume_archive',
       projectId: req.projectId,
       itemKind: 'chat',
-    });
-    return response;
-  });
-
-  registerIpcHandler<
-    [StandaloneWorkspaceSnapshotRequest],
-    StandaloneWorkspaceSnapshotResponse
-  >(IPC_CHANNELS.standaloneChatLoadWorkspace, async (_event, req) => {
-    validateId(req.projectId, 'projectId');
-    return loadWorkspace(req);
-  });
-
-  registerIpcHandler<
-    [StandaloneProjectExportRequest],
-    StandaloneProjectExportResponse
-  >(IPC_CHANNELS.standaloneChatExportProject, async (event, req) => {
-    validateId(req.projectId, 'projectId');
-    const response = await exportProject(event, req);
-    recordStandaloneFeatureTelemetry({
-      action: 'export_project',
-      projectId: req.projectId,
-      itemKind: 'project',
-    });
-    recordStandaloneProjectCrudTelemetry({
-      action: 'export',
-      projectId: req.projectId,
-    });
-    return response;
-  });
-
-  registerIpcHandler<
-    [StandaloneProjectImportRequest],
-    StandaloneProjectImportResponse
-  >(IPC_CHANNELS.standaloneChatImportProject, async (event, req) => {
-    const response = await importProject(event, req);
-    recordStandaloneProjectCrudTelemetry({
-      action: 'import',
-      projectId: response.project.id,
     });
     return response;
   });

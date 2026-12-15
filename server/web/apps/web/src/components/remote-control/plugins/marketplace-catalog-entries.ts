@@ -7,6 +7,7 @@ import type {
   RemoteControlPluginDetailResult,
 } from '@canopy/protocol/remote-control/shell';
 import type { AccountMcpConnection } from '@canopy/protocol/mcp-servers';
+import type { InstalledItemSnapshot } from '@canopy/protocol/installed-items';
 import {
   marketplacePluginTileListing,
   mergeAccountMcpInventory,
@@ -135,16 +136,43 @@ export function catalogMarketplaceInputs(
   }));
 }
 
+const listingKey = (marketplaceId: string, pluginName: string): string =>
+  JSON.stringify([marketplaceId, pluginName.toLowerCase()]);
+
+/**
+ * The listing each installed plugin was added from, when it is listed under
+ * another name (Carbone is listed as `carbone-skill` and installs as
+ * `carbone`), keyed by marketplace and installed name. The computer records
+ * the link (CAN-9996); an older one sends none.
+ */
+export function pluginListingNames(
+  snapshot: InstalledItemSnapshot | null | undefined,
+): ReadonlyMap<string, string> {
+  const names = new Map<string, string>();
+  for (const item of snapshot?.items ?? []) {
+    if (item.target.kind !== 'plugin' || item.listingName === undefined)
+      continue;
+    names.set(
+      listingKey(item.target.marketplaceId, item.target.pluginName),
+      item.listingName,
+    );
+  }
+  return names;
+}
+
 /**
  * Desktop marketplace rows merged with the cloud's public system catalogs at
  * PLUGIN identity (marketplace id + plugin name), not whole-marketplace
  * identity: the desktop row owns a plugin both report (its install state is
  * the account's truth), and a cloud plugin the desktop did not report stays
- * listed, so a partially synced marketplace never hides the rest of it.
+ * listed, so a partially synced marketplace never hides the rest of it. An
+ * installed row also owns the listing it was added from (`listingNames`,
+ * CAN-10033), unless the desktop still reports that listing itself.
  */
 export function mergeCatalogMarketplaces(
   desktop: readonly UnifiedMarketplaceInput[],
   cloud: readonly UnifiedMarketplaceInput[],
+  listingNames: ReadonlyMap<string, string> = new Map(),
 ): UnifiedMarketplaceInput[] {
   const cloudById = new Map(cloud.map((catalog) => [catalog.id, catalog]));
   const merged = desktop.map((marketplace): UnifiedMarketplaceInput => {
@@ -154,10 +182,22 @@ export function mergeCatalogMarketplaces(
     const cloudByKey = new Map(
       catalog.plugins.map((plugin) => [plugin.name, plugin]),
     );
+    const desktopNames = new Set(
+      marketplace.plugins.map((plugin) => plugin.name),
+    );
+    const cloudKeyFor = (pluginName: string): string => {
+      const listing = listingNames.get(listingKey(marketplace.id, pluginName));
+      return cloudByKey.has(pluginName) ||
+        listing === undefined ||
+        desktopNames.has(listing)
+        ? pluginName
+        : listing;
+    };
     const plugins = marketplace.plugins.map((plugin) => {
-      const cloudMatch = cloudByKey.get(plugin.name);
+      const key = cloudKeyFor(plugin.name);
+      const cloudMatch = cloudByKey.get(key);
       if (!cloudMatch) return plugin;
-      cloudByKey.delete(plugin.name);
+      cloudByKey.delete(key);
       if (
         marketplace.curated ||
         marketplace.id === CURATED_PLUGIN_MARKETPLACE_ID

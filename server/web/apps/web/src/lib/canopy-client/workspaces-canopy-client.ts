@@ -62,6 +62,7 @@ import type {
   VoiceCallPeerEvents,
 } from '@/lib/voice-mode/voice-call-peer';
 import { createWebRtcVoicePeer } from '@/lib/voice-mode/webrtc-voice-peer';
+import { createVoiceCallPresence } from '@/lib/voice-mode/voice-call-presence';
 import type { RemoteControlConnectionStatus } from '@canopy/protocol/remote-control/shell';
 import {
   CanopyClientError,
@@ -85,6 +86,7 @@ import {
   saveArtifactShareEmailPreference,
   saveInstallUpdateEmailPreference,
 } from '@/lib/canopy-client/account-notification-preferences';
+import { createVoiceModeCues } from '@canopy/ui-app/voice/voice-mode-cues';
 import { emptyRemoteControlShellState } from '@/components/remote-control/remote-control-types';
 import { buildShellCommandHandlers } from './remote-control-shell-commands';
 import {
@@ -287,6 +289,7 @@ const RELAYS_REMOTE: { [K in DomainEventName]: boolean } = {
   'worktree.activityChanged': true,
   // A directly controlled computer's automatic-retry state (CAN-7435).
   'chat.transientRetry': true,
+  'chat.gatewayTurnFailed': false,
   // A computer's script snapshot changed; the shared review
   // hook reloads on it.
   'scriptActions.changed': true,
@@ -1092,6 +1095,12 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
       createPeer: input.createVoicePeer ?? createWebRtcVoicePeer,
       newCallId: newVoiceCallId,
       reportError: reportVoiceModeError,
+      presence: createVoiceCallPresence(),
+      // The same sounds desktop voice mode plays, where the page can play
+      // sound at all.
+      ...(typeof AudioContext === 'undefined'
+        ? {}
+        : { cues: createVoiceModeCues(reportVoiceModeError) }),
     });
     const session = this.voiceModeSession;
     // Only the shared voice mode members; the session's link hooks stay here.
@@ -1099,6 +1108,9 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
       snapshot: () => session.snapshot(),
       subscribe: (listener) => session.subscribe(listener),
       level: () => session.level(),
+      outputLevel: () => session.outputLevel(),
+      answerProposal: (send) => session.answerProposal(send),
+      dismissFailure: () => session.dismissFailure(),
       attach: (composer) => session.attach(composer),
       start: (composer) => session.start(composer),
       stop: () => session.stop(),

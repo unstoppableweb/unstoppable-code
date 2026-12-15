@@ -17,9 +17,11 @@ import {
   isAutomationRunInput,
   type ChatQueueEntryGuard,
   type ChatQueueMutationResult,
+  type ChatQueueOwnershipPort,
   type ChatQueuePersistenceMutation,
   type ChatQueuePersistenceWrite,
 } from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
+import { evaluateTurnAdmission } from '@canopy/core-runtime/node/chat/queue/chat-turn-phase';
 import { withTurnEnd } from '@canopy/core-runtime/node/chat/state/lib/chat-turn-ends';
 import {
   isInputLedger,
@@ -271,6 +273,11 @@ export interface DaemonChatQueueServiceOptions {
    * passes none; the queue then releases nothing, as before.
    */
   readonly releaseWatcherAuthority?: (deliveryId: string) => void;
+  /**
+   * CAN-9909 D3: the canonical turn ownership the queue admits by and a
+   * park's wake check reads (OQ-4). Production passes none until D5a.
+   */
+  readonly ownership?: ChatQueueOwnershipPort;
 }
 
 export interface DaemonChatCommandFingerprintClaim {
@@ -802,7 +809,7 @@ function reconcileDaemonHostQueue(
     }
     await repository.transactWith(
       scope,
-      (current) => {
+      (current, _revision, transaction) => {
         const previous = current.runtimeByChatId[target.chatId] ?? {
           status: 'idle' as const,
           queuedMessageIds: [],
@@ -873,6 +880,48 @@ function reconcileDaemonHostQueue(
           }
           nextQueuedMessages.push(message);
           representedUserMessageIds.add(message.request.userMessageId);
+        }
+        // CAN-9909 D3: a row bound to a live launch attempt stays until its
+        // drain or a cancel, whatever this process's queue holds in memory:
+        // a parked or held (claimed, outcome unknown) row first in line, an
+        // AQ-6 queued send in its place.
+        const boundState = (
+          message: PersistedHostQueuedMessage,
+        ): string | undefined => {
+          const record = transaction.turnLaunchAttempts?.forMessage(
+            target.chatId,
+            message.request.userMessageId,
+          );
+          return record?.queueEntryId === message.id &&
+            !representedUserMessageIds.has(message.request.userMessageId) &&
+            !(
+              mutation?.type === 'cancel' &&
+              mutation.request.userMessageId === message.request.userMessageId
+            )
+            ? record.state
+            : undefined;
+        };
+        for (const head of [false, true]) {
+          const rows = (previous.queuedMessages ?? [])
+            .filter((message) => {
+              const state = boundState(message);
+              return head
+                ? state === 'parked' || state === 'claimed'
+                : state === 'admitted';
+            })
+            .map((message) => {
+              const row = { ...message };
+              delete row.dispatching;
+              return row;
+            });
+          const ids = rows.map(({ id }) => id);
+          if (head) {
+            nextQueuedMessages.unshift(...rows);
+            nextQueuedMessageIds.unshift(...ids);
+          } else {
+            nextQueuedMessages.push(...rows);
+            nextQueuedMessageIds.push(...ids);
+          }
         }
         // Preserve live canonical turn statuses (`starting`, `streaming`,
         // `awaiting_input`, `completing`) the way desktop's
@@ -1161,6 +1210,95 @@ function hydratePersistedQueueForChat(
       );
     }
   }
+}
+
+/**
+ * CAN-9909 D3 (OQ-4): the waking turn a launch attempt parks behind, read
+ * from the daemon queue's own canonical ownership; none without one.
+ */
+export function daemonChatQueueWakeBlocker(
+  ownership: ChatQueueOwnershipPort | undefined,
+): (key: {
+  readonly scope: ScopeKey;
+  readonly chatId: string;
+}) => { readonly turnId: string } | undefined {
+  return ({ scope, chatId }) => {
+    if (!ownership?.isBound()) return undefined;
+    const verdict = evaluateTurnAdmission(
+      ownership.getSnapshot({ ...scope, chatId }),
+    );
+    const wake =
+      verdict.kind === 'blocked'
+        ? verdict.blockers.find(
+            (blocker) =>
+              blocker.kind === 'receipt-foreground' ||
+              blocker.kind === 'committed-foreground',
+          )
+        : undefined;
+    return wake && 'turnId' in wake ? { turnId: wake.turnId } : undefined;
+  };
+}
+
+/**
+ * CAN-9909 D3: the queue row a park commits with the attempt, first in line
+ * ahead of every later send. A dequeued send keeps its own row (identity,
+ * origin, settings, original time); a direct send gets one from its
+ * committed prompt. Undefined when the chat or the prompt is gone.
+ */
+export function daemonChatQueueHandBack(
+  now: () => number = Date.now,
+): (
+  current: ChatState,
+  record: { readonly chatId: string; readonly messageId: string },
+  scope: ScopeKey,
+) => { queueEntryId: string; mutations: ChatMutation[] } | undefined {
+  return (current, { chatId, messageId }, scope) => {
+    const tab = current.tabsFile.tabs.find(
+      (candidate) => candidate.id === chatId && candidate.kind !== 'file',
+    );
+    const prompt = tab?.messages.find(({ id }) => id === messageId);
+    const runtime = current.runtimeByChatId[chatId] ?? {
+      status: 'idle' as const,
+      queuedMessageIds: [],
+    };
+    const rows = runtime.queuedMessages ?? [];
+    const kept = rows.find((row) => row.request.userMessageId === messageId);
+    const text = prompt?.blocks.find((block) => block.type === 'text');
+    if (!tab || (!kept && (!prompt || text?.type !== 'text'))) return undefined;
+    const row: PersistedHostQueuedMessage = {
+      ...(kept ?? {
+        id: randomUUID(),
+        request: {
+          projectId: scope.projectId,
+          worktreeId: scope.worktreeId,
+          chatId,
+          userMessageId: messageId,
+          text: text?.type === 'text' ? text.text : '',
+        },
+        origin: 'desktop' as const,
+        enqueuedAtMs: prompt?.timestamp ?? now(),
+      }),
+    };
+    delete row.dispatching;
+    return {
+      queueEntryId: row.id,
+      mutations: [
+        {
+          type: 'runtime.patched',
+          chatId,
+          runtime: {
+            ...runtime,
+            queuedMessageIds: [
+              row.id,
+              ...runtime.queuedMessageIds.filter((id) => id !== row.id),
+            ],
+            queuedMessages: [row, ...rows.filter(({ id }) => id !== row.id)],
+            lastActivityAt: now(),
+          },
+        },
+      ],
+    };
+  };
 }
 
 /** The fail-closed execution every daemon queue runs with today. */
@@ -1768,6 +1906,7 @@ export function createDaemonChatQueueService(
     ...(options.releaseWatcherAuthority && {
       releaseWatcherAuthority: options.releaseWatcherAuthority,
     }),
+    ...(options.ownership && { ownership: options.ownership }),
     persistRuntime: reconcileDaemonHostQueue(options.repository, now),
     hasCommittedMessage: (target, userMessageId): Promise<boolean> =>
       options.repository.hasMessage(

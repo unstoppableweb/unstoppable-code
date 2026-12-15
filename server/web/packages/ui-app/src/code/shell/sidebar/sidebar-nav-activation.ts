@@ -6,9 +6,10 @@ export interface SidebarNavItemActivation {
   readonly onSelect?: () => void;
   /**
    * Returns the current row's section to its root, the same as entering it
-   * fresh. The host asks its unsaved-changes guard first.
+   * fresh. The host asks its unsaved-changes guard first. `attention` is
+   * whether the row's dot showed: the root must then show what it points at.
    */
-  readonly onReturnToRoot?: () => void;
+  readonly onReturnToRoot?: (attention: boolean) => void;
 }
 
 /**
@@ -19,9 +20,10 @@ export interface SidebarNavItemActivation {
  */
 export function activateSidebarNavItem(
   activation: SidebarNavItemActivation,
+  attention = false,
 ): void {
   if (activation.active === true && activation.onReturnToRoot) {
-    activation.onReturnToRoot();
+    activation.onReturnToRoot(attention);
     return;
   }
   activation.onSelect?.();

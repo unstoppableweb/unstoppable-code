@@ -20,6 +20,9 @@ export const CoreIntegrationCredentialSetParamsSchema = z.strictObject({
     .string()
     .regex(/^[a-f0-9]{64}$/)
     .optional(),
+  // Create-if-absent (CAN-10232): a current stored copy is left unchanged.
+  // Hosts that cannot honor it refuse; a daemon predating it rejects the field.
+  ifAbsent: z.boolean().optional(),
 });
 export const CoreIntegrationCredentialClearParamsSchema = z.strictObject({
   credentialKind: IntegrationCredentialKindSchema,

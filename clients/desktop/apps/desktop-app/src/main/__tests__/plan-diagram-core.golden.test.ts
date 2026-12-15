@@ -35,6 +35,17 @@ import {
   createRendererRelay,
   type RendererRelayEvent,
 } from '../canopy-runtime/renderer-relay/relay';
+import type * as InProcessPlanWrites from './helpers/in-process-plan-writes';
+
+// No daemon process here: tracked-plans writes run the daemon's own writer in
+// process (CAN-9910).
+jest.mock('../lib/daemon-plan-write-route', () =>
+  jest
+    .requireActual<
+      typeof InProcessPlanWrites
+    >('./helpers/in-process-plan-writes')
+    .inProcessPlanWriteRoute(),
+);
 
 jest.setTimeout(60_000);
 

@@ -61,14 +61,40 @@ export const AgentSentMarker = memo(function AgentSentMarker({
       >
         Sent by {agentSent.clientName}
       </span>
-      {agentSent.verified ? null : (
-        <span
-          data-testid="agent-sent-marker-unverified"
-          className="shrink-0 fg-warning"
-        >
-          Unverified app
-        </span>
-      )}
+      {agentSent.verified ? null : <AgentSentUnverifiedLabel />}
     </span>
   );
 });
+
+/**
+ * The `Unverified app` warning. The full marker shows it beside the app's
+ * name; `compact` shows it alone, in the title row of a bubble that
+ * continues an unverified app's run (`useAgentSentUnverifiedContinuation`),
+ * so the warning does not scroll away with the run's first bubble. Compact
+ * wraps it in the meta row the full marker's row gives it, so the warning
+ * tone sits on the inner span alone, as in the full marker.
+ */
+export function AgentSentUnverifiedLabel({
+  compact = false,
+}: {
+  compact?: boolean;
+}): JSX.Element {
+  const label = (
+    <span
+      data-testid="agent-sent-marker-unverified"
+      className="shrink-0 fg-warning"
+    >
+      Unverified app
+    </span>
+  );
+  return compact ? (
+    <span
+      data-testid="agent-sent-continuation-unverified"
+      className={`pb-1 flex min-w-0 items-center ${CHAT_META_TEXT_CLASS}`}
+    >
+      {label}
+    </span>
+  ) : (
+    label
+  );
+}

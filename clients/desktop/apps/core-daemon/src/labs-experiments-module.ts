@@ -19,11 +19,44 @@ import { LABS_EXPERIMENTS_VERSION_HEADER } from '@canopy/protocol/experiments';
 import {
   LabsExperimentError,
   LabsExperimentsService,
-  labsExperimentRegistry,
-  labsExperimentStorageDependencies,
+  createLabsStorage,
   type LabsAccountSession,
+  type LabsStorage,
   type LabsExperimentsDependencies,
-} from './labs-experiments-service';
+} from '@canopy/core-runtime/node/labs';
+import { flushDirectory } from '@canopy/core-platform/directory-flush';
+import { trackDesktopLocalSandboxAvailabilityWrite } from '@canopy/core-platform/local-sandbox/labs-choice';
+import { noteDesktopLocalSandboxChoices } from '@canopy/core-platform/local-sandbox/labs-choice-cache';
+import {
+  LocalSandboxStateError,
+  readSandboxJson,
+  sandboxStateFile,
+  sandboxStateOperation,
+} from '@canopy/core-platform/local-sandbox/state-files';
+import {
+  LABS_EXPERIMENTS,
+  parseLabsExperimentFixtures,
+  validateLabsExperiments,
+  type LabsExperiment,
+} from '@canopy/desktop-shared/lib/labs-experiments';
+
+export { LabsExperimentsService };
+declare const __CANOPY_E2E__: boolean | undefined;
+
+export function labsExperimentRegistry(): readonly LabsExperiment[] {
+  if (
+    typeof __CANOPY_E2E__ !== 'undefined' &&
+    __CANOPY_E2E__ &&
+    process.env.CANOPY_E2E_LABS_EXPERIMENTS
+  )
+    return [
+      ...LABS_EXPERIMENTS,
+      ...parseLabsExperimentFixtures(
+        JSON.parse(process.env.CANOPY_E2E_LABS_EXPERIMENTS),
+      ),
+    ];
+  return LABS_EXPERIMENTS;
+}
 
 type Session = LabsAccountSession & {
   accountId?: string;
@@ -47,7 +80,26 @@ class LabsCloudError extends Error {
     super(`Experiment choices request failed (${status ?? 'refused'}).`);
   }
 }
-/** Labs on core-daemon (CAN-9905): sole Labs store writer; main mirrors it. */
+/** core-runtime's Labs store over core-platform's generic host primitives. */
+export function createDaemonLabsStorage(dataRoot: string): LabsStorage {
+  return createLabsStorage(dataRoot, {
+    flushDirectory: async (dir) => {
+      await flushDirectory(dir);
+    },
+    sandbox: {
+      operation: sandboxStateOperation,
+      stateFile: sandboxStateFile,
+      readJson: readSandboxJson,
+      invalid: (message) =>
+        new LocalSandboxStateError('invalid_sandbox_state', message),
+      isInvalid: (error) =>
+        error instanceof LocalSandboxStateError &&
+        error.code === 'invalid_sandbox_state',
+    },
+    noteChoices: noteDesktopLocalSandboxChoices,
+  });
+}
+/** Labs on core-daemon (CAN-9905): composes the Labs store; main mirrors it. */
 export function createDaemonLabsExperimentsModule(options: {
   readonly dataRoot: string;
   readonly evaluator: FeatureFlagEvaluator;
@@ -77,7 +129,8 @@ export function createDaemonLabsExperimentsModule(options: {
     if (status !== null && status >= 200 && status < 300) return result?.body;
     throw new LabsCloudError(status);
   };
-  const storage = labsExperimentStorageDependencies(options.dataRoot);
+  const { dataRoot } = options;
+  const storage = createDaemonLabsStorage(dataRoot);
   // Writes wait for start(); settle() refuses any not yet admitted.
   let own: (owned: boolean) => void = () => undefined;
   const owned = new Promise<boolean>((resolve) => (own = resolve));
@@ -85,6 +138,12 @@ export function createDaemonLabsExperimentsModule(options: {
   let [started, stopped, session] = [false, false, UNREAD as Session];
   const deps: LabsExperimentsDependencies = {
     ...storage,
+    trackSandboxAvailabilityWrite: (write) =>
+      trackDesktopLocalSandboxAvailabilityWrite(dataRoot, write),
+    // Electron main mirrors Early access from the snapshot it receives.
+    mirror: (): void => undefined,
+    validateRegistry: (entries) =>
+      validateLabsExperiments(entries as readonly LabsExperiment[], true),
     write: async (...args) => {
       if (!(await owned) || stopped)
         throw new Error('Labs storage is not owned.');

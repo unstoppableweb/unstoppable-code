@@ -165,6 +165,10 @@ import {
 } from '../electron/launchCanopy.mjs';
 import { seedInnerPanelLayout } from '../electron/seeders/seedInnerPanelLayout.mjs';
 import {
+  buildApprovalRule,
+  seedWorkspaceApprovals,
+} from '../electron/seeders/seedWorkspaceApprovals.mjs';
+import {
   collectLeaves,
   getLayout,
   movePanelViaApi,
@@ -9208,6 +9212,22 @@ export function buildFrameSmoothnessStreamText(marker, characters) {
   return text.slice(0, Math.max(0, characters - suffix.length)) + suffix;
 }
 
+// Both mock streams read a synthetic script's output between steps. Without
+// a rule in the temporary workspace the reply waits on an approval card,
+// so the typing probe never overlaps any subsequent output.
+function seedStreamOutputRule(userDataDir, workspaceId) {
+  seedWorkspaceApprovals({
+    userDataDir,
+    workspaceId,
+    rules: [
+      buildApprovalRule({
+        behavior: 'allow',
+        target: { kind: 'mcp', server: 'canopy', tool: 'GetScriptOutput' },
+      }),
+    ],
+  });
+}
+
 /**
  * The frame-smoothness fixture: the stress transcript (one long transcript
  * and a lean sibling in Default cowork), a loaded worktree with persisted
@@ -9227,6 +9247,7 @@ async function prepareFrameSmoothness(userDataDir, config) {
     finalBytes: config.stressTranscriptFinalBytes,
     providerType: 'claude',
   });
+  seedStreamOutputRule(userDataDir, fixture.workspaceId);
   const index = JSON.parse(readFileSync(indexPath, 'utf8'));
   index.workspaces = [
     ...index.workspaces,
@@ -15711,6 +15732,7 @@ export function buildStreamTypingConversation(config) {
 
 async function prepareChatStreamTyping(userDataDir, config) {
   seedWorkspace(userDataDir);
+  seedStreamOutputRule(userDataDir, WORKSPACE_ID);
   seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,

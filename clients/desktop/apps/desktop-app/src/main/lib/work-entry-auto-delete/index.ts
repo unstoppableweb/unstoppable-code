@@ -382,7 +382,7 @@ async function recurringAutomation(
       ),
   );
   return activity
-    ? `the scheduled automation “${activity.name}” runs repeatedly in this ${candidate.worktree ? 'worktree' : 'work entry'}, so it would never be idle. Remove or retarget the automation first`
+    ? `the scheduled workflow “${activity.name}” runs repeatedly in this ${candidate.worktree ? 'worktree' : 'work entry'}, so it would never be idle. Remove or retarget the workflow first`
     : undefined;
 }
 

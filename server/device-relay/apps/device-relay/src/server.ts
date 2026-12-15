@@ -9,19 +9,27 @@ import type { Duplex } from 'node:stream';
 
 import {
   decodeDeviceRelayDataFrame,
+  decodeDeviceRelayLiveShareDataFrame,
   deviceKindOrDefault,
+  deviceRelayLiveShareGrant,
+  deviceRelayLiveShareRevocationsUrl,
   DEVICE_RELAY_CLOSE_CODES,
   DEVICE_RELAY_FEATURE_DEVICE_KIND,
+  DEVICE_RELAY_FEATURE_LIVE_SHARE,
+  DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_KIND,
+  DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES,
   DEVICE_RELAY_CONNECT_PATH,
   DEVICE_RELAY_SHUTDOWN_REASON,
   DEVICE_RELAY_MIN_DATA_PAYLOAD_BYTES,
   DEVICE_RELAY_SUBPROTOCOL,
   deviceRelayTokenFromSubprotocols,
   encodeDeviceRelayDataFrame,
+  encodeDeviceRelayLiveShareDataFrame,
   parseDeviceRelayClientMessage,
   type DeviceRelayCloseCode,
   type DeviceRelayDeviceInfo,
   type DeviceRelayErrorCode,
+  type DeviceRelayLiveShareGrant,
   type DeviceRelayServerMessage,
   type DeviceRelayTokenClaims,
 } from '@canopy/protocol/device-relay';
@@ -29,7 +37,9 @@ import { WebSocket, WebSocketServer, type RawData } from 'ws';
 
 import {
   DEFAULT_DEVICE_RELAY_MEMORY_BUDGET_BYTES,
+  DEFAULT_MAX_LIVE_SHARE_VIEWERS_PER_HOST,
   MAX_HELD_MESSAGES,
+  MAX_LIVE_SHARE_SOCKETS_PER_GRANT,
   MIN_CLIENT_DATA_FRAME_BYTES,
   MIN_CLIENT_TEXT_MESSAGE_BYTES,
   resolveDeviceRelayLimits,
@@ -44,6 +54,7 @@ import {
 } from './rate-limit';
 import {
   createRevocationList,
+  LIVE_SHARE_GRANT_REVOCATIONS,
   REVOCATION_LIST_BYTES,
   type RevocationMatch,
   type RevocationPullOptions,
@@ -122,6 +133,13 @@ export interface DeviceRelayServerOptions {
    * tokens only for their signature and expiry, as before.
    */
   revocations?: RevocationPullOptions;
+  /**
+   * The live-share kill switch (CAN-10166): accept live-share viewer tokens
+   * and route them to the host device their grant names. Off by default.
+   * Needs `revocations`, whose endpoint's sibling lists revoked grants, so a
+   * revoked viewer's socket closes promptly.
+   */
+  liveShareEnabled?: boolean;
 }
 
 export interface DeviceRelayServer {
@@ -137,6 +155,14 @@ export interface DeviceRelayServer {
 interface DeviceSession {
   userId: string;
   device: DeviceRelayDeviceInfo;
+  /** What the device advertised in `hello` or its latest `device.update`. */
+  features: ReadonlySet<string>;
+  /**
+   * The grant of a live-share viewer socket, from its verified token; null
+   * for an account's own device. A viewer is registered apart from every
+   * account's devices and only ever meets this grant's host.
+   */
+  liveShare: DeviceRelayLiveShareGrant | null;
 }
 
 /** Why a connection is not being read. */
@@ -249,6 +275,16 @@ function deviceKey(userId: string, deviceId: string): string {
   return `${userId}\u0000${deviceId}`;
 }
 
+/** A live-share viewer socket: one per grant and viewer device. */
+function viewerKey(grantId: string, deviceId: string): string {
+  return `${grantId}\u0000${deviceId}`;
+}
+
+/** A host's presence key for a viewer; never a bare device ID. */
+function viewerPresenceKey(grantId: string, deviceId: string): string {
+  return `live-share\u0000${grantId}\u0000${deviceId}`;
+}
+
 function listen(server: Server, port: number, host: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const onError = (error: Error): void => reject(error);
@@ -287,6 +323,24 @@ export async function createDeviceRelayServer(
     options.revocations === undefined
       ? null
       : createRevocationList(options.revocations, logger, now);
+  const liveShareEnabled = options.liveShareEnabled === true;
+  if (liveShareEnabled && options.revocations === undefined) {
+    throw new Error(
+      'Live share needs the revocation pull, so a revoked grant closes its sockets.',
+    );
+  }
+  const grantRevocationList =
+    liveShareEnabled && options.revocations !== undefined
+      ? createRevocationList(
+          {
+            ...options.revocations,
+            url: deviceRelayLiveShareRevocationsUrl(options.revocations.url),
+          },
+          logger,
+          now,
+          LIVE_SHARE_GRANT_REVOCATIONS,
+        )
+      : null;
   const memoryBudgetBytes =
     options.memoryBudgetBytes ?? DEFAULT_DEVICE_RELAY_MEMORY_BUDGET_BYTES;
   const limits = resolveDeviceRelayLimits(
@@ -296,9 +350,14 @@ export async function createDeviceRelayServer(
       ...(options.maxDevicesPerAccount === undefined
         ? {}
         : { maxDevicesPerAccount: options.maxDevicesPerAccount }),
+      maxLiveShareViewersPerHost: liveShareEnabled
+        ? (options.limits?.maxLiveShareViewersPerHost ??
+          DEFAULT_MAX_LIVE_SHARE_VIEWERS_PER_HOST)
+        : 0,
     },
-    // The revoked-token list is held beside the connection buffers.
-    revocationList === null ? 0 : REVOCATION_LIST_BYTES,
+    // The revoked-token lists are held beside the connection buffers.
+    (revocationList === null ? 0 : REVOCATION_LIST_BYTES) +
+      (grantRevocationList === null ? 0 : REVOCATION_LIST_BYTES),
   );
   const helloTimeoutMs = options.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS;
   const maxMissedPongs = options.maxMissedPongs ?? DEFAULT_MAX_MISSED_PONGS;
@@ -331,6 +390,10 @@ export async function createDeviceRelayServer(
   /** Keyed by {@link deviceKey}. */
   const devices = new Map<string, RelayConnection>();
   const userDevices = new Map<string, Set<RelayConnection>>();
+  /** Live-share viewer sockets, keyed by {@link viewerKey}. */
+  const viewers = new Map<string, RelayConnection>();
+  /** Viewer sockets by the {@link deviceKey} of the host their grant names. */
+  const hostViewers = new Map<string, Set<RelayConnection>>();
   /** Senders paused until the relay total drains. */
   const relayWaiting = new Set<RelayConnection>();
   let totalQueued = 0;
@@ -510,8 +573,14 @@ export async function createDeviceRelayServer(
     message: DeviceRelayServerMessage,
   ): void => {
     sendMessage(recipient, message);
-    if (message.type === 'peer.online') recipient.announced.add(deviceId);
-    else recipient.announced.delete(deviceId);
+    if (
+      message.type === 'peer.online' ||
+      message.type === 'live-share.peer.online'
+    ) {
+      recipient.announced.add(deviceId);
+    } else {
+      recipient.announced.delete(deviceId);
+    }
   };
 
   /**
@@ -534,7 +603,11 @@ export async function createDeviceRelayServer(
       deliverPresence(recipient, deviceId, message);
       return;
     }
-    if (message.type === 'peer.offline' && !recipient.announced.has(deviceId)) {
+    if (
+      (message.type === 'peer.offline' ||
+        message.type === 'live-share.peer.offline') &&
+      !recipient.announced.has(deviceId)
+    ) {
       recipient.pendingPresence.delete(deviceId);
       return;
     }
@@ -556,6 +629,205 @@ export async function createDeviceRelayServer(
     for (const peer of peersOf(session)) {
       notifyPresence(peer, session.device.deviceId, message);
     }
+  };
+
+  // ---------------------------------------------------------------------
+  // Live share (CAN-10166)
+  // ---------------------------------------------------------------------
+
+  /**
+   * Whether an account's own device serves live-share viewers now: a desktop
+   * (hosts are desktops, CAN-10118 D23) that advertised live share.
+   */
+  const servesLiveShare = (connection: RelayConnection): boolean =>
+    liveShareEnabled &&
+    !connection.closing &&
+    connection.session !== null &&
+    connection.session.liveShare === null &&
+    deviceKindOrDefault(connection.session.device) === 'desktop' &&
+    connection.session.features.has(DEVICE_RELAY_FEATURE_LIVE_SHARE);
+
+  /** The host a viewer's grant names, while it serves live share. */
+  const hostOf = (grant: DeviceRelayLiveShareGrant): RelayConnection | null => {
+    const host = devices.get(deviceKey(grant.hostUserId, grant.hostDeviceId));
+    return host !== undefined && servesLiveShare(host) ? host : null;
+  };
+
+  const announceViewerToHost = (
+    host: RelayConnection,
+    viewer: DeviceSession,
+    grant: DeviceRelayLiveShareGrant,
+  ): void => {
+    notifyPresence(
+      host,
+      viewerPresenceKey(grant.grantId, viewer.device.deviceId),
+      {
+        type: 'live-share.peer.online',
+        grantId: grant.grantId,
+        userId: viewer.userId,
+        peer: viewer.device,
+      },
+    );
+  };
+
+  /** Tells a host and its viewers about each other, once it serves live share. */
+  const introduceHost = (
+    host: RelayConnection,
+    hostSession: DeviceSession,
+  ): void => {
+    const key = deviceKey(hostSession.userId, hostSession.device.deviceId);
+    for (const viewer of hostViewers.get(key) ?? []) {
+      const viewerSession = viewer.session;
+      if (viewerSession?.liveShare == null) continue;
+      announceViewerToHost(host, viewerSession, viewerSession.liveShare);
+      notifyPresence(viewer, hostSession.device.deviceId, {
+        type: 'peer.online',
+        peer: hostSession.device,
+      });
+    }
+  };
+
+  /**
+   * Tells a host's viewers it went offline or stopped serving them, and
+   * forgets what the host was told about them, so serving again announces
+   * them afresh.
+   */
+  const hostGone = (
+    hostSession: DeviceSession,
+    host: RelayConnection | null = null,
+  ): void => {
+    const key = deviceKey(hostSession.userId, hostSession.device.deviceId);
+    for (const viewer of hostViewers.get(key) ?? []) {
+      notifyPresence(viewer, hostSession.device.deviceId, {
+        type: 'peer.offline',
+        deviceId: hostSession.device.deviceId,
+      });
+      const grant = viewer.session?.liveShare;
+      if (host !== null && grant != null && viewer.session !== null) {
+        const presenceKey = viewerPresenceKey(
+          grant.grantId,
+          viewer.session.device.deviceId,
+        );
+        host.announced.delete(presenceKey);
+        host.pendingPresence.delete(presenceKey);
+      }
+    }
+  };
+
+  const unregisterViewer = (
+    connection: RelayConnection,
+    session: DeviceSession,
+    grant: DeviceRelayLiveShareGrant,
+    announceOffline: boolean,
+  ): void => {
+    const key = viewerKey(grant.grantId, session.device.deviceId);
+    if (viewers.get(key) !== connection) return;
+    viewers.delete(key);
+    const hostKey = deviceKey(grant.hostUserId, grant.hostDeviceId);
+    const siblings = hostViewers.get(hostKey);
+    siblings?.delete(connection);
+    if (siblings?.size === 0) hostViewers.delete(hostKey);
+    const host = hostOf(grant);
+    if (announceOffline && host !== null) {
+      notifyPresence(
+        host,
+        viewerPresenceKey(grant.grantId, session.device.deviceId),
+        {
+          type: 'live-share.peer.offline',
+          grantId: grant.grantId,
+          deviceId: session.device.deviceId,
+        },
+      );
+    }
+  };
+
+  const registerViewer = (
+    connection: RelayConnection,
+    session: DeviceSession,
+    grant: DeviceRelayLiveShareGrant,
+  ): void => {
+    const { deviceId } = session.device;
+    const key = viewerKey(grant.grantId, deviceId);
+    const hostKey = deviceKey(grant.hostUserId, grant.hostDeviceId);
+    const previous = viewers.get(key);
+    const ofHost = hostViewers.get(hostKey) ?? new Set<RelayConnection>();
+    let ofGrant = 0;
+    for (const other of ofHost) {
+      if (other.session?.liveShare?.grantId === grant.grantId) ofGrant += 1;
+    }
+    if (previous === undefined && ofGrant >= MAX_LIVE_SHARE_SOCKETS_PER_GRANT) {
+      logger.warn(
+        'device relay refused a live-share viewer over the grant limit',
+        {
+          deviceId,
+        },
+      );
+      fail(
+        connection,
+        'too_many_devices',
+        `A live share can be watched from at most ${MAX_LIVE_SHARE_SOCKETS_PER_GRANT} devices at once.`,
+        DEVICE_RELAY_CLOSE_CODES.tooManyDevices,
+      );
+      return;
+    }
+    if (
+      previous === undefined &&
+      ofHost.size >= limits.maxLiveShareViewersPerHost
+    ) {
+      logger.warn(
+        'device relay refused a live-share viewer over the host limit',
+        {
+          deviceId,
+        },
+      );
+      fail(
+        connection,
+        'too_many_devices',
+        `A computer can serve at most ${limits.maxLiveShareViewersPerHost} live-share viewers at once.`,
+        DEVICE_RELAY_CLOSE_CODES.tooManyDevices,
+      );
+      return;
+    }
+    if (previous !== undefined && previous.session !== null) {
+      // The replacement announces itself with `live-share.peer.online`.
+      unregisterViewer(previous, previous.session, grant, false);
+      fail(
+        previous,
+        'replaced',
+        'Another connection for this device replaced this one.',
+        DEVICE_RELAY_CLOSE_CODES.replaced,
+      );
+    }
+    connection.session = session;
+    connection.registeredAt = clock();
+    viewers.set(key, connection);
+    const siblings = hostViewers.get(hostKey) ?? new Set();
+    siblings.add(connection);
+    hostViewers.set(hostKey, siblings);
+
+    const host = hostOf(grant);
+    const hostDevice = host?.session?.device;
+    sendMessage(connection, {
+      type: 'ready',
+      deviceId,
+      peers: hostDevice === undefined ? [] : [hostDevice],
+      features: [
+        DEVICE_RELAY_FEATURE_DEVICE_KIND,
+        DEVICE_RELAY_FEATURE_LIVE_SHARE,
+      ],
+      ...(options.maxConnectionAgeMs === undefined
+        ? {}
+        : { maxConnectionAgeMs: options.maxConnectionAgeMs }),
+    });
+    if (host !== null && hostDevice !== undefined) {
+      connection.announced.add(hostDevice.deviceId);
+      announceViewerToHost(host, session, grant);
+    }
+    logger.info('device relay live-share viewer connected', {
+      deviceId,
+      hostDeviceId: grant.hostDeviceId,
+      hostOnline: host !== null,
+    });
   };
 
   const clearHelloTimer = (connection: RelayConnection): void => {
@@ -599,6 +871,10 @@ export async function createDeviceRelayServer(
   ): void => {
     const session = connection.session;
     if (session === null) return;
+    if (session.liveShare !== null) {
+      unregisterViewer(connection, session, session.liveShare, announceOffline);
+      return;
+    }
     const { deviceId } = session.device;
     const key = deviceKey(session.userId, deviceId);
     if (devices.get(key) !== connection) return;
@@ -608,6 +884,12 @@ export async function createDeviceRelayServer(
     if (siblings?.size === 0) userDevices.delete(session.userId);
     if (announceOffline) {
       broadcastToPeers(session, { type: 'peer.offline', deviceId });
+    }
+    if (
+      liveShareEnabled &&
+      session.features.has(DEVICE_RELAY_FEATURE_LIVE_SHARE)
+    ) {
+      hostGone(session);
     }
   };
 
@@ -660,13 +942,16 @@ export async function createDeviceRelayServer(
       type: 'ready',
       deviceId,
       peers: peerDevices,
-      features: [DEVICE_RELAY_FEATURE_DEVICE_KIND],
+      features: liveShareEnabled
+        ? [DEVICE_RELAY_FEATURE_DEVICE_KIND, DEVICE_RELAY_FEATURE_LIVE_SHARE]
+        : [DEVICE_RELAY_FEATURE_DEVICE_KIND],
       ...(options.maxConnectionAgeMs === undefined
         ? {}
         : { maxConnectionAgeMs: options.maxConnectionAgeMs }),
     });
     for (const peer of peerDevices) connection.announced.add(peer.deviceId);
     broadcastToPeers(session, { type: 'peer.online', peer: session.device });
+    if (servesLiveShare(connection)) introduceHost(connection, session);
     logger.info('device relay device connected', {
       deviceId,
       peerCount: peers.length,
@@ -715,7 +1000,15 @@ export async function createDeviceRelayServer(
       return;
     }
     clearHelloTimer(connection);
-    register(connection, { userId: connection.claims.userId, device });
+    const grant = deviceRelayLiveShareGrant(connection.claims);
+    const session: DeviceSession = {
+      userId: connection.claims.userId,
+      device,
+      features: new Set(grant === null ? (message.features ?? []) : []),
+      liveShare: grant,
+    };
+    if (grant === null) register(connection, session);
+    else registerViewer(connection, session, grant);
   };
 
   const handleControlMessage = (
@@ -755,7 +1048,21 @@ export async function createDeviceRelayServer(
           return;
         }
         session.device = device;
+        if (session.liveShare !== null) {
+          const host = hostOf(session.liveShare);
+          if (host !== null)
+            announceViewerToHost(host, session, session.liveShare);
+          return;
+        }
+        const servedBefore = servesLiveShare(connection);
+        session.features = new Set(message.features ?? []);
+        const servesNow = servesLiveShare(connection);
         broadcastToPeers(session, { type: 'peer.online', peer: device });
+        if (servesNow) {
+          introduceHost(connection, session);
+        } else if (servedBefore) {
+          hostGone(session, connection);
+        }
         return;
       }
       case 'hello':
@@ -764,11 +1071,104 @@ export async function createDeviceRelayServer(
     }
   };
 
+  /**
+   * A viewer's frame: only to its grant's host, while it serves live share,
+   * re-framed with the grant and the viewer's device so the host always knows
+   * whose frame it is.
+   */
+  const forwardViewerFrame = (
+    connection: RelayConnection,
+    session: DeviceSession,
+    grant: DeviceRelayLiveShareGrant,
+    data: Buffer,
+  ): void => {
+    const frame = decodeDeviceRelayDataFrame(data);
+    if (
+      frame === null ||
+      frame.payload.byteLength < DEVICE_RELAY_MIN_DATA_PAYLOAD_BYTES ||
+      frame.payload.byteLength > DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES
+    ) {
+      replyError(connection, 'invalid_message', 'Malformed data frame.');
+      return;
+    }
+    const host = frame.deviceId === grant.hostDeviceId ? hostOf(grant) : null;
+    if (
+      host === null ||
+      !enqueue(
+        host,
+        'binary',
+        Buffer.from(
+          encodeDeviceRelayLiveShareDataFrame(
+            grant.grantId,
+            session.device.deviceId,
+            frame.payload,
+          ),
+        ),
+      )
+    ) {
+      reply(connection, { type: 'undeliverable', deviceId: frame.deviceId });
+      return;
+    }
+    applyBackpressure(connection, host);
+  };
+
+  /**
+   * A host's live-share frame: only to a viewer registered for that grant
+   * whose verified token names this host account and device.
+   */
+  const forwardHostFrame = (
+    connection: RelayConnection,
+    session: DeviceSession,
+    data: Buffer,
+  ): void => {
+    const frame = servesLiveShare(connection)
+      ? decodeDeviceRelayLiveShareDataFrame(data)
+      : null;
+    if (
+      frame === null ||
+      frame.payload.byteLength < DEVICE_RELAY_MIN_DATA_PAYLOAD_BYTES
+    ) {
+      replyError(connection, 'invalid_message', 'Malformed data frame.');
+      return;
+    }
+    const viewer = viewers.get(viewerKey(frame.grantId, frame.deviceId));
+    const grant = viewer?.session?.liveShare ?? null;
+    if (
+      viewer === undefined ||
+      grant === null ||
+      grant.hostUserId !== session.userId ||
+      grant.hostDeviceId !== session.device.deviceId ||
+      !enqueue(
+        viewer,
+        'binary',
+        Buffer.from(
+          encodeDeviceRelayDataFrame(session.device.deviceId, frame.payload),
+        ),
+      )
+    ) {
+      reply(connection, {
+        type: 'live-share.undeliverable',
+        grantId: frame.grantId,
+        deviceId: frame.deviceId,
+      });
+      return;
+    }
+    applyBackpressure(connection, viewer);
+  };
+
   const forwardDataFrame = (
     connection: RelayConnection,
     session: DeviceSession,
     data: Buffer,
   ): void => {
+    if (session.liveShare !== null) {
+      forwardViewerFrame(connection, session, session.liveShare, data);
+      return;
+    }
+    if (data[0] === DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_KIND) {
+      forwardHostFrame(connection, session, data);
+      return;
+    }
     const frame = decodeDeviceRelayDataFrame(data);
     if (
       frame === null ||
@@ -1089,7 +1489,26 @@ export async function createDeviceRelayServer(
       return;
     }
     const { claims } = verification;
-    if (revocationList?.isRevoked(claims) === true) {
+    const grant = deviceRelayLiveShareGrant(claims);
+    if (grant !== null && !liveShareEnabled) {
+      logger.warn('device relay upgrade rejected', {
+        reason: 'live_share_disabled',
+      });
+      refuseUpgrade(socket, 401, 'Unauthorized');
+      return;
+    }
+    // An owner reaches their own devices with an ordinary token.
+    if (grant !== null && grant.hostUserId === claims.userId) {
+      logger.warn('device relay upgrade rejected', {
+        reason: 'live_share_own_account',
+      });
+      refuseUpgrade(socket, 401, 'Unauthorized');
+      return;
+    }
+    if (
+      revocationList?.isRevoked(claims) === true ||
+      grantRevocationList?.isRevoked(claims) === true
+    ) {
       logger.warn('device relay upgrade rejected', { reason: 'revoked' });
       refuseUpgrade(socket, 401, 'Unauthorized');
       return;
@@ -1166,6 +1585,13 @@ export async function createDeviceRelayServer(
             revocationListAgeMs: revocationList.ageMs(),
             revocationListEntries: revocationList.size(),
           }),
+      ...(grantRevocationList === null
+        ? {}
+        : {
+            liveShareViewers: viewers.size,
+            grantRevocationListAgeMs: grantRevocationList.ageMs(),
+            grantRevocationListEntries: grantRevocationList.size(),
+          }),
     });
     upgradeRejections.clear();
     closesByCause.clear();
@@ -1198,6 +1624,7 @@ export async function createDeviceRelayServer(
   // Pulled before listening, so a restarted relay refuses a revoked cached
   // token from its first upgrade; a failed first pull doesn't stop it.
   await revocationList?.start(closeRevoked);
+  await grantRevocationList?.start(closeRevoked);
 
   let port: number;
   try {
@@ -1206,6 +1633,7 @@ export async function createDeviceRelayServer(
     clearInterval(heartbeat);
     clearInterval(connectionCounts);
     revocationList?.stop();
+    grantRevocationList?.stop();
     webSocketServer.close();
     throw error;
   }
@@ -1216,6 +1644,7 @@ export async function createDeviceRelayServer(
     maxQueuedBytes: limits.maxQueuedBytes,
     maxConnectionAgeMs: options.maxConnectionAgeMs,
     revocations: revocationList !== null,
+    liveShare: liveShareEnabled,
   });
 
   let closed: Promise<void> | null = null;
@@ -1224,6 +1653,7 @@ export async function createDeviceRelayServer(
     clearInterval(heartbeat);
     clearInterval(connectionCounts);
     revocationList?.stop();
+    grantRevocationList?.stop();
     const open = Array.from(connections);
     const allClosed = Promise.all(
       open.map(

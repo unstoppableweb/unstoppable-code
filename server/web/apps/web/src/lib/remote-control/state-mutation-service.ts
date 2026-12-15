@@ -403,6 +403,7 @@ export function buildRemoteControlChatSetPluginSelectionsCommand(
   input: RemoteControlChatSetterTargetInput & {
     selections: RemoteControlChatTabPluginSelections;
     deferredToolsAllowed?: boolean;
+    basedOnDefaultsRevision?: string;
   },
 ): {
   type: 'portal.chat.set_plugin_selections';
@@ -419,6 +420,9 @@ export function buildRemoteControlChatSetPluginSelectionsCommand(
       selections: input.selections,
       ...(input.deferredToolsAllowed !== undefined
         ? { deferredToolsAllowed: input.deferredToolsAllowed }
+        : {}),
+      ...(input.basedOnDefaultsRevision !== undefined
+        ? { basedOnDefaultsRevision: input.basedOnDefaultsRevision }
         : {}),
     },
   };

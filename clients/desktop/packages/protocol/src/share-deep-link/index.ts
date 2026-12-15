@@ -661,7 +661,7 @@ export function buildDesktopShareDeepLink(input: {
       !curatedAutomation ||
       !isCuratedCatalogKey(input.externalId))
   ) {
-    throw new Error('Invalid curated automation deep link');
+    throw new Error('Invalid curated workflow deep link');
   }
   const externalId =
     input.entity === 'shared-container' || curatedAutomation
@@ -724,7 +724,7 @@ export function buildDesktopShareDeepLink(input: {
       input.entity !== 'automation' ||
       !isSharedAutomationContentHash(input.expectedAutomationContentHash)
     ) {
-      throw new Error('Invalid automation share install pin');
+      throw new Error('Invalid workflow share install pin');
     }
     query.set(
       'expectedAutomationContentHash',

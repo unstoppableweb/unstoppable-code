@@ -73,6 +73,7 @@ import {
 import type * as DaemonBuildStatusModule from '../code-graph/daemon-code-graph-build-status';
 import type * as DaemonBuildStatusHostModule from '../code-graph/daemon-code-graph-build-status-host';
 import type * as DaemonCodeGraphRouteModule from '../code-graph/daemon-code-graph-route';
+import type * as GraphBuildsModule from '../code-graph/graph-builds';
 import type * as GraphReadsModule from '../code-graph/graph-reads';
 import type { CodeGraphReadDispatcher } from '../code-graph/graph-reads';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
@@ -2029,6 +2030,314 @@ describe('CAN-9905: core-daemon serves the generation queue', () => {
     queue.items
       .filter((entry) => entry.state === 'queued')
       .map((entry) => entry.queueItemId);
+
+  // Keep the production platform gates, dispatcher adapters and both stream
+  // observers together. Only the leased connection stands in for core-daemon.
+  describe('CAN-9912 desktop code graph session', () => {
+    let platform: 'darwin' | 'linux' | 'win32';
+    const scope = { workspaceId: 'workspace-1', worktreeId: 'worktree-1' };
+    const target = {
+      projectId: scope.workspaceId,
+      worktreeId: scope.worktreeId,
+    };
+    const query = jest.fn();
+    const instruction = jest.fn();
+    const noop = (): void => undefined;
+    const subscribe = (): (() => void) => noop;
+    const openStream = jest
+      .fn()
+      .mockResolvedValue({ onFrame: subscribe, close: noop });
+    let connection: AbortController;
+    const get = jest.fn();
+    const noLocalWorker = jest.fn((): never => {
+      throw new Error('Unexpected in-process graph work');
+    });
+    const idempotencyKey: unknown = expect.stringMatching(/.+/);
+    const keyed = { metadata: { idempotencyKey } };
+    let reads: typeof GraphReadsModule;
+    let builds: typeof GraphBuildsModule;
+    let route: typeof DaemonCodeGraphRouteModule;
+    let queue: MergedGenerationQueueModule.MergedGenerationQueue;
+    let dispose: () => void;
+
+    beforeAll(async () => {
+      const mocks = [
+        '@canopy/core-platform',
+        '../canopy-runtime/desktop-runtime',
+        '../canopy-runtime/daemon-route-telemetry',
+        BUILD_RUNNER_MODULE,
+        '../lib/code-graph-availability',
+        '../canopy-runtime/electron-daemon-health',
+        '../canopy-runtime/electron-daemon-access',
+      ];
+      try {
+        await jest.isolateModulesAsync(async () => {
+          // The test dispatchers replace the full desktop runtime and main's
+          // scheduler has no placeholder builds to merge into the queue.
+          jest.doMock('../canopy-runtime/desktop-runtime', () => ({
+            getActiveDesktopRuntimeIfAccepting: (): null => null,
+          }));
+          jest.doMock('../canopy-runtime/daemon-route-telemetry', () => ({
+            recordDaemonRoute: noop,
+          }));
+          jest.doMock(BUILD_RUNNER_MODULE, () => ({
+            getCodeGraphBuildQueueStatus: (): {
+              revision: number;
+              entries: never[];
+            } => ({ revision: 0, entries: [] }),
+            setCodeGraphGenerationQueueListener: noop,
+          }));
+          jest.doMock('@canopy/core-platform', () => ({
+            ...jest.requireActual<object>('@canopy/core-platform'),
+            hostPlatformOperatingSystem: (): typeof platform => platform,
+          }));
+          jest.doMock('../lib/code-graph-availability', () => ({
+            isCodeGraphAvailableForWorkspace: (): boolean => true,
+          }));
+          jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+            getElectronDaemonHealth: jest.fn().mockReturnValue({
+              isLatched: (): boolean => false,
+              setConsumerEnabled: noop,
+            }),
+          }));
+          jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+            getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
+              authorityId: 'graph-owner',
+            }),
+            getElectronDaemonConnections: (): { get: typeof get } => ({ get }),
+            onElectronDaemonLeaseActive: subscribe,
+          }));
+          await import('../canopy-runtime/daemon-code-graph-reads-cutover');
+          route = await import('../code-graph/daemon-code-graph-route');
+          reads = await import('../code-graph/graph-reads');
+          builds = await import('../code-graph/graph-builds');
+          const { installCodeGraphReadDispatcherForTests } =
+            await import('./helpers/code-graph-read-dispatcher');
+          const { createWorkerCodeGraphReadAdapter } =
+            await import('../canopy-runtime/worker-code-graph-read-adapter');
+          const uninstall = installCodeGraphReadDispatcherForTests(
+            createWorkerCodeGraphReadAdapter(noLocalWorker),
+          );
+          const { createCanopyDispatcher } =
+            await import('@canopy/core-runtime');
+          const {
+            WORKER_CODE_GRAPH_QUERY_DEFINITIONS,
+            WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS,
+          } = await import('@canopy/protocol/canopy-core');
+          const { createWorkerCodeGraphAdapter } =
+            await import('../canopy-runtime/worker-code-graph-adapter');
+          const { getDesktopGenerationQueue } =
+            await import('../code-graph/merged-generation-queue');
+          queue = getDesktopGenerationQueue();
+          const adapter = createWorkerCodeGraphAdapter(noLocalWorker, () =>
+            Promise.resolve(queue),
+          );
+          builds.setCodeGraphBuildDispatcherForTests(
+            createCanopyDispatcher({
+              profile: 'worker',
+              definitions: {
+                queries: WORKER_CODE_GRAPH_QUERY_DEFINITIONS,
+                instructions: WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS,
+                streams: {},
+              },
+              handlers: {
+                queries: adapter.queries,
+                instructions: adapter.instructions,
+                streams: {},
+              },
+            }),
+          );
+          const { getDaemonCodeGraphQueue } =
+            await import('../canopy-runtime/daemon-code-graph-queue');
+          const { closeDaemonCodeGraphBuildStatus } =
+            await import('../code-graph/daemon-code-graph-build-status');
+          dispose = (): void => {
+            uninstall();
+            builds.setCodeGraphBuildDispatcherForTests(null);
+            getDaemonCodeGraphQueue().close();
+            closeDaemonCodeGraphBuildStatus();
+          };
+        });
+      } finally {
+        for (const name of mocks) jest.dontMock(name);
+      }
+    });
+    afterAll(() => dispose?.());
+    describe.each(['darwin', 'linux', 'win32'] as const)('on %s', (os) => {
+      beforeEach(() => {
+        platform = os;
+        expect(route.DAEMON_CODE_GRAPH_PLATFORMS[os]).toBe(true);
+        connection = new AbortController();
+        get.mockReset().mockResolvedValue({
+          lease: { state: 'active' },
+          client: {
+            signal: connection.signal,
+            query,
+            instruction,
+            openStream,
+          },
+        });
+        openStream.mockClear();
+        query.mockReset();
+        instruction.mockReset();
+        noLocalWorker.mockClear();
+      });
+      afterEach(() => {
+        connection.abort();
+        expect(noLocalWorker).not.toHaveBeenCalled();
+        expect(get).toHaveBeenCalledWith(
+          expect.objectContaining({
+            interfaceKind: 'desktop',
+            clientInstanceId: 'electron-main:code-graph',
+            authorityId: 'graph-owner',
+            grants: [
+              WORKER_CODE_GRAPH_GRANTS.read,
+              WORKER_CODE_GRAPH_GRANTS.write,
+            ],
+          }),
+          expect.anything(),
+        );
+      });
+
+      it('sends worker.codeGraph.status.get for the selected worktree', async () => {
+        const state = { presence: 'present', buildState: 'running' };
+        query.mockResolvedValue(state);
+        await expect(
+          reads.readWorktreeCodeGraphStatus(target),
+        ).resolves.toEqual(state);
+        expect(query.mock.calls).toEqual([
+          ['worker.codeGraph.status.get', { scope }],
+        ]);
+      });
+
+      it('sends worker.codeGraph.languages.validate for steering checks', async () => {
+        const answer = { config: 'absent', languages: [], diagnostics: [] };
+        query.mockResolvedValue(answer);
+        await expect(
+          reads.validateWorktreeCodeGraphLanguages(target),
+        ).resolves.toEqual(answer);
+        expect(query.mock.calls).toEqual([
+          ['worker.codeGraph.languages.validate', { scope }],
+        ]);
+      });
+
+      it('sends worker.codeGraph.query with the agent read intact', async () => {
+        const read = { kind: 'calls', calls: [{ method: 'status' }] } as const;
+        const answer = {
+          presence: 'present',
+          buildState: 'idle',
+          result: { kind: 'calls', value: [42] },
+        };
+        query.mockResolvedValue(answer);
+        await expect(
+          reads.readAgentWorktreeCodeGraph(target, 'query', read),
+        ).resolves.toEqual(answer);
+        expect(query.mock.calls).toEqual([
+          ['worker.codeGraph.query', { scope, queryKind: 'query', read }],
+        ]);
+      });
+
+      it('sends a verified worker.codeGraph.build for the agent', async () => {
+        const answer: WorkerCodeGraphBuildResult = {
+          kind: 'worktree',
+          filesScanned: 1,
+          filesParsed: 1,
+          filesUnchanged: 0,
+          filesSkipped: 0,
+          filesRemoved: 0,
+          parseFailures: 0,
+          symbolCount: 2,
+          edgeCount: 1,
+          durationMs: 5,
+          lastBuildAt: null,
+          derivedPending: false,
+          customLanguageDiagnostics: null,
+          derivedWarnings: null,
+        };
+        instruction.mockResolvedValue(answer);
+        await expect(
+          builds.buildWorktreeCodeGraphForAgent(target),
+        ).resolves.toEqual(answer);
+        expect(instruction.mock.calls).toEqual([
+          [
+            'worker.codeGraph.build',
+            {
+              graphScope: {
+                kind: 'worktree',
+                ...scope,
+                mode: 'verified',
+                requestedBy: 'agent',
+              },
+            },
+            keyed,
+          ],
+        ]);
+      });
+
+      it('drains worker.codeGraph.builds.cancel even without a remembered build', async () => {
+        const cold = { ...scope, worktreeId: 'after-restart' };
+        instruction.mockResolvedValue({ canceled: 1 });
+        await route.drainDaemonCodeGraphWorktree(
+          cold.workspaceId,
+          cold.worktreeId,
+        );
+        expect(instruction.mock.calls).toEqual([
+          ['worker.codeGraph.builds.cancel', cold, keyed],
+        ]);
+      });
+
+      const first = item('first', 'queued');
+      const second = item('second', 'queued');
+      const initial = { revision: 17, items: [first, second] };
+      it('reads worker.codeGraph.buildQueue.get before the first stream frame', async () => {
+        query.mockResolvedValue(initial);
+        expect(queuedIds(await queue.queue())).toEqual(['first', 'second']);
+        expect(query.mock.calls).toEqual([
+          ['worker.codeGraph.buildQueue.get', {}],
+        ]);
+      });
+
+      it('sends worker.codeGraph.buildQueue.update with the daemon revision', async () => {
+        query.mockResolvedValue(initial);
+        instruction.mockResolvedValue({ revision: 18, items: [second, first] });
+        const { revision } = await queue.queue();
+        const orderedQueueItemIds = ['second', 'first'];
+        expect(
+          queuedIds(await queue.reorder(revision, orderedQueueItemIds)),
+        ).toEqual(orderedQueueItemIds);
+        expect(instruction.mock.calls).toEqual([
+          [
+            'worker.codeGraph.buildQueue.update',
+            { expectedRevision: 17, orderedQueueItemIds },
+            keyed,
+          ],
+        ]);
+      });
+
+      it('sends worker.codeGraph.build.cancel for one queue item', async () => {
+        const answer = { queueItemId: 'first', canceledState: 'queued' };
+        instruction.mockResolvedValue(answer);
+        await expect(queue.cancel('first')).resolves.toEqual(answer);
+        expect(instruction.mock.calls).toEqual([
+          ['worker.codeGraph.build.cancel', { queueItemId: 'first' }, keyed],
+        ]);
+      });
+
+      it.each([
+        'worker.codeGraph.events',
+        'worker.codeGraph.buildQueue.events',
+      ])(
+        'opens %s once on the same live session as the queue read',
+        async (operation) => {
+          query.mockResolvedValue(initial);
+          await queue.queue();
+          expect(openStream).toHaveBeenCalledWith(operation, { cursor: null });
+          expect(openStream).toHaveBeenCalledTimes(2);
+          expect(get).toHaveBeenCalledTimes(1);
+        },
+      );
+    });
+  });
 
   /** A daemon connection serving its own queue, recording each call. */
   function daemon(

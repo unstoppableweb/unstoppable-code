@@ -95,8 +95,6 @@ export interface PanelGridSurfaceServices {
   getTabTitle: (tab: PanelTabModel) => string;
   isTabTitlePrivate?: (tab: PanelTabModel) => boolean;
   renderTabAccessibleStatus?: (tab: PanelTabModel) => ReactNode;
-  /** Persistent attention remains visible when a fill tab shrinks to its icon. */
-  renderTabAttention?: (tab: PanelTabModel) => ReactNode;
   renderTabTooltip: (tab: PanelTabModel) => ReactNode | null;
   /**
    * Optional hover card for background tabs (a chat's preview). Omitted, every
@@ -322,7 +320,6 @@ export function PanelGridSurface({
     getTabTitle,
     isTabTitlePrivate,
     renderTabAccessibleStatus,
-    renderTabAttention,
     renderTabTooltip,
     renderTabHoverCard,
     renderTabTrailing,
@@ -893,7 +890,6 @@ export function PanelGridSurface({
               renderTabTooltip={renderTabTooltip}
               renderTabHoverCard={renderTabHoverCard}
               renderTabTrailing={renderTabTrailing}
-              renderTabAttention={renderTabAttention}
               canCloseTab={canCloseTab}
               canDragTab={canDragTab}
               tabStyle={tabStyle}

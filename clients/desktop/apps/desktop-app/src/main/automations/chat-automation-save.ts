@@ -209,7 +209,7 @@ export const OWNED_PIPELINE_SHARED =
   'Its workflow is shared by other schedules, so you edit it there.';
 
 export const OWNED_PIPELINE_SHARED_FOR_AGENT =
-  'This automation’s workflow is shared by other schedules. Edit that workflow with pipeline.update, or send the automation’s worktree_pipeline action.';
+  'This schedule’s workflow is shared by other schedules. Edit that workflow with pipeline.update, or send the schedule’s worktree_pipeline action.';
 
 function writeUpdate(
   request: AutomationUpdateRequest,
@@ -358,7 +358,7 @@ async function regenerateOwned(
 }
 
 export const OWNED_PIPELINE_CHANGED =
-  'Its workflow was changed since you opened it. Reopen the automation to see it.';
+  'Its workflow was changed since you opened it. Reopen the schedule to see it.';
 
 /**
  * Whether the workflow an automation owns, as read now, is still what its
@@ -572,10 +572,10 @@ export async function createAutomationForAgent(
 }
 
 export const AUTOMATION_CHANGED_MEANWHILE =
-  'This automation changed while it was being updated. Read it again with automation.get, then retry.';
+  'This schedule changed while it was being updated. Read it again with automation.get, then retry.';
 
 export const OWNED_PIPELINE_HAND_EDITED =
-  'This automation runs a workflow that was changed by hand. Edit that workflow with pipeline.update, or send the automation’s worktree_pipeline action.';
+  'This schedule runs a workflow that was changed by hand. Edit that workflow with pipeline.update, or send the schedule’s worktree_pipeline action.';
 
 /**
  * An agent's update (CAN-4551, 7c). A native automation updates as before,

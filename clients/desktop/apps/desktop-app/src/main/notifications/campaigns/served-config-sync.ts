@@ -1,11 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import {
   parseServedCampaignConfig,
   type ServedCampaignConfig,
 } from '@canopy/protocol/notification-campaigns';
-import { getServedCampaignConfigFilePath } from '../../lib/paths';
+import { notificationDaemonSession } from '../../canopy-runtime/daemon-space-notifications-route';
 import type { ActivationCampaignId } from '@canopy/desktop-shared/types';
 import {
   ACTIVATION_CAMPAIGNS,
@@ -15,13 +12,12 @@ import {
 import { mapServedCampaigns } from './served-config-mapper';
 
 /**
- * Hub-served campaign config (CAN-2765).
+ * Hub-served campaign config (CAN-2765), mirrored from core-daemon (CAN-9905).
  *
  * The compiled `ACTIVATION_CAMPAIGNS` table is the floor, not the default: it
- * is what runs when nothing valid has ever been served. Once a document has
- * been fetched and cached, that cached document is used on subsequent
- * launches even offline — a copy change that shipped weeks ago should not
- * undo itself the first time a laptop opens on a plane.
+ * is what runs when nothing valid has ever been served. Core-daemon fetches,
+ * caches and serves the document, so a cached document is used on later
+ * launches even offline; main maps it here.
  *
  * Every path into `activeCampaigns` goes through the protocol parser and then
  * the mapper, and both are all-or-nothing. There is no state in which a
@@ -47,62 +43,48 @@ function applyDocument(raw: unknown): ServedCampaignConfig | null {
   return parsed;
 }
 
+const EVENTS = 'core.notification.campaignConfig.events';
+const GET = 'core.notification.campaignConfig.get';
+let stopFollowing: (() => void) | null = null;
+
 /**
- * Apply the cached document, if one is readable and still valid for this
- * build. Invalid cache is ignored rather than deleted: a client rolled back
- * to an older build may not understand a document a newer build cached, and
- * deleting it would lose config the newer build can still use.
+ * Apply the daemon's served document (the cached one first), ask it to fetch
+ * a newer one in the background, and apply each one it serves after that.
+ * Resolves once the cached answer is applied; an unreachable daemon leaves
+ * the compiled (or last applied) table in place. `onApplied` runs for every
+ * document applied, the cached one included.
  */
-export async function loadCachedServedCampaigns(): Promise<boolean> {
+export async function followServedCampaigns(
+  onApplied: () => void,
+  session = notificationDaemonSession,
+): Promise<void> {
+  stopFollowing?.();
+  stopFollowing = null;
+  let revision = -1;
+  const take = (snapshot: { revision: number; document: unknown }): boolean => {
+    if (snapshot.revision <= revision) return false;
+    revision = snapshot.revision;
+    return (
+      snapshot.document !== null && applyDocument(snapshot.document) !== null
+    );
+  };
   try {
-    const raw = await readFile(getServedCampaignConfigFilePath(), 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    return applyDocument(parsed) !== null;
+    const client = await session();
+    if (take(await client.query(GET, { refresh: true }))) onApplied();
+    const handle = await client.openStream(EVENTS, { cursor: null }, {});
+    stopFollowing = (): void => handle.close();
+    handle.onFrame((frame) => {
+      if (frame.kind !== 'end' && take(frame.item)) onApplied();
+    });
   } catch {
-    return false;
+    // The cached or compiled table keeps running.
   }
 }
 
-export type ServedCampaignFetcher = () => Promise<unknown>;
-
-/**
- * Fetch, validate, apply, and cache. Returns whether the served document was
- * applied; on any failure the previously active campaigns are left untouched,
- * so a bad deploy or an offline launch degrades to the last good state rather
- * than to nothing.
- */
-export async function refreshServedCampaigns(
-  fetcher: ServedCampaignFetcher,
-): Promise<boolean> {
-  let raw: unknown;
-  try {
-    raw = await fetcher();
-  } catch {
-    return false;
-  }
-  const parsed = applyDocument(raw);
-  if (parsed === null) return false;
-
-  // Cache the PARSED document, not the raw response: the raw body can carry
-  // unbounded extra keys that still parse, and writing them would put
-  // unvalidated bytes on disk under the guise of validated config.
-  const filePath = getServedCampaignConfigFilePath();
-  // randomUUID as well as pid, matching `lib/github-refresh-ledger.ts`: pid
-  // alone collides after wraparound, and a quit mid-write orphans the file.
-  const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    await mkdir(dirname(filePath), { recursive: true });
-    await writeFile(tempPath, `${JSON.stringify(parsed, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    await rename(tempPath, filePath);
-  } catch {
-    await unlink(tempPath).catch(() => undefined);
-    // The document is applied for this session even if caching failed; the
-    // next launch simply re-fetches.
-  }
-  return true;
+/** Shutdown and tests: stop following the daemon's document. */
+export function stopFollowingServedCampaigns(): void {
+  stopFollowing?.();
+  stopFollowing = null;
 }
 
 /**

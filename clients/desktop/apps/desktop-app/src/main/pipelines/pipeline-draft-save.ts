@@ -32,7 +32,6 @@ import {
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   pipelineDefinitionChecksum,
-  pipelineDefinitionReplayKey,
   pipelineDefinitionRequestFingerprint,
   type PipelineDefinitionWriteOperation,
 } from '@canopy/core-runtime/node/pipeline';
@@ -60,6 +59,7 @@ import { CANOPY_CLOUD_SERVER_ID } from '@canopy/desktop-shared/constants/canopy-
 import { buildSharedPipelineId } from '@canopy/desktop-shared/pipelines/shared-pipeline-id';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import {
+  desktopDefinitionReplayKey,
   importRemotePipeline,
   isPipelineDefinitionNotFound,
   PIPELINE_DEFINITION_DESKTOP_CALLER,
@@ -677,8 +677,8 @@ async function handlePromotedDraftSave(params: {
   if (ownerRefusal !== null) return { success: false, error: ownerRefusal };
 
   const updateIdempotencyKey = randomUUID();
-  const updateCallerKey = pipelineDefinitionReplayKey(
-    PIPELINE_DEFINITION_DESKTOP_CALLER,
+  const updateCallerKey = desktopDefinitionReplayKey(
+    'upsert',
     updateIdempotencyKey,
   );
 
@@ -1066,8 +1066,8 @@ export async function saveDraftEditorPipeline(params: {
         const nextKey = randomUUID();
         const nextStaged: StagedDraftWorkflowCreate = {
           createIdempotencyKey: nextKey,
-          callerKey: pipelineDefinitionReplayKey(
-            PIPELINE_DEFINITION_DESKTOP_CALLER,
+          callerKey: desktopDefinitionReplayKey(
+            isImportRequest ? 'import' : 'upsert',
             nextKey,
           ),
           kind: currentKind,
@@ -1094,8 +1094,8 @@ export async function saveDraftEditorPipeline(params: {
       const createKey = randomUUID();
       const staged: StagedDraftWorkflowCreate = {
         createIdempotencyKey: createKey,
-        callerKey: pipelineDefinitionReplayKey(
-          PIPELINE_DEFINITION_DESKTOP_CALLER,
+        callerKey: desktopDefinitionReplayKey(
+          isImportRequest ? 'import' : 'upsert',
           createKey,
         ),
         kind: currentKind,

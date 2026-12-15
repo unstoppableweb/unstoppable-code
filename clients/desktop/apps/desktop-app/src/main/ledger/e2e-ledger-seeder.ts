@@ -25,17 +25,14 @@ import {
   getLedgerCallerBindingRegistry,
   type LedgerCallerBindingRegistration,
 } from './caller-bindings';
-import {
-  notifyLedgerEntryChanged,
-  withLedgerChangesWithheldForE2e,
-} from './change-events';
+import { withLedgerChangesWithheldForE2e } from './change-events';
 import { resolveDesktopGlobalLedgerScope } from './core-ledger-adapter';
 import {
   getLedgerPipelineAgentOwners,
   retireLedgerPipelineExecution,
 } from './pipeline-agent-owners';
 import { resolveLedgerContainerCreatedAt } from './scope-bindings';
-import { getLedgerStoreClient } from './storage-client';
+import { onLedgerStore } from './daemon-ledger-route';
 import { ledgerContainerForViewScope } from './view-scope';
 
 /*
@@ -351,41 +348,27 @@ export async function handBackLedgerEntryForE2e(
       { entryId: request.entryId },
       { caller: callerFor(principalId) },
     );
-    const store = getLedgerStoreClient();
-    const actors = await store.listActors(entry.scope.ledgerId);
-    const recipientActor = actors.find(
-      (record) =>
-        record.actor.kind === recipient.kind && record.originKey === originKey,
+    // The store is the daemon's (LG-3b2): an E2E-only operation there hands
+    // it back and reports the change.
+    if (!__CANOPY_E2E__) throw new Error('E2E builds only.');
+    const _meta = { idempotencyKey: `e2e:${randomUUID()}` };
+    const handed = await onLedgerStore(
+      'core.ledger.e2e.handBack',
+      (session) =>
+        session.instruction(
+          'core.ledger.e2e.handBack',
+          {
+            ledgerId: entry.scope.ledgerId,
+            entryId: entry.entryId,
+            recipientOriginKey: originKey,
+            reason: request.reason,
+            _meta,
+          },
+          { metadata: _meta, signal: session.signal },
+        ),
+      'ledger',
     );
-    if (recipientActor === undefined)
-      throw new Error('The Ledger recipient actor is unavailable.');
-    const input: LedgerHandBackEntryInput = {
-      ledgerId: entry.scope.ledgerId,
-      entryId: entry.entryId,
-      expectedRevision: entry.revision,
-      endedActorId: entry.owner.actorId,
-      newOwner: recipientActor.actor,
-      transitionAt: new Date().toISOString(),
-      reason: request.reason,
-      idempotencyKey: `e2e:${randomUUID()}`,
-    };
-    const receipt = await store.handBackEntry(input);
-    if (receipt.changed) {
-      notifyLedgerEntryChanged({
-        container: entry.scope.container,
-        ledgerId: entry.scope.ledgerId,
-        entryId: receipt.entry.entryId,
-        revision: receipt.entry.revision,
-      });
-      for (const change of receipt.relatedChanges ?? []) {
-        notifyLedgerEntryChanged({
-          container: entry.scope.container,
-          ledgerId: entry.scope.ledgerId,
-          ...change,
-        });
-      }
-    }
-    return receipt.entry;
+    return (handed as { readonly entry: LedgerEntry }).entry;
   });
 }
 

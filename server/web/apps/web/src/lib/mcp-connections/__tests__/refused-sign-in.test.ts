@@ -98,6 +98,8 @@ jest.mock('@/lib/prisma', () => {
       }
     },
     $executeRaw: async () => 0,
+    // No cloud project uses these accounts.
+    cloudWorkspace: { findMany: async () => [] },
     mcpOAuthPendingFlow: {
       findUnique: async ({ where }: { where: { state: string } }) => {
         const flow = mockDb.flows.find((row) => row.state === where.state);

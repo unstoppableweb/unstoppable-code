@@ -64,6 +64,7 @@ import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
 import type { WorktreeActionRuntime } from './worktree-actions';
 import { isClaudeChainUuid } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
 import { closeRejectedSplitAgentStartup } from '../services/split-agent-startup';
+import { readBotModeOriginsStamp } from '../bots/bot-mode-origins';
 
 /** What the source's split tool call returns to the forked chat itself. */
 const FORK_TOOL_RESULT =
@@ -140,6 +141,11 @@ export async function startSplitAgent(
   runtime: WorktreeActionRuntime & {
     appAdvisorSurfaces?: AppAdvisorToolRuntimeSurfaces;
   },
+  /**
+   * The calling runtime's declaration (CAN-10162 C4): a fork carries a Bot
+   * mode stamp only from a declared chat turn or a Bot's chat.
+   */
+  caller: { readonly chatTurn: boolean },
 ): Promise<{
   ok: true;
   chatId: string;
@@ -643,6 +649,14 @@ export async function startSplitAgent(
           worktreeId,
           chatId,
         );
+        // A fork of a Bot chat carries the Bots that started the forking
+        // turn, so it acts no higher than they may (CAN-10162 C3).
+        const botModeOrigins = await readBotModeOriginsStamp({
+          projectId,
+          worktreeId: sourceWorktreeId,
+          chatId: sourceChatId,
+          chatTurn: caller.chatTurn,
+        });
         // The transcript-derived anchor refuses the open split call and would
         // start the fork fresh; resume at the call and answer it instead.
         runtime.signal?.throwIfAborted();
@@ -662,6 +676,7 @@ export async function startSplitAgent(
             worktreeId,
             chatId,
             text: 'Continue',
+            ...(botModeOrigins === undefined ? {} : { botModeOrigins }),
           },
           {
             getWindow: runtime.getWindow,

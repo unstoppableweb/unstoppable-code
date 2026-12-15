@@ -68,11 +68,12 @@ import {
   getArchivedContainerTrackedPlansPath,
   getArchivedContainerWorkspaceRootDir,
   getArchivedContainersRootDir,
-  getTrackedPlansFilePath,
   getWorktreeAttachmentsDir,
   getWorktreeSummaryFilePath,
   getWorkspaceWorktreeDir,
+  getDataDir,
 } from './paths';
+import { trackedPlansFileUnder } from '@canopy/core-runtime/node/plans';
 import { renameWithRetry } from './atomic-file';
 import { isErrnoException } from './type-guards';
 import { validateId } from './validation';
@@ -394,7 +395,8 @@ export async function beginArchivedContainerCapture(
         projectId,
         sourceWorktreeId,
       );
-      const trackedPlansSource = getTrackedPlansFilePath(
+      const trackedPlansSource = trackedPlansFileUnder(
+        getDataDir(),
         projectId,
         sourceWorktreeId,
       );

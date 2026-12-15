@@ -762,8 +762,8 @@ export function AttachmentsSectionBody({
               ? 'relative min-h-28'
               : 'relative'
             : fill
-              ? 'relative min-h-28 flex-1 overflow-y-auto'
-              : 'relative min-h-28 max-h-75 overflow-y-auto'
+              ? 'relative min-h-28 flex-1 overflow-y-auto contain-layout contain-paint'
+              : 'relative min-h-28 max-h-75 overflow-y-auto contain-layout contain-paint'
         }
         ref={dropTargetRef}
         data-testid={testIds.dropzone}

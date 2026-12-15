@@ -1,3 +1,5 @@
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
 import type { RepositoryPolicyScope } from '@canopy/execution-engine/node/lib/repository-policy';
 import type {
   LedgerGlobalOwner,
@@ -546,6 +548,13 @@ export interface ExecutionRuntime {
    */
   pipelineHostActions?: PipelineHostActions;
   /**
+   * CAN-10162 R5: asks the run's owner whether one step of a run Bots
+   * started may run now. Only the desktop owner supplies it (in process, and
+   * for a daemon run it owns); a host without it (the CLI, a cloud runner,
+   * tests) has no Bot modes, so its steps run as before.
+   */
+  pipelineBotModeSteps?: PipelineBotModeStepPort;
+  /**
    * The run owner's checks on `run-pipeline` targets and stored-pipeline
    * agent authors. Only the desktop host supplies it; without it (the CLI,
    * tests) targets are not owner-checked.
@@ -647,6 +656,8 @@ export type ChildPipelineAdmissionRequest = ChildPipelineAdmissionStep &
 
 /** The child a check is for, and the step that starts it. */
 export interface ChildPipelineAdmissionStep {
+  /** Includes both workflow and composite action nesting. */
+  readonly depth: number;
   /** The child's execution id, kept across a resume. */
   readonly childExecutionId: string;
   /** The step that starts the child, as a host step's caller names it. */
@@ -810,6 +821,8 @@ export interface PipelineHostActionCaller {
   initiationSource?: UsageInitiationSource;
   /** The execution's `agent_origin`: the agent whose rules apply to an agent-originated run. */
   agentOrigin?: PipelineAgentChatAddress;
+  /** The execution's stored `bot_mode_origins` (CAN-10162), validated where read. */
+  botModeOrigins?: StoredBotModeOrigins;
   /** The execution's trusted initiator; a sent message's title names an automation from it. */
   initiator?: PipelineExecutionInitiator;
 }
@@ -1344,6 +1357,12 @@ export interface ExecutionOptions {
   initiator?: PipelineExecutionInitiator;
   /** Agent chat whose admission rules apply; persisted as `agent_origin`. */
   agentOrigin?: PipelineAgentChatAddress;
+  /**
+   * The Bots that started the run (CAN-10162), persisted as
+   * `bot_mode_origins`. On a replay, the replaying Bots, unioned with the
+   * stored set, never replacing it.
+   */
+  botModeOrigins?: StoredBotModeOrigins;
   agentTerminalMode?: boolean;
   /** Main-process-only package input captured into the execution directory. */
   pipelinePackage?: {
@@ -1517,4 +1536,29 @@ export interface AntigravityPromptRunner {
    * The step runner still checks again before each step's inference.
    */
   preflight?(signal?: AbortSignal): Promise<void>;
+}
+
+/** One step of a run Bots started, asked at the moment it would run (CAN-10162 R5). */
+export interface PipelineBotModeStepRequest {
+  readonly executionId: string;
+  readonly jobId: string;
+  readonly stepId: string;
+  readonly step: WorkerPipelineBotModeStep;
+  /** The set the step runs under: the run's, unioned with each parent's. */
+  readonly origins: StoredBotModeOrigins;
+  /** The run's owner context; a daemon owner reads its own record instead. */
+  readonly executionContext?: string;
+}
+
+/** A refusal's message is the owner's fixed text; nothing ran. */
+export type PipelineBotModeStepAdmission =
+  | { readonly allowed: true }
+  | { readonly allowed: false; readonly message: string };
+
+export interface PipelineBotModeStepPort {
+  /** Never resolves `allowed` on failure: a rejection refuses the step. */
+  admit(
+    request: PipelineBotModeStepRequest,
+    signal: AbortSignal,
+  ): Promise<PipelineBotModeStepAdmission>;
 }

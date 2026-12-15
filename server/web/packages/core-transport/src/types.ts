@@ -60,6 +60,9 @@ export interface CanopyConnectionPeer {
  */
 export interface CanopyFramedConnection {
   readonly connectionId: string;
+  /** Resolves only on the underlying duplex's close event. Absent on bindings
+   * that cannot confirm physical closure. Local shutdown alone aborts signal. */
+  readonly transportClosed?: Promise<void>;
   /**
    * Server ends of local sockets whose host read them: the kernel's peer
    * credentials (CAN-6986). Null when the read failed; absent elsewhere.

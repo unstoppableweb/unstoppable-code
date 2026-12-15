@@ -144,10 +144,6 @@ export const MemoryScopeResolveResponseSchema = z.strictObject({
   created: z.boolean(),
 });
 
-export const MemoryScopeListResponseSchema = z.strictObject({
-  scopes: z.array(MemoryScopeRecordSchema),
-});
-
 /**
  * One page of a snapshot pinned at `revision` and `cursor`: the documents at
  * that revision and the notes pending at that cursor. After the last page the
@@ -502,13 +498,6 @@ export const MemoryRevisionListResponseSchema = z.strictObject({
   nextBefore: MemoryRevisionSchema.nullable(),
 });
 
-export const MemoryRevisionDocumentsPageSchema = z.strictObject({
-  scopeId: MemoryScopeIdSchema,
-  revision: MemoryRevisionSchema,
-  documents: z.array(MemoryDocumentSchema),
-  nextPageToken: PageTokenSchema.nullable(),
-});
-
 export const MemoryRestoreRequestSchema = z
   .strictObject({
     commitId: MemoryCommitIdSchema,
@@ -544,14 +533,6 @@ export const MEMORY_SYNC_PURGE_CONFIRMATION = 'delete-cloud-memory';
 
 export const MemoryPurgeRequestSchema = z.strictObject({
   confirm: z.literal(MEMORY_SYNC_PURGE_CONFIRMATION),
-});
-
-export const MemoryScopeExportPageSchema = z.strictObject({
-  scope: MemoryScopeRecordSchema,
-  revision: MemoryRevisionSchema,
-  documents: z.array(MemoryDocumentSchema),
-  notes: z.array(MemoryNoteRecordSchema),
-  nextPageToken: PageTokenSchema.nullable(),
 });
 
 export const MemorySyncRealtimeSignalSchema = z.strictObject({

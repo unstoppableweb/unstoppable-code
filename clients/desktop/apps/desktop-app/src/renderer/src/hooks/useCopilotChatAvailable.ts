@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { readDisplayPreferences } from '@/lib/mountReads';
 import { subscribePreferencesUpdated } from '@/lib/preferences-events';
 
 /**
@@ -26,8 +27,7 @@ export function useCopilotChatAvailability(
       const current = ++revision;
       // Read the preference first: most users never enable Copilot, and the
       // runtime status probe touches the filesystem on the main thread.
-      void window.api
-        .loadPreferences()
+      void readDisplayPreferences(current === 1 ? 'mount' : 'refresh')
         .then((preferences) =>
           preferences.copilotEnabled
             ? window.api.copilotConnection?.status()

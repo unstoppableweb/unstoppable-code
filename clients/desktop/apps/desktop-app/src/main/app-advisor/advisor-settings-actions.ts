@@ -496,6 +496,8 @@ async function run(
       };
     }
     case 'settings.set_handoff_model': {
+      if (action.thinkingLevel === 'persistent')
+        throw new Error('Persistent is available in Codex chats.');
       const { revision } = await agent(host);
       const saved = ConfigAgentValueSchema.parse(
         (
@@ -525,6 +527,8 @@ async function run(
         result: memoryModelResult((await memory(host)).value),
       };
     case 'settings.set_local_memory_model': {
+      if (action.thinkingLevel === 'persistent')
+        throw new Error('Persistent is available in Codex chats.');
       const { revision } = await memory(host);
       const saved = await host.update({
         namespace: 'memory',

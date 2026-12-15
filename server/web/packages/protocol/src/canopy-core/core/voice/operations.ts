@@ -11,6 +11,8 @@ import {
   VoiceModelRemoveParamsSchema,
   VoiceModelStatusGetParamsSchema,
   VoiceModelStatusSchema,
+  VoiceSpeechAvailabilitySchema,
+  VoiceSpeechAvailabilityGetParamsSchema,
 } from './schemas';
 import {
   VoiceAgentReplyParamsSchema,
@@ -46,6 +48,17 @@ export const VOICE_ERROR_CODES = [
 export const VoiceErrorSchema = inherentOperationErrorSchema(VOICE_ERROR_CODES);
 
 export const VOICE_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
+  'core.voice.speech.availability.get': defineCanopyQuery({
+    plane: 'core',
+    domain: 'voice',
+    version: 1,
+    placement: 'core-only',
+    idempotency: 'inherent',
+    requiredGrants: [VOICE_GRANTS.read],
+    error: VoiceErrorSchema,
+    params: VoiceSpeechAvailabilityGetParamsSchema,
+    result: VoiceSpeechAvailabilitySchema,
+  }),
   'core.voice.model.status.get': defineCanopyQuery({
     plane: 'core',
     domain: 'voice',

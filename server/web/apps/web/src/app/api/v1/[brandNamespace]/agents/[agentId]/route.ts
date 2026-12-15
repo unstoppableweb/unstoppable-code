@@ -7,6 +7,7 @@ import {
   serializeAgentError,
   updateSharedAgent,
 } from '@/lib/agents/agent-service';
+import { agentReaderVersion } from '@/lib/agents/agent-parser';
 import { readPipelinePackageClientVersion } from '@/lib/pipelines/pipeline-package-auth';
 
 interface AgentRouteContext {
@@ -36,6 +37,8 @@ export const GET = v1Route(
       return Response.json(
         await getSharedAgent(authResult.user, agentId, 'standard', {
           clientPackageVersion: readPipelinePackageClientVersion(request),
+          // CAN-10044: plugin pins reach only a reader that reads them.
+          readerVersion: agentReaderVersion(request),
         }),
       );
     } catch (error) {

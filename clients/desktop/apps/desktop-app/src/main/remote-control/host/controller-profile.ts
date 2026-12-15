@@ -349,6 +349,7 @@ const FIRST_PARTY_CLIENT_NAMES: Readonly<
   discord: 'Discord',
   webhook: 'Webhook',
   'webhook-workflow': 'Workflow webhook',
+  linear: 'Linear',
 };
 
 /** Domain label for the hosted agent attribution's connection identifier. */

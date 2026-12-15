@@ -22,19 +22,24 @@ import { useScrollbarBehavior } from '../lib/useAlwaysVisibleScrollbars';
  * anatomy to the picker. `drawer` is a drawer card's row list, 4px inside
  * the card: it rounds to the drawer rows' corner (`--radius-drawer-row`),
  * so a row cut by its edge while scrolling keeps a row's corner, nested in
- * the card's, instead of a square one.
+ * the card's, instead of a square one. `table` is a table card's scroller:
+ * it also scrolls sideways, fading the hidden side (`data-overflow`), and
+ * rounds to the card's corner so its focus ring follows it.
  */
 export type OverlayScrollAreaViewport =
   | 'plain'
   | 'menu'
   | 'pickerList'
-  | 'drawer';
+  | 'drawer'
+  | 'table';
 
 const VIEWPORT_CLASS_NAMES: Record<OverlayScrollAreaViewport, string> = {
   plain: '',
   menu: 'canopy-floating-menu-scroll-viewport',
   pickerList: 'canopy-picker-menu-list',
   drawer: 'overflow-x-hidden overscroll-contain rounded-drawer-row',
+  table:
+    'data-table-scroll focus-ring focus-ring-inset overflow-x-auto rounded-xl',
 };
 
 /**
@@ -48,6 +53,7 @@ const CONTENT_INSET_CLASS_NAMES: Record<OverlayScrollAreaViewport, string> = {
   menu: 'canopy-floating-menu-scroll-content',
   pickerList: 'canopy-picker-menu-list-content',
   drawer: '',
+  table: '',
 };
 
 export interface OverlayScrollAreaProps {

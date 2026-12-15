@@ -28,12 +28,12 @@ import { findActiveUserByVerifiedEmail } from '@/lib/verified-email-user';
 
 export const INVITE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 /** A reused invitation may enqueue at most one email per 24-hour window. */
-export const INVITE_RESEND_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const INVITE_RESEND_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 /** Allowed resends with less than one day remaining regain the full TTL. */
 export const INVITE_RESEND_MIN_REMAINING_MS = 24 * 60 * 60 * 1000;
 /** New invite emails allowed per sender and scope each hour. */
-export const INVITE_EMAIL_RATE_LIMIT = 50;
-export const INVITE_EMAIL_RATE_WINDOW_MS = 60 * 60 * 1000;
+const INVITE_EMAIL_RATE_LIMIT = 50;
+const INVITE_EMAIL_RATE_WINDOW_MS = 60 * 60 * 1000;
 
 export class InviteServiceError extends Error {
   constructor(

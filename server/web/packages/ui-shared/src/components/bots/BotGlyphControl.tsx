@@ -5,14 +5,31 @@ import { PencilIcon } from '../../icons/AppIcons';
 import { Button } from '../../primitives/Button';
 import { Popover } from '../../primitives/Popover';
 import { Tooltip } from '../../primitives/Tooltip';
+import {
+  BotAvatarGenerate,
+  type BotAvatarGenerator,
+} from './BotAvatarGenerate';
 import { BotGlyph } from './BotGlyph';
-import { BotGlyphPicker } from './BotGlyphPicker';
+import { BotGlyphPicker, type BotGlyphPickerTab } from './BotGlyphPicker';
+import { BotImageUpload } from './BotImageUpload';
+
+const INITIAL_TAB: Record<BotGlyphValue['kind'], BotGlyphPickerTab> = {
+  default: 'bot',
+  icon: 'bot',
+  emoji: 'emoji',
+  image: 'upload',
+};
 
 export interface BotGlyphControlProps {
   readonly value: BotGlyphValue;
   readonly onChange: (value: BotGlyphValue) => void;
   readonly recentEmojis?: readonly string[];
   readonly disabled?: boolean;
+  /**
+   * The host's avatar generation (CAN-9946). Given, the picker shows a
+   * Generate tab; absent (the web), it doesn't.
+   */
+  readonly generateAvatar?: BotAvatarGenerator;
 }
 
 /** Avatar itself is the control; Popover owns Escape, Tab and focus return. */
@@ -21,10 +38,17 @@ export function BotGlyphControl({
   onChange,
   recentEmojis,
   disabled = false,
+  generateAvatar,
 }: BotGlyphControlProps): JSX.Element {
   const anchorRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const id = useId();
+  // Use on Generate or Upload applies the image and closes the picker;
+  // closing returns focus to the avatar, which now shows it.
+  const applyImage = (glyph: BotGlyphValue): void => {
+    onChange(glyph);
+    setOpen(false);
+  };
   return (
     <>
       <Tooltip label="Edit avatar" suppressed={open}>
@@ -68,8 +92,22 @@ export function BotGlyphControl({
             value={value}
             onChange={onChange}
             recentEmojis={recentEmojis}
-            initialTab={value.kind === 'emoji' ? 'emojis' : 'icons'}
+            initialTab={INITIAL_TAB[value.kind]}
             disabled={disabled}
+            extraPanels={{
+              ...(generateAvatar === undefined
+                ? {}
+                : {
+                    generate: (
+                      <BotAvatarGenerate
+                        generate={generateAvatar}
+                        onUse={applyImage}
+                        disabled={disabled}
+                      />
+                    ),
+                  }),
+              upload: <BotImageUpload disabled={disabled} onUse={applyImage} />,
+            }}
           />
         </div>
       </Popover>

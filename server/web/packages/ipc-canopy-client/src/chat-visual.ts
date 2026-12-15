@@ -8,7 +8,7 @@ import type { QueryMap } from '@canopy/app-core';
 import {
   CoreChatVisualReadResultSchema,
   type CoreChatVisualReadResult,
-} from '@canopy/protocol/canopy-core';
+} from '@canopy/protocol/canopy-core/core/chat/visual';
 import { REMOTE_IPC_CHANNELS as C } from '@canopy/protocol/remote-control/channels';
 import {
   RemoteIpcMalformedReplyError,

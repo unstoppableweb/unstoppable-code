@@ -54,6 +54,8 @@ interface Collected {
 }
 
 const calls = new AsyncLocalStorage<Collected>();
+/** The calls running now, which an owner read the daemon asked for serves. */
+const open = new Set<Collected>();
 
 function keyOf(
   view: PresentationView,
@@ -71,13 +73,34 @@ export function withPipelinePresentation<T>(
   run: (presentation: PipelinePresentation) => Promise<T>,
 ): Promise<T> {
   const collected: Collected = { rows: new Map(), failures: new Map() };
-  return calls.run(collected, () =>
-    run({
-      pipeline: (view, source, definitionId) =>
-        collected.rows.get(keyOf(view, source, definitionId)),
-      sourceFailure: (source) => collected.failures.get(source),
-    }),
-  );
+  open.add(collected);
+  return calls
+    .run(collected, () =>
+      run({
+        pipeline: (view, source, definitionId) =>
+          collected.rows.get(keyOf(view, source, definitionId)),
+        sourceFailure: (source) => collected.failures.get(source),
+      }),
+    )
+    .finally(() => open.delete(collected));
+}
+
+/**
+ * Runs a source read the daemon asked main for (CAN-9910). Its request
+ * carries no call of main's, so what it presents goes to every call open
+ * now, before its answer is sent; a call that reads no such row ignores it.
+ */
+export async function presentOwnerReads<T>(run: () => Promise<T>): Promise<T> {
+  const collected: Collected = { rows: new Map(), failures: new Map() };
+  try {
+    return await calls.run(collected, run);
+  } finally {
+    for (const call of open) {
+      for (const [key, row] of collected.rows) call.rows.set(key, row);
+      for (const [source, error] of collected.failures)
+        call.failures.set(source, error);
+    }
+  }
 }
 
 /** Records a source read's details for the call it serves, if any. */

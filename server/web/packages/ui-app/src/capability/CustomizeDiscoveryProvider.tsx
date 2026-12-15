@@ -245,6 +245,19 @@ export function useCustomizeDiscoveryFilters(): {
   return { filters, setFilters };
 }
 
+/**
+ * Turns every Customize filter and the Shared toggle off. They outlive the
+ * page, so a click on Customize's dot calls this: none may hide what the dot
+ * points at (CAN-9875).
+ */
+export function useResetCustomizeDiscovery(): () => void {
+  const { setFilters, setSharedWithMe } = useContext(CustomizeDiscoveryContext);
+  return useCallback((): void => {
+    setFilters(DEFAULT_CUSTOMIZE_DISCOVERY_FILTERS);
+    setSharedWithMe(false);
+  }, [setFilters, setSharedWithMe]);
+}
+
 /** The marketplaces Source offers, as the list last published them. */
 export function useCustomizeDiscoverySourceOptions(): readonly string[] {
   return useContext(CustomizeDiscoveryContext).sourceOptions;

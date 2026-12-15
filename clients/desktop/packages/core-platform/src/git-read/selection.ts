@@ -7,6 +7,7 @@ import {
   getGitExecutableDetectionMode,
   getGitExecutableProbeOrder,
   getLinuxGitCandidates,
+  gitVersionSupportsAttributeSource,
   getMacGitCandidates,
   getWindowsGitCandidates,
   isMacGitShim,
@@ -867,6 +868,9 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
   ): Promise<Detected> {
     let revalidateAt = Number.POSITIVE_INFINITY;
     let foundUnusable = false;
+    // As desktop: the first valid Git that can ignore in-tree attributes
+    // wins, else the first valid one (CAN-10194).
+    let fallback: Detected | undefined;
     const explicit: [string, string | undefined][] = [];
     if (saved) explicit.push([saved, savedIdentity]);
     if (override && override !== saved) explicit.push([override, undefined]);
@@ -878,13 +882,20 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
         isCurrent,
         force,
       );
-      if ('path' in outcome)
-        return {
+      if ('path' in outcome) {
+        const selected: Detected = {
           ...outcome,
           fromSaved: value === saved,
           origin: value === saved ? 'saved' : 'override',
           revalidateAt,
         };
+        if (gitVersionSupportsAttributeSource(outcome.version)) return selected;
+        // Desktop reads an override only when the saved Git is unusable, as
+        // before CAN-10194: a valid saved Git always outranked an override.
+        // A browsed Git is replaced too; the preference can't tell it apart.
+        fallback = selected;
+        break;
+      }
       if (os === 'win32' && outcome.unusable) foundUnusable = true;
       revalidateAt = Math.min(
         revalidateAt,
@@ -898,10 +909,16 @@ export function createGitSelection(options: SelectionOptions): GitSelection {
         : await windowsCandidates(scope);
     for (const candidate of getGitExecutableProbeOrder(os, candidates)) {
       const verdict = await validate(candidate, scope);
-      if ('path' in verdict)
-        return { ...verdict, fromSaved: false, origin: 'discovered', revalidateAt }; // prettier-ignore
+      if ('path' in verdict) {
+        const discovered: Detected = { ...verdict, fromSaved: false, origin: 'discovered', revalidateAt }; // prettier-ignore
+        if (gitVersionSupportsAttributeSource(verdict.version))
+          return discovered;
+        fallback ??= discovered;
+        continue;
+      }
       if (os === 'win32' && verdict.unusable) foundUnusable = true;
     }
+    if (fallback) return fallback;
     return {
       failure:
         os === 'win32' && foundUnusable

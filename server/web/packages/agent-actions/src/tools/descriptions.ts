@@ -111,7 +111,7 @@ export function searchActionsDescription(
   if (actions) {
     return `Search the typed ${brand.displayName} actions available in this chat. Actions are scoped server-side to the current project. Categories: ${listInProse(agentActionCategories(actions))}. Use this before DispatchAction / ${dispatch} when you are unsure which action type or payload fields are supported.`;
   }
-  return `Search the typed ${brand.displayName} actions available in this chat. Actions are scoped server-side to the current worktree or cowork project. Categories may include skills, pipeline, worktree, automations, tracked-plan, hook, and browser depending on the chat surface. Use this before DispatchAction / ${dispatch} when you are unsure which action type or payload fields are supported.`;
+  return `Search the typed ${brand.displayName} actions available in this chat. Actions are scoped server-side to the current worktree or cowork project. Categories may include skills, pipeline, worktree, automations (schedules), tracked-plan, hook, and browser depending on the chat surface. Use this before DispatchAction / ${dispatch} when you are unsure which action type or payload fields are supported.`;
 }
 
 export function dispatchActionDescription(
@@ -122,7 +122,7 @@ export function dispatchActionDescription(
   if (actions) {
     return `Dispatch a typed ${brand.displayName} action. Actions run in the current project; the scope is applied server-side, so do not provide projectId or worktreeId. Supports ${listInProse(actions.map((action) => action.type))}.`;
   }
-  return `Dispatch a typed ${brand.displayName} action. The current chat's worktree or cowork project scope is applied server-side; do not provide projectId or worktreeId. Supports skills, pipeline, and automation management plus in-app browser control; worktree chats also support reading hook status, listing and running configured worktree scripts, tracked-plan import, and hook pause/resume.`;
+  return `Dispatch a typed ${brand.displayName} action. The current chat's worktree or cowork project scope is applied server-side; do not provide projectId or worktreeId. Supports skills, pipeline, and schedule (automation) management plus in-app browser control; worktree chats also support reading hook status, listing and running configured worktree scripts, tracked-plan import, and hook pause/resume.`;
 }
 
 export function searchWatchersDescription(
@@ -151,7 +151,7 @@ export function searchWatchersDescription(
   if (offersCanonicalChatWatchers(capabilities?.watcherTriggers)) {
     return `Search the ${brand.displayName} watcher catalog and list active watchers for this chat. Catalog query/limit are separate from instance activeQuery/activePageSize/activeCursor and target ID filters. Results include activeReturned, activeTotalMatches, and activeNextCursor when more instances match; authorized canonical targets appear at both detail levels. Pipeline watchers are scoped to this chat's worktree or entire cowork project; hook watchers are available only in worktree chats. Canonical project/bot chat-completion and new-chat-started watchers use projectId/botId, taskId, and chatId from discovery; automation-run watchers use automationId. Use this before SetupWatchers / ${setup} for watch, notify, or wait-until-done requests. Prefer watchers over polling pipeline status in a loop.`;
   }
-  return `Search the ${brand.displayName} watcher catalog and list active watchers for this chat. Pipeline watchers are scoped to this chat's worktree or entire cowork project; hook watchers are available only in worktree chats. Chat-completion, new-chat-started, and automation-run watchers may target any project, chat, or automation by id. Use this before SetupWatchers / ${setup} for watch, notify, or wait-until-done requests. Prefer watchers over polling pipeline status in a loop.`;
+  return `Search the ${brand.displayName} watcher catalog and list active watchers for this chat. Pipeline watchers are scoped to this chat's worktree or entire cowork project; hook watchers are available only in worktree chats. Chat-completion, new-chat-started, and automation-run watchers may target any project, chat, or schedule by id. Use this before SetupWatchers / ${setup} for watch, notify, or wait-until-done requests. Prefer watchers over polling pipeline status in a loop.`;
 }
 
 export function setupWatchersDescription(

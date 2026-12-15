@@ -1,15 +1,10 @@
 import { z } from 'zod';
-import {
-  CanopyQueryRequestMetadataSchema,
-  CanopyRequestMetadataSchema,
-} from '../../common';
+import { CanopyRequestMetadataSchema } from '../../common';
 import {
   CanopyStreamCursorSchema,
   CanopyStreamEndSchema,
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
-  defineCanopyQuery,
-  defineCanopyQueryRegistry,
   defineCanopyStream,
   defineCanopyStreamRegistry,
 } from '../../definitions';
@@ -178,25 +173,6 @@ const readError = inherentOperationErrorSchema([
   'core.model.harnessOverrides.unreadable',
 ]);
 
-export const CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS =
-  defineCanopyQueryRegistry('core', {
-    // Reads the saved overrides again (another writer may have changed them)
-    // and answers the snapshot over the latest host facts.
-    'core.model.harnessAssignments.get': defineCanopyQuery({
-      plane: 'core',
-      domain: 'model',
-      version: 1,
-      placement: 'core-only',
-      requiredGrants: [CORE_MODEL_HARNESS_OVERRIDES_GRANT],
-      idempotency: 'inherent',
-      params: z.strictObject({
-        _meta: CanopyQueryRequestMetadataSchema.optional(),
-      }),
-      result: CoreModelHarnessAssignmentsStateSchema,
-      error: readError,
-    }),
-  });
-
 const changeParams = {
   modelId: ModelIdSchema,
   _meta: CanopyRequestMetadataSchema.optional(),
@@ -275,7 +251,6 @@ export const CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS =
 
 /** Every operation the daemon serves for model harness assignments. */
 export const CORE_MODEL_HARNESS_ASSIGNMENTS_OPERATIONS: readonly string[] = [
-  ...Object.keys(CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS),
   ...Object.keys(CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS),
   ...Object.keys(CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS),
 ];

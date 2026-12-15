@@ -96,7 +96,6 @@ import {
   type WorkspaceRepairWorktreeRequest,
   type WorkspaceRepairWorktreeResponse,
   type WorktreeGitReadyEvent,
-  type WorkspaceResolveReferenceRepoWarningRequest,
   type WorkspaceRepoData,
   type WorkspaceSettingsDataRequest,
   type ReadWorkspaceScriptsRequest,
@@ -194,7 +193,6 @@ import {
 } from '../lib/workspace-source';
 import { applySourceChanges } from '../lib/workspace-source-changes';
 import {
-  refreshReferenceRepoInDaemon,
   requestRefresh,
   resolveWorkspaceReferenceRepoPath,
 } from '../lib/workspace-reference-repo';
@@ -878,18 +876,6 @@ export function registerWorkspaceHandlers(
         request,
         remoteControllerOf(event.sender),
       );
-    },
-  );
-
-  registerIpcHandler(
-    IPC_CHANNELS.workspaceResolveReferenceRepoWarning,
-    async (
-      _event,
-      request: WorkspaceResolveReferenceRepoWarningRequest,
-    ): Promise<void> => {
-      validateId(request.workspaceId, 'workspaceId');
-      // Every warning resolves by a forced probe; its code is not needed.
-      await refreshReferenceRepoInDaemon(request.workspaceId, true);
     },
   );
 

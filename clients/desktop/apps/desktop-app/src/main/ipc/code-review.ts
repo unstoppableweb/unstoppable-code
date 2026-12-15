@@ -12,7 +12,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   IPC_CHANNELS,
-  buildCodeReviewScopeKey,
   normalizeCodeReviewFile,
   type CodeReviewArmRequest,
   type CodeReviewFile,
@@ -23,7 +22,6 @@ import {
   type CodeReviewModalOpenRequest,
   type CodeReviewSaveCommentsRequest,
   type CodeReviewStateMutationFailure,
-  type RegisterCodeReviewRequest,
 } from '@canopy/desktop-shared/types';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import type { DesktopIpcCallerResolver } from './file-tree';
@@ -33,7 +31,6 @@ import {
   requestManualCodeReviewRefresh,
   setCodeReviewModalOpen,
 } from '../canopy-runtime/core-review-scheduler';
-import { registerCodeReviewTarget } from '../lib/code-review-registry';
 import { CodeReviewStateAdmissionError } from '../lib/code-review-persistence';
 import {
   getReviewInDaemon,
@@ -245,21 +242,6 @@ export function registerCodeReviewHandlers(
     IPC_CHANNELS.codeReviewSaveComments,
     (event, request) =>
       saveCodeReviewCommentsForIpc(dispatcher, resolveCaller(event), request),
-  );
-
-  registerIpcHandler<[RegisterCodeReviewRequest], void>(
-    IPC_CHANNELS.codeReviewRegister,
-    async (_event, request) => {
-      validateId(request.worktreeId, 'worktreeId');
-      validateId(request.projectId, 'projectId');
-      // The IPC request carries the REAL ids; compute the versioned scope key
-      // and store the full ref so downstream resolution never parses it back.
-      // Historical `p--w` rows keep their keys and are never reassigned here.
-      await registerCodeReviewTarget(
-        buildCodeReviewScopeKey(request.projectId, request.worktreeId),
-        { projectId: request.projectId, worktreeId: request.worktreeId },
-      );
-    },
   );
 
   registerIpcHandler<[CodeReviewModalOpenRequest], void>(

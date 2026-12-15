@@ -27,7 +27,7 @@ export interface AutomationActionCardModel {
 }
 
 const ONE_ACTION =
-  'An automation does one thing. To run more steps, have it run a workflow.';
+  'A schedule does one thing. To run more steps, have it run a workflow.';
 const ONE_RUN = 'It resumes one paused run, so nothing can follow it.';
 
 /** A prompt's first line, which the card's title truncates. */

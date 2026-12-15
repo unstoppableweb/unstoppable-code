@@ -282,6 +282,13 @@ export const WEB_CORE_MANAGED_DELEGATION_OPERATIONS: Readonly<
     'core.managedDelegation.stop',
     DEFINITIONS['core.managedDelegation.stop'],
     async ({ session, params }) => {
+      // Cloud delegations carry no run generation, so a guarded stop cannot
+      // be enforced here; refuse it rather than stop an unintended run.
+      if (params.expectedRunGeneration !== undefined)
+        throw refuse(
+          'invalid_argument',
+          'A run-generation guarded stop is not supported for cloud delegations.',
+        );
       const parent = await parentChat(session, params);
       return withIdempotency(
         session,

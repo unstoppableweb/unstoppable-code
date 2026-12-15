@@ -4,6 +4,10 @@ import {
   type RefreshConnectionsResult,
 } from '@/lib/mcp-connections/refresh-job';
 import {
+  fillMcpScopeProjects,
+  type McpScopeFillCounts,
+} from '@/lib/mcp-connections/scope-fill';
+import {
   queueSharedConnectionExpiryNotices,
   runSharedConnectionAdminNoticeSweep,
 } from '@/lib/shared-connections/admin-notices';
@@ -20,6 +24,8 @@ export type McpConnectionsRefreshRunResult = RefreshConnectionsResult & {
     failed: number;
     dropped: number;
   };
+  /** Projects given their "All projects" account (CAN-7661). */
+  scopeFills: McpScopeFillCounts;
 };
 
 /**
@@ -68,7 +74,8 @@ async function sendNotices(): Promise<{
 
 /**
  * The connections cron: refresh expiring upstream grants, then prune shared
- * connection usage and send shared connection notices. Called by the
+ * connection usage, send shared connection notices and finish "All projects"
+ * fills. Called by the
  * `mcp-connections/refresh` route and the scheduler (CAN-7962). Only the
  * refresh itself can throw.
  */
@@ -78,5 +85,6 @@ export async function runMcpConnectionsRefresh(): Promise<McpConnectionsRefreshR
     ...refreshed,
     sharedConnectionUsagePruned: await pruneUsage(),
     sharedConnectionNotices: await sendNotices(),
+    scopeFills: await fillMcpScopeProjects(),
   };
 }

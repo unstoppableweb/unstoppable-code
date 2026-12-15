@@ -3,6 +3,7 @@ import type { Descendant } from 'slate';
 import { isHumanAuthoredUserMessage } from '@canopy/agent-transcript/transcript-storage';
 import type { ChatMessage } from '@/stores/chatStore';
 import type { ChatEditor } from '@canopy/ui-rich/types';
+import { parseLiveShareQuoteMarker } from '@canopy/protocol/untrusted-quote';
 
 export type HistoryBoundary = 'start' | 'end';
 
@@ -33,7 +34,10 @@ export function extractUserMessageHistory(
       }
     }
 
-    const text = textParts.join('\n\n').trim();
+    // An attached live share message's marker isn't recalled: it would
+    // come back as text, without its chip or the checks the chip runs.
+    const joined = textParts.join('\n\n');
+    const text = (parseLiveShareQuoteMarker(joined)?.rest ?? joined).trim();
     if (isGeneratedUserPrompt(text)) {
       continue;
     }

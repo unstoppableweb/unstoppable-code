@@ -3567,7 +3567,7 @@ async function completeFirstChat(
     await assertWorktreeJobGuardHeld(lease.guard);
     return await completeFirstChatHeld(deps, ctx, row, lease.guard);
   } catch (error) {
-    if (error instanceof WorktreeJobGuardError) return pendingResult(ctx);
+    if (error instanceof WorktreeJobGuardError) return await pendingResult(ctx);
     throw error;
   } finally {
     await releaseWorktreeJobLease(row.id, lease.token);

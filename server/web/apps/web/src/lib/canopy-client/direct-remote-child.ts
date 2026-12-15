@@ -459,6 +459,11 @@ export interface DirectRemoteChildInput {
    */
   readonly botsArchiveSupport?: () => 'supported' | 'unsupported' | 'unknown';
   /**
+   * Whether the computer's open session lists the organization's suggested
+   * Bots (`features.suggestedBots`, CAN-9877), read at call time.
+   */
+  readonly suggestedBotsSupported?: () => boolean;
+  /**
    * Whether the computer's open session reads the schedules a chat archive
    * would break (`features.archiveScheduleImpact`), read at call time.
    */
@@ -483,6 +488,11 @@ export interface DirectRemoteChildInput {
    * guard (`features.planApprovalRevision`, CAN-9483), read at call time.
    */
   readonly planApprovalRevisionSupported?: () => boolean;
+  /**
+   * Whether the computer's open session reads a file by its root and path
+   * alone (`features.rootRelativeFiles`, CAN-8398), read at call time.
+   */
+  readonly rootRelativeFilesSupported?: () => boolean;
   /**
    * Whether the computer's open session takes voice calls from this browser
    * (`features.voiceCall`, CAN-8620), read at call time.
@@ -521,6 +531,9 @@ export function createDirectRemoteChild(
     ...(input.botsArchiveSupport === undefined
       ? {}
       : { botsArchiveSupport: input.botsArchiveSupport }),
+    ...(input.suggestedBotsSupported === undefined
+      ? {}
+      : { suggestedBotsSupported: input.suggestedBotsSupported }),
     openExternalUrl:
       input.openExternalUrl ??
       ((url) => {
@@ -552,6 +565,9 @@ export function createDirectRemoteChild(
       : {
           planApprovalRevisionSupported: input.planApprovalRevisionSupported,
         }),
+    ...(input.rootRelativeFilesSupported === undefined
+      ? {}
+      : { rootRelativeFilesSupported: input.rootRelativeFilesSupported }),
     ...(input.voiceCallsSupported === undefined
       ? {}
       : { voiceCallsSupported: input.voiceCallsSupported }),

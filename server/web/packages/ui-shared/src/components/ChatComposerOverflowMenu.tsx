@@ -377,10 +377,14 @@ export function ChatComposerOverflowMenu({
               {item.icon}
             </span>
             <span className="flex-1 truncate">{item.label}</span>
-            <span className="shrink-0 text-xs fg-secondary">
+            <span
+              className={`shrink-0 text-xs ${item.disabled ? 'fg-disabled' : 'fg-secondary'}`}
+            >
               {item.stateLabel}
             </span>
-            <span className="flex h-4 w-4 shrink-0 items-center justify-center fg-accent">
+            <span
+              className={`flex h-4 w-4 shrink-0 items-center justify-center ${item.disabled ? 'fg-disabled' : 'fg-accent'}`}
+            >
               {item.active ? <CheckIcon size="sm" /> : null}
             </span>
           </MenuItem>

@@ -1,4 +1,5 @@
 import {
+  LEDGER_STORE_MAX_BYTES,
   LedgerErrorReasonSchema,
   type CanopyJsonValue,
   type LedgerErrorReason,
@@ -10,8 +11,8 @@ import type { LedgerStorageClient } from './ledger-store-client';
 /*
  * The Ledger storage contract: repository calls and their outcomes, as the
  * storage worker thread receives them and as core-daemon's store custody
- * receives Electron main's transitional `core.ledger.store.call` (CAN-9905
- * LG-2a). Ledger policy stays in the core service.
+ * receives its own engine's calls (CAN-9905 LG-2a, LG-3b). Ledger policy
+ * stays in the core service.
  */
 
 /** The `workerData` the host starts the storage worker with. */
@@ -32,6 +33,24 @@ export interface LedgerStorageError {
   reason: LedgerStorageErrorReason;
   message: string;
   details?: CanopyJsonValue;
+}
+
+/** Refuse oversized values before wire validation turns them into a lost call. */
+export function ledgerStoreSizeError(
+  field: keyof typeof LEDGER_STORE_MAX_BYTES,
+  value: unknown,
+): LedgerStorageError | null {
+  const limit = LEDGER_STORE_MAX_BYTES[field];
+  try {
+    if (Buffer.byteLength(JSON.stringify(value)) <= limit) return null;
+  } catch {
+    return { reason: 'INTERNAL', message: 'Invalid Ledger storage JSON' };
+  }
+  return {
+    reason: 'INVALID_INPUT',
+    message: `Ledger storage ${field} exceeds ${limit} UTF-8 JSON bytes`,
+    details: { reason: 'INVALID_INPUT', field, limit },
+  };
 }
 
 /** Host to worker. The host sends one request at a time, in FIFO order. */

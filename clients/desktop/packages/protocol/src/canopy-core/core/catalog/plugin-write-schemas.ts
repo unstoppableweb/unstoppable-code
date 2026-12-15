@@ -314,8 +314,11 @@ export const CatalogPluginInstallExternalParamsSchema = z.strictObject({
   sourceUrl: z.string().max(4096),
   remote: z.boolean(),
   asCompanion: z.boolean().optional(),
-  /** Must agree with `remote`: a `remoteDevice` origin iff `remote: true`. */
-  origin: PluginWriteOriginSchema,
+  /** Main imports have no window. Strict imports take the remote source gate. */
+  origin: z.discriminatedUnion('kind', [
+    ...PluginWriteOriginSchema.options,
+    z.strictObject({ kind: z.literal('main'), strict: z.boolean() }),
+  ]),
   _meta: KeyedMetaSchema,
 });
 export type CatalogPluginInstallExternalParams = z.output<

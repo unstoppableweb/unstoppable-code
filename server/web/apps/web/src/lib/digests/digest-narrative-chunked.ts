@@ -335,10 +335,10 @@ function reduceInstructions(input: DigestNarrativeInput): string[] {
     'Bad headlines: "A productive week across three projects"; "On-demand report for Aug 14-20"; "Steady progress and improvements".',
     'Good headlines: "Authentication hardening and faster desktop releases"; "Plugin discovery lands across desktop and web".',
     'Summary must be 2–4 sentences and valid restricted markdown.',
-    'Sections, in this order: Highlights, In progress, Automation, By the numbers. Do not return Completed prose in sections.',
+    'Sections, in this order: Highlights, In progress, Workflows, By the numbers. Do not return Completed prose in sections.',
     ...(input.subjectType === 'ORGANIZATION'
       ? [
-          'Add Team after Automation. Report team size only — never name individuals.',
+          'Add Team after Workflows. Report team size only — never name individuals.',
         ]
       : []),
     'Merge related input topics into a concise set of final themes. Assign each supplied topic id at most once; never invent an id.',

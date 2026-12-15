@@ -23,7 +23,7 @@ import type {
   RemoteControlAskUserQuestionState,
 } from '@canopy/protocol/remote-control/shell';
 import { validateQuestionControlAnswers } from '@canopy/protocol/remote-control/shell';
-import { MessagesSquare, ChevronDownMediumIcon } from '../../icons/AppIcons';
+import { ChevronDownMediumIcon } from '../../icons/AppIcons';
 import { ControlButton, Button } from '../../primitives/Button';
 import { ChoiceField, ChoiceMark } from '../../primitives/Choice';
 import { Kbd } from '../../primitives/Kbd';
@@ -42,9 +42,13 @@ import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '../../lib/replay-privacy';
+import { TranscriptCard } from './TranscriptCard';
 
 // A pending-input form: the neutral group box (docs/design/surfaces.md).
-const QUESTION_BOX_CLASS = surfaceClassName({ variant: 'subtle' });
+const QUESTION_BOX_CLASS = surfaceClassName({
+  variant: 'subtle',
+  corner: '16',
+});
 
 // Browsers ignore autocomplete="off" on a password field; keep password
 // managers from saving or filling an agent's secret.
@@ -149,31 +153,26 @@ export const AnsweredQuestionsBlock = memo(function AnsweredQuestionsBlock({
 }: {
   answers: readonly AnsweredQuestionDisplay[];
 }): JSX.Element {
-  // Clean chat look: one 12px inset on every side, and answers 12px apart
-  // across their hairline, the same as the inset.
+  // The changed-files card's surface with no header: each answer in its
+  // own 12px-inset section, hairlines between them. The question is the
+  // quiet 12px line, cut after two lines; the answer is the main line.
   return (
-    <div
-      className={`flex flex-col gap-2 ${QUESTION_BOX_CLASS} text-s text-pretty canopy-small-icon-stroke p-3`}
-      data-testid="answered-questions"
-    >
-      <div className="flex items-center gap-2 fg-tertiary">
-        <MessagesSquare width={14} height={14} aria-hidden="true" />
-        <span>Answers</span>
-      </div>
-      <div className={`flex flex-col gap-3`}>
+    <TranscriptCard data-testid="answered-questions">
+      <div className="flex flex-col">
         {answers.map((answer, i) => {
           const additional =
             answer.secret && answer.additional ? '[hidden]' : answer.additional;
           return (
             <div
               key={i}
-              className={`flex flex-col gap-1${
-                i === 0 ? '' : ' border-t border-line-base pt-3'
+              className={`flex flex-col gap-1 p-3${
+                i === 0 ? '' : ' border-t border-line-base'
               }`}
               data-testid="answered-question"
             >
               <div
-                className={`${REPLAY_BLOCK_CLASS} whitespace-pre-wrap break-words fg-tertiary`}
+                className={`${REPLAY_BLOCK_CLASS} line-clamp-2 whitespace-pre-wrap break-words text-xs fg-tertiary`}
+                title={answer.question}
               >
                 {answer.question}
               </div>
@@ -200,7 +199,7 @@ export const AnsweredQuestionsBlock = memo(function AnsweredQuestionsBlock({
           );
         })}
       </div>
-    </div>
+    </TranscriptCard>
   );
 });
 

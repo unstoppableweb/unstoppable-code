@@ -2,6 +2,10 @@ import { z } from 'zod';
 
 import { MAX_ARCHIVE_RETENTION_DAYS } from '../../../archive-retention';
 import { BotModeSchema } from '../../../bots/bot-mode';
+import {
+  BotTriggerChangeSchema,
+  BotTriggerSettingsSchema,
+} from '../../../bots/bot-triggers';
 import type {
   BotContentFinding,
   SharedBotDocument,
@@ -849,6 +853,8 @@ export const BotSettingsGetResultSchema = z.strictObject({
   botModeIntroSeenAt: z.iso.datetime().nullable(),
   /** CAN-10174: whether the Bot continues on its own after a usage limit. */
   resumeAfterUsageLimits: z.boolean(),
+  /** CAN-10216: what starts the Bot from Linear, GitHub or a webhook. */
+  triggers: BotTriggerSettingsSchema,
 });
 
 /** Save one section of a custom Bot's settings or instructions (`core.bots.settings.save`). */
@@ -894,6 +900,15 @@ export const BotSettingsSaveParamsSchema = z.discriminatedUnion('kind', [
     botId: BotIdSchema,
     kind: z.literal('botModeIntroSeen'),
   }),
+  /**
+   * CAN-10216: one change to the Bot's triggers, applied to the stored
+   * value inside the write; the reply is every trigger as saved.
+   */
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('triggers'),
+    change: BotTriggerChangeSchema,
+  }),
 ]);
 
 export const BotSettingsSaveResultSchema = z.discriminatedUnion('kind', [
@@ -937,6 +952,10 @@ export const BotSettingsSaveResultSchema = z.discriminatedUnion('kind', [
     botModeIntroSeenAt: z.iso.datetime(),
     /** True only when this save recorded it; false when it already was. */
     recorded: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('triggers'),
+    triggers: BotTriggerSettingsSchema,
   }),
   z.strictObject({
     kind: z.literal('refused'),

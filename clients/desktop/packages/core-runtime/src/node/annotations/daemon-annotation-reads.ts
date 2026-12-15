@@ -12,6 +12,7 @@ import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
+import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import { CanopyOperationError } from '../../runtime/errors';
 import {
   assertStorageWriteAllowed,
@@ -28,6 +29,7 @@ import {
   worktreeRowFor,
   worktreeStorageKeyOfRow,
 } from '../w5/worktree-storage-keys';
+import { projectAnnotationRoots } from './data-root-paths';
 import { createFileAnnotationEngine } from './engine';
 import {
   createAnnotationOperations,
@@ -35,14 +37,13 @@ import {
 } from './operations';
 
 /*
- * CAN-4735: the daemon's read-only host for `core.annotation.document.get`,
+ * CAN-4735: the daemon's host for `core.annotation.document.get`,
  * `core.annotation.thread.get` and `core.annotation.thread.list`. It serves
  * only a scope it finds in this data root's tracking records: the workspace
  * in `workspaces/index.json`, the worktree in its catalog, with file roots.
  * Anything else is refused before the state file path is built, never read
- * from a guessed or broader directory. Writes stay with Electron main
- * unless the ownership rows name the daemon file_annotations' writer, which
- * no build's compiled rows do yet (7b-1); then the same host also writes.
+ * from a guessed or broader directory. The same host writes only where
+ * the platform and file_annotations ownership row admit the daemon.
  */
 
 export {
@@ -64,6 +65,8 @@ export const CORE_ANNOTATION_WRITE_CALLER_GRANTS = [
 export interface DaemonAnnotationReadHostOptions {
   /** The canonical data root the daemon serves. */
   dataRoot: string;
+  /** The host's operating system (`PlatformServices.os`). */
+  platform: PlatformOperatingSystem;
   /** The daemon's filesystem scope resolver, as the Files reads use it. */
   resolveScope: FilesystemScopeResolver;
   /**
@@ -123,7 +126,8 @@ export async function confinedBelow(
 export function createDaemonAnnotationReadHost(
   options: DaemonAnnotationReadHostOptions,
 ): DaemonAnnotationReadHost {
-  const { dataRoot, resolveScope, writeOwnership, writesOpen } = options;
+  const { dataRoot, platform, resolveScope, writeOwnership, writesOpen } =
+    options;
   return async (scope) => {
     // As Electron main's hostScope: no unvalidated ID reaches a path.
     if (!isValidId(scope.projectId) || !isValidId(scope.worktreeId))
@@ -175,14 +179,19 @@ export function createDaemonAnnotationReadHost(
     if (writeOwnership && !(await confinedBelow(dataRoot, parts)))
       throw unavailable('state path');
     const statePath = join(dataRoot, ...parts);
-    const roots = catalog.roots.map((root) => ({
-      id: root.id,
-      absolutePath: root.absolutePath,
-    }));
+    const roots = await projectAnnotationRoots(
+      catalog.roots.map((root) => ({
+        id: root.id,
+        absolutePath: root.absolutePath,
+      })),
+      dataRoot,
+      platform,
+    );
     return {
       engine: createFileAnnotationEngine({
         statePath: () => statePath,
         dataRoot: () => dataRoot,
+        platform,
         // Admitted per write, before the state file is touched; written at
         // version 2, which builds that write only version 1 refuse (7b-2).
         ...(writeOwnership && {

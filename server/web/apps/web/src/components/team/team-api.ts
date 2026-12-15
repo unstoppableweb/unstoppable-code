@@ -47,7 +47,6 @@ export {
   setSubscriptionPlanPriceOverride,
   startGitHubConnect,
   toTeamApiError,
-  updateAllowExternalContainerSharing,
   updateBlockedModelIds,
   updateEnforceMemberDataSharing,
   updateEnforceMemberModelPolicy,

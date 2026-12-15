@@ -56,7 +56,29 @@ CLDR short names from Unicode Emoji 16.0's
 by its standard categories, excluding standalone Components. The Unicode
 license is beside it in `UNICODE-LICENSE.txt`. It contains no images or font
 assets. Native platform emoji fonts render the text, with no runtime fetch or
-new CSP origin. The picker renders 120 entries at a time, with Show more emoji;
+new CSP origin. The picker has Bot (icons and color) and Emoji tabs, plus
+Generate and Upload when a host passes their panels. The Emoji tab's field
+takes a pasted or typed emoji and applies it only when
+`normalizeSingleEmoji` (`@canopy/protocol/bot-glyph`) accepts it, the same
+rule every new glyph write meets. The grid renders 120 entries at a time, with Show more emoji;
 search always covers the entire bundled set. Frequently used is shown only
 when the host supplies actual history. Host history is neither stored nor
 invented by this package.
+
+`BotGlyphControl` always passes the Upload panel (`BotImageUpload`) and opens
+on it when the avatar is an image. A dropped, pasted or browsed file goes
+through `bot-image-upload.ts` only: its first bytes must be PNG, JPEG, GIF or
+WebP (never SVG); the file is at most 20 MB and its header size is bounded
+before decoding; it decodes upright with the first frame of an animation.
+The framing step crops a square (circle preview) and encodes a still WebP
+(PNG if WebP is unavailable) of 256, 192 or 128 px that
+`isValidBotImageGlyph` accepts. Refusals are fixed text that never names the
+file.
+
+`BotGlyphControl` passes the Generate panel (`BotAvatarGenerate`) only when
+the host gives `generateAvatar` (desktop Bot settings and New Bot). The
+model's SVG is read only by `bot-avatar-svg.ts` (allow-list rebuild, never
+inserted into the page) and drawn as an image. Upload and Generate share one
+encoder, `bot-avatar-encode.ts` (`pickAvatarEncoding`): the same ladder of
+sizes and formats and the same `isValidBotImageGlyph` check. Use on either
+tab applies the image and closes the picker.

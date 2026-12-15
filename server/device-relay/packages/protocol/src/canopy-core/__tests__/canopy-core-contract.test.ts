@@ -1,4 +1,6 @@
+import type { TurnFileRecord } from '../../turn-files';
 import * as gitFacts from '../worker/git-facts';
+import { CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS } from '../core/chat/history-archive';
 import {
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
   CoreIntegrationCredentialSetParamsSchema,
@@ -11,7 +13,14 @@ import {
   LINEAR_INTEGRATION_ID,
 } from '../core/integration/operations';
 import { CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS } from '../core/workEntry/lifecycle';
-import { CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS } from '../core/sidebar/groups';
+import {
+  CORE_SIDEBAR_GROUP_ERROR_CODES,
+  CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
+} from '../core/sidebar/groups';
+import {
+  CoreWorkspaceRepoRulesComposeParamsSchema,
+  CoreWorkspaceRepoRulesPresenceParamsSchema,
+} from '../core/workspace/repo-rules';
 import {
   CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
   CORE_FEEDBACK_QUERY_DEFINITIONS,
@@ -59,14 +68,26 @@ import {
   CHAT_INPUT_REFUSALS,
 } from '../../remote-control/shell/input-delivery';
 import { z } from 'zod';
+import type { CanopyQueryDefinition } from '../definitions';
+import {
+  CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS,
+  PIPELINE_EXECUTION_GRANTS,
+} from '../core/pipeline/execution-reads';
 
 import {
-  WORKER_GIT_LOCAL_MUTATION_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_CHECKOUT_WRITE_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS,
+  CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS,
+  CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS,
   WORKER_GIT_REPOSITORY_CREATION_INSTRUCTION_DEFINITIONS,
   WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
   canopyOperationAcceptsHostExecution,
   WORKER_GIT_COMMAND_ONLY_GRANTS,
   CANOPY_QUERY_DEFINITIONS,
+  composeCanopyOperationEnvelopes,
   CANOPY_INSTRUCTION_DEFINITIONS,
   CANOPY_STREAM_DEFINITIONS,
   chatInitiatedIsLive,
@@ -120,6 +141,19 @@ import {
   CoreChatSnapshotGetResultSchema,
 } from '../core/chat/snapshot';
 import {
+  CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS,
+} from '../core/catalog/plugin-shared';
+import {
+  CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_CLAUDE_MODS_QUERY_DEFINITIONS,
+} from '../core/catalog/claude-mods';
+import {
+  CORE_CHAT_SCOPE_GRANTS,
+  CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS,
+  CORE_CHAT_SCOPE_MAX_ENTRIES,
+} from '../core/chat/scope';
+import {
   CORE_APPROVAL_INSTRUCTION_DEFINITIONS,
   CORE_APPROVAL_REQUEST_EVENTS_GRANT_OFFER_REVISION,
   CORE_APPROVAL_REQUEST_LIST_GRANT_OFFER_REVISION,
@@ -149,6 +183,12 @@ import {
   CoreChatQueueEntryForceParamsSchema,
   CoreChatQueueEntryUpdateParamsSchema,
 } from '../core/chat/commands-messaging';
+import {
+  CORE_CHAT_SCOPE_READ_ONLY_CODE,
+  CoreChatScopeReadOnlySchema,
+} from '../core/chat/read-only';
+import { CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS } from '../core/chat/transfer';
+import { CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS } from '../core/chat/visual';
 import { CoreWorktreeListResultSchema } from '../core/worktree/reads';
 import {
   CoreChatTranscriptPageParamsSchema,
@@ -213,6 +253,13 @@ type _QueryNamesAreExact = Expect<
     | 'core.chat.snapshot.get'
     | 'core.chat.list'
     | 'core.chat.locate'
+    | 'core.chat.archive.get'
+    | 'core.chat.queue.snapshot.get'
+    | 'core.chat.session.contextUsage.get'
+    | 'core.chat.sessions.active.list'
+    | 'core.chat.transientRetry.snapshot.get'
+    | 'core.chat.archives.list'
+    | 'core.chat.history.list'
     | 'core.chat.directory.list'
     | 'core.workspace.list'
     | 'core.workspace.get'
@@ -226,6 +273,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.chat.transcript.blocks.page'
     | 'core.chat.visual.read'
     | 'core.chat.attachmentPreview.read'
+    | 'core.chat.attachmentPreview.bytes'
     | 'core.chat.transfer.list'
     | 'core.chat.send.receipt'
     | 'core.workspace.instructions.get'
@@ -235,6 +283,8 @@ type _QueryNamesAreExact = Expect<
     | 'core.workspace.repoRules.preview'
     | 'core.workspace.repoRules.status'
     | 'core.workspace.repoRules.check'
+    | 'core.workspace.repoRules.compose'
+    | 'core.workspace.repoRules.presence'
     | 'core.worktree.list'
     | 'core.worktree.get'
     | 'core.ledger.entries.search'
@@ -248,11 +298,17 @@ type _QueryNamesAreExact = Expect<
     | 'core.cost.pipelineRun.get'
     | 'core.bots.list'
     | 'core.bots.get'
+    | 'core.bots.settings.get'
+    | 'core.bots.proposals.get'
     | 'core.bots.archive.progress'
     | 'core.bots.monitors.list'
+    | 'core.bots.sharedUpdates.check'
+    | 'core.bots.sharedUpdates.review'
     | 'core.update.status.get'
     | 'core.dictation.model.status.get'
     | 'core.voice.model.status.get'
+    | 'core.voice.speech.availability.get'
+    | 'core.search.catalog'
     | 'core.search.query'
     | 'core.annotation.document.get'
     | 'core.annotation.thread.get'
@@ -264,6 +320,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.pipeline.definition.list'
     | 'core.pipeline.definition.get'
     | 'core.pipeline.definition.validate'
+    | 'core.pipeline.definition.receipt.get'
     | 'core.operation.get'
     | 'core.operation.list'
     | 'core.execution.status.get'
@@ -280,6 +337,9 @@ type _QueryNamesAreExact = Expect<
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
+    | 'core.pullRequest.referencePreview.scope'
+    | 'core.pullRequest.referencePreview.origin'
+    | 'core.pullRequest.referencePreview.read'
     | 'core.terminal.settings.get'
   >
 >;
@@ -319,6 +379,13 @@ type _CoreNamesAreExact = Expect<
     | 'core.chat.send.receipt'
     | 'core.chat.list'
     | 'core.chat.locate'
+    | 'core.chat.archive.get'
+    | 'core.chat.queue.snapshot.get'
+    | 'core.chat.session.contextUsage.get'
+    | 'core.chat.sessions.active.list'
+    | 'core.chat.transientRetry.snapshot.get'
+    | 'core.chat.archives.list'
+    | 'core.chat.history.list'
     | 'core.chat.directory.list'
     | 'core.workspace.list'
     | 'core.workspace.get'
@@ -332,6 +399,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.chat.transcript.blocks.page'
     | 'core.chat.visual.read'
     | 'core.chat.attachmentPreview.read'
+    | 'core.chat.attachmentPreview.bytes'
     | 'core.chat.transfer.list'
     | 'core.ledger.entries.search'
     | 'core.ledger.entry.get'
@@ -344,11 +412,17 @@ type _CoreNamesAreExact = Expect<
     | 'core.cost.pipelineRun.get'
     | 'core.bots.list'
     | 'core.bots.get'
+    | 'core.bots.settings.get'
+    | 'core.bots.proposals.get'
     | 'core.bots.archive.progress'
     | 'core.bots.monitors.list'
+    | 'core.bots.sharedUpdates.check'
+    | 'core.bots.sharedUpdates.review'
     | 'core.update.status.get'
     | 'core.dictation.model.status.get'
     | 'core.voice.model.status.get'
+    | 'core.voice.speech.availability.get'
+    | 'core.search.catalog'
     | 'core.search.query'
     | 'core.annotation.document.get'
     | 'core.annotation.thread.get'
@@ -360,6 +434,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.pipeline.definition.list'
     | 'core.pipeline.definition.get'
     | 'core.pipeline.definition.validate'
+    | 'core.pipeline.definition.receipt.get'
     | 'core.operation.get'
     | 'core.operation.list'
     | 'core.execution.status.get'
@@ -376,6 +451,9 @@ type _CoreNamesAreExact = Expect<
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
+    | 'core.pullRequest.referencePreview.scope'
+    | 'core.pullRequest.referencePreview.origin'
+    | 'core.pullRequest.referencePreview.read'
     | 'core.terminal.settings.get'
     | 'core.workspace.instructions.get'
     | 'core.workspace.item.get'
@@ -384,6 +462,8 @@ type _CoreNamesAreExact = Expect<
     | 'core.workspace.repoRules.preview'
     | 'core.workspace.repoRules.status'
     | 'core.workspace.repoRules.check'
+    | 'core.workspace.repoRules.compose'
+    | 'core.workspace.repoRules.presence'
     | 'core.worktree.list'
     | 'core.worktree.get'
   >
@@ -551,6 +631,27 @@ describe('core chat read DTOs', () => {
     worktreeId: 'worktree-1',
     chatId: 'chat-1',
   };
+  const files: TurnFileRecord[] = [
+    { path: '/private/report.md', state: 'ready' },
+  ];
+  it.each([
+    ['turn', { files }],
+    ['continuation', { continuations: { first: {}, second: { files } } }],
+    ['empty continuation files', { continuations: { reload: { files: [] } } }],
+    ['malformed turn', null],
+    ['malformed continuation map', { continuations: [] }],
+    ['malformed continuation', { continuations: { reload: [] } }],
+  ])('refuses %s in a transcript page result', (_label, turn) => {
+    expect(
+      CoreChatTranscriptPageResultSchema.safeParse({
+        messages: [],
+        totalMessages: 2,
+        transcriptRevision: 2,
+        turns: [turn],
+      }).success,
+    ).toBe(false);
+  });
+
   it('serializes each request and result and rejects unknown request fields', () => {
     const pairs = [
       [
@@ -1385,6 +1486,249 @@ describe('core chat read DTOs', () => {
   });
 });
 
+describe('chat scope lifecycle contract (CAN-9176)', () => {
+  const scope = { projectId: 'p', worktreeId: 'w' };
+  const key = { _meta: { idempotencyKey: 'k1' } };
+  const stagedSource = { kind: 'staging', projectId: 'p', stagingId: 's1' };
+
+  const VALID_PARAMS: Record<string, Record<string, unknown>> = {
+    'core.chat.scope.flush': { scope },
+    'core.chat.scope.capture': {
+      scope,
+      destination: { kind: 'staging', projectId: 'p' },
+      ...key,
+    },
+    'core.chat.scope.import': { scope, source: stagedSource, ...key },
+    'core.chat.scope.copy': {
+      source: scope,
+      destination: { projectId: 'p', worktreeId: 'w2' },
+      chats: [{ chatId: 'c1' }],
+      ...key,
+    },
+    'core.chat.scope.deletion.begin': {
+      scope,
+      fence: 'storage',
+      ttlMs: 60_000,
+      ...key,
+    },
+    'core.chat.scope.deletion.complete': { fenceId: 'f1', wipe: true, ...key },
+    'core.chat.scope.deletion.abort': { fenceId: 'f1', ...key },
+  };
+
+  const definitions = CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS;
+
+  it('defines the seven scope operations with their grants and idempotency', () => {
+    expect(Object.keys(definitions).sort()).toEqual(
+      Object.keys(VALID_PARAMS).sort(),
+    );
+    expect(CORE_CHAT_SCOPE_GRANTS.host).toBe('core.chat.host');
+    for (const [name, definition] of Object.entries(definitions)) {
+      expect(definition.plane).toBe('core');
+      expect(definition.placement).toBe('core-only');
+      if (name === 'core.chat.scope.flush') {
+        // Its own grant: core.chat.write neither admits flush nor comes
+        // with it (CAN-9176 S15).
+        expect(definition.requiredGrants).toEqual(['core.chat.flush']);
+        expect(definition.idempotency).toBe('inherent');
+      } else {
+        // The destructive operations need their own grant; core.chat.write,
+        // which windows and the bridge hold, never admits them.
+        expect(definition.requiredGrants).toEqual(['core.chat.host']);
+        expect(definition.idempotency).toBe('keyed');
+      }
+    }
+  });
+
+  it('accepts no host path, storage bytes, callback or tab file', () => {
+    for (const [name, { params }] of Object.entries(definitions)) {
+      const valid = VALID_PARAMS[name];
+      expect(params.safeParse(valid).success).toBe(true);
+      for (const extra of [
+        { destinationPath: '/tmp/x' },
+        { sourcePath: '/tmp/x' },
+        { bytes: 'AAAA' },
+        { tabsFile: { version: 1, tabs: [], activeTabId: '' } },
+        { archivesFile: { version: 1, archived: [] } },
+      ])
+        expect(params.safeParse({ ...valid, ...extra }).success).toBe(false);
+      expect(
+        Object.keys(params.shape).filter((field) =>
+          /(Path|Dir|Root|File|Bytes)$/.test(field),
+        ),
+      ).toEqual([]);
+    }
+  });
+
+  it('captures only into host-minted locations', () => {
+    const { params, result } = definitions['core.chat.scope.capture'];
+    for (const destination of [
+      { kind: 'archivedContainer', projectId: 'p', containerId: 'c' },
+      { kind: 'splitRecovery', projectId: 'p' },
+      { kind: 'staging', projectId: 'p' },
+    ])
+      expect(params.safeParse({ scope, destination, ...key }).success).toBe(
+        true,
+      );
+    for (const destination of [
+      { kind: 'path', path: '/tmp/x' },
+      { kind: 'staging', projectId: 'p', stagingId: 's1' },
+      { kind: 'splitRecovery', projectId: 'p', recoveryId: 'r1' },
+      { kind: 'standaloneHistory', projectId: 'p', chatId: 'c' },
+    ])
+      expect(params.safeParse({ scope, destination, ...key }).success).toBe(
+        false,
+      );
+    expect(
+      result.safeParse({
+        location: stagedSource,
+        capturedChatIds: ['c1'],
+        capturedArchiveIds: [],
+      }).success,
+    ).toBe(true);
+    expect(
+      result.safeParse({
+        location: { kind: 'staging', projectId: 'p' },
+        capturedChatIds: [],
+        capturedArchiveIds: [],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('imports only from locations named by opaque ids', () => {
+    const { params } = definitions['core.chat.scope.import'];
+    for (const source of [
+      { kind: 'archivedContainer', projectId: 'p', containerId: 'c' },
+      { kind: 'splitRecovery', projectId: 'p', recoveryId: 'r1' },
+      stagedSource,
+      { kind: 'standaloneHistory', projectId: 'p', chatId: 'c' },
+    ])
+      expect(params.safeParse({ scope, source, ...key }).success).toBe(true);
+    for (const source of [
+      { kind: 'staging', projectId: 'p' },
+      { kind: 'staging', projectId: 'p', stagingId: '../escape' },
+      { kind: 'staging', projectId: 'p', stagingId: '..' },
+      { ...stagedSource, path: '/tmp/x' },
+    ])
+      expect(params.safeParse({ scope, source, ...key }).success).toBe(false);
+  });
+
+  it('bounds the deletion fence lifetime', () => {
+    const name = 'core.chat.scope.deletion.begin';
+    const { params } = definitions[name];
+    const valid = VALID_PARAMS[name];
+    for (const ttlMs of [0, 999, 900_001, 1.5])
+      expect(params.safeParse({ ...valid, ttlMs }).success).toBe(false);
+    const withoutTtl = Object.fromEntries(
+      Object.entries(valid).filter(([field]) => field !== 'ttlMs'),
+    );
+    expect(params.safeParse(withoutTtl).success).toBe(false);
+    expect(Object.keys(definitions)).not.toContain(
+      'core.chat.scope.deletion.renew',
+    );
+    expect(
+      definitions['core.chat.scope.deletion.begin'].result.safeParse({
+        fenceId: 'f1',
+        expiresAt: '2026-12-05T00:00:00.000Z',
+      }).success,
+    ).toBe(true);
+  });
+
+  it('copies by id only, with no fork or rewrite mode', () => {
+    const { params } = definitions['core.chat.scope.copy'];
+    const valid = VALID_PARAMS['core.chat.scope.copy'];
+    expect(params.safeParse({ ...valid, removeFromSource: true }).success).toBe(
+      true,
+    );
+    for (const extra of [
+      { purpose: 'fork' },
+      { purpose: 'move' },
+      { relocateAttachments: true },
+      { chats: [{ chatId: 'c1', throughMessageId: 'm1' }] },
+      { destination: scope },
+      { chats: [{ chatId: 'c1' }, { chatId: 'c2', destinationChatId: 'c1' }] },
+      { archives: [{ chatId: 'a1' }, { chatId: 'a1' }] },
+    ])
+      expect(params.safeParse({ ...valid, ...extra }).success).toBe(false);
+    expect(
+      params.safeParse({
+        ...valid,
+        chats: [{ chatId: 'c1' }, { chatId: 'c1', destinationChatId: 'c2' }],
+      }).success,
+    ).toBe(true);
+  });
+
+  it('refuses an oversized scope before any write, never as internal', () => {
+    const tooLarge = {
+      kind: 'resource_exhausted',
+      message: 'The scope is too large.',
+      code: 'core.chat.scope.tooLarge',
+      retry: { kind: 'never' },
+    };
+    for (const [name, definition] of Object.entries(definitions))
+      expect(definition.error.safeParse(tooLarge).success).toBe(
+        name !== 'core.chat.scope.flush',
+      );
+    const removedChatIds = (count: number): string[] =>
+      Array.from({ length: count }, (_, index) => `c${index}`);
+    const { result } = definitions['core.chat.scope.deletion.complete'];
+    for (const [count, ok] of [
+      [CORE_CHAT_SCOPE_MAX_ENTRIES, true],
+      [CORE_CHAT_SCOPE_MAX_ENTRIES + 1, false],
+    ] as const)
+      expect(
+        result.safeParse({
+          outcome: 'applied',
+          removedChatIds: removedChatIds(count),
+        }).success,
+      ).toBe(ok);
+  });
+
+  it('refuses a read-only scope on every operation but flush', () => {
+    const refusal = {
+      kind: 'failed_precondition',
+      message: 'This chat is read-only.',
+      code: 'core.chat.scopeReadOnly',
+      details: { reason: 'format_pending', retryable: true },
+      retry: { kind: 'never' },
+    };
+    for (const [name, definition] of Object.entries(definitions))
+      expect(definition.error.safeParse(refusal).success).toBe(
+        name !== 'core.chat.scope.flush',
+      );
+  });
+
+  it('keeps a queue discard that did not reach storage readable by every keyed v1 scope operation, though only a deletion complete emits it (CAN-9199 CQ-2c-0 follow-up)', () => {
+    // Narrowing a v1 error schema would break a reader on the older build;
+    // the daemon raises the code from a deletion complete alone.
+    const notDiscarded = {
+      kind: 'internal',
+      message: "The chat scope's queued messages were not discarded.",
+      code: 'core.chat.scope.queueNotDiscarded',
+      retry: { kind: 'never' },
+    };
+    for (const [name, definition] of Object.entries(definitions))
+      expect(definition.error.safeParse(notDiscarded).success).toBe(
+        name !== 'core.chat.scope.flush',
+      );
+  });
+
+  it('completes a deletion fence with or without a wipe, never by default', () => {
+    const { params } = definitions['core.chat.scope.deletion.complete'];
+    for (const wipe of [true, false])
+      expect(params.safeParse({ fenceId: 'f1', wipe, ...key }).success).toBe(
+        true,
+      );
+    expect(params.safeParse({ fenceId: 'f1', ...key }).success).toBe(false);
+  });
+
+  it('keeps the instructions out of the composed core registry', () => {
+    for (const name of Object.keys(VALID_PARAMS)) {
+      expect(Object.keys(CORE_INSTRUCTION_DEFINITIONS)).not.toContain(name);
+      expect(Object.keys(CANOPY_INSTRUCTION_DEFINITIONS)).not.toContain(name);
+    }
+  });
+});
+
 const compileTimeDefinition = defineCanopyQuery({
   error: CanopyErrorPayloadSchema,
   plane: 'worker',
@@ -1571,7 +1915,15 @@ describe('universal Canopy query registry', () => {
       'core.chat.transcript.blocks.page',
       'core.chat.visual.read',
       'core.chat.attachmentPreview.read',
+      'core.chat.attachmentPreview.bytes',
       'core.chat.transfer.list',
+      'core.chat.history.list',
+      'core.chat.archives.list',
+      'core.chat.archive.get',
+      'core.chat.queue.snapshot.get',
+      'core.chat.sessions.active.list',
+      'core.chat.session.contextUsage.get',
+      'core.chat.transientRetry.snapshot.get',
       'core.workspace.list',
       'core.workspace.get',
       'core.workspace.sharedMultiRepo.prepare',
@@ -1584,6 +1936,8 @@ describe('universal Canopy query registry', () => {
       'core.workspace.repoRules.preview',
       'core.workspace.repoRules.status',
       'core.workspace.repoRules.check',
+      'core.workspace.repoRules.compose',
+      'core.workspace.repoRules.presence',
       'core.script.definition.list',
       'core.script.definition.get',
       'core.worktree.list',
@@ -1603,14 +1957,22 @@ describe('universal Canopy query registry', () => {
       'core.bots.get',
       'core.bots.archive.progress',
       'core.bots.monitors.list',
+      // CAN-9529.
+      'core.bots.sharedUpdates.check',
+      'core.bots.sharedUpdates.review',
+      // CAN-9910.
+      'core.bots.settings.get',
+      'core.bots.proposals.get',
       // CAN-5899.
       'core.update.status.get',
       // CAN-7231.
       'core.dictation.model.status.get',
+      'core.voice.speech.availability.get',
       // CAN-8467.
       'core.voice.model.status.get',
       // CAN-4114.
       'core.summary.get',
+      'core.search.catalog',
       'core.search.query',
       'core.annotation.document.get',
       'core.annotation.thread.get',
@@ -1618,6 +1980,7 @@ describe('universal Canopy query registry', () => {
       'core.pipeline.definition.list',
       'core.pipeline.definition.get',
       'core.pipeline.definition.validate',
+      'core.pipeline.definition.receipt.get',
       'core.operation.get',
       'core.operation.list',
       'core.execution.status.get',
@@ -1632,6 +1995,9 @@ describe('universal Canopy query registry', () => {
       'core.pullRequest.get',
       'core.pullRequest.list',
       'core.pullRequest.mergeQueue.get',
+      'core.pullRequest.referencePreview.scope',
+      'core.pullRequest.referencePreview.origin',
+      'core.pullRequest.referencePreview.read',
       'core.terminal.settings.get',
     ]);
     expect(
@@ -1759,6 +2125,8 @@ describe('universal Canopy query registry', () => {
       'core.workspace.repoRules.preview',
       'core.workspace.repoRules.status',
       'core.workspace.repoRules.check',
+      'core.workspace.repoRules.compose',
+      'core.workspace.repoRules.presence',
     ] as const) {
       expect(CORE_QUERY_DEFINITIONS[name]).toMatchObject({
         kind: 'query',
@@ -1769,6 +2137,42 @@ describe('universal Canopy query registry', () => {
         requiredGrants: ['core.workspace.read'],
       });
     }
+    // CAN-9912: compose takes identifiers only; the core resolves paths.
+    const compose = CoreWorkspaceRepoRulesComposeParamsSchema;
+    expect(
+      compose.safeParse({ workspaceId: 'ws-1', worktreeId: 'wt-1' }).success,
+    ).toBe(true);
+    expect(
+      compose.safeParse({
+        workspaceId: 'ws-1',
+        worktreeId: 'wt-1',
+        selectedRepoId: 'repo-a',
+      }).success,
+    ).toBe(true);
+    for (const params of [
+      { workspaceId: 'ws-1' },
+      { workspaceId: 'ws-1', worktreeId: 'wt-1', cwd: '/tmp/checkout' },
+      { workspaceId: 'ws-1', worktreeId: 'wt-1', selectedRepoId: '../x' },
+      {
+        workspaceId: 'ws-1',
+        worktreeId: 'wt-1',
+        selectedRepoId: '__workspace_root__',
+      },
+    ])
+      expect(compose.safeParse(params).success).toBe(false);
+    // CAN-9912: presence takes a scan's identifiers and answers one boolean.
+    expect(
+      CoreWorkspaceRepoRulesPresenceParamsSchema.safeParse({
+        workspaceId: 'ws-1',
+        worktreeId: 'wt-1',
+      }).success,
+    ).toBe(true);
+    expect(
+      CoreWorkspaceRepoRulesPresenceParamsSchema.safeParse({
+        workspaceId: 'ws-1',
+        root: '/tmp/checkout',
+      }).success,
+    ).toBe(false);
     expect(
       CANOPY_INSTRUCTION_DEFINITIONS['core.workspace.repoRules.apply'],
     ).toMatchObject({
@@ -2650,6 +3054,58 @@ describe('worker.agent.subagent.run portable launch and subagent events (CAN-911
 });
 
 describe('common request and error contracts', () => {
+  // CAN-9905 LG-3a: main forwards each core.ledger.* query to core-daemon
+  // with its caller binding in `_meta`, so a Ledger query's size-limited
+  // (preprocessed) params must still admit request metadata.
+  it('admits request metadata on every Ledger query envelope', () => {
+    const ledgerQueries = Object.keys(CANOPY_QUERY_DEFINITIONS).filter((name) =>
+      name.startsWith('core.ledger.'),
+    );
+    expect(ledgerQueries).toContain('core.ledger.entries.search');
+    const request = (
+      name: string,
+      _meta: Record<string, unknown>,
+    ): Record<string, unknown> => ({
+      jsonrpc: '2.0',
+      id: 0,
+      method: name,
+      params: { _meta },
+    });
+    for (const name of ledgerQueries) {
+      const envelopes = composeCanopyOperationEnvelopes(
+        name,
+        CANOPY_QUERY_DEFINITIONS[name as CanopyQueryName],
+      );
+      const parsed = envelopes.request.safeParse(
+        request(name, { ledgerCallerBinding: '{"binding":{}}' }),
+      );
+      const metaRefused = parsed.success
+        ? false
+        : parsed.error.issues.some(
+            (issue) =>
+              issue.code === 'unrecognized_keys' &&
+              issue.keys.includes('_meta'),
+          );
+      expect({ name, metaRefused }).toEqual({ name, metaRefused: false });
+    }
+    const search = composeCanopyOperationEnvelopes(
+      'core.ledger.entries.search',
+      CANOPY_QUERY_DEFINITIONS['core.ledger.entries.search'],
+    );
+    expect(
+      search.request.safeParse(
+        request('core.ledger.entries.search', {
+          ledgerCallerBinding: '{"binding":{}}',
+        }),
+      ).success,
+    ).toBe(true);
+    expect(
+      search.request.safeParse(
+        request('core.ledger.entries.search', { requestId: 'nope' }),
+      ).success,
+    ).toBe(false);
+  });
+
   it('keeps trusted caller data separate and strict', () => {
     const caller = {
       principalId: 'principal',
@@ -2681,6 +3137,10 @@ describe('common request and error contracts', () => {
     expect(CANOPY_HOST_RESERVED_METADATA).toEqual([
       'dispatchId',
       'hookExecutionContext',
+      'repositorySelectionPath',
+      'pluginDefaultsPreimage',
+      'expectedCloudAccountId',
+      'ledgerCallerBinding',
     ]);
     expect(
       CanopyRequestMetadataSchema.safeParse({ dispatchId: 'tag' }).success,
@@ -2708,6 +3168,65 @@ describe('common request and error contracts', () => {
         hookExecutionContext: 'personal',
       }).success,
     ).toBe(false);
+    // CAN-9912: the repository selection path a desktop peer sends with
+    // core.workspace.repository.add is host-reserved on instructions only.
+    expect(
+      CanopyRequestMetadataSchema.safeParse({
+        repositorySelectionPath: '/repos/demo',
+      }).success,
+    ).toBe(true);
+    for (const repositorySelectionPath of ['', 'x'.repeat(4097), 42, null])
+      expect(
+        CanopyRequestMetadataSchema.safeParse({ repositorySelectionPath })
+          .success,
+      ).toBe(false);
+    expect(
+      CanopyQueryRequestMetadataSchema.safeParse({
+        repositorySelectionPath: '/repos/demo',
+      }).success,
+    ).toBe(false);
+    // CAN-9912: only host-prepared instructions may carry a manifest preimage.
+    const pluginDefaultsPreimage = 'abcdef0123456789'.repeat(4);
+    expect(
+      CanopyRequestMetadataSchema.safeParse({ pluginDefaultsPreimage }).success,
+    ).toBe(true);
+    expect(
+      CanopyUnkeyedInstructionRequestMetadataSchema.safeParse({
+        pluginDefaultsPreimage,
+      }).success,
+    ).toBe(true);
+    for (const invalidPreimage of [
+      '',
+      'a'.repeat(63),
+      'a'.repeat(65),
+      'G'.repeat(64),
+      42,
+      null,
+    ])
+      expect(
+        CanopyRequestMetadataSchema.safeParse({
+          pluginDefaultsPreimage: invalidPreimage,
+        }).success,
+      ).toBe(false);
+    expect(
+      CanopyQueryRequestMetadataSchema.safeParse({ pluginDefaultsPreimage })
+        .success,
+    ).toBe(false);
+    // CAN-9911: main's expected cloud account binds daemon cloud calls on
+    // reads and instructions alike; it is a bounded, non-empty string.
+    for (const schema of [
+      CanopyRequestMetadataSchema,
+      CanopyUnkeyedInstructionRequestMetadataSchema,
+      CanopyQueryRequestMetadataSchema,
+    ]) {
+      expect(
+        schema.safeParse({ expectedCloudAccountId: 'account-1' }).success,
+      ).toBe(true);
+      for (const invalid of ['', 'x'.repeat(257), 42, null])
+        expect(
+          schema.safeParse({ expectedCloudAccountId: invalid }).success,
+        ).toBe(false);
+    }
   });
 
   it('carries a host-set dispatch tag principal only as a bounded optional field (CAN-7201)', () => {
@@ -2788,18 +3307,30 @@ describe('common request and error contracts', () => {
       'core.bots.get',
       'core.bots.list',
       'core.bots.monitors.list',
+      'core.bots.proposals.get',
+      'core.bots.settings.get',
+      'core.bots.sharedUpdates.check',
+      'core.bots.sharedUpdates.review',
+      'core.chat.archive.get',
+      'core.chat.archives.list',
+      'core.chat.attachmentPreview.bytes',
       'core.chat.attachmentPreview.read',
       'core.chat.content.read',
       'core.chat.directory.list',
+      'core.chat.history.list',
       'core.chat.list',
       'core.chat.locate',
+      'core.chat.queue.snapshot.get',
       'core.chat.send.receipt',
+      'core.chat.session.contextUsage.get',
+      'core.chat.sessions.active.list',
       'core.chat.snapshot.get',
       'core.chat.toolOutput.read',
       'core.chat.transcript.blocks.page',
       'core.chat.transcript.page',
       'core.chat.transcript.search',
       'core.chat.transfer.list',
+      'core.chat.transientRetry.snapshot.get',
       'core.chat.visual.read',
       'core.cost.chat.get',
       'core.cost.pipelineRun.get',
@@ -2826,24 +3357,32 @@ describe('common request and error contracts', () => {
       'core.operation.list',
       'core.pipeline.definition.get',
       'core.pipeline.definition.list',
+      'core.pipeline.definition.receipt.get',
       'core.pipeline.definition.validate',
       'core.pullRequest.get',
       'core.pullRequest.list',
       'core.pullRequest.mergeQueue.get',
+      'core.pullRequest.referencePreview.origin',
+      'core.pullRequest.referencePreview.read',
+      'core.pullRequest.referencePreview.scope',
       'core.script.definition.get',
       'core.script.definition.list',
+      'core.search.catalog',
       'core.search.query',
       // CAN-4114.
       'core.summary.get',
       'core.terminal.settings.get',
       'core.update.status.get',
       'core.voice.model.status.get',
+      'core.voice.speech.availability.get',
       'core.workspace.get',
       'core.workspace.instructions.get',
       'core.workspace.item.get',
       'core.workspace.item.list',
       'core.workspace.list',
       'core.workspace.repoRules.check',
+      'core.workspace.repoRules.compose',
+      'core.workspace.repoRules.presence',
       'core.workspace.repoRules.preview',
       'core.workspace.repoRules.scan',
       'core.workspace.repoRules.status',
@@ -2861,10 +3400,21 @@ describe('common request and error contracts', () => {
       'core.bots.archive',
       'core.bots.create',
       'core.bots.delete',
+      'core.bots.monitors.notify',
+      'core.bots.monitors.start',
       'core.bots.monitors.stop',
       'core.bots.pins.set',
       'core.bots.placement.pins.set',
       'core.bots.placement.update',
+      'core.bots.proposals.answer',
+      'core.bots.proposals.create',
+      'core.bots.settings.save',
+      'core.bots.share.deletion',
+      'core.bots.share.publish',
+      'core.bots.share.state',
+      'core.bots.share.stop',
+      'core.bots.sharedUpdates.apply',
+      'core.bots.sharedUpdates.dismiss',
       'core.bots.unarchive',
       'core.bots.update',
       'core.chat.archive',
@@ -2875,7 +3425,12 @@ describe('common request and error contracts', () => {
       'core.chat.queue.entry.cancel',
       'core.chat.queue.entry.force',
       'core.chat.queue.entry.update',
+      'core.chat.resetToPoint',
+      'core.chat.session.destroy',
+      'core.chat.transientRetry.cancel',
       'core.chat.turn.cancel',
+      'core.chat.turn.launch',
+      'core.chat.turn.resume',
       'core.chat.update',
       'core.cost.index.refresh',
       'core.dictation.model.install',
@@ -2893,13 +3448,19 @@ describe('common request and error contracts', () => {
       'core.pipeline.definition.duplicate',
       // CAN-5076: curated imports and share installs.
       'core.pipeline.definition.import',
+      'core.pipeline.definition.receipt.recordRecovered',
+      'core.pipeline.definition.receipt.unpin',
       // CAN-7524: a user definition's share link.
       'core.pipeline.definition.remote.clear',
       'core.pipeline.definition.remote.set',
       'core.pipeline.definition.setEnabled',
       'core.pipeline.definition.upsert',
+      'core.pullRequest.close',
       'core.pullRequest.create',
+      'core.pullRequest.labels.replace',
       'core.pullRequest.merge',
+      'core.pullRequest.reopen',
+      'core.pullRequest.reviewers.request',
       'core.pullRequest.update',
       'core.script.definition.delete',
       'core.script.definition.upsert',
@@ -2977,6 +3538,7 @@ describe('common request and error contracts', () => {
       'core.execution.status.events',
       'core.observability.audit.events',
       'core.update.events',
+      'core.bots.events',
       'worker.filesystem.watch',
       'worker.pipeline.execution.events',
       'worker.pipeline.hostRequests',
@@ -3956,39 +4518,176 @@ describe('core.pullRequest.list additive title query (CAN-5891)', () => {
   );
 });
 
-describe('desktop-only Git primitive contract (CAN-5931)', () => {
-  const definitions = WORKER_GIT_LOCAL_MUTATION_INSTRUCTION_DEFINITIONS;
-  it('stays outside the composed registry until the desktop host installs it', () => {
-    for (const name of Object.keys(definitions)) {
-      expect(Object.hasOwn(CANOPY_INSTRUCTION_DEFINITIONS, name)).toBe(false);
-    }
-  });
-  const bindingId = '00000000-0000-4000-8000-000000000001';
-  it('uses the existing write grant, no idempotency and no path-bearing host input', () => {
-    for (const definition of Object.values(definitions)) {
-      expect(definition.placement).toBe('worker-only');
-      expect(definition.idempotency).toBe('none');
-      expect(definition.requiredGrants).toEqual(['worker.git.write']);
-    }
-    const params = { bindingId, treeSha: 'a'.repeat(40) };
-    const restore = definitions['worker.git.snapshot.restore'];
-    expect(restore.params.safeParse(params).success).toBe(true);
+describe('retired desktop-only Git primitives (CAN-5931, CAN-9912)', () => {
+  // CAN-9912 L6 (Rulings 13:58 and 13:51): file revert and snapshot restore
+  // are the daemon's checkout writes alone, as repository shadows and turn
+  // refs before them; no binding-scoped primitive is left to stage.
+  it.each([
+    ['worker.git.file.revert', 'worker.git.checkout.file.revert'],
+    ['worker.git.snapshot.restore', 'worker.git.checkout.snapshot.restore'],
+    ['worker.git.turnRef.persist', 'worker.git.checkout.turnRef.persist'],
+    ['worker.git.repoShadow.ensure', 'worker.git.checkout.repoShadow.ensure'],
+  ])('%s is defined nowhere; %s is the checkout write', (retired, twin) => {
+    expect(Object.hasOwn(CANOPY_INSTRUCTION_DEFINITIONS, retired)).toBe(false);
     expect(
-      restore.params.safeParse({ ...params, repoPath: '/host' }).success,
+      Object.hasOwn(WORKER_GIT_CHECKOUT_WRITE_INSTRUCTION_DEFINITIONS, retired),
     ).toBe(false);
-    expect(restore.params.safeParse({ ...params, _meta: {} }).success).toBe(
-      false,
-    );
-    expect(restore.params.safeParse({ ...params, bindingId: '' }).success).toBe(
-      false,
-    );
     expect(
-      definitions['worker.git.repoShadow.ensure'].result.safeParse({
-        defaultBranch: 'main',
-        lastSyncAt: 'now',
-        shadowPath: '/host',
+      Object.hasOwn(WORKER_GIT_CHECKOUT_WRITE_INSTRUCTION_DEFINITIONS, twin) ||
+        Object.hasOwn(WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS, twin),
+    ).toBe(true);
+  });
+});
+
+describe('repository shadow single writer contract (CAN-9912)', () => {
+  const definitions = WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS;
+  const pins = CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS;
+  const scope = { workspaceId: 'ws-1' };
+  it('takes recorded repository scopes, never a host path, age or binding', () => {
+    const ensure = definitions['worker.git.checkout.repoShadow.ensure'];
+    expect(
+      ensure.params.safeParse({ scope, purpose: 'discovery' }).success,
+    ).toBe(true);
+    for (const extra of [
+      { repoPath: '/host/repo' },
+      { bindingId: '00000000-0000-4000-8000-000000000001' },
+      { maxAgeMs: 0 },
+    ])
+      expect(
+        ensure.params.safeParse({ scope, purpose: 'index', ...extra }).success,
+      ).toBe(false);
+    expect(
+      ensure.params.safeParse({
+        scope: { ...scope, worktreeId: 'wt-1' },
+        purpose: 'index',
       }).success,
     ).toBe(false);
+    for (const definition of Object.values(definitions))
+      expect(definition.requiredGrants).toEqual(['worker.git.write']);
+  });
+  it('pins over the owner-only grant with an explicit repository id and opaque ids', () => {
+    const acquire = pins['core.repoShadow.pin.acquire'];
+    const params = {
+      workspaceId: 'ws-1',
+      repoId: '__workspace_root__',
+      mode: 'force',
+    };
+    expect(acquire.params.safeParse(params).success).toBe(true);
+    for (const extra of [
+      { path: '/x' },
+      { ttlMs: 1 },
+      { ownerToken: 'x' },
+      { environment: {} },
+    ])
+      expect(acquire.params.safeParse({ ...params, ...extra }).success).toBe(
+        false,
+      );
+    expect(
+      acquire.params.safeParse({ workspaceId: 'ws-1', mode: 'force' }).success,
+    ).toBe(false);
+    const leaseId = 'a'.repeat(64);
+    expect(
+      acquire.result.safeParse({
+        leaseId,
+        path: `repo-shadows/${'b'.repeat(16)}/checkout`,
+        headSha: 'c'.repeat(40),
+        expiresAt: 1,
+      }).success,
+    ).toBe(true);
+    expect(
+      acquire.result.safeParse({
+        leaseId,
+        path: '/abs/repo-shadows/x/checkout',
+        headSha: 'c'.repeat(40),
+        expiresAt: 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      pins['core.repoShadow.pin.renew'].params.safeParse({
+        leaseId: 'not-hex',
+      }).success,
+    ).toBe(false);
+    for (const definition of Object.values(pins)) {
+      expect(definition.placement).toBe('core-only');
+      expect(definition.idempotency).toBe('none');
+      expect(definition.requiredGrants).toEqual(['core.repoShadow.pin']);
+    }
+  });
+});
+
+describe('repository shadow single writer contract (CAN-9912)', () => {
+  const definitions = WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS;
+  const pins = CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS;
+  const scope = { workspaceId: 'ws-1' };
+  it('takes recorded repository scopes, never a host path, age or binding', () => {
+    const ensure = definitions['worker.git.checkout.repoShadow.ensure'];
+    expect(
+      ensure.params.safeParse({ scope, purpose: 'discovery' }).success,
+    ).toBe(true);
+    for (const extra of [
+      { repoPath: '/host/repo' },
+      { bindingId: '00000000-0000-4000-8000-000000000001' },
+      { maxAgeMs: 0 },
+    ])
+      expect(
+        ensure.params.safeParse({ scope, purpose: 'index', ...extra }).success,
+      ).toBe(false);
+    expect(
+      ensure.params.safeParse({
+        scope: { ...scope, worktreeId: 'wt-1' },
+        purpose: 'index',
+      }).success,
+    ).toBe(false);
+    for (const definition of Object.values(definitions))
+      expect(definition.requiredGrants).toEqual(['worker.git.write']);
+  });
+  it('pins over the owner-only grant with an explicit repository id and opaque ids', () => {
+    const acquire = pins['core.repoShadow.pin.acquire'];
+    const params = {
+      workspaceId: 'ws-1',
+      repoId: '__workspace_root__',
+      mode: 'force',
+    };
+    expect(acquire.params.safeParse(params).success).toBe(true);
+    for (const extra of [
+      { path: '/x' },
+      { ttlMs: 1 },
+      { ownerToken: 'x' },
+      { environment: {} },
+    ])
+      expect(acquire.params.safeParse({ ...params, ...extra }).success).toBe(
+        false,
+      );
+    expect(
+      acquire.params.safeParse({ workspaceId: 'ws-1', mode: 'force' }).success,
+    ).toBe(false);
+    const leaseId = 'a'.repeat(64);
+    expect(
+      acquire.result.safeParse({
+        leaseId,
+        path: `repo-shadows/${'b'.repeat(16)}/checkout`,
+        headSha: 'c'.repeat(40),
+        expiresAt: 1,
+      }).success,
+    ).toBe(true);
+    expect(
+      acquire.result.safeParse({
+        leaseId,
+        path: '/abs/repo-shadows/x/checkout',
+        headSha: 'c'.repeat(40),
+        expiresAt: 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      pins['core.repoShadow.pin.renew'].params.safeParse({
+        leaseId: 'not-hex',
+      }).success,
+    ).toBe(false);
+    for (const definition of Object.values(pins)) {
+      expect(definition.placement).toBe('core-only');
+      expect(definition.idempotency).toBe('none');
+      expect(definition.requiredGrants).toEqual(['core.repoShadow.pin']);
+    }
   });
 });
 
@@ -4104,6 +4803,49 @@ describe('worktree Git writes (CAN-5940)', () => {
   });
 });
 
+/** CAN-9221: add revision 3 carries the folder the caller expects, as a check only. */
+describe('worker.git.worktree.add revision 3 (CAN-9221)', () => {
+  const add =
+    WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS[
+      'worker.git.worktree.add'
+    ];
+  const base = {
+    scope: { workspaceId: 'workspace', worktreeId: 'reserved' },
+    branch: 'topic',
+  };
+
+  it('advertises revision 3 and keeps revision 2 requests valid', () => {
+    expect(WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION).toBe(3);
+    for (const params of [
+      { ...base, revision: 2, startPoint: 'main' },
+      { ...base, revision: 3, startPoint: 'main' },
+      { ...base, revision: 3, expectedCheckoutName: 'reserved' },
+      { ...base, revision: 3, expectedCheckoutName: `a${'-'.repeat(255)}` },
+    ])
+      expect(add.params.safeParse(params).success).toBe(true);
+  });
+
+  it('refuses an expected checkout name that is not one path segment under the checkout-name rule, and an unknown revision', () => {
+    for (const params of [
+      { ...base, revision: 3, expectedCheckoutName: '' },
+      { ...base, revision: 3, expectedCheckoutName: 7 },
+      { ...base, revision: 3, expectedCheckoutName: '..' },
+      { ...base, revision: 3, expectedCheckoutName: '../reserved' },
+      { ...base, revision: 3, expectedCheckoutName: 'a/b' },
+      { ...base, revision: 3, expectedCheckoutName: 'a\\b' },
+      {
+        ...base,
+        revision: 3,
+        expectedCheckoutName: '/data/worktrees/reserved',
+      },
+      { ...base, revision: 3, expectedCheckoutName: 'Reserved' },
+      { ...base, revision: 3, expectedCheckoutName: `a${'-'.repeat(256)}` },
+      { ...base, revision: 4 },
+    ])
+      expect(add.params.safeParse(params).success).toBe(false);
+  });
+});
+
 describe('core.chat.events revision 4 chat.initiated (CAN-4174)', () => {
   const definition = CANOPY_STREAM_DEFINITIONS['core.chat.events'];
   const initiated = {
@@ -4213,6 +4955,157 @@ describe('core.chat.events revision 5 agent_work.changed (CAN-6746)', () => {
       definition.item.safeParse(
         item({ ...changed, backgroundWork: { liveTaskCount: 1 } }),
       ).success,
+    ).toBe(false);
+  });
+});
+
+it('takes chat effort from the transferred manifest, never an inspection or import override', () => {
+  const target = { transferId: 'export-1', workspaceId: 'project' };
+  const inspect =
+    CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS[
+      'core.chat.transfer.import.inspect'
+    ];
+  const apply =
+    CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS['core.chat.transfer.import'];
+  const request = { ...target, _meta: { idempotencyKey: 'import-1' } };
+  expect(inspect.params.parse(target)).toEqual(target);
+  expect(apply.params.parse(request)).toEqual(request);
+  for (const override of [
+    { thinkingLevel: 'persistent' },
+    { modelConfig: { thinkingLevel: 'persistent' } },
+  ]) {
+    expect(inspect.params.safeParse({ ...target, ...override }).success).toBe(
+      false,
+    );
+    expect(apply.params.safeParse({ ...request, ...override }).success).toBe(
+      false,
+    );
+  }
+});
+
+describe('read-only chat scopes (CAN-6995 S6c-1)', () => {
+  const READ_ONLY_REASONS = [
+    { reason: 'format_pending', retryable: true },
+    { reason: 'newer_format', retryable: false },
+    { reason: 'unreadable', retryable: false },
+  ] as const;
+
+  const refusal = (details: unknown): unknown => ({
+    kind: 'failed_precondition',
+    code: CORE_CHAT_SCOPE_READ_ONLY_CODE,
+    message: 'This chat is read-only.',
+    details,
+    retry: { kind: 'never' },
+  });
+
+  const WRITES: readonly (readonly [string, z.ZodType])[] = [
+    [
+      'core.chat.create',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.create'].error,
+    ],
+    [
+      'core.chat.update',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.update'].error,
+    ],
+    [
+      'core.chat.archive',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.archive'].error,
+    ],
+    [
+      'core.chat.delete',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.delete'].error,
+    ],
+    ['core.chat.fork', CANOPY_INSTRUCTION_DEFINITIONS['core.chat.fork'].error],
+    [
+      'core.chat.message.send',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.message.send'].error,
+    ],
+    [
+      'core.chat.queue.entry.cancel',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.queue.entry.cancel'].error,
+    ],
+    [
+      'core.chat.queue.entry.update',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.queue.entry.update'].error,
+    ],
+    [
+      'core.chat.queue.entry.force',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.queue.entry.force'].error,
+    ],
+    [
+      'core.chat.turn.resume',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.turn.resume'].error,
+    ],
+    [
+      'core.chat.session.destroy',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.session.destroy'].error,
+    ],
+    [
+      'core.chat.transientRetry.cancel',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.transientRetry.cancel'].error,
+    ],
+    [
+      'core.chat.resetToPoint',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.resetToPoint'].error,
+    ],
+    [
+      'core.chat.visual.stage',
+      CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS['core.chat.visual.stage']
+        .error,
+    ],
+    [
+      'core.chat.transfer.import',
+      CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS['core.chat.transfer.import']
+        .error,
+    ],
+  ];
+
+  it.each(WRITES)(
+    '%s refuses a write to a read-only scope with each typed reason',
+    (_name, error) => {
+      for (const details of READ_ONLY_REASONS)
+        expect(error.safeParse(refusal(details)).success).toBe(true);
+    },
+  );
+
+  it('ties each reason to one retryable value and refuses any other reason', () => {
+    for (const details of READ_ONLY_REASONS)
+      expect(CoreChatScopeReadOnlySchema.parse(details)).toEqual(details);
+    for (const details of [
+      { reason: 'format_pending', retryable: false },
+      { reason: 'newer_format', retryable: true },
+      { reason: 'unreadable', retryable: true },
+      { reason: 'io', retryable: true },
+      { reason: 'legacy_migration', retryable: true },
+      { reason: 'format_pending' },
+      { reason: 'format_pending', retryable: true, path: '/tmp/x' },
+    ])
+      expect(CoreChatScopeReadOnlySchema.safeParse(details).success).toBe(
+        false,
+      );
+  });
+
+  it('carries the reason on the scope snapshot, and its absence means writable', () => {
+    const snapshot = CANOPY_QUERY_DEFINITIONS['core.chat.snapshot.get'].result;
+    const result = {
+      workspaceId: 'workspace-1',
+      worktreeId: 'worktree-1',
+      revision: 1,
+      tabs: { activeTabId: '', items: [] },
+      archives: [],
+      runtimeByChatId: {},
+      queue: [],
+    };
+    expect(snapshot.safeParse(result).success).toBe(true);
+    for (const readOnly of READ_ONLY_REASONS)
+      expect(snapshot.parse({ ...result, readOnly })).toMatchObject({
+        readOnly,
+      });
+    expect(
+      snapshot.safeParse({
+        ...result,
+        readOnly: { reason: 'newer_format', retryable: true },
+      }).success,
     ).toBe(false);
   });
 });
@@ -4511,6 +5404,12 @@ describe('core.config preferences document contract (CAN-7926)', () => {
     // The notice belongs to the app shell: the owner path (T29).
     expect(acknowledge.idempotency).toBe('inherent');
     expect(acknowledge.requiredGrants).toEqual(['core.config.document.own']);
+    expect(Object.keys(CORE_CONFIG_QUERY_DEFINITIONS)).toEqual([
+      'core.config.get',
+    ]);
+    expect(Object.keys(CORE_CONFIG_INSTRUCTION_DEFINITIONS)).toEqual([
+      'core.config.update',
+    ]);
     for (const [name, definition] of [
       ...Object.entries(queries),
       ...Object.entries(instructions),
@@ -4535,6 +5434,7 @@ describe('core.config preferences document contract (CAN-7926)', () => {
       'claudeModsDisabled',
       'accountProxyConnection',
       'copilotAccount',
+      'cursorEnabled',
     ]);
     expect(CONFIG_DOCUMENT_DROPPED_KEYS).toEqual([
       'suggestions',
@@ -4548,7 +5448,7 @@ describe('core.config preferences document contract (CAN-7926)', () => {
       'accountProxyLocalRoutingStrategy',
       'terminalSettingsRevision',
     ]);
-    expect(new Set(CONFIG_DOCUMENT_PROTECTED_KEYS).size).toBe(15);
+    expect(new Set(CONFIG_DOCUMENT_PROTECTED_KEYS).size).toBe(16);
     expect(
       update.error.safeParse({
         kind: 'invalid_argument',
@@ -4557,7 +5457,8 @@ describe('core.config preferences document contract (CAN-7926)', () => {
         retry: { kind: 'never' },
       }).success,
     ).toBe(true);
-    // The owner path runs no save rule, so it has no refusal to report.
+    // The owner path runs no save rule, but it refuses a change to a key
+    // only a core-daemon module writes (CAN-9909), and reports that refusal.
     expect(
       ownerUpdate.error.safeParse({
         kind: 'invalid_argument',
@@ -4565,7 +5466,7 @@ describe('core.config preferences document contract (CAN-7926)', () => {
         code: 'core.config.protectedKey',
         retry: { kind: 'never' },
       }).success,
-    ).toBe(false);
+    ).toBe(true);
     expect(
       update.result.parse({ ...DOCUMENT, dropped: ['suggestions'] }).dropped,
     ).toEqual(['suggestions']);
@@ -4932,6 +5833,45 @@ describe('Work Entry and sidebar-group writes, spec-first (CAN-4727 L7a)', () =>
         workEntry['core.workEntry.archive'].error.safeParse(payload).success,
       ).toBe(false);
     }
+  });
+
+  it('B-3 accepts named assignment and returns the full existing group', () => {
+    const assign = sidebar['core.sidebar.group.assign'];
+    expect(assign).toBeDefined();
+    const params = {
+      scope: { workspaceId: 'project-1' },
+      itemId: 'a',
+      name: 'Review',
+      color: 'neutral',
+    };
+    expect(assign.params.safeParse(params).success).toBe(true);
+    for (const extra of [
+      { color: 'invalid' },
+      { created: false },
+      { name: undefined },
+    ])
+      expect(assign.params.safeParse({ ...params, ...extra }).success).toBe(
+        false,
+      );
+    expect(
+      assign.result.safeParse({
+        created: false,
+        group: {
+          id: 'grp-review',
+          name: 'Review',
+          color: 'neutral',
+          collapsed: true,
+          keepWhenEmpty: true,
+          memberIds: ['b', 'a'],
+        },
+      }).success,
+    ).toBe(true);
+    expect(CORE_SIDEBAR_GROUP_ERROR_CODES['core.sidebar.group.assign']).toEqual(
+      [
+        ...CORE_SIDEBAR_GROUP_ERROR_CODES['core.sidebar.group.create'],
+        'core.sidebar.groupNameRequired',
+      ],
+    );
   });
 
   it('keeps group collapse out and admits at most one move anchor', () => {
@@ -5744,5 +6684,863 @@ describe('core client requests are cataloged, not served (CAN-9137)', () => {
     expect(
       published.oneOf?.map((variant) => variant.properties.kind.const),
     ).toEqual([...CORE_CLIENT_REQUEST_KINDS]);
+  });
+});
+
+describe('shared-plugin cloud op results are typed (CAN-9911)', () => {
+  const ref = {
+    type: 'plugin',
+    marketplace: { type: 'github', repo: 'owner/repo' },
+    plugin_name: 'my-plugin',
+  };
+  const row = {
+    canUpdate: true,
+    canDelete: false,
+    owner: {
+      type: 'team',
+      id: 't1',
+      name: 'Team',
+      organization: { id: 'o1', name: null },
+    },
+    shareScope: 'team',
+    createdBy: { id: 'u1', name: null },
+    externalId: 'p-1',
+    refKey: 'plugin:github:owner/repo:my-plugin',
+    ref,
+    name: 'My Plugin',
+    description: null,
+    marketplaceOrigin: 'github:owner/repo',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    publicShare: null,
+  };
+  const publicShare = {
+    externalId: 'pub-1',
+    pinnedRefKey: 'plugin:github:owner/repo:my-plugin',
+    upToDate: false,
+    sharePath: '/p/pub-1',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+  const cases: ReadonlyArray<{
+    op: string;
+    result: z.ZodType;
+    valid: unknown;
+    malformed: readonly unknown[];
+  }> = [
+    {
+      op: 'core.catalog.plugin.shared.list',
+      result:
+        CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS[
+          'core.catalog.plugin.shared.list'
+        ].result,
+      valid: { data: [row, { ...row, owner: { type: 'system' } }] },
+      malformed: [null, [row], { data: [{ externalId: 'p-1' }] }],
+    },
+    {
+      op: 'core.catalog.plugin.shared.get',
+      result:
+        CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS[
+          'core.catalog.plugin.shared.get'
+        ].result,
+      valid: { ...row, publicShare },
+      malformed: [null, { ...row, owner: { type: 'personal' } }],
+    },
+    {
+      op: 'core.catalog.plugin.shared.create',
+      result:
+        CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS[
+          'core.catalog.plugin.shared.create'
+        ].result,
+      valid: row,
+      malformed: [{ ...row, ref: { type: 'collection' } }, { ok: true }],
+    },
+    {
+      op: 'core.catalog.plugin.shared.update',
+      result:
+        CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS[
+          'core.catalog.plugin.shared.update'
+        ].result,
+      valid: { ...row, canUpdate: undefined, canDelete: undefined },
+      malformed: [
+        { ...row, shareScope: 'public' },
+        { ...row, ref: { ...ref, plugin_name: '' } },
+      ],
+    },
+    {
+      op: 'core.catalog.plugin.shared.delete',
+      result:
+        CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS[
+          'core.catalog.plugin.shared.delete'
+        ].result,
+      valid: null,
+      malformed: [undefined, {}, { success: true }],
+    },
+    {
+      op: 'core.catalog.plugin.shared.publishToPublic',
+      result:
+        CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS[
+          'core.catalog.plugin.shared.publishToPublic'
+        ].result,
+      valid: { publicShare },
+      malformed: [publicShare, { publicShare: { externalId: 'pub-1' } }],
+    },
+    {
+      op: 'core.catalog.plugin.shared.revokePublic',
+      result:
+        CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS[
+          'core.catalog.plugin.shared.revokePublic'
+        ].result,
+      valid: null,
+      malformed: [undefined, { publicShare }],
+    },
+  ];
+
+  it('covers all seven ops', () => {
+    expect(cases.map((c) => c.op).sort()).toEqual(
+      [
+        ...Object.keys(CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS),
+        ...Object.keys(CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS),
+      ].sort(),
+    );
+  });
+
+  it.each(cases)(
+    '$op accepts the cloud payload and refuses malformed ones',
+    (c) => {
+      expect(c.result.safeParse(c.valid).success).toBe(true);
+      for (const bad of c.malformed) {
+        expect(c.result.safeParse(bad).success).toBe(false);
+      }
+    },
+  );
+
+  it('strips unknown cloud fields instead of refusing a newer server', () => {
+    const parsed = CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS[
+      'core.catalog.plugin.shared.get'
+    ].result.parse({ ...row, futureField: 1 });
+    expect(parsed).toEqual(row);
+    const nested = CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS[
+      'core.catalog.plugin.shared.list'
+    ].result.parse({
+      data: [
+        {
+          ...row,
+          owner: { ...row.owner, futureField: 1 },
+          createdBy: { ...row.createdBy, futureField: 1 },
+          ref: {
+            ...ref,
+            version: 'v2',
+            marketplace: { ...ref.marketplace, futureField: 1 },
+          },
+          publicShare: { ...publicShare, futureField: 1 },
+        },
+      ],
+    });
+    expect(nested).toEqual({ data: [{ ...row, publicShare }] });
+  });
+
+  it('reads back every ref the cloud accepts, with no catalog length caps', () => {
+    // The cloud normalizer has no name or repo length limit, so a stored row
+    // with a long name must not fail get, create, update or list.
+    const long = {
+      ...row,
+      ref: { ...ref, plugin_name: 'p'.repeat(300) },
+      name: 'n'.repeat(300),
+    };
+    for (const definition of [
+      CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS[
+        'core.catalog.plugin.shared.get'
+      ],
+      CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS[
+        'core.catalog.plugin.shared.create'
+      ],
+      CORE_CATALOG_PLUGIN_SHARED_INSTRUCTION_DEFINITIONS[
+        'core.catalog.plugin.shared.update'
+      ],
+    ]) {
+      expect(definition.result.safeParse(long).success).toBe(true);
+    }
+    expect(
+      CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS[
+        'core.catalog.plugin.shared.list'
+      ].result.safeParse({ data: [long] }).success,
+    ).toBe(true);
+    for (const skillOrCodex of [
+      {
+        type: 'skill',
+        source: { type: 'builtin', id: 'app' },
+        skill_name: 's'.repeat(300),
+      },
+      {
+        type: 'codex_plugin',
+        marketplace: { type: 'codex-builtin', id: 'openai-curated' },
+        plugin_name: 'codex-security',
+      },
+    ]) {
+      expect(
+        CORE_CATALOG_PLUGIN_SHARED_QUERY_DEFINITIONS[
+          'core.catalog.plugin.shared.get'
+        ].result.safeParse({ ...row, ref: skillOrCodex }).success,
+      ).toBe(true);
+    }
+  });
+});
+
+describe('core.catalog.claudeMods.* protocol schemas (CAN-9911)', () => {
+  it('accepts valid get/update payloads and rejects unknown fields or host paths', () => {
+    const getDef =
+      CORE_CATALOG_CLAUDE_MODS_QUERY_DEFINITIONS['core.catalog.claudeMods.get'];
+    const updateDef =
+      CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS[
+        'core.catalog.claudeMods.update'
+      ];
+
+    expect(
+      getDef.params.safeParse({
+        admissionEnabled: true,
+        pluginId: 'demo@builtin/app',
+        claudeConfigDirHash: 'a'.repeat(64),
+      }).success,
+    ).toBe(true);
+    expect(
+      getDef.params.safeParse({
+        admissionEnabled: true,
+        claudeConfigDirHash: '/Users/alice/.claude',
+      }).success,
+    ).toBe(false);
+    expect(
+      getDef.params.safeParse({
+        admissionEnabled: true,
+        unknownField: true,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      updateDef.params.safeParse({
+        admissionEnabled: true,
+        update: {
+          action: 'allow',
+          pluginId: 'demo@local',
+          contentDigest: `sha256:${'b'.repeat(64)}`,
+        },
+        claudeConfigDirHash: 'c'.repeat(64),
+      }).success,
+    ).toBe(true);
+    expect(
+      updateDef.result.safeParse({
+        ok: true,
+        state: {
+          enabled: true,
+          modsDisabled: false,
+          authorityUnreadable: false,
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      updateDef.result.safeParse({ ok: false, code: 'digest-changed' }).success,
+    ).toBe(true);
+    expect(
+      updateDef.result.safeParse({ ok: false, code: 'not-a-valid-code' })
+        .success,
+    ).toBe(false);
+  });
+});
+
+describe('core.pipeline.execution.advisor.{get,list} contract (CAN-9910 P-Adv)', () => {
+  const executionQueryDefs: Readonly<
+    Record<string, CanopyQueryDefinition | undefined>
+  > = CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS;
+
+  function makePortableReport(index: number): Record<string, unknown> {
+    return {
+      version: 1,
+      reportId: `rep-${String(index).padStart(2, '0')}`,
+      executionId: 'exec-adv-1',
+      kind: index === 1 ? 'initial' : index === 50 ? 'final' : 'periodic',
+      generatedAt: `2026-12-12T10:${String(index % 60).padStart(2, '0')}:00.000Z`,
+      pipelineStatus: index === 50 ? 'success' : 'running',
+      health: {
+        status: index === 50 ? 'complete' : 'healthy',
+        score: 92,
+        summary: `Report ${index}`,
+        evidence: ['All steps green'],
+        blockers: [],
+      },
+      eta: {
+        status: index === 50 ? 'complete' : 'available',
+        confidence: 'high',
+        rationale: 'Steady throughput',
+      },
+      inefficiencies: [],
+      summary: `Summary ${index}`,
+      recommendations: [],
+    };
+  }
+
+  function makePortableSnapshot(
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    const reports = Array.from({ length: 50 }, (_, index) =>
+      makePortableReport(index + 1),
+    );
+    return {
+      version: 1,
+      executionId: 'exec-adv-1',
+      provider: 'claude',
+      model: 'claude-sonnet-4-6',
+      thinkingLevel: 'high',
+      sdkSessionId: 'sdk-session-1',
+      status: 'completed',
+      turnCount: 3,
+      backoffIndex: 0,
+      lastUpdatedAt: '2026-12-12T10:50:00.000Z',
+      pipelineStartedAt: '2026-12-12T10:00:00.000Z',
+      finalizedCompletedAt: '2026-12-12T10:50:00.000Z',
+      reports,
+      latestReport: reports[reports.length - 1],
+      ...overrides,
+    };
+  }
+
+  it('registers core.pipeline.execution.advisor.get and .list under core.pipeline.execution.read', () => {
+    const getDef = executionQueryDefs['core.pipeline.execution.advisor.get'];
+    const listDef = executionQueryDefs['core.pipeline.execution.advisor.list'];
+
+    expect(getDef).toBeDefined();
+    expect(listDef).toBeDefined();
+    for (const def of [getDef, listDef]) {
+      expect(def).toMatchObject({
+        kind: 'query',
+        plane: 'core',
+        domain: 'pipeline',
+        version: 1,
+        placement: 'core-only',
+        idempotency: 'inherent',
+        requiredGrants: [PIPELINE_EXECUTION_GRANTS.read],
+      });
+    }
+  });
+
+  it('validates advisor.get and advisor.list params and rejects empty, oversized, or unknown fields', () => {
+    const getDef = executionQueryDefs['core.pipeline.execution.advisor.get'];
+    const listDef = executionQueryDefs['core.pipeline.execution.advisor.list'];
+
+    expect(getDef).toBeDefined();
+    expect(listDef).toBeDefined();
+    if (!getDef || !listDef) return;
+
+    expect(getDef.params.safeParse({ executionId: 'exec-adv-1' }).success).toBe(
+      true,
+    );
+    expect(getDef.params.safeParse({ executionId: '' }).success).toBe(false);
+    expect(
+      getDef.params.safeParse({ executionId: 'x'.repeat(513) }).success,
+    ).toBe(false);
+    expect(
+      getDef.params.safeParse({ executionId: 'exec-adv-1', extra: true })
+        .success,
+    ).toBe(false);
+
+    expect(listDef.params.safeParse({}).success).toBe(true);
+    expect(
+      listDef.params.safeParse({ executionIds: ['exec-adv-1', 'exec-adv-2'] })
+        .success,
+    ).toBe(true);
+    expect(listDef.params.safeParse({ executionIds: [''] }).success).toBe(
+      false,
+    );
+    expect(
+      listDef.params.safeParse({ executionIds: ['exec-adv-1'], extra: true })
+        .success,
+    ).toBe(false);
+  });
+
+  it('accepts portable advisor snapshot DTOs with 50-report history and optional pipelineStartedAt', () => {
+    const getDef = executionQueryDefs['core.pipeline.execution.advisor.get'];
+    const listDef = executionQueryDefs['core.pipeline.execution.advisor.list'];
+
+    expect(getDef).toBeDefined();
+    expect(listDef).toBeDefined();
+    if (!getDef || !listDef) return;
+
+    const full = makePortableSnapshot();
+    const withoutStartedAt = makePortableSnapshot();
+    Reflect.deleteProperty(withoutStartedAt, 'pipelineStartedAt');
+
+    expect(getDef.result.safeParse({ snapshot: full }).success).toBe(true);
+    expect(
+      getDef.result.safeParse({ snapshot: withoutStartedAt }).success,
+    ).toBe(true);
+    expect(getDef.result.safeParse({ snapshot: null }).success).toBe(true);
+    expect(
+      listDef.result.safeParse({ snapshots: [full, withoutStartedAt] }).success,
+    ).toBe(true);
+  });
+
+  it('prevents host paths (executionDataDir, stateFilePath) from passing through advisor DTO schemas', () => {
+    const getDef = executionQueryDefs['core.pipeline.execution.advisor.get'];
+    const listDef = executionQueryDefs['core.pipeline.execution.advisor.list'];
+
+    expect(getDef).toBeDefined();
+    expect(listDef).toBeDefined();
+    if (!getDef || !listDef) return;
+
+    const withHostPaths = makePortableSnapshot({
+      executionDataDir: '/Users/alice/.canopy/pipeline-executions/exec-adv-1',
+      stateFilePath: '/Users/alice/.canopy/pipeline-executions/exec-adv-1.json',
+    });
+
+    const getParsed = getDef.result.safeParse({ snapshot: withHostPaths });
+    if (getParsed.success) {
+      const serialized = JSON.stringify(getParsed.data);
+      expect(serialized).not.toContain('executionDataDir');
+      expect(serialized).not.toContain('stateFilePath');
+      expect(serialized).not.toContain('/Users/alice');
+    }
+
+    const listParsed = listDef.result.safeParse({ snapshots: [withHostPaths] });
+    if (listParsed.success) {
+      const serialized = JSON.stringify(listParsed.data);
+      expect(serialized).not.toContain('executionDataDir');
+      expect(serialized).not.toContain('stateFilePath');
+      expect(serialized).not.toContain('/Users/alice');
+    }
+  });
+});
+
+describe('core.chat.history.archive.get is spec-first and closed (CAN-9199 S37)', () => {
+  const operation = 'core.chat.history.archive.get';
+  const definition = CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS[operation];
+  const createdAt = '2026-11-17T01:00:00.000Z';
+  const row = (
+    blocks: Record<string, unknown>[],
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    id: 'row',
+    role: 'user',
+    timestamp: 1,
+    blocks,
+    ...extra,
+  });
+  const tab = (
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    id: 'archived-chat',
+    title: 'Archived chat',
+    createdAt,
+    description: 'Chat about plans',
+    messages: [row([{ type: 'text', text: 'Archived prompt' }])],
+    ...extra,
+  });
+  const result = (archived: Record<string, unknown> | null): unknown => ({
+    snapshot:
+      archived === null
+        ? null
+        : {
+            version: 1,
+            projectId: 'standalone-project',
+            chatId: 'archived-chat',
+            archivedAt: createdAt,
+            tab: archived,
+          },
+    transcriptScope: {
+      projectId: 'standalone-project',
+      worktreeId: 'home',
+      chatId: 'archived-chat',
+      standaloneHistory: true,
+    },
+    summary: 'Summary',
+    legacySummaryOnly: false,
+  });
+  const accepts = (archived: Record<string, unknown> | null): boolean =>
+    definition.result.safeParse(result(archived)).success;
+  const window = (
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    totalMessages: 1,
+    transcriptRevision: 1,
+    ...extra,
+  });
+
+  it('is a closed core.chat.read query outside every composed registry', () => {
+    expect(definition).toMatchObject({
+      kind: 'query',
+      plane: 'core',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.chat.read'],
+    });
+    expect(Object.hasOwn(CANOPY_QUERY_DEFINITIONS, operation)).toBe(false);
+    const params = { projectId: 'standalone-project', chatId: 'archived-chat' };
+    expect(definition.params.parse(params)).toEqual(params);
+    for (const invalid of [
+      { projectId: 'standalone-project' },
+      { ...params, worktreeId: 'home' },
+      { ...params, chatId: '' },
+    ])
+      expect(definition.params.safeParse(invalid).success).toBe(false);
+  });
+
+  it('returns a portable tab, a missing archive and a typed invalidState', () => {
+    expect(accepts(tab())).toBe(true);
+    expect(accepts(null)).toBe(true);
+    expect(
+      definition.error.safeParse({
+        kind: 'failed_precondition',
+        code: 'core.chat.history.archive.get.invalidState',
+        message: 'The archived chat could not be loaded.',
+        retry: { kind: 'never' },
+      }).success,
+    ).toBe(true);
+  });
+
+  it('refuses every host-owned tab field and row, one at a time', () => {
+    const image = { type: 'image', alt: 'Shot', dataUrl: 'data:,' };
+    const compaction = {
+      type: 'compaction_info',
+      timestamp: 1,
+      provider: 'claude',
+      interfaceMode: 'canopy',
+      summary: 'Compacted',
+    };
+    expect(accepts(tab({ messages: [row([image]), row([compaction])] }))).toBe(
+      true,
+    );
+    for (const unportable of [
+      // Fields the archive keeps host-side (S39 Run 1).
+      tab({ filePath: '/host/chat.md' }),
+      tab({ pendingRevertAttachmentPath: '/host/revert.txt' }),
+      tab({ providerSessionId: 'provider-session' }),
+      tab({ sessionResumeFailure: { kind: 'resume-failed' } }),
+      tab({ messages: [row([], { attachmentPaths: ['/host/a.txt'] })] }),
+      tab({ messages: [row([{ type: 'text', text: 'x' }], { hidden: true })] }),
+      // Turn and continuation deliverables (S39 Run 2 finding 1).
+      tab({
+        transcriptWindow: window({
+          turns: [{ id: 't', files: [{ path: 'rel/out.md' }] }],
+        }),
+      }),
+      tab({
+        transcriptWindow: window({
+          turns: [
+            {
+              id: 't',
+              continuations: { next: { files: [{ path: 'rel/out.md' }] } },
+            },
+          ],
+        }),
+      }),
+      // File mention paths (Run 2 finding 2) and MCP recovery rows (finding 3).
+      tab({
+        messages: [
+          row([
+            {
+              type: 'file_references',
+              references: [{ displayPath: 'src/a.ts', kind: 'attachment' }],
+            },
+          ]),
+        ],
+      }),
+      tab({
+        messages: [row([{ type: 'mcp_activation', record: {} }])],
+      }),
+      // Provider sessions and fallback ids (Run 3 finding 2).
+      tab({ messages: [row([{ ...compaction, sessionId: 's' }])] }),
+      tab({ messages: [row([{ ...compaction, sourceEventId: 'e' }])] }),
+      tab({
+        messages: [
+          row([
+            {
+              type: 'text',
+              text: 'x',
+              sessionResumeFailure: { kind: 'resume-failed' },
+            },
+          ]),
+        ],
+      }),
+      tab({
+        messages: [
+          row([{ type: 'text', text: 'x' }], { id: 'postcompact:s:1:d' }),
+        ],
+      }),
+      tab({
+        transcriptWindow: window({
+          latestHumanMessage: row([{ type: 'text', text: 'x' }], {
+            hidden: true,
+          }),
+        }),
+      }),
+      // Relative image and compaction paths, a file tab description (finding 5).
+      tab({ messages: [row([{ ...image, path: 'rel/shot.png' }])] }),
+      tab({
+        messages: [row([{ ...compaction, transcriptPath: 'rel/t.jsonl' }])],
+      }),
+      tab({ kind: 'file', description: 'src/open.ts' }),
+    ])
+      expect(accepts(unportable)).toBe(false);
+  });
+});
+
+describe('core.chat.turn.cancel attempt arm (CAN-9909 8-C D4-Stop)', () => {
+  const attempt = {
+    scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+    messageId: 'm-1',
+    eventNamespace: 'initial',
+    attemptRef: 'attempt-1',
+    admissionGeneration: 1,
+    turnRunId: 'run-1',
+    stopRequestId: 'stop-1',
+  };
+  const definition = CORE_INSTRUCTION_DEFINITIONS['core.chat.turn.cancel'];
+  const accepts = (params: Record<string, unknown>): boolean =>
+    definition.params.safeParse({ chatId: 'chat-1', reason: 'user', ...params })
+      .success;
+
+  it('names exactly one of turnId, firstMessage and attempt; the legacy arms are unchanged', () => {
+    expect(accepts({ attempt })).toBe(true);
+    expect(accepts({ turnId: 'm-1' })).toBe(true);
+    expect(accepts({ firstMessage: 'stop' })).toBe(true);
+    expect(accepts({})).toBe(false);
+    expect(accepts({ attempt, turnId: 'm-1' })).toBe(false);
+    expect(accepts({ attempt, firstMessage: 'dismiss' })).toBe(false);
+    expect(accepts({ turnId: 'm-1', firstMessage: 'stop' })).toBe(false);
+    expect(accepts({ attempt: { ...attempt, stopRequestId: undefined } })).toBe(
+      false,
+    );
+    expect(accepts({ attempt: { ...attempt, extra: 1 } })).toBe(false);
+    expect(definition.idempotency).toBe('inherent');
+  });
+
+  it('answers attemptStop only from its closed set', () => {
+    const summary = {
+      chatId: 'chat-1',
+      workspaceId: 'ws-1',
+      worktreeId: 'wt-1',
+      title: 'Chat',
+      state: 'idle',
+      revision: 3,
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+    };
+    for (const attemptStop of ['stopped', 'already_settled', 'not_found'])
+      expect(
+        definition.result.safeParse({ ...summary, attemptStop }).success,
+      ).toBe(true);
+    expect(definition.result.safeParse(summary).success).toBe(true);
+    expect(
+      definition.result.safeParse({ ...summary, attemptStop: 'cancelled' })
+        .success,
+    ).toBe(false);
+  });
+});
+
+describe('workspace settings and reference repository status on core-daemon (CAN-9912)', () => {
+  const settings =
+    CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS['core.workspace.settings.get'];
+  const instructions = CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS;
+  const events =
+    CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS[
+      'core.workspace.referenceRepo.status.events'
+    ];
+  it('needs the peer-only local repository read grant, core-only', () => {
+    for (const definition of [
+      settings,
+      events,
+      ...Object.values(instructions),
+    ]) {
+      expect(definition.placement).toBe('core-only');
+      expect(definition.idempotency).toBe('inherent');
+      expect(definition.requiredGrants).toEqual([
+        'core.workspace.localRepository.read',
+      ]);
+    }
+  });
+  it('takes ids only, bounded, never a path', () => {
+    expect(settings.params.safeParse({ workspaceId: 'ws-1' }).success).toBe(
+      true,
+    );
+    expect(
+      settings.params.safeParse({ workspaceId: 'ws-1', repoPath: '/x' })
+        .success,
+    ).toBe(false);
+    const refresh = instructions['core.workspace.referenceRepo.refresh'];
+    expect(refresh.params.safeParse({ workspaceId: 'ws-1' }).success).toBe(
+      false,
+    );
+    expect(
+      refresh.params.safeParse({ workspaceId: 'ws-1', force: true }).success,
+    ).toBe(true);
+    const sync = instructions['core.workspace.referenceRepo.tracked.sync'];
+    const ids = (n: number): string[] =>
+      Array.from({ length: n }, (_, i) => `ws-${i}`);
+    expect(
+      sync.params.safeParse({
+        workspaceIds: ids(4096),
+        preserveWorkspaceIds: [],
+      }).success,
+    ).toBe(true);
+    expect(
+      sync.params.safeParse({
+        workspaceIds: ids(4097),
+        preserveWorkspaceIds: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      sync.params.safeParse({
+        workspaceIds: [{ id: 'ws-1', sourceRepoPath: '/x' }],
+        preserveWorkspaceIds: [],
+      }).success,
+    ).toBe(false);
+  });
+  it('streams the desktop status event shape', () => {
+    const status = {
+      referenceRepoPath: '/r',
+      healthy: false,
+      warnings: [{ code: 'shadow-sync-failed', message: 'Shadow sync failed' }],
+      lastCheckedAt: '2026-12-14T00:00:00.000Z',
+    };
+    for (const item of [
+      { workspaceId: 'ws-1', status, didUpdateReferenceRepo: false },
+      { workspaceId: 'ws-1', status: null, didUpdateReferenceRepo: true },
+    ])
+      expect(events.item.safeParse(item).success).toBe(true);
+    expect(events.item.safeParse({ workspaceId: 'ws-1', status }).success).toBe(
+      false,
+    );
+  });
+});
+
+describe('Home baseline file index on core-daemon (CAN-9912 G3)', () => {
+  // Read loosely: the red head has no such definition yet.
+  const baseline = Reflect.get(
+    CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS,
+    'core.workspace.baselineFileIndex.get',
+  ) as
+    | {
+        placement: string;
+        idempotency: string;
+        requiredGrants: readonly string[];
+        params: { safeParse(value: unknown): { success: boolean } };
+        result: { safeParse(value: unknown): { success: boolean } };
+      }
+    | undefined;
+  it('is a core-only query on the local repository read, ids only', () => {
+    expect(baseline?.placement).toBe('core-only');
+    expect(baseline?.idempotency).toBe('inherent');
+    expect(baseline?.requiredGrants).toEqual([
+      'core.workspace.localRepository.read',
+    ]);
+    const params = baseline?.params;
+    for (const [value, accepted] of [
+      [{ workspaceId: 'ws-1' }, true],
+      [{ workspaceId: 'ws-1', repoId: 'api', force: true }, true],
+      [{ workspaceId: 'ws-1', cursor: 'c-1' }, true],
+      [{ workspaceId: 'ws-1', repoPath: '/x' }, false],
+      [{ workspaceId: 'ws-1', worktreeId: 'w' }, false],
+      [{}, false],
+    ] as const)
+      expect(params?.safeParse(value).success).toBe(accepted);
+  });
+  it("pages the desktop index's shape, at most 25,000 files a page", () => {
+    const file = {
+      relativePath: 'a.ts',
+      filename: 'a.ts',
+      absolutePath: '/r/a.ts',
+      isIgnored: false,
+    };
+    const page = (files: object[], extra: object = {}): object => ({
+      repos: [
+        {
+          repoId: 'baseline',
+          repoName: 'r',
+          absolutePath: '/r',
+          rootKind: 'git-repo',
+          files,
+          ...extra,
+        },
+      ],
+      nextCursor: null,
+    });
+    const result = baseline?.result;
+    expect(result?.safeParse(page([file])).success).toBe(true);
+    expect(
+      result?.safeParse(page(Array.from({ length: 25_001 }, () => file)))
+        .success,
+    ).toBe(false);
+    expect(result?.safeParse(page([file], { truncated: false })).success).toBe(
+      false,
+    );
+    expect(
+      result?.safeParse(page([{ ...file, absolutePath: '' }])).success,
+    ).toBe(false);
+  });
+});
+
+describe('Home Cowork file index on core-daemon (CAN-9912 Ruling 08:25)', () => {
+  // Read loosely: the red head has no such definition yet.
+  const cowork = Reflect.get(
+    CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS,
+    'core.workspace.coworkFileIndex.get',
+  ) as
+    | {
+        placement: string;
+        idempotency: string;
+        requiredGrants: readonly string[];
+        params: { safeParse(value: unknown): { success: boolean } };
+        result: { safeParse(value: unknown): { success: boolean } };
+      }
+    | undefined;
+  it('is a core-only query on the local repository read, ids only', () => {
+    expect(cowork?.placement).toBe('core-only');
+    expect(cowork?.idempotency).toBe('inherent');
+    expect(cowork?.requiredGrants).toEqual([
+      'core.workspace.localRepository.read',
+    ]);
+    for (const [value, accepted] of [
+      [{ workspaceId: 'ws-1' }, true],
+      [{ workspaceId: 'ws-1', cursor: 'c-1' }, true],
+      [{ workspaceId: 'ws-1', repoId: 'cowork' }, false],
+      [{ workspaceId: 'ws-1', path: '/x' }, false],
+      [{}, false],
+    ] as const)
+      expect(cowork?.params.safeParse(value).success).toBe(accepted);
+  });
+  it("pages main's one standalone root, at most 25,000 files a page", () => {
+    const file = {
+      relativePath: '.canopy/notes/a.md',
+      filename: 'a.md',
+      absolutePath: '/h/.canopy/notes/a.md',
+      isIgnored: false,
+    };
+    const repo = {
+      repoId: 'cowork',
+      repoName: 'home',
+      absolutePath: '/h',
+      rootKind: 'standalone',
+    };
+    const page = (repos: object[]): object => ({ repos, nextCursor: null });
+    const result = cowork?.result;
+    for (const [value, accepted] of [
+      [page([{ ...repo, files: [file] }]), true],
+      [page([{ ...repo, files: [] }]), true],
+      [page([]), false],
+      [
+        page([
+          { ...repo, files: [] },
+          { ...repo, files: [] },
+        ]),
+        false,
+      ],
+      [page([{ ...repo, repoId: 'workspace', files: [] }]), false],
+      [page([{ ...repo, rootKind: 'git-repo', files: [] }]), false],
+      [page([{ ...repo, files: [], truncated: false }]), false],
+      [
+        page([{ ...repo, files: Array.from({ length: 25_001 }, () => file) }]),
+        false,
+      ],
+    ] as const)
+      expect(result?.safeParse(value).success).toBe(accepted);
   });
 });

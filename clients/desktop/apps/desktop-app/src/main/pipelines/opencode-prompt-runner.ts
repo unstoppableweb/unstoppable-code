@@ -55,6 +55,8 @@ export async function runDesktopOpenCodePipelinePrompt(
           projectId: request.projectId ?? 'pipeline',
           worktreeId: request.executionId,
           chatId: sessionKey,
+          // A pipeline step: its step port decides it (CAN-10162 C4).
+          chatTurn: false,
           provider: 'opencode',
           workspaceRoot: request.cwd,
           // The declared preset is a ceiling; Full Access still honors denies.

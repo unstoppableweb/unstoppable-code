@@ -594,7 +594,7 @@ async function run(
         preparation.stepKey,
       );
       if (savedStep.kind === 'invalid') {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -694,7 +694,7 @@ async function run(
           input,
         );
         if (!resolved.ok) {
-          return releasePending(
+          return await releasePending(
             context,
             operationKey,
             claimToken,
@@ -725,7 +725,7 @@ async function run(
                 ),
               };
         }
-        return releasePending(context, operationKey, claimToken, error);
+        return await releasePending(context, operationKey, claimToken, error);
       }
       const answer = buildAnswer(input, liveTarget, requestId);
       if (!answer.ok) {
@@ -742,7 +742,7 @@ async function run(
                 ),
               };
         }
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -781,7 +781,7 @@ async function run(
       },
     );
     if (step.kind === 'pending') {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -813,7 +813,7 @@ async function run(
           : connectedChatWriteUnknownError(context, OPERATION, operationKey),
       };
     }
-    return complete(
+    return await complete(
       input,
       context,
       preparation.projectId,

@@ -1,0 +1,265 @@
+/*
+ * The chat turn launch attempts of one scope (CAN-9909 8-C D2): the
+ * single-use receipts `core.chat.message.send` mints with its prompt and
+ * `core.chat.turn.launch` claims. They live in the recovery index, never in
+ * Electron main memory or on a renderer projection, and every transition
+ * commits through the scope's own transaction. Bounded: at most
+ * `CHAT_TURN_LAUNCH_ATTEMPTS_PER_SCOPE` records; an evicted record raises the
+ * durable spent-generation floor, so a receipt at or under it never launches.
+ */
+import { isRecord } from '../../type-guards';
+
+export const CHAT_TURN_LAUNCH_ATTEMPTS_PER_SCOPE = 64;
+
+export const CHAT_TURN_LAUNCH_ATTEMPT_STATES = [
+  'admitted',
+  'claimed',
+  'accepted',
+  'accept_failed',
+  'rejected',
+  'stopped',
+  /** D3: handed back behind a waking turn; spent, drained only as g+1. */
+  'parked',
+  /** D5c-L: an accepted run that ended; spent and evictable, never live. */
+  'ended',
+] as const;
+
+/** How an ended run ended (D5c-L), closed. */
+export const CHAT_TURN_RUN_OUTCOMES = [
+  'completed',
+  'failed',
+  'cancelled',
+  'interrupted',
+] as const;
+
+export type ChatTurnRunOutcome = (typeof CHAT_TURN_RUN_OUTCOMES)[number];
+
+export type ChatTurnLaunchAttemptState =
+  (typeof CHAT_TURN_LAUNCH_ATTEMPT_STATES)[number];
+
+export interface ChatTurnLaunchAttemptRecord {
+  readonly attemptRef: string;
+  readonly admissionGeneration: number;
+  readonly chatId: string;
+  readonly messageId: string;
+  readonly eventNamespace: string;
+  readonly state: ChatTurnLaunchAttemptState;
+  /** The commit revision of the record's last transition. */
+  readonly revision: number;
+  /** The value-free launch settings stored at mint (Ruling 09:03 OQ-2). */
+  readonly intent?: Readonly<Record<string, unknown>>;
+  readonly queueEntryId?: string;
+  readonly claim?: {
+    readonly launchRequestId: string;
+    readonly intentDigest: string;
+    readonly turnRunId: string;
+  };
+  /** A closed refusal reason, for `rejected` and `stopped`. */
+  readonly reason?: string;
+  /** The attempt-bound Stop that stopped it (D4-Stop); its replay key. */
+  readonly stopRequestId?: string;
+  /** D3, `parked` only: the waking turn it parked behind. */
+  readonly blockingTurnId?: string;
+  /** D3, `parked` only: the commit revision of its queue hand-back. */
+  readonly queueRevision?: number;
+  /** How the run ended, for `ended`. */
+  readonly outcome?: ChatTurnRunOutcome;
+}
+
+export interface ChatTurnLaunchAttemptLedger {
+  readonly version: 1;
+  /** Every generation at or under it is spent. */
+  readonly floor: number;
+  readonly records: readonly ChatTurnLaunchAttemptRecord[];
+}
+
+/** The scope holds the maximum of in-flight claims: nothing can be evicted. */
+export class ChatTurnLaunchAttemptsSaturatedError extends Error {}
+
+/** The recovery index holds a ledger this build cannot read: fail closed. */
+export class ChatTurnLaunchAttemptsUnreadableError extends Error {}
+
+const generation = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const text = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= 512;
+
+function isRecordEntry(value: unknown): value is ChatTurnLaunchAttemptRecord {
+  if (!isRecord(value)) return false;
+  const claim = value.claim;
+  return (
+    text(value.attemptRef) &&
+    generation(value.admissionGeneration) &&
+    value.admissionGeneration >= 1 &&
+    text(value.chatId) &&
+    text(value.messageId) &&
+    text(value.eventNamespace) &&
+    generation(value.revision) &&
+    (CHAT_TURN_LAUNCH_ATTEMPT_STATES as readonly unknown[]).includes(
+      value.state,
+    ) &&
+    (value.intent === undefined || isRecord(value.intent)) &&
+    (value.queueEntryId === undefined || text(value.queueEntryId)) &&
+    (value.reason === undefined || text(value.reason)) &&
+    (value.stopRequestId === undefined || text(value.stopRequestId)) &&
+    (value.blockingTurnId === undefined || text(value.blockingTurnId)) &&
+    (value.queueRevision === undefined || generation(value.queueRevision)) &&
+    // A parked record names its queue row, its blocker and its claim.
+    (value.state !== 'parked' ||
+      (text(value.queueEntryId) &&
+        text(value.blockingTurnId) &&
+        generation(value.queueRevision) &&
+        claim !== undefined)) &&
+    (value.outcome === undefined ||
+      (CHAT_TURN_RUN_OUTCOMES as readonly unknown[]).includes(value.outcome)) &&
+    (claim === undefined ||
+      (isRecord(claim) &&
+        text(claim.launchRequestId) &&
+        text(claim.intentDigest) &&
+        text(claim.turnRunId)))
+  );
+}
+
+/** The ledger, or undefined when the value is not one this build reads. */
+export function readChatTurnLaunchAttemptLedger(
+  value: unknown,
+): ChatTurnLaunchAttemptLedger | undefined {
+  if (
+    !isRecord(value) ||
+    value.version !== 1 ||
+    !generation(value.floor) ||
+    !Array.isArray(value.records) ||
+    value.records.length > CHAT_TURN_LAUNCH_ATTEMPTS_PER_SCOPE ||
+    !value.records.every(isRecordEntry)
+  )
+    return undefined;
+  return value as unknown as ChatTurnLaunchAttemptLedger;
+}
+
+/**
+ * A transaction's copy-on-write view of the scope's ledger. `put` stages a
+ * record; the backend installs the staged ledger in the same commit, and a
+ * transaction that staged one commits even without chat mutations.
+ */
+export class ChatTurnLaunchAttemptsView {
+  private records: ChatTurnLaunchAttemptRecord[];
+  private spentFloor: number;
+  private changed = false;
+  private readonly unreadable: boolean;
+
+  public constructor(
+    stored: unknown,
+    /** The revision this transaction commits as. */
+    private readonly revision: number,
+  ) {
+    const ledger =
+      stored === undefined
+        ? { version: 1 as const, floor: 0, records: [] }
+        : readChatTurnLaunchAttemptLedger(stored);
+    this.unreadable = ledger === undefined;
+    this.records = [...(ledger?.records ?? [])];
+    this.spentFloor = ledger?.floor ?? 0;
+  }
+
+  public get dirty(): boolean {
+    return this.changed;
+  }
+
+  public get floor(): number {
+    this.assertReadable();
+    return this.spentFloor;
+  }
+
+  public find(attemptRef: string): ChatTurnLaunchAttemptRecord | undefined {
+    this.assertReadable();
+    return this.records.find((record) => record.attemptRef === attemptRef);
+  }
+
+  /** The newest attempt for one user message. */
+  public forMessage(
+    chatId: string,
+    messageId: string,
+  ): ChatTurnLaunchAttemptRecord | undefined {
+    this.assertReadable();
+    let newest: ChatTurnLaunchAttemptRecord | undefined;
+    for (const record of this.records)
+      if (
+        record.chatId === chatId &&
+        record.messageId === messageId &&
+        (!newest || record.admissionGeneration > newest.admissionGeneration)
+      )
+        newest = record;
+    return newest;
+  }
+
+  /** The next unspent generation, never at or under the floor. */
+  public nextGeneration(): number {
+    this.assertReadable();
+    return (
+      Math.max(
+        this.spentFloor,
+        ...this.records.map((record) => record.admissionGeneration),
+      ) + 1
+    );
+  }
+
+  /** Stages a new record or a transition of an existing one. */
+  public put(
+    record: Omit<ChatTurnLaunchAttemptRecord, 'revision'>,
+  ): ChatTurnLaunchAttemptRecord {
+    this.assertReadable();
+    const staged = { ...record, revision: this.revision };
+    const index = this.records.findIndex(
+      (existing) => existing.attemptRef === record.attemptRef,
+    );
+    if (index >= 0) this.records[index] = staged;
+    else {
+      if (record.admissionGeneration <= this.spentFloor)
+        throw new ChatTurnLaunchAttemptsUnreadableError(
+          'A launch attempt cannot reuse a spent generation.',
+        );
+      if (this.records.length >= CHAT_TURN_LAUNCH_ATTEMPTS_PER_SCOPE) {
+        // Evict the oldest attempt that is not mid-claim, nor a parked
+        // row no later generation has superseded yet (D3).
+        let oldest = -1;
+        this.records.forEach((candidate, at) => {
+          if (
+            candidate.state !== 'claimed' &&
+            (candidate.state !== 'parked' ||
+              this.forMessage(candidate.chatId, candidate.messageId) !==
+                candidate) &&
+            (oldest < 0 ||
+              candidate.admissionGeneration <
+                (this.records[oldest]?.admissionGeneration ?? 0))
+          )
+            oldest = at;
+        });
+        const evicted = this.records[oldest];
+        if (!evicted)
+          throw new ChatTurnLaunchAttemptsSaturatedError(
+            'Every launch attempt of this scope is mid-claim.',
+          );
+        this.spentFloor = Math.max(
+          this.spentFloor,
+          evicted.admissionGeneration,
+        );
+        this.records.splice(oldest, 1);
+      }
+      this.records.push(staged);
+    }
+    this.changed = true;
+    return staged;
+  }
+
+  public toLedger(): ChatTurnLaunchAttemptLedger {
+    this.assertReadable();
+    return { version: 1, floor: this.spentFloor, records: [...this.records] };
+  }
+
+  private assertReadable(): void {
+    if (this.unreadable)
+      throw new ChatTurnLaunchAttemptsUnreadableError(
+        'The chat turn launch attempts are unreadable.',
+      );
+  }
+}

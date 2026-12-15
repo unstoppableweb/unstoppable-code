@@ -1432,11 +1432,6 @@ export interface WorkspacesSidebarSectionsProps {
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => 'archive' | 'delete' | undefined;
-  /** Host-owned: the worktree is shared with teammates (badge on the row). */
-  readonly isWorktreeShared?: (
-    workspaceLocalId: string,
-    worktreeLocalId: string,
-  ) => boolean;
   /**
    * Host-owned: the row's space is muted, so its blue dots (unread chats, an
    * unseen pipeline success) and the group rollup's unread dot are hidden.
@@ -1783,7 +1778,6 @@ export function WorkspacesSidebarSections({
   getWorktreeSetupPhase,
   isWorktreeRemovalInProgress,
   getWorktreeQueuedRemoval,
-  isWorktreeShared,
   isWorktreeSpaceMuted,
   isWorktreeListed,
   renderCoworkWorkspace,
@@ -3006,7 +3000,7 @@ export function WorkspacesSidebarSections({
     // the DISPLAY fields a worktree row shows regardless of interaction state
     // — the drag preview's own hand-built `rowProps` had drifted from this
     // set (missing `worktreeIdSlot`, `compact`, `lastKnownPrStatus`,
-    // `doneLabel`, `setupPhase`, `sharedWithTeammates`, `depthBadge`,
+    // `doneLabel`, `setupPhase`, `depthBadge`,
     // `touchTarget`, `isTearingDownVisual`), silently regressing a repoless
     // Cowork row's preview to a raw-id, full-height ghost and a portal
     // preview to one missing its PR/done badges. Interaction-only fields
@@ -3069,8 +3063,6 @@ export function WorkspacesSidebarSections({
           repolessCoworkRow ||
           (rowPresentation === 'quiet' && worktree.backend === 'cloud'),
         depthBadge: depthBadgeFor(worktree.localId),
-        sharedWithTeammates:
-          isWorktreeShared?.(workspace.localId, worktree.localId) === true,
         pinnedToTop: worktree.pinned === true,
         isTearingDownVisual:
           isWorktreeRemovalInProgress?.(workspace.localId, worktree.localId) ===

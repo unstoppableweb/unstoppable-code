@@ -1,5 +1,8 @@
 import { createHmac } from 'node:crypto';
-import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
+import {
+  getRemoteChannelDisposition,
+  getRemoteChannelDispositions,
+} from '@canopy/desktop-shared/remote-control/channel-dispositions';
 import {
   DeviceRelayTokenClaimsSchema,
   DeviceRelayServerMessageSchema,
@@ -2490,4 +2493,43 @@ it("reads a chat's saved image only under its own capability, by ids alone (CAN-
     expect(oneWindowInvocationAllowed('chat:read-image-block', args)).toBe(
       false,
     );
+});
+
+// Protocol 34 retired these unused channels (CAN-8398): no catalog lists
+// them, so main registers no handler and a host refuses them as it does any
+// unclassified channel. No controller ever asked for one.
+it('refuses the channels protocol 34 retired, which no catalog or controller names', () => {
+  expect(REMOTE_PROTOCOL_VERSION).toBeGreaterThanOrEqual(34);
+  const controllers = new Set<string>([
+    ...BROWSER_CONTROLLER_CHANNELS,
+    ...HOSTED_CONTROLLER_CHANNELS,
+    ...MOBILE_CONTROLLER_CHANNELS,
+    ...ONE_WINDOW_CONTROLLER_CHANNELS,
+  ]);
+  for (const channel of [
+    'code-review:register',
+    'copilot-connection:usage',
+    'local-memory:restore-snapshot',
+    'preferences:import-claude-memory',
+    'workspace:resolve-reference-repo-warning',
+    'org-projects:convert-workspace',
+    'org-projects:move-back-to-personal',
+    'foreign-activity:stop',
+    'canopy-json:read',
+    'bundles:load-index',
+    'bundles:load-bundle',
+    'bundles:save-bundle',
+    'bundles:delete-bundle',
+    'chat:destroy-session',
+    'chat:deferred-tools-reload-begin',
+    'chat:deferred-tools-reload-finish',
+    'standalone-chat:read-summary',
+    'standalone-chat:load-workspace',
+    'standalone-chat:export-project',
+    'standalone-chat:import-project',
+  ]) {
+    expect(getRemoteChannelDispositions().has(channel)).toBe(false);
+    expect(getRemoteChannelDisposition(channel)).toBe('blocked');
+    expect(controllers.has(channel)).toBe(false);
+  }
 });

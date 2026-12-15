@@ -55,7 +55,11 @@ export interface LedgerPipelineAgentSource {
   withAdmission<T>(executionId: string, fn: () => Promise<T>): Promise<T>;
 }
 
-function sameContainer(left: LedgerContainer, right: LedgerContainer): boolean {
+/** Whether two containers are the same, as an agent record matches them. */
+export function sameContainer(
+  left: LedgerContainer,
+  right: LedgerContainer,
+): boolean {
   switch (left.kind) {
     case 'code_worktree':
       return (
@@ -88,6 +92,20 @@ export class LedgerPipelineAgentOwners implements LedgerPipelineAgentSource {
   private readonly paused = new Map<string, LedgerPausedPipelineAgent>();
   private readonly generations = new Map<string, number>();
   private readonly fences = new Map<string, Promise<void>>();
+  private readonly listeners = new Set<() => void>();
+
+  /** Called after every change of the record (CAN-9905 LG-3a). */
+  onChanged(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return (): void => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** Every recorded paused agent. */
+  snapshot(): LedgerPausedPipelineAgent[] {
+    return Array.from(this.paused.values());
+  }
 
   /** The execution's current lifecycle generation. */
   generation(executionId: string): number {
@@ -103,11 +121,12 @@ export class LedgerPipelineAgentOwners implements LedgerPipelineAgentSource {
   ): void {
     const executionGeneration = this.bump(agent.executionId);
     this.paused.set(agent.agentSessionId, { ...agent, executionGeneration });
+    this.changed();
   }
 
   /** The agent runs again, so it is no longer an assignable paused agent. */
   noteRunning(agentSessionId: string): void {
-    this.paused.delete(agentSessionId);
+    if (this.paused.delete(agentSessionId)) this.changed();
   }
 
   /**
@@ -132,6 +151,7 @@ export class LedgerPipelineAgentOwners implements LedgerPipelineAgentSource {
         this.paused.set(agentSessionId, { ...agent, executionGeneration });
       }
     });
+    this.changed();
   }
 
   /** The executions with a recorded paused agent. */
@@ -178,6 +198,10 @@ export class LedgerPipelineAgentOwners implements LedgerPipelineAgentSource {
       if (this.fences.get(executionId) === tail)
         this.fences.delete(executionId);
     }
+  }
+
+  private changed(): void {
+    this.listeners.forEach((listener): void => listener());
   }
 
   private bump(executionId: string): number {

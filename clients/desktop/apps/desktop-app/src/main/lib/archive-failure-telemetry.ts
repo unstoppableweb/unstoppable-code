@@ -58,6 +58,15 @@ interface ArchiveFailureReport {
   >;
   discard?: WorktreeDiscardDescription | null;
   discardOffered: boolean;
+  gitCaptureRefusal?: ArchiveGitCaptureRefusal;
+}
+
+/** A Git snapshot refusal this archive took the files-only recovery after. */
+export interface ArchiveGitCaptureRefusal {
+  /** Path-redacted; it names the Git version the refusal checked. */
+  message: string;
+  /** The Git the capture spawned, home-relative, or null when unrecorded. */
+  gitExecutable: string | null;
 }
 const context = new AsyncLocalStorage<ArchiveFailureContext>();
 
@@ -112,6 +121,19 @@ const archivePhases = new Set([
 export function setArchiveFailurePhase(phase: string): void {
   const active = context.getStore();
   if (active && !active.closed && !active.report.closed) active.phase = phase;
+}
+
+/**
+ * Keeps a Git snapshot refusal for this archive's failure log line, so a
+ * files-only recovery that then fails still says why Git was not captured
+ * (CAN-10194). The local log only: instrumentation never receives it.
+ */
+export function recordArchiveGitCaptureRefusal(
+  refusal: ArchiveGitCaptureRefusal,
+): void {
+  const scope = context.getStore();
+  if (!scope || scope.closed || scope.report.closed) return;
+  scope.report.gitCaptureRefusal = refusal;
 }
 
 /** A typed refusal resolves, but it still belongs in the failure count. */
@@ -288,7 +310,17 @@ export async function withArchiveFailureTelemetry<T>(
             },
             record,
           );
-          logMainProcessWarn('Worktree archive failed', diagnostic);
+          const refusal = active.gitCaptureRefusal;
+          logMainProcessWarn(
+            'Worktree archive failed',
+            refusal
+              ? {
+                  ...diagnostic,
+                  git_capture_refusal_message: refusal.message,
+                  git_executable: refusal.gitExecutable,
+                }
+              : diagnostic,
+          );
           // Only native or validated worker frames reach the existing sanitizer.
           captureDesktopInstrumentationError(
             archiveErrorWithFrames(

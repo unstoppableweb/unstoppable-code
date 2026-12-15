@@ -44,6 +44,9 @@ export function blockFingerprint(block: PersistedChatBlock): string {
       // Authored headlines can match while the failure reasons differ.
       if (block.providerErrorDetails !== undefined)
         return `provider_error:${JSON.stringify([block.text, block.providerErrorDetails])}`;
+      // Two Overrides share their wording but not their decision.
+      if (block.botDecisionOverride !== undefined)
+        return `bot_decision_override:${JSON.stringify([block.botDecisionOverride.toolUseId, block.botDecisionOverride.kind])}`;
       return `${block.type}:${normalizeFingerprintText(block.text)}`;
     case 'thinking':
       return `${block.type}:${normalizeFingerprintText(block.text)}`;

@@ -165,6 +165,8 @@ const TOKEN_FAILURES: Record<
 > = {
   unauthorized: { code: 'unauthorized', retryable: false },
   personal_account_required: { code: 'unauthorized', retryable: false },
+  // A browser never asks for a live-share token (desktop only, CAN-10166).
+  live_share_unavailable: { code: 'unauthorized', retryable: false },
   device_relay_not_configured: { code: 'feature_disabled', retryable: false },
   payload_too_large: { code: 'protocol', retryable: false },
   invalid_request: { code: 'protocol', retryable: false },
@@ -631,9 +633,15 @@ export function createDirectOwnerHost(
       secretRequests: secretRequestSupport(account, deviceId),
       bots: botSupport(account, deviceId),
       botsArchive: botArchiveSupport(account, deviceId),
+      suggestedBots:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.suggestedBots === true,
       archiveScheduleImpact:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.archiveScheduleImpact === true,
+      codexPersistentEffort:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.codexPersistentEffort === true,
       chatWorkflowRuns:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.chatWorkflowRuns === true,
@@ -646,6 +654,9 @@ export function createDirectOwnerHost(
       planApprovalRevision:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.planApprovalRevision === true,
+      rootRelativeFiles:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.rootRelativeFiles === true,
       voiceCall:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.voiceCall === true,

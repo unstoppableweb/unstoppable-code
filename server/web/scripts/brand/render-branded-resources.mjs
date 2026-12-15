@@ -122,6 +122,25 @@ export function renderBrandedPipelines(brand, targetDir, options = {}) {
   copyWithTokens(join(sourceResources, 'pipelines'), targetDir, brand);
 }
 
+/**
+ * Renders the bundled skills, with the brand's tokens, into `targetDir`: the
+ * shared templates, then the brand's own skills over them. The desktop's
+ * resources and the daemon's staged copy (CAN-4483) both render through here,
+ * so the two trees hold the same skills.
+ */
+export function renderBrandedSkills(brand, targetDir, options = {}) {
+  const sourceSkillTemplates =
+    options.sourceSkillTemplates ?? join(repoRoot, 'brand-templates', 'skills');
+  const sourceBrandSkills =
+    options.sourceBrandSkills ?? join(repoRoot, 'brands', brand.id, 'skills');
+  if (existsSync(sourceSkillTemplates)) {
+    copyWithTokens(sourceSkillTemplates, targetDir, brand);
+  }
+  if (existsSync(sourceBrandSkills)) {
+    copyWithTokens(sourceBrandSkills, targetDir, brand);
+  }
+}
+
 function snapshotBuiltActionOutputs(targetResources) {
   const actionsDir = join(targetResources, 'actions');
   const snapshots = new Map();
@@ -211,13 +230,10 @@ export function renderBrandedResources(brand, options = {}) {
         renderResourceFile(sourcePath, targetPath, brand);
       }
     }
-    const skillsDir = join(stagingResources, 'skills');
-    if (existsSync(sourceSkillTemplates)) {
-      copyWithTokens(sourceSkillTemplates, skillsDir, brand);
-    }
-    if (existsSync(sourceBrandSkills)) {
-      copyWithTokens(sourceBrandSkills, skillsDir, brand);
-    }
+    renderBrandedSkills(brand, join(stagingResources, 'skills'), {
+      sourceSkillTemplates,
+      sourceBrandSkills,
+    });
     renderBrandedPlugins(brand, {
       targetResources: stagingResources,
       replaceTokens,

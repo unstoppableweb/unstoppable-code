@@ -279,6 +279,13 @@ export interface ChannelReplyRow<N> {
   readonly finalPostedAt: Date | null;
   /** The posted final message's id on the app (a tracked row's card). */
   readonly finalMessageRef: string | null;
+  /**
+   * The text the worker posted as the final message, kept so a card edit
+   * never reads the conversation back (CAN-10212). Null when the post was
+   * confirmed by a read-back, on a row from before it, and on a completed
+   * row.
+   */
+  readonly finalCardBase: string | null;
   readonly approvalReservedAt: Date | null;
   /**
    * When a follow-up's pending mark was added (CAN-9846), once its turn
@@ -367,11 +374,13 @@ export interface ChannelReplyStore<K, N> {
     now: Date,
   ): Promise<ChannelReplyFinalReservation>;
   restampFinal(key: K, token: string, now: Date): Promise<ChannelClaimedWrite>;
+  /** `cardBase`: the text just posted, when this send itself landed. */
   confirmFinal(
     key: K,
     token: string,
     ref: string | null,
     now: Date,
+    cardBase?: string,
   ): Promise<ChannelClaimedWrite>;
   clearFinal(
     key: K,

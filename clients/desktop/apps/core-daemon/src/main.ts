@@ -55,7 +55,10 @@ import {
   type DaemonOutcome,
 } from './lifetime';
 import { failureOutcome, listenForStopSignals } from './process-control';
-import { daemonExecutionHostEntries } from './execution-hosts';
+import {
+  DAEMON_AGENT_WORKER,
+  daemonExecutionHostEntries,
+} from './execution-hosts';
 import { DAEMON_WORKER_READY, readDaemonWorkerHandoff } from './worker-handoff';
 import { startCanopyDaemonWorker } from './worker-process';
 import { runRequestedCodexMcpLauncher } from './codex-mcp-launcher-entry';
@@ -76,6 +79,9 @@ declare const __CANOPY_DAEMON_BUILD_SOURCE_REPOSITORY_URL__:
   | undefined;
 declare const __CANOPY_DAEMON_BUILD_COWORK_DIR_NAME__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_TOOLS_NAMESPACE__: string | undefined;
+declare const __CANOPY_DAEMON_BUILD_PROJECT_CONFIG_DIR_NAMES__:
+  | readonly string[]
+  | undefined;
 
 declare const __CANOPY_DAEMON_CLOUD_ENDPOINT__: unknown;
 declare const __CANOPY_DAEMON_E2E_CLOUD__:
@@ -379,6 +385,11 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
         : '',
     // The delegation host ports' brand tool namespace; a build without it
     // installs none, so delegation reads keep refusing.
+    // CAN-9910 S1: every project config folder project discovery scans.
+    ...(typeof __CANOPY_DAEMON_BUILD_PROJECT_CONFIG_DIR_NAMES__ !==
+      'undefined' && {
+      projectConfigDirNames: __CANOPY_DAEMON_BUILD_PROJECT_CONFIG_DIR_NAMES__,
+    }),
     ...(typeof __CANOPY_DAEMON_BUILD_TOOLS_NAMESPACE__ === 'string' && {
       toolsNamespace: __CANOPY_DAEMON_BUILD_TOOLS_NAMESPACE__,
     }),
@@ -410,6 +421,9 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     scripts: true,
     // CAN-5086: workflows in a supervised pipeline host.
     pipelines: {},
+    // CAN-9909 G0-2: agent turns and helpers on the in-process agent host,
+    // composed only behind the agent namespace rows.
+    agentWorker: DAEMON_AGENT_WORKER,
     // CAN-6997: daemon Cloud account custody, selected on every platform.
     cloudAccount: {
       cloud: cloudEndpoint,

@@ -1,6 +1,9 @@
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
-import { getPublicPluginShare } from '@/lib/plugins/shared-plugin-service';
+import {
+  getPublicPluginShare,
+  pluginReaderVersion,
+} from '@/lib/plugins/shared-plugin-service';
 
 interface Context {
   params: Promise<{ brandNamespace: string; externalId: string }>;
@@ -13,7 +16,10 @@ export const GET = v1Route(
     const brand = await requireBrandForRoute(request, params);
     if (brand instanceof Response) return brand;
     const { externalId } = await params;
-    const share = await getPublicPluginShare(externalId);
+    const share = await getPublicPluginShare(
+      externalId,
+      pluginReaderVersion(request),
+    );
     if (!share)
       return Response.json(
         { error: 'Share not found' },

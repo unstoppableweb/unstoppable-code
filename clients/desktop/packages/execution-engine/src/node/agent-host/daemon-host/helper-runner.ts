@@ -16,6 +16,10 @@ import type {
   CodexRuntimeService,
 } from '../../codex-runtime/runtime-service';
 import { runCodexStructuredHelperQuery } from '../../lib/codex-structured-helper-query';
+import {
+  isIsolatedHelperOmittedEnv,
+  isolatedHelperClaudeModAdmission,
+} from '../../lib/isolated-helper-launch';
 import { acquireDaemonAgentHostCodexRuntime } from './codex-runtime';
 import type { DaemonAgentHelperHarness } from './server';
 
@@ -37,21 +41,10 @@ import type { DaemonAgentHelperHarness } from './server';
 
 /**
  * Whether the helper child never receives a variable, wherever it comes from
- * (the agent host's env or the route's override). CLAUDE_CODE_PLUGIN_DIRS
- * would load plugin hooks, which could read the routed credential, into a
- * report-only run; a Mod admission envelope (under any brand's prefix) would
- * let a child repository's helper load user settings. The launch also pins
- * plugin dirs empty at the flag tier and passes its own (empty) admission, so
- * neither is read. Names compare case-insensitively, as Windows env does.
+ * (the agent host's env or the route's override). Shared with Electron
+ * main's isolated helpers (isolated-helper-launch.ts).
  */
-export function isDaemonHelperOmittedEnv(name: string): boolean {
-  const upper = name.toUpperCase();
-  return (
-    upper === 'CLAUDE_CODE_PLUGIN_DIRS' ||
-    upper === 'CLAUDE_MOD_ADMISSION' ||
-    upper.endsWith('_CLAUDE_MOD_ADMISSION')
-  );
-}
+export const isDaemonHelperOmittedEnv = isIsolatedHelperOmittedEnv;
 
 /** How a helper's Claude CLI starts: `child_process.spawn`'s shape. */
 export type DaemonHelperClaudeSpawn = (
@@ -189,14 +182,7 @@ export function createClaudeHelperHarness(
             spawnClaudeCodeProcess: (options: SpawnOptions): SpawnedProcess =>
               spawnDaemonHelperClaude(spawning, options, helper.envOverride),
           }),
-          claudeModAdmission: {
-            version: 1,
-            cwd: helper.cwd,
-            settingSources: [],
-            settings: { env: { CLAUDE_CODE_PLUGIN_DIRS: '' } },
-            plugins: [],
-            skippedMods: [],
-          },
+          claudeModAdmission: isolatedHelperClaudeModAdmission(helper.cwd),
           tools: [],
           allowedTools: [],
           settingSources: [],

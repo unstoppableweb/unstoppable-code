@@ -19,7 +19,7 @@ import {
   normalizeReceipt,
   readReceipts,
   type ReceiptFile,
-} from '@canopy/desktop-shared/node/resource-install-receipts-read';
+} from '@canopy/core-runtime/node/resource-install-receipts-read';
 import { writeStoreFileDurably } from './durable-store-write';
 import { getDataDir } from './paths';
 

@@ -10,10 +10,21 @@ import {
   type PublicAutomationShareSnapshot,
   type SharedAutomationPublicShareInfo,
 } from '@canopy/protocol';
-import type {
-  SharedAutomationDocument,
-  SharedAutomationPipelineRef,
+import {
+  SHARED_AUTOMATION_READER_VERSION,
+  validatePipelinePluginPins,
+  type SharedAutomationDocument,
+  type SharedAutomationPipelineRef,
 } from '@canopy/protocol/automations';
+import type { PinnedShareablePluginRef } from '@canopy/protocol/plugins';
+
+/**
+ * CAN-10044 rule A1: only the REST publication routes keep a publisher's
+ * plugin pins; other callers (the library tools) store refs unpinned.
+ */
+export type AutomationPublicationOptions = {
+  readonly keepPluginPins?: boolean;
+};
 import { prisma } from '@/lib/prisma';
 import { isUuid } from '@/lib/uuid';
 import type {
@@ -37,6 +48,8 @@ import {
 import {
   AUTOMATION_INCLUDE,
   readStoredAutomationDocument,
+  storedPipelinePluginPins,
+  storedPipelinePluginPinsValue,
   toAutomationOwnerApi,
   toSharedAutomationDetail,
   toSharedAutomationSummary,
@@ -63,7 +76,7 @@ import {
   pinAutomationPackageForPublicShare,
 } from '@/lib/pipelines/pipeline-package-service';
 import { pipelinePackageRouteError } from '@/lib/pipelines/pipeline-package-route';
-import type { AutomationPublicShare, Prisma } from '../../../generated/client';
+import { Prisma, type AutomationPublicShare } from '../../../generated/client';
 import { toPipelinePackageSummary } from '@/lib/pipelines/pipeline-package-summary';
 import { projectUserOrganizationContext } from '@/lib/account/user-organization-context';
 
@@ -74,6 +87,7 @@ interface ParsedCreateRequest {
   organizationId?: string;
   committedPackageUploadId?: string;
   savedFrom?: { remoteId: string; contentHash: string };
+  pipelinePluginPins?: unknown;
 }
 
 interface ParsedUpdateRequest {
@@ -84,6 +98,7 @@ interface ParsedUpdateRequest {
   organizationId?: string;
   committedPackageUploadId?: string;
   revokePublicShare?: { externalId: string; updatedAt: Date };
+  pipelinePluginPins?: unknown;
 }
 
 const DEFAULT_LIMIT = 25;
@@ -343,6 +358,7 @@ function parseCreateRequestBody(bodyText: string): ParsedCreateRequest {
       'committedPackageUploadId',
     ),
     savedFrom: parseSavedFrom(parsed.savedFrom),
+    pipelinePluginPins: parsed.pipelinePluginPins,
   };
 }
 
@@ -361,7 +377,32 @@ function parseUpdateRequestBody(bodyText: string): ParsedUpdateRequest {
       'committedPackageUploadId',
     ),
     revokePublicShare: parseRevokePublicShare(parsed.revokePublicShare),
+    pipelinePluginPins: parsed.pipelinePluginPins,
   };
+}
+
+/**
+ * CAN-10044 rules B1/B2: the workflow plugin pins a publication stores
+ * beside its document. Only the REST publication routes keep them (the
+ * library tools publish unpinned); they come in the body's
+ * `pipelinePluginPins`, outside the document, so an older server ignores
+ * them. Pins on a document that isn't a workflow are refused.
+ */
+function pipelinePluginPinsForWrite(
+  value: unknown,
+  automation: SharedAutomationDocument,
+  options: AutomationPublicationOptions,
+): PinnedShareablePluginRef[] | undefined {
+  if (options.keepPluginPins !== true || value === undefined || value === null)
+    return undefined;
+  if (automation.action.type !== 'worktree_pipeline')
+    throw new AutomationServiceError(
+      400,
+      'Only a workflow schedule carries workflow plugin pins.',
+    );
+  const pins = validatePipelinePluginPins(value);
+  if (!pins.ok) throw new AutomationServiceError(400, pins.error);
+  return pins.value.length > 0 ? pins.value : undefined;
 }
 
 function decodeCursor(cursor: string): { updatedAt: Date; id: string } {
@@ -427,18 +468,18 @@ async function validateLockedAutomationUpdate(
 ): Promise<void> {
   const current = await loadLockedAutomation(tx, previous.externalId);
   if (!current || !canReadSharedResource(user, current, accessMode)) {
-    throw new AutomationServiceError(404, 'Automation not found');
+    throw new AutomationServiceError(404, 'Workflow not found');
   }
   if (expectedOwner !== undefined) {
     const owner = toAutomationOwnerApi(current);
     if (owner.type !== expectedOwner.type || owner.id !== expectedOwner.id) {
-      throw new AutomationServiceError(404, 'Automation not found');
+      throw new AutomationServiceError(404, 'Workflow not found');
     }
   }
   if (!canManageSharedResource(user, current, accessMode)) {
     throw new AutomationServiceError(
       403,
-      'You do not have permission to modify this automation',
+      'You do not have permission to modify this workflow',
     );
   }
   if (expectNoPackage && current.packageLink) {
@@ -458,7 +499,7 @@ async function validateLockedAutomationUpdate(
   ) {
     throw new AutomationServiceError(
       409,
-      'Automation has changed since it was loaded',
+      'Workflow has changed since it was loaded',
     );
   }
   if (scopedOwnerRequested && current.publicShare && !revokingPublicShare) {
@@ -508,12 +549,12 @@ function requireMutableAutomation(
   accessMode: ResourceAccessMode,
 ): AutomationRecord {
   if (!automation || !canReadSharedResource(user, automation, accessMode)) {
-    throw new AutomationServiceError(404, 'Automation not found');
+    throw new AutomationServiceError(404, 'Workflow not found');
   }
   if (!canMutateSharedResource(user, automation, accessMode)) {
     throw new AutomationServiceError(
       403,
-      'You do not have permission to modify this Automation',
+      'You do not have permission to modify this workflow',
     );
   }
   return automation;
@@ -545,6 +586,7 @@ export async function publishAutomationPublicShare(
   user: CurrentCanopyApiUser,
   automationId: string,
   accessMode: ResourceAccessMode = 'standard',
+  expectedContentHash?: string,
 ): Promise<SharedAutomationPublicShareInfo> {
   const { automation, share, priorPinnedHash, liveContentHashAfterWrite } =
     await prisma.$transaction(
@@ -572,7 +614,18 @@ export async function publishAutomationPublicShare(
         if (automation.ownerType !== 'USER') {
           throw new AutomationServiceError(
             409,
-            'Move this automation to Private before publishing its public link.',
+            'Move this workflow to Private before publishing its public link.',
+          );
+        }
+        if (
+          expectedContentHash !== undefined &&
+          (automation.contentHash !== expectedContentHash ||
+            (automation.publicShare !== null &&
+              automation.publicShare.pinnedContentHash !== expectedContentHash))
+        ) {
+          throw new AutomationServiceError(
+            409,
+            'Workflow has changed since it was loaded',
           );
         }
         // Files travel only to Org and Team audiences; the desktop analysis
@@ -581,7 +634,7 @@ export async function publishAutomationPublicShare(
         if (manifestHasFileAssets(automation.packageLink?.package.manifest)) {
           throw new AutomationServiceError(
             409,
-            'This automation includes files, which are not available for Public shares. Share it with your team or organization instead.',
+            'This workflow includes files, which are not available for Public shares. Share it with your team or organization instead.',
           );
         }
         const document = readStoredAutomationDocument(automation);
@@ -590,6 +643,10 @@ export async function publishAutomationPublicShare(
         );
         const pinnedFields = {
           pinnedAutomation,
+          pinnedPipelinePluginPins:
+            automation.pipelinePluginPins === null
+              ? Prisma.DbNull
+              : requirePrismaInputJsonValue(automation.pipelinePluginPins),
           pinnedContentHash: automation.contentHash,
           pinnedName: automation.name,
           pinnedDescription: automation.description,
@@ -626,7 +683,10 @@ export async function publishAutomationPublicShare(
     automation.id,
     user.id,
   );
-  if (share.pinnedContentHash !== priorPinnedHash) {
+  if (
+    expectedContentHash === undefined &&
+    share.pinnedContentHash !== priorPinnedHash
+  ) {
     scheduleAutomationUpdateNotification(
       automation.id,
       share.pinnedContentHash,
@@ -651,7 +711,7 @@ export async function revokeAutomationPublicShare(
 ): Promise<void> {
   const automation = await loadAutomation(automationId);
   if (!automation) {
-    throw new AutomationServiceError(404, 'Automation not found');
+    throw new AutomationServiceError(404, 'Workflow not found');
   }
   if (
     !canReadSharedResource(user, automation, accessMode) ||
@@ -663,11 +723,11 @@ export async function revokeAutomationPublicShare(
     );
     if (!canAdminRevoke) {
       if (!canReadSharedResource(user, automation, accessMode)) {
-        throw new AutomationServiceError(404, 'Automation not found');
+        throw new AutomationServiceError(404, 'Workflow not found');
       }
       throw new AutomationServiceError(
         403,
-        'You do not have permission to modify this Automation',
+        'You do not have permission to modify this workflow',
       );
     }
   }
@@ -685,6 +745,7 @@ export async function revokeAutomationPublicShare(
 
 export async function getPublicAutomationDetail(
   externalId: string,
+  readerVersion = 1,
 ): Promise<{ itemId: string; snapshot: PublicAutomationShareSnapshot } | null> {
   if (!isUuid(externalId)) return null;
   const id = externalId.toLowerCase();
@@ -692,6 +753,7 @@ export async function getPublicAutomationDetail(
     automation: { select: { externalId: true } },
     externalId: true,
     pinnedAutomation: true,
+    pinnedPipelinePluginPins: true,
     pinnedContentHash: true,
     updatedAt: true,
     publishedByUser: {
@@ -725,7 +787,10 @@ export async function getPublicAutomationDetail(
   if (!share) return null;
   let parsed: ParsedSharedAutomation;
   try {
-    parsed = parseSharedAutomation(share.pinnedAutomation);
+    // CAN-10044 rules A1/A4: pins are parsed for a pin-reading reader only.
+    parsed = parseSharedAutomation(share.pinnedAutomation, {
+      keepPluginPins: readerVersion >= SHARED_AUTOMATION_READER_VERSION,
+    });
   } catch {
     return null;
   }
@@ -735,6 +800,13 @@ export async function getPublicAutomationDetail(
     entity: 'automation',
     externalId: share.externalId,
     automation: parsed.automation,
+    ...(readerVersion >= SHARED_AUTOMATION_READER_VERSION
+      ? storedPipelinePluginPins(
+          share.pinnedPipelinePluginPins,
+          parsed.automation,
+          share.pinnedContentHash,
+        )
+      : {}),
     contentHash: share.pinnedContentHash,
     distributionMode: capabilityPackage ? 'package' : 'definition_only',
     ...(capabilityPackage ? { package: capabilityPackage } : {}),
@@ -810,7 +882,7 @@ async function resolveReferencedPipelineId(
   if (!sharedResourceVisibilityAtLeastAsBroad(automationOwner, pipeline)) {
     throw new AutomationServiceError(
       400,
-      'The referenced workflow is not visible to everyone who can see this automation. Share the workflow with the same team or organization first.',
+      'The referenced workflow is not visible to everyone who can see this schedule. Share the workflow with the same team or organization first.',
     );
   }
   return pipeline.id;
@@ -885,7 +957,7 @@ async function assertPackagedPipelineRefsMatchPackage(
   if (!packageRow) {
     throw new AutomationServiceError(
       400,
-      'Packaged pipelines require the automation capability package.',
+      'Packaged pipelines require the workflow capability package.',
     );
   }
   const hashes = manifestAutomationPipelineHashes(packageRow.manifest);
@@ -894,13 +966,13 @@ async function assertPackagedPipelineRefsMatchPackage(
     if (packagedHash === undefined) {
       throw new AutomationServiceError(
         400,
-        `Packaged pipeline "${ref.key}" is missing from the automation capability package.`,
+        `Packaged pipeline "${ref.key}" is missing from the workflow capability package.`,
       );
     }
     if (packagedHash !== ref.pipelineContentHash) {
       throw new AutomationServiceError(
         400,
-        `Packaged pipeline "${ref.key}" does not match the pipeline in the automation capability package.`,
+        `Packaged pipeline "${ref.key}" does not match the pipeline in the workflow capability package.`,
       );
     }
   }
@@ -1117,11 +1189,18 @@ export async function createSharedAutomation(
   user: CurrentCanopyApiUser,
   bodyText: string,
   accessMode: ResourceAccessMode = 'standard',
-  options: LibraryCreateOptions = {},
+  options: LibraryCreateOptions & AutomationPublicationOptions = {},
 ) {
   const createRequest = parseCreateRequestBody(bodyText);
-  const parsed = parseSharedAutomation(createRequest.automation);
+  const parsed = parseSharedAutomation(createRequest.automation, {
+    keepPluginPins: options.keepPluginPins === true,
+  });
   await assertNotRetiredChatForm(parsed.automation);
+  const pipelinePluginPins = pipelinePluginPinsForWrite(
+    createRequest.pipelinePluginPins,
+    parsed.automation,
+    options,
+  );
   const ownerData = await resolveSharedResourceOwnerForCreate(
     user,
     createRequest,
@@ -1168,6 +1247,16 @@ export async function createSharedAutomation(
           name: parsed.automation.name,
           description: parsed.automation.description,
           rawAutomation: parsed.automation as unknown as Prisma.InputJsonValue,
+          ...(pipelinePluginPins
+            ? {
+                pipelinePluginPins: requirePrismaInputJsonValue(
+                  storedPipelinePluginPinsValue(
+                    parsed.contentHash,
+                    pipelinePluginPins,
+                  ),
+                ),
+              }
+            : {}),
           contentHash: parsed.contentHash,
           triggerKind: parsed.triggerKind,
           actionType: parsed.actionType,
@@ -1261,10 +1350,11 @@ export async function getSharedAutomation(
   user: CurrentCanopyApiUser,
   automationId: string,
   accessMode: ResourceAccessMode = 'standard',
+  readerVersion = 1,
 ): Promise<ReturnType<typeof toSharedAutomationDetail>> {
   const automation = await loadAutomation(automationId);
   if (!automation || !canReadSharedResource(user, automation, accessMode)) {
-    throw new AutomationServiceError(404, 'Automation not found');
+    throw new AutomationServiceError(404, 'Workflow not found');
   }
   // A non-creator opening the detail is the "preview" funnel stage.
   const audience = shareAudience(automation);
@@ -1277,7 +1367,7 @@ export async function getSharedAutomation(
       user.id,
     );
   }
-  return toSharedAutomationDetail(automation, user, accessMode);
+  return toSharedAutomationDetail(automation, user, accessMode, readerVersion);
 }
 
 export async function updateSharedAutomation(
@@ -1285,16 +1375,16 @@ export async function updateSharedAutomation(
   automationId: string,
   bodyText: string,
   accessMode: ResourceAccessMode = 'standard',
-  options: LibraryUpdateOptions = {},
+  options: LibraryUpdateOptions & AutomationPublicationOptions = {},
 ) {
   const automation = await loadAutomation(automationId);
   if (!automation || !canReadSharedResource(user, automation, accessMode)) {
-    throw new AutomationServiceError(404, 'Automation not found');
+    throw new AutomationServiceError(404, 'Workflow not found');
   }
   if (!canManageSharedResource(user, automation, accessMode)) {
     throw new AutomationServiceError(
       403,
-      'You do not have permission to modify this Automation',
+      'You do not have permission to modify this workflow',
     );
   }
   const updateRequest = parseUpdateRequestBody(bodyText);
@@ -1304,7 +1394,7 @@ export async function updateSharedAutomation(
   ) {
     throw new AutomationServiceError(
       409,
-      'Automation has changed since it was loaded',
+      'Workflow has changed since it was loaded',
     );
   }
   // A write that reuses the stored owner fails closed on a team- or org-owned
@@ -1314,11 +1404,13 @@ export async function updateSharedAutomation(
     updateRequest.shareScope === undefined
   ) {
     if (existingSharedResourceOwnerOrg(automation).kind === 'unresolvable') {
-      throw new AutomationServiceError(404, 'Automation not found');
+      throw new AutomationServiceError(404, 'Workflow not found');
     }
   }
 
-  const parsed = parseSharedAutomation(updateRequest.automation);
+  const parsed = parseSharedAutomation(updateRequest.automation, {
+    keepPluginPins: options.keepPluginPins === true,
+  });
   const ownerData =
     options.expectedOwner !== undefined ||
     updateRequest.shareScope === undefined
@@ -1334,6 +1426,11 @@ export async function updateSharedAutomation(
         );
   const contentChanged = parsed.contentHash !== automation.contentHash;
   if (contentChanged) await assertNotRetiredChatForm(parsed.automation);
+  const pipelinePluginPins = pipelinePluginPinsForWrite(
+    updateRequest.pipelinePluginPins,
+    parsed.automation,
+    options,
+  );
   if (
     !contentChanged &&
     ownerData === undefined &&
@@ -1398,6 +1495,16 @@ export async function updateSharedAutomation(
               description: parsed.automation.description,
               rawAutomation:
                 parsed.automation as unknown as Prisma.InputJsonValue,
+              // Pins belong to the content they were reviewed with: a
+              // content change replaces them (none from an older client).
+              pipelinePluginPins: pipelinePluginPins
+                ? requirePrismaInputJsonValue(
+                    storedPipelinePluginPinsValue(
+                      parsed.contentHash,
+                      pipelinePluginPins,
+                    ),
+                  )
+                : Prisma.DbNull,
               contentHash: parsed.contentHash,
               triggerKind: parsed.triggerKind,
               actionType: parsed.actionType,
@@ -1410,7 +1517,7 @@ export async function updateSharedAutomation(
     if (written.count === 0) {
       throw new AutomationServiceError(
         409,
-        'Automation has changed since it was loaded',
+        'Workflow has changed since it was loaded',
       );
     }
     if (updateRequest.revokePublicShare) {
@@ -1537,19 +1644,19 @@ export async function deleteSharedAutomation(
       deletedAutomation = await prisma.$transaction(async (tx) => {
         const current = await loadLockedAutomation(tx, automationId);
         if (!current || !canReadSharedResource(user, current, accessMode)) {
-          throw new AutomationServiceError(404, 'Automation not found');
+          throw new AutomationServiceError(404, 'Workflow not found');
         }
         const owner = toAutomationOwnerApi(current);
         if (
           owner.type !== expectedOwner.type ||
           owner.id !== expectedOwner.id
         ) {
-          throw new AutomationServiceError(404, 'Automation not found');
+          throw new AutomationServiceError(404, 'Workflow not found');
         }
         if (!canManageSharedResource(user, current, accessMode)) {
           throw new AutomationServiceError(
             403,
-            'You do not have permission to modify this Automation',
+            'You do not have permission to modify this workflow',
           );
         }
         await tx.automation.delete({ where: { id: current.id } });
@@ -1558,12 +1665,12 @@ export async function deleteSharedAutomation(
     } else {
       const automation = await loadAutomation(automationId);
       if (!automation || !canReadSharedResource(user, automation, accessMode)) {
-        throw new AutomationServiceError(404, 'Automation not found');
+        throw new AutomationServiceError(404, 'Workflow not found');
       }
       if (!canManageSharedResource(user, automation, accessMode)) {
         throw new AutomationServiceError(
           403,
-          'You do not have permission to modify this Automation',
+          'You do not have permission to modify this workflow',
         );
       }
       await prisma.automation.delete({ where: { id: automation.id } });
@@ -1573,7 +1680,7 @@ export async function deleteSharedAutomation(
     if (isForeignKeyConstraintError(error)) {
       throw new AutomationServiceError(
         409,
-        'Automation is in use and cannot be deleted',
+        'Workflow is in use and cannot be deleted',
       );
     }
     throw error;
@@ -1610,6 +1717,10 @@ export function serializeAutomationError(error: unknown): Response | null {
 /** Snapshot API keeps the public-share row ID and package negotiation unchanged. */
 export async function getPublicAutomationShare(
   externalId: string,
+  readerVersion = 1,
 ): Promise<PublicAutomationShareSnapshot | null> {
-  return (await getPublicAutomationDetail(externalId))?.snapshot ?? null;
+  return (
+    (await getPublicAutomationDetail(externalId, readerVersion))?.snapshot ??
+    null
+  );
 }

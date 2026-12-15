@@ -79,6 +79,7 @@ export class CodexLoginManager {
   private browserLoginUrl: string | null = null;
   private cancelled = false;
   private verificationEpoch = 0;
+  private committing = false;
   private abandoning: Promise<void> | null = null;
   private lastFailedAttemptId: string | null = null;
   private attemptTimedOut = false;
@@ -365,6 +366,7 @@ export class CodexLoginManager {
     if (!this.session) return this.state;
     if (
       outcome === 'cancelled' &&
+      !this.committing &&
       (this.state.phase === 'verifying' ||
         this.state.phase === 'verification-failed')
     ) {
@@ -509,7 +511,13 @@ export class CodexLoginManager {
       if (!isCurrent()) return;
       await session.close();
       if (!isCurrent()) return;
-      const committedAccount = commitVerifiedCodexAccount(account);
+      // Cancellation can abandon verification until the verified account is
+      // sent to the owner. After dispatch, join the same result and keep the
+      // recovery grant consistent with the account the owner can publish.
+      this.committing = true;
+      const committedAccount = await commitVerifiedCodexAccount(account);
+      this.committing = false;
+      if (!isCurrent()) return;
       this.session = null;
       this.releaseSessions?.();
       this.releaseSessions = null;
@@ -519,6 +527,7 @@ export class CodexLoginManager {
         error: undefined,
       });
     } catch {
+      this.committing = false;
       if (!isCurrent()) return;
       this.publish({
         phase: 'verification-failed',

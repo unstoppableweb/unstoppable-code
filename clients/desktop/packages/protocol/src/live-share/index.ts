@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { LiveShareComment } from '../canopy-core/core/liveShareComment/operations';
 
 /**
  * Live share host rules shared by core, the host transport and the viewer
@@ -184,6 +185,35 @@ export type LiveShareEntryRef = z.output<typeof LiveShareEntryRefSchema>;
 /** Emails one Add may carry. */
 export const LIVE_SHARE_MAX_EMAILS_PER_ADD = 10;
 
+/** One of the owner's own chats, for its live share comments (CAN-10119). */
+export const LiveShareOwnerChatSchema = z.strictObject({
+  projectId: shareEntityId,
+  entryId: shareEntityId,
+  chatId: shareEntityId,
+});
+export type LiveShareOwnerChat = z.output<typeof LiveShareOwnerChatSchema>;
+
+/** The owner's reads and deletes of viewers' messages in their chats. */
+export const LiveShareOwnerCommentRequestSchema = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('comments'),
+    chat: LiveShareOwnerChatSchema,
+  }),
+  z.strictObject({
+    type: z.literal('deleteComment'),
+    chat: LiveShareOwnerChatSchema,
+    commentId: z.uuid(),
+  }),
+]);
+export type LiveShareOwnerCommentRequest = z.output<
+  typeof LiveShareOwnerCommentRequestSchema
+>;
+
+export type LiveShareOwnerCommentResult =
+  | { readonly ok: true; readonly comments: readonly LiveShareComment[] }
+  | { readonly ok: true; readonly deleted: boolean }
+  | { readonly ok: false; readonly reason: 'unavailable' | 'failed' };
+
 export const LiveShareOwnerRequestSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('state'), entry: LiveShareEntryRefSchema }),
   /**
@@ -341,6 +371,11 @@ export type LiveShareViewerEvent =
     }
   /** Who is watching one of this owner's shares changed (D15). */
   | { readonly type: 'ownerPresenceChanged' }
+  /**
+   * A viewer wrote or deleted a message in one of this owner's shared chats
+   * (CAN-10119); the owner's chat reads its comments again.
+   */
+  | { readonly type: 'ownerCommentsChanged'; readonly chatId: string }
   /** The account signed out or changed: forget every share and view. */
   | { readonly type: 'reset' };
 

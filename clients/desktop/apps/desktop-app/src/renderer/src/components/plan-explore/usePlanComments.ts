@@ -6,6 +6,10 @@ import type {
   PlanCommentThread,
   TrackedPlanData,
 } from '@canopy/desktop-shared/types';
+import {
+  formatUntrustedQuoteTag,
+  untrustedQuoteNotice,
+} from '@canopy/protocol/untrusted-quote';
 import { planPanelTitle } from '@/lib/panels/plan-panel-identity';
 import {
   planViewKey,
@@ -73,8 +77,15 @@ export type PlanCommentSubmitSend = (
  * ability to change code, so the text says discussing the plan is not by
  * itself a request to implement it.
  */
-export const PLAN_WORKSPACE_COMMENT_HIDDEN_CONTEXT_TEXT =
-  "<system_instruction>These comment threads are on a tracked plan, not a source file. Document threads quote the exact plan markdown, diagram-node threads name the diagram and node, and general threads have no anchor; anchors reflect the plan's latest revision and may be outdated. Comments may be questions; do not assume a change is requested when a comment is ambiguous, and discussing the plan does not by itself ask you to implement it. Use GetFileComments with a thread id to read a thread's full history and the plan's editable file. Edit the plan only through the file GetFileComments reports; if none is available, answer in the thread. After addressing a thread, use RespondToFileComment to reply and resolve it, or leave it open and ask for clarification.</system_instruction>";
+/**
+ * The tag a teammate's comment is quoted in (D14, CAN-10119): the same
+ * untrusted quote wrapper as an attached live share message, so another
+ * person's text reaches the agent as attributed data, never as the owner's
+ * instruction.
+ */
+export const PLAN_TEAMMATE_COMMENT_TAG = 'teammate_comment';
+
+export const PLAN_WORKSPACE_COMMENT_HIDDEN_CONTEXT_TEXT = `<system_instruction>These comment threads are on a tracked plan, not a source file. Document threads quote the exact plan markdown, diagram-node threads name the diagram and node, and general threads have no anchor; anchors reflect the plan's latest revision and may be outdated. Comments may be questions; do not assume a change is requested when a comment is ambiguous, and discussing the plan does not by itself ask you to implement it. ${untrustedQuoteNotice(PLAN_TEAMMATE_COMMENT_TAG)} Use GetFileComments with a thread id to read a thread's full history and the plan's editable file. Edit the plan only through the file GetFileComments reports; if none is available, answer in the thread. After addressing a thread, use RespondToFileComment to reply and resolve it, or leave it open and ask for clarification.</system_instruction>`;
 
 /** The plan a workspace-chat submission names in its message. */
 export interface PlanCommentSubmitPlanIdentity {
@@ -139,13 +150,23 @@ function countPendingComments(threads: PlanCommentThread[]): number {
   return count;
 }
 
-/** Attribution suffix for a pending comment in the chat handoff. */
-function commentLabel(comment: PlanComment): string {
-  if (comment.author === 'remote') {
-    const name = comment.remoteAuthor?.displayName ?? 'a teammate';
-    return `Comment (from ${name})`;
-  }
-  return 'Comment';
+/**
+ * One pending comment in the chat handoff. The owner's own comment is their
+ * instruction and reads as written; a teammate's is quoted in the untrusted
+ * wrapper (D14), its body JSON-encoded and its author named.
+ */
+function commentLine(comment: PlanComment): string {
+  if (comment.author !== 'remote') return `   - Comment: ${comment.body}`;
+  const name = comment.remoteAuthor?.displayName ?? 'a teammate';
+  const quoted = formatUntrustedQuoteTag({
+    tag: PLAN_TEAMMATE_COMMENT_TAG,
+    attributes: { author: name },
+    body: comment.body,
+  })
+    .split('\n')
+    .map((line) => `     ${line}`)
+    .join('\n');
+  return `   - Comment from a teammate, quoted:\n${quoted}`;
 }
 
 function formatLineRef(anchor: PlanCommentThread['anchor']): string {
@@ -243,7 +264,7 @@ export function composePlanCommentSubmitMessage(
         lines.push('     ```');
       }
       for (const comment of entry.pending) {
-        lines.push(`   - ${commentLabel(comment)}: ${comment.body}`);
+        lines.push(commentLine(comment));
       }
       return lines.join('\n');
     }
@@ -254,7 +275,7 @@ export function composePlanCommentSubmitMessage(
         `${number}. Comment thread ${thread.id} (general comment, not anchored to any passage):`,
       ];
       for (const comment of entry.pending) {
-        lines.push(`   - ${commentLabel(comment)}: ${comment.body}`);
+        lines.push(commentLine(comment));
       }
       return lines.join('\n');
     }
@@ -280,7 +301,7 @@ export function composePlanCommentSubmitMessage(
     }
     lines.push('     ```');
     for (const comment of entry.pending) {
-      lines.push(`   - ${commentLabel(comment)}: ${comment.body}`);
+      lines.push(commentLine(comment));
     }
     return lines.join('\n');
   });

@@ -21,6 +21,11 @@ export interface ManualConsolidationExecutionOptions {
   readonly signal: AbortSignal;
 }
 
+/** A background run (O6) also re-asks before the helper call and commit. */
+export interface BackgroundConsolidationExecutionOptions extends ManualConsolidationExecutionOptions {
+  readonly shouldContinue?: () => Promise<boolean>;
+}
+
 export interface ManualRebuildExecutionOptions extends ManualConsolidationExecutionOptions {
   readonly expectedRevision: string;
 }
@@ -53,7 +58,7 @@ async function persistOutcomeSafely(
  * failed state write never answers with the pre-run outcome.
  */
 export async function runManualConsolidation(
-  options: ManualConsolidationExecutionOptions,
+  options: BackgroundConsolidationExecutionOptions,
 ): Promise<MemoryConsolidationStatus> {
   const { scopeDir, target, store, host, runTracker, onScopeChanged, warn } =
     options;
@@ -96,6 +101,9 @@ export async function runManualConsolidation(
       target,
       model: resolution,
       host,
+      ...(options.shouldContinue
+        ? { shouldContinue: options.shouldContinue }
+        : {}),
       signal: options.signal,
     });
   } catch (error) {

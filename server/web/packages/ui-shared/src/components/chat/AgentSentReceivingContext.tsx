@@ -7,7 +7,10 @@ import {
   type JSX,
   type ReactNode,
 } from 'react';
-import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import {
+  isExternalAgentSent,
+  type AgentSentInfo,
+} from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import {
   agentSentFromLineKey,
   type AgentSentReceivingContext,
@@ -118,6 +121,13 @@ export interface AgentSentRun {
 export interface AgentSentRuns {
   /** Messages that continue the previous message's run: no "Message from" line. */
   readonly continuations: ReadonlySet<string>;
+  /**
+   * The continuations sent by an unverified external app. The run's first
+   * message shows `Unverified app` on its line; each of these repeats it in
+   * its own bubble. The run key holds the sender's verification, so every
+   * message of a run is verified, or none is.
+   */
+  readonly unverifiedContinuations: ReadonlySet<string>;
   /** Messages the next message continues: their footer waits for the run's end. */
   readonly continued: ReadonlySet<string>;
   /** Each multi-message run, keyed by its last message, for its one Read aloud. */
@@ -126,6 +136,7 @@ export interface AgentSentRuns {
 
 const NO_AGENT_SENT_RUNS: AgentSentRuns = {
   continuations: new Set(),
+  unverifiedContinuations: new Set(),
   continued: new Set(),
   runs: new Map(),
 };
@@ -150,6 +161,7 @@ export function agentSentRuns<Message extends AgentSentRunMessage>(
   messageText: (message: Message) => string,
 ): AgentSentRuns {
   const continuations = new Set<string>();
+  const unverifiedContinuations = new Set<string>();
   const continued = new Set<string>();
   const runs = new Map<string, AgentSentRun>();
   let previousKey: string | null = null;
@@ -181,6 +193,9 @@ export function agentSentRuns<Message extends AgentSentRunMessage>(
     } else if (previousId !== null) {
       continuations.add(message.id);
       continued.add(previousId);
+      const sender = message.agentSent;
+      if (sender && isExternalAgentSent(sender) && !sender.verified)
+        unverifiedContinuations.add(message.id);
     }
     messageIds.push(message.id);
     // Untrimmed: leading indentation can mark a message's first block.
@@ -192,7 +207,7 @@ export function agentSentRuns<Message extends AgentSentRunMessage>(
   closeRun();
   return continuations.size === 0
     ? NO_AGENT_SENT_RUNS
-    : { continuations, continued, runs };
+    : { continuations, unverifiedContinuations, continued, runs };
 }
 
 /**
@@ -255,6 +270,11 @@ export function AgentSentRunsProvider<Message extends AgentSentRunMessage>({
 /** Whether this agent-sent message continues the previous message's run. */
 export function useAgentSentContinuation(messageId: string): boolean {
   return useContext(RunsContext).continuations.has(messageId);
+}
+
+/** Whether this message continues an unverified external app's run. */
+export function useAgentSentUnverifiedContinuation(messageId: string): boolean {
+  return useContext(RunsContext).unverifiedContinuations.has(messageId);
 }
 
 /** Whether the next message continues this agent-sent message's run. */

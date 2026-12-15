@@ -4,6 +4,7 @@ import {
   type WorkerPipelineHostResult,
   type WorkerPipelineHostStepValues,
 } from '@canopy/protocol/canopy-core';
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import { buildPipelineHostIdempotencyKey } from '@canopy/execution-engine/pipelines/host-actions';
 import type { UsageInitiationSource } from '../../types';
 import type {
@@ -40,6 +41,8 @@ export interface PortableHostRunContext {
   readonly executionContext?: string;
   readonly initiationSource?: UsageInitiationSource;
   readonly agentOrigin?: PipelineAgentChatAddress;
+  /** The run's stored `bot_mode_origins` (CAN-10162). */
+  readonly botModeOrigins?: StoredBotModeOrigins;
   readonly initiator?: PipelineExecutionInitiator;
 }
 
@@ -184,6 +187,9 @@ export function applyPortableHostRequest(options: {
     }),
     ...(context.initiationSource !== undefined && {
       initiationSource: context.initiationSource,
+    }),
+    ...(context.botModeOrigins !== undefined && {
+      botModeOrigins: context.botModeOrigins,
     }),
     ...(context.agentOrigin !== undefined && {
       agentOrigin: context.agentOrigin,

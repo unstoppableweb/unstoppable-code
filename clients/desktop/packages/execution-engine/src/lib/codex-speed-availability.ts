@@ -423,6 +423,8 @@ export type CodexSpeedRouteProfile =
 
 /** The actual route/model facts a speed is evaluated against. */
 export interface CodexSpeedRouteFacts {
+  /** The chat host cannot carry native Persistent admission on this route. */
+  persistentUnavailable?: true;
   /** `auto` when Auto routing picks the model; Ultra fast needs `explicit`. */
   modelSelection: 'explicit' | 'auto';
   /** Resolved runtime model sent to Codex, or null when unresolved. */
@@ -539,6 +541,7 @@ export function supportsCodexPersistentEffort(
   now: number,
 ): boolean {
   if (
+    route.persistentUnavailable ||
     !catalog ||
     catalog.status !== 'ready' ||
     catalog.truncated ||

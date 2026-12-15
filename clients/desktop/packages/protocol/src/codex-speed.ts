@@ -1,3 +1,4 @@
+import type { StandardAgentModelConfig } from './agent-model-config';
 /**
  * Canonical Codex speed semantics shared by desktop main, renderer, and CLI.
  *
@@ -54,6 +55,14 @@ export function readCodexSpeedRecord(
 }
 
 /** Return `config` with `speed` and its derived `fastMode` set atomically. */
+export function withCodexSpeed(
+  config: StandardAgentModelConfig | undefined,
+  speed: CodexSpeed,
+): StandardAgentModelConfig;
+export function withCodexSpeed(
+  config: AgentModelConfig | undefined,
+  speed: CodexSpeed,
+): AgentModelConfig;
 export function withCodexSpeed(
   config: AgentModelConfig | undefined,
   speed: CodexSpeed,

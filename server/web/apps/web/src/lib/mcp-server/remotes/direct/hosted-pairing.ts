@@ -20,6 +20,11 @@ import {
 /** The desktop user has this long to compare the code and choose Allow. */
 export const HOSTED_PAIRING_TIMEOUT_MS = 3 * 60_000;
 const LINK_WRITE_ATTEMPTS = 3;
+/**
+ * How long the result waits on the slot release. A stalled lease store must
+ * not hold the pairing result; the slot still frees itself at lease expiry.
+ */
+export const HOSTED_PAIRING_RELEASE_WAIT_MS = 3_000;
 
 export type HostedPairingFailure =
   | 'denied'
@@ -182,11 +187,30 @@ export async function admitHostedPairingCore(
           );
         }, HOSTED_SESSION_RENEW_MS);
         const timeout = setTimeout(() => stop('timeout'), timeoutMs);
-        const settle = (result: HostedPairingResult): HostedPairingResult => {
+        const settle = async (
+          result: HostedPairingResult,
+        ): Promise<HostedPairingResult> => {
           clearInterval(renewal);
           clearTimeout(timeout);
           signal.removeEventListener('abort', cancel);
-          void leases.release(lease).catch(() => undefined);
+          // Guard against a stalled lease store: if release doesn't settle
+          // quickly, answer anyway and let the lease expire naturally.
+          let releaseTimeout: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              leases.release(lease),
+              new Promise<void>((resolve) => {
+                releaseTimeout = setTimeout(
+                  resolve,
+                  HOSTED_PAIRING_RELEASE_WAIT_MS,
+                );
+              }),
+            ]);
+          } catch {
+            // A failed release is recovered by the lease's existing expiry.
+          } finally {
+            clearTimeout(releaseTimeout);
+          }
           return result;
         };
 
@@ -204,7 +228,7 @@ export async function admitHostedPairingCore(
         }
         clearTimeout(timeout);
         if (!outcome.ok || stopReason !== null) {
-          return settle({
+          return await settle({
             ok: false,
             reason: stopReason ?? (outcome.ok ? 'failed' : outcome.reason),
           });
@@ -215,7 +239,7 @@ export async function admitHostedPairingCore(
           hostPublicKey: outcome.hostPublicKey,
           deviceName: outcome.hostName,
         });
-        return settle(
+        return await settle(
           linked
             ? { ok: true, link: linked }
             : { ok: false, reason: 'link_failed' },

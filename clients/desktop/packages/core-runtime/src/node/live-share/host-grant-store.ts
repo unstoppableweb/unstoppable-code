@@ -38,7 +38,8 @@ export interface LiveShareHostGrantStoreIo {
   write(this: void, path: string, contents: string): Promise<void>;
 }
 
-const nodeIo: LiveShareHostGrantStoreIo = {
+/** Reads, and atomic 0600 writes, for the live-share host's JSON files. */
+export const liveShareFileIo: LiveShareHostGrantStoreIo = {
   read: async (path) => {
     try {
       return await readFile(path, 'utf8');
@@ -100,10 +101,22 @@ export interface LiveShareHostGrantStore {
   list(): Promise<readonly LiveShareHostShare[]>;
   putShare(params: LiveShareHostSharePutParams): Promise<LiveShareHostShare>;
   removeShare(shareId: string): Promise<boolean>;
-  putViewer(shareId: string, viewerId: string): Promise<LiveShareHostShare>;
+  putViewer(
+    shareId: string,
+    viewerId: string,
+    label?: string,
+  ): Promise<LiveShareHostShare>;
   removeViewer(shareId: string, viewerId: string): Promise<boolean>;
   /** The scope a viewer may watch, or a `notAdmitted` refusal. */
   admit(viewer: LiveShareViewerIdentity): Promise<LiveShareHostScope>;
+  /**
+   * The grants on this entry's share now, with the email the owner entered
+   * for each (CAN-10119); empty when the entry isn't shared.
+   */
+  viewers(
+    projectId: string,
+    entryId: string,
+  ): Promise<ReadonlyMap<string, string | null>>;
 }
 
 export function createLiveShareHostGrantStore(options: {
@@ -112,7 +125,7 @@ export function createLiveShareHostGrantStore(options: {
   readonly io?: LiveShareHostGrantStoreIo;
 }): LiveShareHostGrantStore {
   const path = join(options.dataRoot, LIVE_SHARE_HOST_GRANTS_FILE);
-  const io = options.io ?? nodeIo;
+  const io = options.io ?? liveShareFileIo;
   const now = options.now ?? ((): Date => new Date());
   let tail: Promise<unknown> = Promise.resolve();
   /**
@@ -280,7 +293,7 @@ export function createLiveShareHostGrantStore(options: {
           };
         }),
       ),
-    putViewer: (shareId, viewerId) =>
+    putViewer: (shareId, viewerId, label) =>
       mutate((file) => {
         const share = file.shares.find((entry) => entry.shareId === shareId);
         if (!share)
@@ -289,8 +302,26 @@ export function createLiveShareHostGrantStore(options: {
             message: 'This share is not on this computer.',
             retry: { kind: 'never' },
           });
-        if (share.viewerIds.includes(viewerId))
-          return { file: null, value: share };
+        const labelled = (entry: LiveShareHostShare): LiveShareHostShare =>
+          label === undefined || entry.viewerLabels?.[viewerId] === label
+            ? entry
+            : {
+                ...entry,
+                viewerLabels: { ...entry.viewerLabels, [viewerId]: label },
+              };
+        if (share.viewerIds.includes(viewerId)) {
+          const updated = labelled(share);
+          if (updated === share) return { file: null, value: share };
+          return {
+            file: {
+              ...file,
+              shares: file.shares.map((entry) =>
+                entry === share ? updated : entry,
+              ),
+            },
+            value: updated,
+          };
+        }
         if (share.viewerIds.length >= LIVE_SHARE_HOST_MAX_VIEWERS)
           throw new CanopyOperationError({
             kind: 'failed_precondition',
@@ -298,7 +329,10 @@ export function createLiveShareHostGrantStore(options: {
             message: `A share can have at most ${LIVE_SHARE_HOST_MAX_VIEWERS} people.`,
             retry: { kind: 'never' },
           });
-        const updated = { ...share, viewerIds: [...share.viewerIds, viewerId] };
+        const updated = labelled({
+          ...share,
+          viewerIds: [...share.viewerIds, viewerId],
+        });
         return {
           file: {
             ...file,
@@ -315,9 +349,16 @@ export function createLiveShareHostGrantStore(options: {
           const share = file.shares.find((entry) => entry.shareId === shareId);
           if (!share || !share.viewerIds.includes(viewerId))
             return { file: null, value: false };
-          const updated = {
+          const updated: LiveShareHostShare = {
             ...share,
             viewerIds: share.viewerIds.filter((id) => id !== viewerId),
+            ...(share.viewerLabels !== undefined && {
+              viewerLabels: Object.fromEntries(
+                Object.entries(share.viewerLabels).filter(
+                  ([id]) => id !== viewerId,
+                ),
+              ),
+            }),
           };
           const pins = { ...file.pins };
           delete pins[viewerId];
@@ -333,6 +374,18 @@ export function createLiveShareHostGrantStore(options: {
           };
         }),
       ),
+    viewers: (projectId, entryId) =>
+      serialized(async () => {
+        const share = (await load()).shares.find(
+          (entry) => entry.projectId === projectId && entry.entryId === entryId,
+        );
+        return new Map(
+          (share?.viewerIds ?? []).map((viewerId) => [
+            viewerId,
+            share?.viewerLabels?.[viewerId] ?? null,
+          ]),
+        );
+      }),
     admit: (viewer) => {
       // A viewer already pinned is decided from the state last written,
       // without waiting behind writes: admission runs on every viewer read.

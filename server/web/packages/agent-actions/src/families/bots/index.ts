@@ -53,7 +53,7 @@ export const botDispatchJsonSchema: AgentActionFamilyJsonSchema = {
     draft: {
       type: 'object',
       description:
-        'bots.propose create: name plus optional description, glyph, pins, showInSidebar, pinnedToTop, instructions.',
+        'bots.propose create: name, brief (always include it: the first message the new Bot gets, its first job) plus optional description, glyph, pins, showInSidebar, pinnedToTop, instructions.',
     },
     edit: {
       type: 'object',

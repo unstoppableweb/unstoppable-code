@@ -1,5 +1,6 @@
 import type { JSX, ReactNode } from 'react';
 import type { AppIcon } from '../icons/AppIcons';
+import { ContinuousMotionSpan } from '../lib/ContinuousMotionSpan';
 import {
   BADGE_ICON_BY_SIZE,
   BADGE_ICON_TONE_CLASS,
@@ -191,9 +192,12 @@ export function Dot({
   const cls = [base, pulse ? 'canopy-status-pulse' : undefined, className]
     .filter(Boolean)
     .join(' ');
+  // A pulse rests offscreen and in hidden windows; a still dot needs no
+  // observer.
+  const Mark = pulse ? ContinuousMotionSpan : 'span';
   if (label !== undefined) {
     return (
-      <span
+      <Mark
         role="img"
         aria-label={label}
         data-testid={testId}
@@ -204,7 +208,7 @@ export function Dot({
     );
   }
   return (
-    <span
+    <Mark
       aria-hidden
       data-testid={testId}
       data-dot-tone={tone}

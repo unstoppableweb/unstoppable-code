@@ -25,7 +25,7 @@ import {
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
-import { getDataDir } from './paths';
+import { getDataDir, isSameDataRoot } from './paths';
 
 /**
  * Electron main's only route to the plugin catalog documents (CAN-9911 T03).
@@ -129,9 +129,10 @@ class CatalogCacheNotSentError extends Error {
 async function defaultSession(): Promise<DaemonCatalogCacheClient> {
   getElectronDaemonHealth().setConsumerEnabled('catalog_cache_writes', true);
   const context = await getElectronDaemonFilesContext();
-  // The daemon resolves the data root itself; a different spelling here
-  // would publish one root while main reads another.
-  if (context.canonicalDataRoot !== getDataDir())
+  // The daemon resolves the data root itself; another folder here would
+  // publish one root while main reads another. A symlinked spelling of the
+  // same folder (`/var` and `/private/var`) is the same root.
+  if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir())))
     throw new CatalogCacheNotSentError(
       "Couldn't save the plugin catalog because the background service uses another data folder. The existing file hasn't changed.",
     );

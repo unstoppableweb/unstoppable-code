@@ -54,7 +54,8 @@ export async function recordSharedContainerOwnerDeparture(
       organizationId: input.organizationId,
       ownerUserId: input.ownerUserId,
       OR: [
-        { containerType: { not: 'CLOUD_CHAT' } },
+        // Live shares (CAN-10166) end with the owner's membership instead.
+        { containerType: { in: ['CODE_WORKTREE', 'COWORK_WORK_ENTRY'] } },
         {
           containerType: 'CLOUD_CHAT',
           ownerMembership: { is: { user: cloudChatOwnerUserWhere() } },
@@ -143,8 +144,8 @@ export async function listSharedContainerOwnerDepartures(
         ? { organization: { externalId: options.organizationId } }
         : {}),
       ...(options.surface === 'desktop'
-        ? { containerType: { not: 'CLOUD_CHAT' } }
-        : {}),
+        ? { containerType: { in: ['CODE_WORKTREE', 'COWORK_WORK_ENTRY'] } }
+        : { containerType: { notIn: ['LIVE_WORKTREE', 'LIVE_COWORK_ENTRY'] } }),
       createdAt: {
         gte: new Date(
           (options.now?.getTime() ?? Date.now()) -
@@ -165,19 +166,25 @@ export async function listSharedContainerOwnerDepartures(
     },
     orderBy: [{ createdAt: 'desc' }, { externalId: 'desc' }],
   });
-  return rows.map((row) => ({
-    id: row.externalId,
-    organizationId: row.organization.externalId,
-    containerId: row.containerExternalId,
-    containerType: row.containerType,
-    ...(row.cloudChatExternalId
-      ? { cloudChatId: row.cloudChatExternalId }
-      : {}),
-    title: row.title,
-    ownerName: row.ownerName,
-    reason: row.reason,
-    createdAt: row.createdAt.toISOString(),
-  }));
+  return rows
+    .flatMap(({ containerType, ...row }) =>
+      containerType === 'LIVE_WORKTREE' || containerType === 'LIVE_COWORK_ENTRY'
+        ? []
+        : [{ ...row, containerType }],
+    )
+    .map((row) => ({
+      id: row.externalId,
+      organizationId: row.organization.externalId,
+      containerId: row.containerExternalId,
+      containerType: row.containerType,
+      ...(row.cloudChatExternalId
+        ? { cloudChatId: row.cloudChatExternalId }
+        : {}),
+      title: row.title,
+      ownerName: row.ownerName,
+      reason: row.reason,
+      createdAt: row.createdAt.toISOString(),
+    }));
 }
 
 export async function dismissSharedContainerOwnerDeparture(

@@ -29,6 +29,11 @@ napi_value confined_list_directory(napi_env env, napi_callback_info info);
 // `<volumeSerial>:<fileIndex>` identities and final paths (CAN-9905).
 napi_value confined_folder_entry_commit(napi_env env, napi_callback_info info);
 
+// folderEntryUnlink(root, components, parentIdentity, entryIdentity): removes
+// one non-directory name (any link count, or a reparse-point leaf itself)
+// through the same verified walk (CAN-9912).
+napi_value confined_folder_entry_unlink(napi_env env, napi_callback_info info);
+
 // confinedWriteAtomic(root, expectedRootIdentity, directorySegments, filename,
 //                     tempName, content, deadlineEpochMs[, cancelFlag]):
 // executes the entire atomic file write lifecycle on a libuv worker thread

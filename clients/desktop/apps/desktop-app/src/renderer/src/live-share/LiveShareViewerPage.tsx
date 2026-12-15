@@ -1,16 +1,21 @@
 import { type JSX, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LiveShareChatSummarySchema,
+  LiveShareCommentChangeSchema,
+  LiveShareCommentSchema,
   LiveSharePendingApprovalSchema,
   LiveShareTranscriptChangeSchema,
   LiveShareTranscriptPageResultSchema,
   type LiveShareChatSummary,
+  type LiveShareComment,
   type LiveSharePendingApproval,
   type LiveShareTranscriptChange,
 } from '@canopy/protocol/canopy-core';
+import { ChatComposer } from '@canopy/ui-app/code/ChatComposer';
 import {
   Badge,
   Button,
+  Chip,
   Inline,
   Notice,
   Stack,
@@ -29,6 +34,11 @@ import { RemoteImagesBlockedContext } from '@/lib/remote-image';
 import { WorkspaceAccessContext } from '@/lib/workspace-access';
 import { LiveShareFilesPanel } from './LiveShareFilesPanel';
 import {
+  LiveShareCommentActionsContext,
+  mergeLiveShareComments,
+  type LiveShareCommentActions,
+} from './live-share-comments';
+import {
   applyChange,
   applyLive,
   type LiveChange,
@@ -45,8 +55,12 @@ import {
  * A viewer's view of a live share (CAN-10120, D6, D16, D22): the owner's
  * chats and saved files, read-only, in the same chat list and file preview
  * the owner's frame uses, mounted under `WorkspaceAccessContext` with the
- * `live-share` reason so no control sends, edits, runs or approves. The
- * composer slot stays empty until CAN-10119 adds viewer messages.
+ * `live-share` reason so no control sends, edits, runs or approves.
+ *
+ * The composer is the standard one in a viewer mode (CAN-10119, D25): what a
+ * viewer sends is a comment in the owner's comment store, shown to the owner
+ * and every viewer, and never reaches the agent. To the viewer it is just
+ * the chat: no "comment" label anywhere.
  */
 
 const ListSchema = z.object({
@@ -62,6 +76,29 @@ const FrameSchema = z.union([
 ]);
 
 const TRANSCRIPT_SUBSCRIPTION = 'transcript';
+const COMMENTS_SUBSCRIPTION = 'comments';
+
+const CommentListSchema = z.object({
+  comments: z.array(LiveShareCommentSchema),
+});
+const CommentFrameSchema = z.object({
+  kind: z.literal('item'),
+  item: z.object({ change: LiveShareCommentChangeSchema }),
+});
+const CommentCreatedSchema = z.object({ comment: LiveShareCommentSchema });
+
+/** The placeholder every viewer composer shows (D25). */
+const VIEWER_PLACEHOLDER = 'Send a message…';
+
+function upsertComment(
+  comments: readonly LiveShareComment[],
+  next: LiveShareComment,
+): LiveShareComment[] {
+  return [
+    ...comments.filter((comment) => comment.commentId !== next.commentId),
+    next,
+  ];
+}
 
 /** How long the page waits on the live stream before loading anyway. */
 const SUBSCRIBE_GRACE_MS = 5_000;
@@ -144,6 +181,12 @@ export function LiveShareViewerPage({
   const [loaded, setLoaded] = useState(false);
   /** The owner's computer ended the chat updates (they stay as last seen). */
   const [updatesEnded, setUpdatesEnded] = useState(false);
+  /** The chat has older messages than its loaded page. */
+  const [olderNotLoaded, setOlderNotLoaded] = useState(false);
+  /** Viewers' messages in the selected chat (CAN-10119). */
+  const [comments, setComments] = useState<readonly LiveShareComment[]>([]);
+  /** The message the viewer's next message replies to. */
+  const [replyTo, setReplyTo] = useState<string | null>(null);
 
   useEffect(() => {
     void window.api.liveShare.viewer({ type: 'open', grantId });
@@ -246,6 +289,7 @@ export function LiveShareViewerPage({
         );
         if (!page.success) return;
         setMessages(applyLive(toViewerMessages(page.data.messages), pending));
+        setOlderNotLoaded(page.data.before !== undefined);
       })
       .catch((error: unknown) => {
         if (duringLoad.current === pending) duringLoad.current = null;
@@ -256,6 +300,160 @@ export function LiveShareViewerPage({
       if (duringLoad.current === pending) duringLoad.current = null;
     };
   }, [chatId, grantId, status, subscribed, pageReload]);
+
+  // The selected chat's viewer messages, then live ones for every chat.
+  useEffect(() => {
+    setComments([]);
+    setReplyTo(null);
+    if (status !== 'connected' || chatId === null) return undefined;
+    let cancelled = false;
+    void window.api.liveShare
+      .viewer({
+        type: 'call',
+        grantId,
+        operation: 'core.liveShareComment.viewer.list',
+        params: { chatId },
+      })
+      .then((result) => {
+        if (cancelled || !result.ok) return;
+        const list = CommentListSchema.safeParse(result.value);
+        if (list.success)
+          setComments((current) =>
+            // A live message that arrived first stays.
+            current.reduce(upsertComment, list.data.comments),
+          );
+      })
+      .catch((error: unknown) => {
+        reportClientAppError(error, { source: 'live-share-viewer' });
+      });
+    return (): void => {
+      cancelled = true;
+    };
+  }, [chatId, grantId, status]);
+
+  useEffect(() => {
+    if (status !== 'connected') return undefined;
+    void window.api.liveShare
+      .viewer({
+        type: 'subscribe',
+        grantId,
+        subscriptionId: COMMENTS_SUBSCRIPTION,
+        operation: 'core.liveShareComment.viewer.events',
+        params: {},
+      })
+      .catch((error: unknown) => {
+        reportClientAppError(error, { source: 'live-share-viewer' });
+      });
+    return (): void => {
+      void window.api.liveShare.viewer({
+        type: 'unsubscribe',
+        grantId,
+        subscriptionId: COMMENTS_SUBSCRIPTION,
+      });
+    };
+  }, [grantId, status]);
+
+  useEffect(
+    () =>
+      onLiveShareFrames(grantId, (subscriptionId, frame) => {
+        if (subscriptionId !== COMMENTS_SUBSCRIPTION) return;
+        const parsed = CommentFrameSchema.safeParse(frame);
+        if (!parsed.success) return;
+        const { change } = parsed.data.item;
+        if (change.type === 'comment.created') {
+          if (change.comment.chatId === chatId)
+            setComments((current) => upsertComment(current, change.comment));
+        } else if (change.chatId === chatId) {
+          setComments((current) =>
+            current.filter((comment) => comment.commentId !== change.commentId),
+          );
+        }
+      }),
+    [chatId, grantId],
+  );
+
+  // A resend of the same message keeps its id, so one that landed before
+  // its answer was lost is written once and costs no second rate slot.
+  const pendingSend = useRef<{ key: string; commentId: string } | null>(null);
+
+  const sendMessage = async (body: string): Promise<void> => {
+    if (chatId === null) return;
+    const key = JSON.stringify([grantId, chatId, replyTo, body]);
+    const pending =
+      pendingSend.current?.key === key
+        ? pendingSend.current
+        : { key, commentId: crypto.randomUUID() };
+    pendingSend.current = pending;
+    const result = await window.api.liveShare.viewer({
+      type: 'call',
+      grantId,
+      operation: 'core.liveShareComment.viewer.create',
+      params: {
+        chatId,
+        commentId: pending.commentId,
+        body,
+        anchorMessageId: replyTo,
+      },
+    });
+    // A refused message keeps the viewer's text in the composer. Only a
+    // send whose answer never came keeps its id: the host's own refusal
+    // wrote nothing, and a deleted id would refuse every resend.
+    if (!result.ok) {
+      if (result.code !== undefined) pendingSend.current = null;
+      throw new Error(result.message);
+    }
+    pendingSend.current = null;
+    const created = CommentCreatedSchema.safeParse(result.value);
+    // A send that lands after the viewer opened another chat stays there.
+    if (created.success && created.data.comment.chatId === chatId)
+      setComments((current) => upsertComment(current, created.data.comment));
+    setReplyTo(null);
+  };
+
+  const commentActions = useMemo(
+    (): LiveShareCommentActions => ({
+      reply: (messageId): void => setReplyTo(messageId),
+      canRemove: (block): boolean => block.own,
+      remove: (block): void => {
+        if (chatId === null || !block.own) return;
+        void window.api.liveShare
+          .viewer({
+            type: 'call',
+            grantId,
+            operation: 'core.liveShareComment.viewer.delete',
+            params: { chatId, commentId: block.commentId },
+          })
+          .then((result) => {
+            if (result.ok)
+              setComments((current) =>
+                current.filter(
+                  (comment) => comment.commentId !== block.commentId,
+                ),
+              );
+          })
+          .catch((error: unknown) => {
+            reportClientAppError(error, { source: 'live-share-viewer' });
+          });
+      },
+      quotedAuthor: (commentId): string | null =>
+        comments.find((comment) => comment.commentId === commentId)
+          ?.authorName ?? null,
+    }),
+    [chatId, comments, grantId],
+  );
+
+  const shownMessages = useMemo(
+    () => mergeLiveShareComments(messages, comments, { olderNotLoaded }),
+    [comments, messages, olderNotLoaded],
+  );
+  const replyExcerpt = useMemo(() => {
+    if (replyTo === null) return null;
+    const message = messages.find((entry) => entry.id === replyTo);
+    const text = message?.blocks.find((block) => block.type === 'text');
+    const excerpt =
+      text?.type === 'text' ? text.text.replace(/\s+/g, ' ').trim() : '';
+    return excerpt.length > 80 ? `${excerpt.slice(0, 80)}…` : excerpt;
+  }, [messages, replyTo]);
 
   // Live deltas for the selected chat; the list and approvals for all.
   useEffect(
@@ -404,14 +602,19 @@ export function LiveShareViewerPage({
             >
               <div className="flex min-h-0 flex-1 flex-col">
                 {chatId !== null && (
-                  <ChatMessageList
-                    detachedFromWorkspace
-                    messages={messages}
-                    queuedMessages={[]}
-                    chatId={chatId}
-                    hideBranchActions
-                    onClearQueuedMessage={(): void => undefined}
-                  />
+                  <LiveShareCommentActionsContext.Provider
+                    value={commentActions}
+                  >
+                    <ChatMessageList
+                      detachedFromWorkspace
+                      messages={shownMessages}
+                      queuedMessages={[]}
+                      chatId={chatId}
+                      hideBranchActions
+                      composerBelow
+                      onClearQueuedMessage={(): void => undefined}
+                    />
+                  </LiveShareCommentActionsContext.Provider>
                 )}
                 {chatApprovals.length > 0 && (
                   <div className="px-4 pb-3">
@@ -437,6 +640,35 @@ export function LiveShareViewerPage({
               </div>
             </WorkspaceAccessContext.Provider>
           </RemoteImagesBlockedContext.Provider>
+          {chatId !== null && (
+            <div className="px-4 pb-3" data-testid="live-share-composer">
+              <ChatComposer
+                draftKey={`live-share:${grantId}:${chatId}`}
+                placeholder={VIEWER_PLACEHOLDER}
+                disabled={status !== 'connected'}
+                restoreDraftOnReject
+                sendButton="arrow"
+                onSend={sendMessage}
+                aboveEditor={
+                  replyTo !== null ? (
+                    <div className="flex min-w-0 px-2 pt-2">
+                      <Chip
+                        data-testid="live-share-replying-to"
+                        onRemove={(): void => setReplyTo(null)}
+                        removeLabel="Cancel reply"
+                      >
+                        <span className={POSTHOG_REPLAY_BLOCK_CLASS}>
+                          {replyExcerpt
+                            ? `Replying to “${replyExcerpt}”`
+                            : 'Replying'}
+                        </span>
+                      </Chip>
+                    </div>
+                  ) : undefined
+                }
+              />
+            </div>
+          )}
         </div>
         <Surface
           variant="section"

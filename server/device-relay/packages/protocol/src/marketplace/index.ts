@@ -24,7 +24,8 @@ export const MARKETPLACE_PUBLIC_SHARE_PREFIXES = {
   pipeline: '/portal/plugins/pipelines/shared',
   collection: '/portal/plugins/collections/shared',
   agent: '/portal/plugins/agents',
-  bot: '/portal/plugins/bots',
+  // Shorter than the other kinds (CAN-10095): a Bot link is handed out.
+  bot: '/portal/bots',
   automation: '/portal/plugins/workflows',
   blueprint: '/portal/plugins/project-templates',
 } as const;
@@ -39,6 +40,8 @@ export const LEGACY_PUBLIC_AUTOMATION_SHARE_PATH_PREFIX = '/share/automations';
 /** Pre-CAN-7533 detail path for shared and curated workflows (then automations). */
 export const LEGACY_PORTAL_AUTOMATION_DETAIL_PATH_PREFIX =
   '/portal/plugins/automations';
+/** Bot page path before CAN-10095; old links redirect permanently. */
+export const LEGACY_PORTAL_BOT_SHARE_PATH_PREFIX = '/portal/plugins/bots';
 export const LEGACY_PUBLIC_WORKSPACE_TEMPLATE_SHARE_PATH_PREFIX =
   '/share/project-templates';
 
@@ -94,26 +97,6 @@ export function marketplaceShareLinkUrl(
   const path = marketplaceShareLinkPath(kind, itemExternalId);
   const normalized = marketplaceShareOrigin(origin);
   return normalized === null ? null : `${normalized}${path}`;
-}
-
-/** Validate host-supplied browser links without reconstructing them on another host. */
-export function isMarketplaceBrowserLink(value: unknown): value is string {
-  if (
-    typeof value !== 'string' ||
-    /[\s\\]/.test(value) ||
-    !/^https?:\/\/[^/?#@]+(?:[/?#]|$)/.test(value)
-  )
-    return false;
-  try {
-    const url = new URL(value);
-    return (
-      !url.username &&
-      !url.password &&
-      marketplaceShareOrigin(url.origin) !== null
-    );
-  } catch {
-    return false;
-  }
 }
 
 /** Snapshot update time only; absence or invalid dates do not invent a version. */

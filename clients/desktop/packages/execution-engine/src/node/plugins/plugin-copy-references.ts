@@ -388,7 +388,12 @@ function historyProtects(
 ): boolean {
   return (
     history.full ||
-    textProtectsCopy(candidate, history.texts) ||
+    // A daemon UUID ends in twelve hex digits. Older reader leases
+    // retain only through the last eight-hex token (copyNameFragments).
+    textProtectsCopy(
+      /-([0-9a-f]{12})$/.test(candidate) ? candidate.slice(0, -4) : candidate,
+      history.texts,
+    ) ||
     overlapsPluginCopyReferences(candidate, history.paths)
   );
 }

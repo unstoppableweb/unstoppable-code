@@ -21,13 +21,13 @@ import {
 } from './send-orchestration';
 import {
   buildAgentSenderRequest,
+  sendingTurnBotModeOrigins,
   isAgentSenderContextError,
 } from './sender-context';
 import { resolveAuthorizedChatTarget } from '../project-discovery/chat-target';
 import { DiscoveryError } from '../project-discovery/errors';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
 import { getAutomationsService } from '../automations/service';
-import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
 import {
   AUTOMATION_TURN_SCHEDULE_ERROR,
   BOT_SCHEDULE_LIMIT_ERROR,
@@ -157,8 +157,7 @@ async function scheduleMessage(
     source,
     randomUUID(),
     target.scope.workspaceId,
-    // CAN-10162 C1b reads the sending turn's own set here (D0 R2).
-    NO_BOT_MODE_ORIGINS,
+    await sendingTurnBotModeOrigins(source),
   );
   if (!fields.agentSent || !fields.agentSenderProvenance)
     throw new AgentChatSendError(

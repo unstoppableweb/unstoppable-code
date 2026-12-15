@@ -21,6 +21,35 @@ export class CanopyEndpointRepairRequiredError extends Error {
   }
 }
 
+/**
+ * Which stale-endpoint recovery check refused. Closed and content-free, so a
+ * launcher may log it where the message never crosses (CAN-10181).
+ */
+export type CanopyEndpointRecoveryRefusal =
+  | 'data_root_not_canonical'
+  | 'foreign_runtime_directory'
+  | 'foreign_claim'
+  | 'runtime_not_private'
+  | 'endpoint_live'
+  | 'endpoint_ambiguous'
+  | 'endpoint_unverified'
+  | 'endpoint_changed';
+
+/** The probe's reason when the endpoint path is not a socket it can verify. */
+const UNVERIFIED_SOCKET = 'Not a verified socket.';
+
+/** Fixed text, plus the refusing check and an ambiguous probe's error code. */
+function recoveryRefusal(
+  message: string,
+  recovery: CanopyEndpointRecoveryRefusal,
+  errno?: string,
+): Error {
+  return Object.assign(new Error(message), {
+    recovery,
+    ...(errno !== undefined && { errno }),
+  });
+}
+
 export interface CanopyDaemonEndpointOptions {
   readonly dataRoot: string;
   readonly signal?: AbortSignal;
@@ -167,13 +196,19 @@ export async function recoverStaleCanopyDaemonEndpoint({
 }): Promise<void> {
   signal?.throwIfAborted();
   if (!isAbsolute(dataRoot) || (await realpath(dataRoot)) !== dataRoot)
-    throw new Error('Canonical data root required.');
+    throw recoveryRefusal(
+      'Canonical data root required.',
+      'data_root_not_canonical',
+    );
   const directory = platform.paths.runtimeDirectory({ dataRoot });
   if (directory !== join(dataRoot, 'runtime'))
-    throw new Error('Foreign runtime directory.');
+    throw recoveryRefusal(
+      'Foreign runtime directory.',
+      'foreign_runtime_directory',
+    );
   const claim = await claims.identity(claimHandle);
   if (!claim || claim.dataRoot !== dataRoot)
-    throw new Error('Foreign startup claim.');
+    throw recoveryRefusal('Foreign startup claim.', 'foreign_claim');
   for (const path of [dataRoot, directory]) {
     const permissions = await platform.secureFiles.permissions({
       path,
@@ -184,15 +219,31 @@ export async function recoverStaleCanopyDaemonEndpoint({
       foreignTrustees: 'accept',
     });
     if (permissions.state !== 'private')
-      throw new Error('Runtime permissions are not private.');
+      throw recoveryRefusal(
+        'Runtime permissions are not private.',
+        'runtime_not_private',
+      );
   }
   const endpoints = platform.endpoints;
   if (endpoints.semantics === 'filesystem-socket') {
     const address = endpoints.address({ dataRoot, endpointName: 'core' });
     const observed = await endpoints.probe(address);
-    if (observed.state === 'live') throw new Error('Endpoint is live.');
+    if (observed.state === 'live')
+      throw recoveryRefusal('Endpoint is live.', 'endpoint_live');
+    // The probe's reason is an error code, `timeout`, `unknown` or fixed
+    // text for a path that is not a verifiable socket; the launcher keeps
+    // only an allowlisted code.
     if (observed.state === 'ambiguous')
-      throw new Error('Endpoint identity is ambiguous.');
+      throw observed.reason === UNVERIFIED_SOCKET
+        ? recoveryRefusal(
+            'Endpoint identity is ambiguous.',
+            'endpoint_unverified',
+          )
+        : recoveryRefusal(
+            'Endpoint identity is ambiguous.',
+            'endpoint_ambiguous',
+            observed.reason === 'timeout' ? 'ETIMEDOUT' : observed.reason,
+          );
     if (observed.state === 'refused') {
       await assertCanopyDaemonEndpointStale({
         descriptorPath: join(directory, 'core.json'),
@@ -212,7 +263,7 @@ export async function recoverStaleCanopyDaemonEndpoint({
         claim,
       })) === 'changed'
     )
-      throw new Error('Stale endpoint changed.');
+      throw recoveryRefusal('Stale endpoint changed.', 'endpoint_changed');
   }
 }
 

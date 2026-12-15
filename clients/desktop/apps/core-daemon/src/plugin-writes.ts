@@ -3,7 +3,6 @@ import {
   CORE_CATALOG_PLUGIN_WRITE_CALLER_GRANTS,
   createCoreCatalogPluginWriteModule,
 } from '@canopy/core-runtime/node/catalog/plugin-write-module';
-import type { CoreCatalogPluginWriteHandlerOptions } from '@canopy/core-runtime/node/catalog/plugin-write-handlers';
 
 export { CORE_CATALOG_PLUGIN_WRITE_CALLER_GRANTS };
 
@@ -18,7 +17,7 @@ export { CORE_CATALOG_PLUGIN_WRITE_CALLER_GRANTS };
  * touching disk.
  */
 export function createDaemonPluginWritesModule(
-  options: CoreCatalogPluginWriteHandlerOptions = {},
+  options: Parameters<typeof createCoreCatalogPluginWriteModule>[0] = {},
 ): RuntimeModule {
   return createCoreCatalogPluginWriteModule(options);
 }

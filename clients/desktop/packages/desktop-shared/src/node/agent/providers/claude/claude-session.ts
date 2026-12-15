@@ -3757,6 +3757,9 @@ export class ClaudeCodeProvider implements AgentProvider {
       let forkResumePointAccepted = false;
 
       const isCodeReview = opts.projectId === CODE_REVIEW_CHAT_PROJECT_ID;
+      // The one declaration for this session's routes, approval session and
+      // native check (CAN-10162 C4): only the pipeline editor has no tab.
+      const chatTurn = opts.assistantMode !== 'pipeline-editor';
       const useHttpCanopyMcp =
         opts.assistantMode === 'app-advisor'
           ? Boolean(opts.appAdvisorRuntime)
@@ -3796,6 +3799,8 @@ export class ClaudeCodeProvider implements AgentProvider {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
+          // A chat tab's own turns: the Bot mode gate reads them (CAN-10162 C4).
+          chatTurn,
           interfaceTools: opts.interfaceTools ?? [],
           assistantMode: 'app-advisor',
           cwd: opts.cwd,
@@ -3851,6 +3856,8 @@ export class ClaudeCodeProvider implements AgentProvider {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
+          // The pipeline editor's assistant has no chat tab.
+          chatTurn,
           interfaceTools: opts.interfaceTools ?? [],
           assistantMode: 'pipeline-editor',
           cwd: opts.cwd,
@@ -3913,6 +3920,8 @@ export class ClaudeCodeProvider implements AgentProvider {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
+          // A chat tab's own turns: the Bot mode gate reads them (CAN-10162 C4).
+          chatTurn,
           interfaceTools: opts.interfaceTools ?? [],
           assistantMode: 'default',
           toolSurface: isCoworkWorkspace(opts.projectId)
@@ -4150,6 +4159,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         projectId: opts.projectId,
         worktreeId: opts.worktreeId,
         chatId: opts.chatId,
+        chatTurn,
         provider: invocation.providerType,
         workspaceRoot: opts.cwd,
         mode: approvalMode,
@@ -4207,7 +4217,13 @@ export class ClaudeCodeProvider implements AgentProvider {
         toolInput: unknown,
       ): Promise<string | null> | null =>
         botModeToolRefusal(
-          { projectId: opts.projectId, cwd: opts.cwd },
+          {
+            projectId: opts.projectId,
+            worktreeId: opts.worktreeId,
+            chatId: opts.chatId,
+            chatTurn,
+            cwd: opts.cwd,
+          },
           toolName,
           toolInput,
         );

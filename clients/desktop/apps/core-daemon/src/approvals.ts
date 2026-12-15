@@ -3,6 +3,7 @@ import { lstat, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { RuntimeModule } from '@canopy/core-runtime';
 import {
+  type ApprovalRuleRevisions,
   createApprovalRuleRevisions,
   createNodeApprovalsFileIo,
   createWorkspaceApprovalsManifestReader,
@@ -37,6 +38,8 @@ export interface DaemonApprovalRulesOptions {
    */
   readonly repoRoot?: (configuredPath: string) => Promise<string>;
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
+  /** The rule revisions, shared with the chat turn hand-off (AQ-5b2). */
+  readonly revisions?: ApprovalRuleRevisions;
   /**
    * The preferences repository queue, write latch and `core.config` commit
    * publisher that serve `core.config.update`, where the daemon keeps
@@ -131,7 +134,7 @@ export function createDaemonApprovalRulesModule(
   options: DaemonApprovalRulesOptions,
 ): RuntimeModule {
   const { dataRoot } = options;
-  const revisions = createApprovalRuleRevisions();
+  const revisions = options.revisions ?? createApprovalRuleRevisions();
   const io = createNodeApprovalsFileIo({
     dataRoot,
     syncDirectory: options.syncDirectory,

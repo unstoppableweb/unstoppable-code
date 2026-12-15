@@ -28,7 +28,6 @@ import {
   getHookFiring,
   getHookFiringIfAvailable,
   getHookInitiatedWork,
-  getHookQueue,
 } from './hook-initiated-work';
 import { findHookRunForOperation } from './hook-log-store';
 import { hookClientPresence } from './hook-client-presence';
@@ -384,13 +383,10 @@ export function startHookRecovery(host: {
 
 async function startHookQueueRecovery(host: {
   getWindow: () => BrowserWindow | null;
-  ledgerExists: () => boolean;
 }): Promise<void> {
   const { registerHookChatQueueHost } = await import('./hook-chat');
   registerHookChatQueueHost(host.getWindow);
   const { registerHookPipelineQueueHost } = await import('./hook-pipeline');
+  // The daemon recovers and sweeps the queue once its owner attaches.
   registerHookPipelineQueueHost(host.getWindow);
-  if (!host.ledgerExists()) return;
-  await getHookInitiatedWork().whenRecovered();
-  await getHookQueue().sweep();
 }

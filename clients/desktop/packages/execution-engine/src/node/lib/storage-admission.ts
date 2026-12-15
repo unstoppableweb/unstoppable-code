@@ -1,3 +1,4 @@
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   assertStorageWriteAllowed,
@@ -209,7 +210,12 @@ export async function withStorageAdmission<T>(
   try {
     for (const { namespace, writer } of missing) {
       if (!authorityRouted(namespace))
-        assertStorageWriteAllowed(namespace, writer, STORAGE_OWNERSHIP);
+        assertStorageWriteAllowed(
+          namespace,
+          writer,
+          STORAGE_OWNERSHIP,
+          hostOperatingSystem(),
+        );
     }
     return await scopes.run(scope, operation);
   } finally {

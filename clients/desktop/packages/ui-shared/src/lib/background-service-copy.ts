@@ -1,6 +1,8 @@
-import type {
-  BackgroundServiceStatus,
-  W5RecoveryStatus,
+import {
+  securityToolName,
+  type BackgroundServiceSecurityTool,
+  type BackgroundServiceStatus,
+  type W5RecoveryStatus,
 } from '@canopy/protocol/remote-control/shell';
 
 export interface BackgroundServiceNoticeCopy {
@@ -11,6 +13,8 @@ export interface BackgroundServiceNoticeCopy {
 export const BACKGROUND_SERVICE_RESTART_LABEL = 'Restart app';
 export const BACKGROUND_SERVICE_RESTARTING_LABEL = 'Restarting…';
 export const BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL = 'Copy diagnostics';
+export const BACKGROUND_SERVICE_COPY_IT_DETAILS_LABEL = 'Copy details for IT';
+export const BACKGROUND_SERVICE_IT_HELP_LABEL = 'What IT needs to allow';
 export const STARTUP_BACKUP_NOTICE_TITLE = "Couldn't finish the startup backup";
 // B2 keeps saves enabled, but does not repair damaged records or promise a backup.
 export const STARTUP_BACKUP_NOTICE_MESSAGE =
@@ -28,13 +32,85 @@ export const SETTINGS_HELD_NOTICE_DISMISS_LABEL =
 // CAN-9518: the operation ledger's event stream is recovering on its own. The
 // impact, not a claim that the service is offline or every call fails.
 export const OPERATION_TRACKING_LOST_MESSAGE =
-  'Scheduled automations and new runs may not start while the app reconnects.';
+  'Scheduled workflows and new runs may not start while the app reconnects.';
 export const OPERATION_TRACKING_LOST_NOTICE_TITLE =
   'Restoring operation tracking';
 // No Try again: the app retries with backoff by itself.
 export const OPERATION_TRACKING_LOST_NOTICE_MESSAGE = `${OPERATION_TRACKING_LOST_MESSAGE} It will keep trying automatically.`;
 export const OPERATION_TRACKING_LOST_NOTICE_DISMISS_LABEL =
   'Dismiss operation tracking notice';
+
+/** Names joined for a sentence: "A", "A or B", "A, B or C". */
+function namesOr(tools: readonly BackgroundServiceSecurityTool[]): string {
+  const names = tools.map(securityToolName);
+  if (names.length <= 1) return names[0] ?? '';
+  return `${names.slice(0, -1).join(', ')} or ${names[names.length - 1]}`;
+}
+
+/**
+ * The copy while the computer's security policy blocks the background
+ * service. Try again or a restart can't help until IT allows the app, so the
+ * next step names IT first. A tool is named as it "appears to be" unless its
+ * own verdict, or the launch error, says so.
+ */
+export function securityPolicyNoticeCopy(input: {
+  readonly retry: 'idle' | 'running' | 'failed';
+  readonly recovery?: 'restart_app';
+  readonly restartUnavailable?: boolean;
+  readonly elsewhere?: boolean;
+  readonly tools?: readonly BackgroundServiceSecurityTool[];
+  readonly certain?: boolean;
+  /**
+   * The only evidence is a kill before ready. With no tool named the copy
+   * says a security policy is the likely cause, since memory pressure can do
+   * the same, and keeps Try again first.
+   */
+  readonly likely?: boolean;
+}): BackgroundServiceNoticeCopy {
+  const { elsewhere = false, tools = [] } = input;
+  if (input.likely && tools.length === 0) {
+    const retryStep = elsewhere
+      ? input.recovery === 'restart_app'
+        ? 'Restart the app there'
+        : 'Click Try again in the app there'
+      : input.recovery === 'restart_app'
+        ? input.restartUnavailable
+          ? 'Quit and reopen the app'
+          : 'Restart the app'
+        : 'Click Try again';
+    const whose = elsewhere ? "the paired computer's" : "your computer's";
+    return {
+      title:
+        input.retry === 'failed'
+          ? "Still couldn't start the background service"
+          : "Couldn't start the background service",
+      message: `Something stopped the app's background service as it started, most likely ${whose} security policy, so messages can't be sent and files may not load. ${retryStep}. If it keeps happening, ask your IT team to allow the app.`,
+    };
+  }
+  const nextStep = elsewhere
+    ? input.recovery === 'restart_app'
+      ? 'restart the app there'
+      : 'click Try again in the app there'
+    : input.recovery === 'restart_app'
+      ? input.restartUnavailable
+        ? 'quit and reopen the app'
+        : 'restart the app'
+      : 'click Try again';
+  const whose = elsewhere ? "The paired computer's" : "Your computer's";
+  const tool =
+    tools.length === 0
+      ? ''
+      : input.certain
+        ? ` ${namesOr(tools)} is blocking it.`
+        : ` The security software appears to be ${namesOr(tools)}.`;
+  return {
+    title:
+      input.retry === 'failed'
+        ? 'Still blocked by a security policy'
+        : 'Blocked by a security policy',
+    message: `${whose} security policy is blocking the app's background service, so messages can't be sent and files may not load.${tool} Ask your IT team to allow the app, then ${nextStep}.`,
+  };
+}
 
 /** The CLI command that moves an earlier run's endpoint files aside (CAN-5957). */
 export function backgroundServiceRepairCommand(cliName: string): string {
@@ -126,6 +202,74 @@ export function backgroundServiceNoticeCopy(
       };
 }
 
+/**
+ * The notice's copy for a status that can't reach the service, the one
+ * choice the shared notice and the desktop startup screen both make: the
+ * security policy copy for `security_policy_blocked`, else the outage copy.
+ */
+export function backgroundServiceUnavailableCopy(
+  status: BackgroundServiceStatus,
+  options: {
+    readonly restartUnavailable?: boolean;
+    /** Shown only for `endpoint_repair_required`. */
+    readonly repairCommand?: string;
+    readonly elsewhere?: boolean;
+  } = {},
+): BackgroundServiceNoticeCopy {
+  const { restartUnavailable = false, elsewhere = false } = options;
+  if (status.reason === 'security_policy_blocked')
+    return securityPolicyNoticeCopy({
+      retry: status.retry,
+      ...(status.recovery && { recovery: status.recovery }),
+      restartUnavailable,
+      elsewhere,
+      ...(status.securityTools && { tools: status.securityTools }),
+      certain: status.securityToolCertain === true,
+      likely: status.securityPolicyLikely === true,
+    });
+  return backgroundServiceNoticeCopy(
+    status.retry,
+    status.recovery,
+    restartUnavailable,
+    status.reason === 'endpoint_repair_required'
+      ? options.repairCommand
+      : undefined,
+    elsewhere,
+    status.reason === 'data_folder_shared',
+  );
+}
+
+/**
+ * The notice's copy action: Copy details for IT while a security policy
+ * blocks the service and the host supplied its local IT text, with the
+ * diagnostics appended; else Copy diagnostics.
+ */
+export function backgroundServiceCopyAction(input: {
+  readonly status: BackgroundServiceStatus;
+  readonly recovery?: W5RecoveryStatus;
+  readonly place: 'this-computer' | 'remote-control';
+  readonly itDetails?: string;
+}): {
+  readonly label: string;
+  readonly value: string;
+  readonly forIt: boolean;
+} {
+  const diagnostics = backgroundServiceDiagnostics(input);
+  return input.status.reason === 'security_policy_blocked' &&
+    input.place === 'this-computer' &&
+    input.itDetails !== undefined
+    ? {
+        label: BACKGROUND_SERVICE_COPY_IT_DETAILS_LABEL,
+        value: `${input.itDetails}\n\n${diagnostics}`,
+        forIt: true,
+      }
+    : {
+        label: BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL,
+        value: diagnostics,
+        forIt: false,
+      };
+}
+
 const RECOVERY_TARGET_CATEGORIES = [
   'journals',
   'log',
@@ -148,6 +292,7 @@ function launchLines(launch: BackgroundServiceStatus['launch']): string[] {
     ['Startup exit code', launch.exitCode],
     ['Startup signal', launch.signal],
     ['Startup native stage', launch.nativeStage],
+    ['Startup Windows error', launch.win32Error],
   ];
   return facts.flatMap(([label, value]) =>
     value === undefined ? [] : [`${label}: ${value}`],
@@ -185,6 +330,16 @@ export function backgroundServiceDiagnostics(input: {
         : []),
       ...(status.settingsHeld ? ['Settings changes kept: yes'] : []),
       ...(status.operationTrackingLost ? ['Operation tracking lost: yes'] : []),
+      ...(status.securityTools
+        ? [
+            `Security software: ${status.securityTools.join(', ')}${
+              status.securityToolCertain ? ' (its own verdict)' : ''
+            }`,
+          ]
+        : []),
+      ...(status.securityPolicyLikely
+        ? ['Security policy evidence: killed before ready (likely)']
+        : []),
       `Status sequence: ${status.sequence}`,
     );
   }

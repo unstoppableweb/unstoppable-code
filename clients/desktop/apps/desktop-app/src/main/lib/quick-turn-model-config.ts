@@ -7,7 +7,7 @@ import {
 } from '@canopy/desktop-shared/types';
 
 /** The most a quick turn thinks: enough for a short answer. */
-const QUICK_TURN_THINKING: ThinkingLevel = 'low';
+const QUICK_TURN_THINKING = 'low';
 
 /**
  * A quick turn's settings (voice mode's lookup handoffs), from the chat's own
@@ -20,8 +20,9 @@ export function quickTurnModelConfig(
   provider: AgentProviderType,
 ): ResolvedAgentModelConfig {
   const thinkingLevel =
+    chat.thinkingLevel !== 'persistent' &&
     THINKING_LEVELS.indexOf(chat.thinkingLevel) <
-    THINKING_LEVELS.indexOf(QUICK_TURN_THINKING)
+      THINKING_LEVELS.indexOf(QUICK_TURN_THINKING)
       ? chat.thinkingLevel
       : QUICK_TURN_THINKING;
   const speed = !modelConfigForProviderSupportsFastMode(provider)

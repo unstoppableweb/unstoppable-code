@@ -141,13 +141,6 @@ const OPENAI_CURATED_PRODUCTS: Readonly<
 };
 
 /**
- * Every listing name the table identifies, so a check over the table cannot
- * drift from a hand-copied list of it.
- */
-export const OFFICIAL_MARKETPLACE_PRODUCT_NAMES: readonly string[] =
-  Object.freeze(Object.keys(OPENAI_CURATED_PRODUCTS));
-
-/**
  * How the official feed names itself when it authored a wrapper.
  *
  * `author` on these rows answers "who wrote this plugin", which is a different

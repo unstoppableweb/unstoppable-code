@@ -1275,7 +1275,12 @@ export function createCloudSchedules(deps: CloudScheduleDeps): CloudSchedules {
             sourcePipelineId: launch.sourcePipelineId,
             contentHash: workflow.contentHash,
           });
-    try {
+    // The start's checks decide a firing change that is settled after the try
+    // below, so a failed settle leaves the drain (the claim lease retries the
+    // firing) instead of spending a launch attempt.
+    const decideStart = async (): Promise<
+      boolean | CloudScheduleFiringChange
+    > => {
       const facts = await deps.workflowFacts(session, {
         definitionId,
         owner: launch.runOwner,
@@ -1284,18 +1289,16 @@ export function createCloudSchedules(deps: CloudScheduleDeps): CloudSchedules {
       // checked before placement, so a refused slot sets up no worktree. On
       // a retried poll it may already have one, which the skip cleans up.
       if (workflow.kind === 'definition' && facts?.workflowOnly === true)
-        return await skipUnapproved();
+        return skipUnapproved();
       if (facts?.orchestrator === true)
-        return settle(
-          stop(
-            'refused',
-            'executionContext',
-            'This workflow uses the Orchestrator, which only runs in the desktop app.',
-            'core.pipeline.cloudRunRefused',
-          ),
+        return stop(
+          'refused',
+          'executionContext',
+          'This workflow uses the Orchestrator, which only runs in the desktop app.',
+          'core.pipeline.cloudRunRefused',
         );
       const placement = await placementOf(session, firing, launch, facts);
-      if ('status' in placement) return settle(placement);
+      if ('status' in placement) return placement;
       if (placement.kind === 'wait') created = placement.worktreeId;
       else if (placement.place?.worktreeId !== undefined)
         created = placement.place.worktreeId;
@@ -1304,15 +1307,13 @@ export function createCloudSchedules(deps: CloudScheduleDeps): CloudSchedules {
           deps.now().getTime() - firing.createdAt.getTime() >
           CLOUD_SCHEDULE_WORKTREE_WAIT_MS
         )
-          return settle(
-            stop(
-              'refused',
-              'executionContext',
-              "The schedule's worktree wasn't ready in time.",
-              TARGET_UNAVAILABLE,
-            ),
+          return stop(
+            'refused',
+            'executionContext',
+            "The schedule's worktree wasn't ready in time.",
+            TARGET_UNAVAILABLE,
           );
-        return settle({
+        return {
           status: 'waiting',
           attempts: firing.attempts,
           nextAttemptAt: new Date(
@@ -1320,7 +1321,7 @@ export function createCloudSchedules(deps: CloudScheduleDeps): CloudSchedules {
           ),
           message: "Waiting for the schedule's worktree to be ready.",
           worktreeId: placement.worktreeId,
-        });
+        };
       }
       const request: CloudRunStartRequest = {
         definitionId,
@@ -1340,6 +1341,12 @@ export function createCloudSchedules(deps: CloudScheduleDeps): CloudSchedules {
       const executionId = await deps.start(session, request);
       await store.settle(firing, { status: 'launched', executionId });
       return true;
+    };
+    let settlement: CloudScheduleFiringChange;
+    try {
+      const decided = await decideStart();
+      if (typeof decided === 'boolean') return decided;
+      settlement = decided;
     } catch (error) {
       // The run service refused it at admission: the share became
       // `workflow`-only after the check above.
@@ -1379,6 +1386,7 @@ export function createCloudSchedules(deps: CloudScheduleDeps): CloudSchedules {
         );
       return retryLater(firing, error);
     }
+    return settle(settlement);
   }
 
   return {

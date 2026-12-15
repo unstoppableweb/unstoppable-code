@@ -107,6 +107,6 @@ export function workflowEditBackLabel(target: WorkflowEditTarget): string {
     case 'edit':
       return back.target.kind === 'pipeline'
         ? WORKFLOW_ITEM_LABEL
-        : 'Automation';
+        : WORKFLOW_ITEM_LABEL;
   }
 }

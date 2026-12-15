@@ -753,7 +753,7 @@ export type SharedAutomationValidationResult =
  */
 const BLOCKED_AUTOMATION_ACTION_TYPES: Record<string, string> = {
   pipeline_execution_resume:
-    'Usage-limit resume automations cannot be shared; they are bound to a pipeline execution on this machine.',
+    'Usage-limit resume schedules cannot be shared; they are bound to a pipeline execution on this machine.',
 };
 
 /** UTF-8 byte length of a raw string (no JSON quoting overhead). */
@@ -965,7 +965,7 @@ function validateModelConfig(
       return {
         ok: false,
         error:
-          'Choose a model for the shared Agent before sharing this automation.',
+          'Choose a model for the shared Agent before sharing this workflow.',
       };
     }
     result.model = config.model;
@@ -1173,7 +1173,7 @@ function validatePipelineRef(
     return {
       ok: false,
       error:
-        'A local pipeline must travel inside the shared automation, as an inline or packaged pipeline, not as a local reference.',
+        'A local pipeline must travel inside the shared schedule, as an inline or packaged pipeline, not as a local reference.',
     };
   }
   if (ref.name !== undefined && typeof ref.name !== 'string') {
@@ -2304,7 +2304,7 @@ export function validateSharedAutomationDocument(
   if (serializedByteLength(document) > MAX_SHARED_AUTOMATION_BYTES) {
     return {
       ok: false,
-      error: `Shared Automation document exceeds ${MAX_SHARED_AUTOMATION_BYTES} bytes.`,
+      error: `Shared workflow document exceeds ${MAX_SHARED_AUTOMATION_BYTES} bytes.`,
     };
   }
 

@@ -19,6 +19,8 @@ import type * as CoreRuntimeErrorsModule from '@canopy/core-runtime/runtime/erro
 import type * as DelegationReadsRouteModule from '../daemon-delegation-route';
 import type * as LifetimeStatusModule from '../../agents/delegation/lifetime-status';
 import type * as SearchRouteModule from '../daemon-search-route';
+import type * as SearchIndexRouteModule from '../daemon-search-index-route';
+import type * as ChatSearchServiceModule from '../../chat-search/service';
 import type * as SearchAdapterModule from '../core-search-adapter';
 import type * as DesktopRuntimeModule from '../desktop-runtime';
 import type * as DesktopRuntimeIdentityModule from '../desktop-runtime-identity';
@@ -6705,4 +6707,107 @@ it('keeps the cost IPC and retention adapters on the daemon with no main store (
       await readFile(pathModule.join(main, 'cost-index', name), 'utf8'),
     ).not.toMatch(/node:fs|cost-index\/(?:store|persistence)/);
   }
+});
+
+describe('chat search index writes on core-daemon (CAN-9199 B1)', () => {
+  const {
+    DAEMON_SEARCH_INDEX_PLATFORMS,
+    daemonSearchIndexForwarder,
+    daemonWritesChatSearchIndex,
+  } = jest.requireActual<typeof SearchIndexRouteModule>(
+    '../daemon-search-index-route',
+  );
+  const { STORAGE_OWNERSHIP } = jest.requireActual<
+    typeof StorageOwnershipModule
+  >('@canopy/core-runtime/storage');
+  const daemonRows = STORAGE_OWNERSHIP.map(
+    (row): StorageOwnershipModule.StorageOwnershipRow =>
+      row.id === 'chat_search_index'
+        ? { ...row, transitionOwner: 'daemon', currentWriters: ['daemon'] }
+        : row,
+  );
+  const settle = (): Promise<void> =>
+    new Promise((resolve) => setImmediate(resolve));
+
+  it('selects core-daemon as the writer on macOS, Linux and Windows only where the rows do', () => {
+    expect(DAEMON_SEARCH_INDEX_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    for (const os of ['darwin', 'linux', 'win32'] as const) {
+      expect(daemonWritesChatSearchIndex(STORAGE_OWNERSHIP, os)).toBe(false);
+      expect(daemonWritesChatSearchIndex(daemonRows, os)).toBe(true);
+    }
+    expect(daemonWritesChatSearchIndex(daemonRows, null)).toBe(false);
+  });
+
+  it('sends each write once, never retries a failed one, and sends nothing while main writes its own index', async () => {
+    const send = jest.fn().mockRejectedValue(new Error('daemon down'));
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(
+        daemonSearchIndexForwarder(send, () => false)(
+          'core.search.index.delete',
+          { workspaceId: 'ws-1' },
+        ),
+      ).toBe(false);
+      expect(send).not.toHaveBeenCalled();
+      const params = {
+        workspaceId: 'ws-1',
+        worktreeId: 'wt-1',
+        sources: ['plan' as const],
+      };
+      expect(
+        daemonSearchIndexForwarder(send, () => true)(
+          'core.search.index.refresh',
+          params,
+        ),
+      ).toBe(true);
+      await settle();
+      expect(send.mock.calls).toEqual([['core.search.index.refresh', params]]);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('main forwards plans writes and deletions and never opens its own index', async () => {
+    const { ChatSearchService } = jest.requireActual<
+      typeof ChatSearchServiceModule
+    >('../../chat-search/service');
+    const sent: unknown[] = [];
+    const daemonOwned = (): never => {
+      throw new Error('daemon_owned');
+    };
+    const service = new ChatSearchService({
+      daemonIndexForwarder: (operation, params): boolean => {
+        sent.push([operation, params]);
+        return true;
+      },
+      indexerFactory: daemonOwned,
+      threadedIndexerFactory: daemonOwned,
+      broadcastUpdated: (): void => {},
+      debounceMs: 0,
+    });
+    try {
+      service.indexWorktreePlans('ws-1', 'wt-1', []);
+      await service.deleteWorktreeDocs('ws-1', 'wt-1');
+      await service.deleteWorkspaceDocs('ws-1');
+      await settle();
+      expect(sent).toEqual([
+        [
+          'core.search.index.refresh',
+          { workspaceId: 'ws-1', worktreeId: 'wt-1', sources: ['plan'] },
+        ],
+        [
+          'core.search.index.delete',
+          { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+        ],
+        ['core.search.index.delete', { workspaceId: 'ws-1' }],
+      ]);
+    } finally {
+      await service.close();
+    }
+  });
 });

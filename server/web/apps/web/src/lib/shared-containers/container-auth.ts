@@ -3,31 +3,32 @@ import { prisma } from '@/lib/prisma';
 import { SharedResourceAuthError } from '@/lib/shared-resources/shared-resource-auth';
 import { requireMembership, TeamServiceError } from '@/lib/teams/team-service';
 import { isUuid } from '@/lib/uuid';
+import { LIVE_SHARE_CONTAINER_TYPES } from '@/lib/live-share/container-types';
 import { CONTAINER_INCLUDE } from './container-relations';
-import {
-  organizationSharingPolicyAllowsRecipient,
-  sharingPolicyProhibitsArtifactTransfer,
-} from './sharing-policy';
+import { organizationSharingPolicyAllowsRecipient } from './sharing-policy';
 import {
   cloudChatRecipientUserWhere,
   evaluateCloudChatOwnerEligibility,
 } from './cloud-chat-eligibility';
-
-export { sharingPolicyProhibitsArtifactTransfer } from './sharing-policy';
 
 type ContainerForAccess = NonNullable<
   Awaited<ReturnType<typeof findContainerForAccess>>
 >;
 
 /** The grant-shaped fields the recipient evaluator reads. */
-export interface RecipientGrantShape {
+interface RecipientGrantShape {
   audience?: 'ORGANIZATION' | 'DIRECT';
   capabilities: readonly ('VIEW' | 'PROMPT')[];
 }
 
 function findContainerForAccess(containerExternalId: string) {
   return prisma.sharedContainer.findFirst({
-    where: { externalId: containerExternalId },
+    // Live shares (CAN-10166) have their own operations; the shared-container
+    // routes never reach them.
+    where: {
+      externalId: containerExternalId,
+      containerType: { notIn: [...LIVE_SHARE_CONTAINER_TYPES] },
+    },
     include: CONTAINER_INCLUDE,
   });
 }
@@ -246,61 +247,6 @@ export async function resolveContainerAccess(
     organizationExternalId,
     grant,
   );
-}
-
-/** The tombstone fields restore and the dismissed listing authorize over. */
-export interface DismissalForAccess extends RecipientGrantShape {
-  recipientUserId: number;
-  container: { externalId: string };
-}
-
-/**
- * Authorizes a dismissal tombstone exactly as the live grant it snapshots
- * would be authorized now. A tombstone carries no access by itself, so a stale
- * snapshot can never grant more than a fresh share with the same fields.
- * Cloud chats are never tombstoned and an owner never holds one; both deny.
- */
-export async function resolveDismissedContainerAccess(
-  user: Pick<CurrentCanopyApiUser, 'id'>,
-  tombstone: DismissalForAccess,
-  organizationHint?: number | string,
-) {
-  if (tombstone.recipientUserId !== user.id) {
-    throw new SharedResourceAuthError(404, 'Shared container not found');
-  }
-  const { container, organizationExternalId, ownerAccess } =
-    await loadContainerForAccess(
-      user,
-      tombstone.container.externalId,
-      organizationHint,
-    );
-  if (ownerAccess || container.containerType === 'CLOUD_CHAT') {
-    throw new SharedResourceAuthError(404, 'Shared container not found');
-  }
-  return authorizeRecipientGrant(
-    user,
-    container,
-    organizationExternalId,
-    tombstone,
-  );
-}
-
-export async function assertOrganizationAllowsArtifactTransfer(
-  organizationId: number,
-): Promise<void> {
-  const config = await prisma.organizationConfig.findUnique({
-    where: { organizationId },
-    select: {
-      enforceMemberDataSharing: true,
-      enforceSyncTranscripts: true,
-      enforceSyncPlans: true,
-      enforceSyncMetadata: true,
-      enforceSyncSummaries: true,
-    },
-  });
-  if (sharingPolicyProhibitsArtifactTransfer(config)) {
-    throw new SharedResourceAuthError(404, 'Shared container not found');
-  }
 }
 
 export async function isContainerStillAuthorized(

@@ -88,6 +88,8 @@ export interface ClaudeStructuredHelperQueryOptions<
   maxTurns: number;
   abortController?: AbortController;
   claudeEnvOverride?: Record<string, string>;
+  /** Names removed from the child env after every other source. */
+  omitEnv?: (name: string) => boolean;
   tools?: string[];
   allowedTools?: string[];
   disallowedTools?: string[];

@@ -76,6 +76,17 @@ import {
 } from '../canopy-runtime/renderer-relay/relay';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type * as MainProcessLogging from '../lib/main-process-logging';
+import type * as InProcessPlanWrites from './helpers/in-process-plan-writes';
+
+// No daemon process here: tracked-plans writes run the daemon's own writer in
+// process (CAN-9910).
+jest.mock('../lib/daemon-plan-write-route', () =>
+  jest
+    .requireActual<
+      typeof InProcessPlanWrites
+    >('./helpers/in-process-plan-writes')
+    .inProcessPlanWriteRoute(),
+);
 
 // A loaded machine runs the restart case's fresh module graph slowly.
 jest.setTimeout(60_000);
@@ -260,6 +271,8 @@ jest.mock('../remote-control/host/bridge-window', () => ({
   // session's.
   isRemoteBridgeSender: (sender: { id: number }): boolean =>
     sender.id === 7 || sender.id === 8,
+  remoteBridgeHasLegacyEffort: (sender: { id: number }): boolean =>
+    sender.id === 7 || sender.id === 8 || sender.id === 9,
   remoteBridgeIsOneWindow: (sender: { id: number }): boolean => sender.id === 7,
 }));
 

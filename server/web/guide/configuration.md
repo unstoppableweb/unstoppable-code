@@ -142,8 +142,7 @@ Under `selfhost` the boot check also fails when `BETTER_AUTH_URL` is not an abso
 | `CANOPY_IMAGE_MODERATION`                      | Optional  | `off`       |             | Moderation of uploaded avatars and logos: `vision` (Cloud Vision SafeSearch) or `off`. Unset means `vision` under `hosted` and `off` under `selfhost`. With `off`, or off GCS, uploads are still checked to be PNG, JPEG or GIF images. |
 | `CANOPY_SHARED_ARTIFACT_PUBLIC_LINKS_DISABLED` | Optional  |             |             | Pauses every shared artifact public link.                                                                                                                                                                                               |
 | `CANOPY_SHARED_ARTIFACT_PUBLICATION_DISABLED`  | Optional  |             |             | Disables shared artifact publication (stage, upload, commit, republish).                                                                                                                                                                |
-| `CANOPY_SHARED_CONTAINER_GC_DISABLED`          | Optional  |             |             | Disables shared-container artifact garbage collection.                                                                                                                                                                                  |
-| `CANOPY_SHARED_CONTAINER_PUBLICATION_DISABLED` | Optional  |             |             | Disables shared-container publication.                                                                                                                                                                                                  |
+| `CANOPY_SHARED_CONTAINER_GC_DISABLED`          | Optional  |             |             | Disables shared-container and shared artifact garbage collection, including retirement of legacy worktree and Cowork shares.                                                                                                            |
 | `CANOPY_STORAGE_BACKEND`                       | Optional  | `local`     |             | Object storage backend: `gcs` (Google Cloud Storage), `s3` (any S3-compatible store) or `local` (a directory on disk). Unset means `gcs` under `hosted` and `local` under `selfhost`.                                                   |
 | `CANOPY_STORAGE_LOCAL_DIR`                     | Optional  |             |             | Directory the `local` backend stores objects in; must be an absolute path. Unset means `.data/storage` under the working directory; the Docker image sets `/var/lib/canopy/storage`. The web server and the workers must share it.      |
 | `CANOPY_STORAGE_S3_ACCESS_KEY_ID`              | Optional  |             |             | Static access key id for the `s3` backend. Ambient AWS credentials are never used.                                                                                                                                                      |
@@ -155,7 +154,7 @@ Under `selfhost` the boot check also fails when `BETTER_AUTH_URL` is not an abso
 | `CANOPY_STORAGE_TRANSCRIPTS_ENABLED`           | Optional  |             |             | Lets transcript archive and export use the `local` or `s3` backend. Set the same value on the web server and both transcript workers; turning it off after bodies were archived makes them unreadable. Ignored on `gcs`.                |
 | `GCS_PUBLIC_ASSETS_BUCKET`                     | Optional  |             |             | Bucket for public user assets on the `gcs` backend. No default.                                                                                                                                                                         |
 | `GCS_RUNTIME_SERVICE_ACCOUNT`                  | Optional  |             |             | Service account used to sign storage URLs and call Cloud Vision on the `gcs` backend.                                                                                                                                                   |
-| `GCS_SHARED_CONTAINERS_BUCKET`                 | Optional  |             |             | Bucket for shared-container artifacts on the `gcs` backend.                                                                                                                                                                             |
+| `GCS_SHARED_CONTAINERS_BUCKET`                 | Optional  |             |             | Bucket of the `shared-containers` object store, which holds shared artifacts, on the `gcs` backend.                                                                                                                                     |
 | `GCS_SHARED_CONTAINERS_SIGNED_URL_TTL_SECONDS` | Optional  |             |             | Lifetime of shared-container upload and download URLs, in seconds. Applies to every backend despite its `GCS_` name.                                                                                                                    |
 | `GCS_TRANSCRIPT_ARCHIVE_BUCKET`                | Optional  |             |             | Bucket for transcript archives and exports on the `gcs` backend.                                                                                                                                                                        |
 | `GCS_USER_IMAGES_QUARANTINE_BUCKET`            | Optional  |             |             | Bucket for uploaded images awaiting moderation on the `gcs` backend. No default.                                                                                                                                                        |
@@ -257,6 +256,13 @@ Under `selfhost` the boot check also fails when `BETTER_AUTH_URL` is not an abso
 | `TELEGRAM_BOT_TOKEN`                             | Optional  |         | Yes         | Telegram bot token from BotFather.                                          |
 | `TELEGRAM_BOT_USERNAME`                          | Optional  |         |             | The Telegram bot username, without the @.                                   |
 | `TELEGRAM_WEBHOOK_SECRET`                        | Optional  |         | Yes         | Secret Telegram sends in X-Telegram-Bot-Api-Secret-Token with each webhook. |
+
+### Linear app
+
+| Setting                    | Self-host | Default | Secret file | Description                                                         |
+| -------------------------- | --------- | ------- | ----------- | ------------------------------------------------------------------- |
+| `LINEAR_APP_CLIENT_ID`     | Optional  |         |             | Linear OAuth app client ID.                                         |
+| `LINEAR_APP_CLIENT_SECRET` | Optional  |         | Yes         | Linear OAuth app client secret, for linking and installing the app. |
 
 ### GitHub App
 
@@ -361,21 +367,18 @@ Under `selfhost` the boot check also fails when `BETTER_AUTH_URL` is not an abso
 
 ### Cloud runs and workspaces
 
-| Setting                                       | Self-host | Default | Secret file | Description                                  |
-| --------------------------------------------- | --------- | ------- | ----------- | -------------------------------------------- |
-| `CLOUD_MULTI_REPO_PROJECTS_ENABLED`           | Optional  |         |             | Allows multi-repository cloud projects.      |
-| `CLOUD_OWN_KEY_COMPUTE_USD_PER_MONTH`         | Optional  |         |             | Monthly own-key compute allowance, in USD.   |
-| `CLOUD_RUN_DEFAULT_SANDBOX_HOURS_CAP`         | Optional  |         |             | Default sandbox-hours cap per cloud run.     |
-| `CLOUD_RUN_DEFAULT_SPEND_CAP_CREDITS`         | Optional  |         |             | Default credit cap per cloud run.            |
-| `CLOUD_RUN_SUPERVISOR_POLL_MS`                | Optional  |         |             | Cloud run supervisor poll interval.          |
-| `CLOUD_RUN_SUPERVISOR_SHUTDOWN_CLEANUP_MS`    | Optional  |         |             | Cloud run supervisor shutdown cleanup.       |
-| `CLOUD_RUN_SUPERVISOR_SHUTDOWN_DRAIN_MS`      | Optional  |         |             | Cloud run supervisor shutdown drain.         |
-| `CLOUD_WORKTREE_COMBINE_ENABLED`              | Optional  |         |             | Allows combining cloud worktrees.            |
-| `CLOUD_WORKTREE_CREATION_ENABLED`             | Optional  |         |             | Allows cloud worktree creation.              |
-| `ROUTING_BACKTEST_WORKER_POLL_MS`             | Optional  |         |             | Routing backtest worker poll interval.       |
-| `ROUTING_BACKTEST_WORKER_SHUTDOWN_CLEANUP_MS` | Optional  |         |             | Routing backtest worker shutdown cleanup.    |
-| `ROUTING_BACKTEST_WORKER_SHUTDOWN_DRAIN_MS`   | Optional  |         |             | Routing backtest worker shutdown drain.      |
-| `WORKSPACE_FILES_ENABLED`                     | Optional  |         |             | Enables cloud workspace files on the server. |
+| Setting                                    | Self-host | Default | Secret file | Description                                  |
+| ------------------------------------------ | --------- | ------- | ----------- | -------------------------------------------- |
+| `CLOUD_MULTI_REPO_PROJECTS_ENABLED`        | Optional  |         |             | Allows multi-repository cloud projects.      |
+| `CLOUD_OWN_KEY_COMPUTE_USD_PER_MONTH`      | Optional  |         |             | Monthly own-key compute allowance, in USD.   |
+| `CLOUD_RUN_DEFAULT_SANDBOX_HOURS_CAP`      | Optional  |         |             | Default sandbox-hours cap per cloud run.     |
+| `CLOUD_RUN_DEFAULT_SPEND_CAP_CREDITS`      | Optional  |         |             | Default credit cap per cloud run.            |
+| `CLOUD_RUN_SUPERVISOR_POLL_MS`             | Optional  |         |             | Cloud run supervisor poll interval.          |
+| `CLOUD_RUN_SUPERVISOR_SHUTDOWN_CLEANUP_MS` | Optional  |         |             | Cloud run supervisor shutdown cleanup.       |
+| `CLOUD_RUN_SUPERVISOR_SHUTDOWN_DRAIN_MS`   | Optional  |         |             | Cloud run supervisor shutdown drain.         |
+| `CLOUD_WORKTREE_COMBINE_ENABLED`           | Optional  |         |             | Allows combining cloud worktrees.            |
+| `CLOUD_WORKTREE_CREATION_ENABLED`          | Optional  |         |             | Allows cloud worktree creation.              |
+| `WORKSPACE_FILES_ENABLED`                  | Optional  |         |             | Enables cloud workspace files on the server. |
 
 ### Internal jobs
 

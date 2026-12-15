@@ -18,6 +18,7 @@ import {
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import { markDesktopW5ReadCacheDirty } from './w5-read-cache-server';
 import { reconcileDaemonPluginDefaults } from '../lib/workspace-plugin-defaults';
+import { publishSidebarItemGroupsChangedElsewhere } from '../lib/sidebar-item-groups';
 
 const owner = new AbortController();
 
@@ -58,6 +59,7 @@ async function session(): Promise<DaemonWorktreeSettingsClient> {
     interfaceKind: 'desktop',
     grants: [
       'core.worktree.write',
+      'core.sidebar.write',
       'core.workspace.write',
       'core.workspace.retention.write',
       'core.workspace.cowork.write',
@@ -69,8 +71,9 @@ async function session(): Promise<DaemonWorktreeSettingsClient> {
 
 /**
  * After a save the daemon took or may have applied: the files it may have
- * written stop being served from main's read cache, and the desktop
- * structure is scheduled, before the IPC answers. The W5 commit-event bridge
+ * written stop being served from main's read cache, the windows refresh a
+ * worktree update's sidebar groups, and the desktop structure is scheduled,
+ * before the IPC answers. The W5 commit-event bridge
  * still refreshes registries when the event arrives.
  */
 export async function afterSave({
@@ -90,6 +93,14 @@ export async function afterSave({
   );
   if (operation === 'core.workspace.plugins.update')
     await reconcileDaemonPluginDefaults(workspaceId);
+  // The daemon may have reconciled or written the sidebar groups (CAN-9912
+  // Q5, B-1).
+  if (
+    operation === 'core.worktree.update' ||
+    operation === 'core.worktree.reorder' ||
+    operation.startsWith('core.sidebar.group.')
+  )
+    publishSidebarItemGroupsChangedElsewhere(workspaceId);
   scheduleDesktopStructureChanged(
     operation === 'core.workspace.cowork.update'
       ? 'structural.cowork-workspace'

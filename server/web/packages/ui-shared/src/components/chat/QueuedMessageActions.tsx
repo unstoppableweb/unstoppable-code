@@ -1,14 +1,24 @@
-import { memo, useId, type JSX, type ReactNode } from 'react';
+import {
+  memo,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type JSX,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
 import type {
   ChatTurnPhase,
   QueuedMessageRetryBlockedReason,
   SettingsHeldChange,
 } from '@canopy/protocol/remote-control/shell';
 import { PlayCircleIcon, RetryIcon, SteerIcon } from '../../icons';
-import { StopIcon, TrashIcon } from '../../icons/AppIcons';
+import { ArrowUpIcon, StopIcon, TrashIcon } from '../../icons/AppIcons';
 import { Tooltip } from '../../primitives/Tooltip';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { Button } from '../../primitives/Button';
+import { ConfirmDialog } from '../../primitives/ConfirmDialog';
 import { MessageEditBadge, type MessageEditHandler } from './MessageEditEntry';
 import { QueuedMessageSettingsHeldWarning } from './QueuedMessageSettingsHeldWarning';
 
@@ -34,7 +44,8 @@ export const QUEUED_MESSAGE_RETRY_BLOCKED_TOOLTIPS: Readonly<
 /**
  * Where the strip renders inside a queued-message bubble:
  * - `corner`: the hover Edit and Clear badges over the bubble surface.
- * - `footer`: the Steer, Interrupt, Retry and Run now pills under the bubble.
+ * - `footer`: the Steer, Interrupt, Retry and Run now pills under the bubble,
+ *   or a scheduled message's Change time, Cancel schedule and Send now.
  */
 export type QueuedMessageActionsPlacement = 'corner' | 'footer';
 
@@ -45,6 +56,202 @@ export type QueuedMessageActionsPlacement = 'corner' | 'footer';
  *   wraps on narrow panels.
  */
 export type QueuedMessageActionsVariant = 'popover' | 'badge';
+
+/**
+ * A one-time scheduled message's footer (CAN-8932). When passed to the footer
+ * placement it replaces every queued action: a scheduled row is not in the
+ * chat queue, so Steer, Interrupt, Try again and Run now never apply.
+ */
+export interface ScheduledMessageFooterDescriptor {
+  /**
+   * Identifies the pending occurrence (for example the automation id and its
+   * scheduled time). An open confirmation only sends the occurrence it opened
+   * for; a change here dismisses it.
+   */
+  readonly occurrenceKey: string;
+  /** The bubble's formatted send time (`Mon 9:00 AM`), or null without one. */
+  readonly sendTimeLabel: string | null;
+  /** Opens the time editor. Omitted when the message can't be edited here. */
+  readonly onChangeTime?: () => void;
+  /** Turns the schedule off without sending. */
+  readonly onCancelSchedule: () => void;
+  /** Sends the message now and consumes the scheduled occurrence. */
+  readonly onSendNow: () => void;
+  /**
+   * A foreground turn is streaming or dispatching: Send now queues behind it
+   * at once, so it skips the confirmation.
+   */
+  readonly turnRunning?: boolean;
+  /** An early send is in flight: Send now and its confirmation are disabled. */
+  readonly sendNowBusy?: boolean;
+}
+
+const SCHEDULED_SEND_NOW_MESSAGE =
+  "The message sends now and won't send again at its scheduled time.";
+
+interface OpenSendNowConfirmation {
+  readonly occurrenceKey: string;
+  readonly sendTimeLabel: string | null;
+  readonly ownerDocument: Document;
+}
+
+/**
+ * The scheduled-message footer: Change time, Cancel schedule, then Send now.
+ * Visible at rest, without hover or focus.
+ *
+ * `Change time` and `Cancel schedule` deliberately depart from the global
+ * Edit/Clear verbs: the reporter approved them for CAN-8932 because they name
+ * what each control does to the schedule, beside a Send now that sends.
+ */
+function ScheduledMessageFooter({
+  scheduled,
+  variant,
+}: {
+  readonly scheduled: ScheduledMessageFooterDescriptor;
+  readonly variant: QueuedMessageActionsVariant;
+}): JSX.Element {
+  const {
+    occurrenceKey,
+    sendTimeLabel,
+    onChangeTime,
+    onCancelSchedule,
+    onSendNow,
+    turnRunning = false,
+    sendNowBusy = false,
+  } = scheduled;
+  const [confirmation, setConfirmation] =
+    useState<OpenSendNowConfirmation | null>(null);
+  // Consumes one activation until the next commit, so a repeated click or
+  // Enter before the busy state renders can't send twice.
+  const activationConsumedRef = useRef(false);
+  // Where focus goes if this row is gone when the dialog closes.
+  const fallbackFocusRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    activationConsumedRef.current = false;
+  });
+
+  // A confirmation belongs to the occurrence and time it showed. A
+  // rescheduled, replaced or busy occurrence invalidates it; a foreground
+  // phase change alone does not.
+  const confirmationStale =
+    confirmation !== null &&
+    (sendNowBusy ||
+      confirmation.occurrenceKey !== occurrenceKey ||
+      confirmation.sendTimeLabel !== sendTimeLabel);
+  useEffect(() => {
+    if (confirmationStale) setConfirmation(null);
+  }, [confirmationStale]);
+
+  const sendOnce = (): void => {
+    if (activationConsumedRef.current || sendNowBusy) return;
+    activationConsumedRef.current = true;
+    onSendNow();
+  };
+
+  const handleSendNowClick = (event: MouseEvent<HTMLButtonElement>): void => {
+    if (sendNowBusy || activationConsumedRef.current) return;
+    if (turnRunning) {
+      sendOnce();
+      return;
+    }
+    const trigger = event.currentTarget;
+    trigger.focus({ preventScroll: true });
+    // A focusable container in the same chat and window, for when the row
+    // unmounts before the dialog closes.
+    fallbackFocusRef.current =
+      trigger.parentElement?.closest<HTMLElement>('[tabindex]') ?? null;
+    setConfirmation({
+      occurrenceKey,
+      sendTimeLabel,
+      ownerDocument: trigger.ownerDocument,
+    });
+  };
+
+  const handleConfirm = (): void => {
+    const opened = confirmation;
+    setConfirmation(null);
+    if (
+      opened === null ||
+      opened.occurrenceKey !== occurrenceKey ||
+      opened.sendTimeLabel !== sendTimeLabel
+    ) {
+      return;
+    }
+    sendOnce();
+  };
+
+  const changeTimeLabel = sendTimeLabel
+    ? `Change time for message sending ${sendTimeLabel}`
+    : 'Change time for scheduled message';
+  const cancelScheduleLabel = sendTimeLabel
+    ? `Cancel schedule for message sending ${sendTimeLabel}`
+    : 'Cancel schedule for scheduled message';
+  const sendNowLabel = sendTimeLabel
+    ? `Send now instead of ${sendTimeLabel}`
+    : 'Send now';
+  const shownConfirmation = confirmationStale ? null : confirmation;
+
+  return (
+    <div
+      className={
+        variant === 'badge'
+          ? 'flex flex-wrap justify-end gap-2 pt-1'
+          : 'flex justify-end gap-2 pt-1 pointer-coarse:gap-4'
+      }
+    >
+      {onChangeTime ? (
+        <Button
+          variant="secondary"
+          size="compact"
+          data-testid="scheduled-message-change-time"
+          aria-label={changeTimeLabel}
+          onClick={onChangeTime}
+        >
+          Change time
+        </Button>
+      ) : null}
+      <Button
+        variant="secondary"
+        size="compact"
+        data-testid="scheduled-message-cancel-schedule"
+        aria-label={cancelScheduleLabel}
+        onClick={onCancelSchedule}
+      >
+        Cancel schedule
+      </Button>
+      <Button
+        variant="secondary"
+        size="compact"
+        leadingIcon
+        data-testid="scheduled-message-send-now"
+        aria-label={sendNowLabel}
+        disabled={sendNowBusy}
+        onClick={handleSendNowClick}
+      >
+        <ArrowUpIcon size="sm" className="-my-1" />
+        Send now
+      </Button>
+      {shownConfirmation ? (
+        <ConfirmDialog
+          dataTestId="scheduled-message-send-now-dialog"
+          confirmTestId="scheduled-message-send-now-confirm"
+          title={
+            shownConfirmation.sendTimeLabel
+              ? `Send now instead of ${shownConfirmation.sendTimeLabel}?`
+              : 'Send this scheduled message now?'
+          }
+          message={SCHEDULED_SEND_NOW_MESSAGE}
+          confirmLabel="Send now"
+          confirmDisabled={sendNowBusy}
+          onConfirm={handleConfirm}
+          onCancel={() => setConfirmation(null)}
+          ownerDocument={shownConfirmation.ownerDocument}
+          restoreFocusRef={fallbackFocusRef}
+        />
+      ) : null}
+    </div>
+  );
+}
 
 export interface QueuedMessageActionsProps {
   readonly placement: QueuedMessageActionsPlacement;
@@ -116,7 +323,11 @@ export interface QueuedMessageActionsProps {
   readonly pending?: boolean;
   /** Another queued message is being edited: hides every action but Clear. */
   readonly anyEditing?: boolean;
-  readonly interruptDisabled?: boolean;
+  /**
+   * A one-time scheduled message (desktop only today). In the footer it
+   * replaces every queued action; the corner placement ignores it.
+   */
+  readonly scheduled?: ScheduledMessageFooterDescriptor;
   /** Accessible name for the Edit button. */
   readonly editLabel?: string;
   /** Accessible name for the Clear button. */
@@ -150,7 +361,7 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
   forceLocked,
   pending = false,
   anyEditing = false,
-  interruptDisabled = false,
+  scheduled,
   editLabel,
   cancelLabel = 'Clear queued message',
   cornerLeading,
@@ -198,6 +409,10 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
         ) : null}
       </div>
     );
+  }
+
+  if (scheduled) {
+    return <ScheduledMessageFooter scheduled={scheduled} variant={variant} />;
   }
 
   // Steer and Interrupt act on a running foreground turn. A host that reports
@@ -278,7 +493,6 @@ export const QueuedMessageActions = memo(function QueuedMessageActions({
           size="compact"
           data-testid="queued-message-interrupt"
           onClick={onInterrupt}
-          disabled={interruptDisabled}
         >
           <StopIcon
             data-testid="queued-message-interrupt-icon"

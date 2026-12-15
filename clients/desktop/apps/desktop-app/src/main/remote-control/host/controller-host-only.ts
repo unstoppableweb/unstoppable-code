@@ -38,9 +38,16 @@ type Position =
 /** The host-only keys a record at this position carries. */
 const HOST_ONLY_KEYS: Partial<Record<Position, readonly string[]>> = {
   tab: ['remoteTurnLatch', 'remoteTurnPendingBind'],
-  message: ['remoteInput'],
+  // The Bots that started an agent's input (CAN-10162).
+  message: ['remoteInput', 'botModeOrigins'],
   // The sender's name is display-only on this computer's held row (CAN-7947).
-  request: ['remoteInput', 'remoteSenderLabel', 'queuedPlanImplementation'],
+  request: [
+    'remoteInput',
+    'remoteSenderLabel',
+    'queuedPlanImplementation',
+    'botModeOrigins',
+    'legacyCodexEffort',
+  ],
   question: ['remoteAnswerTurnId'],
   // Who asked for a Queue (CAN-8457).
   'queue-intent': ['remote'],

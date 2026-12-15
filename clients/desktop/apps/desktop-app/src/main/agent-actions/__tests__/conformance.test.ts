@@ -282,6 +282,90 @@ jest.mock('../../app-advisor/watchers', () => {
   };
 });
 
+/**
+ * While `active`, the installed-item port's owner, admission and writes are
+ * stand-ins, so its approval runs alone; otherwise every call is real.
+ */
+const mockInstalledItems: {
+  active: boolean;
+  uninstall: jest.Mock;
+  forceRemoval: jest.Mock;
+} = {
+  active: false,
+  uninstall: jest.fn(),
+  forceRemoval: jest.fn(),
+};
+
+/** `actual`'s exports, with `overrides` used instead while stand-ins are active. */
+function mockWhileInstalledItemsActive(
+  actual: object,
+  overrides: Record<string, () => unknown>,
+): object {
+  const descriptors = Object.getOwnPropertyDescriptors(actual);
+  for (const [name, standIn] of Object.entries(overrides)) {
+    const real = descriptors[name];
+    descriptors[name] = {
+      enumerable: true,
+      get: (): unknown =>
+        mockInstalledItems.active
+          ? standIn()
+          : real?.get
+            ? real.get.call(actual)
+            : real?.value,
+    };
+  }
+  return Object.defineProperties({}, descriptors);
+}
+
+jest.mock('../../lib/project-owner', () =>
+  mockWhileInstalledItemsActive(
+    jest.requireActual<object>('../../lib/project-owner'),
+    {
+      resolveProjectSavedOwner: () => (): Promise<{ kind: 'personal' }> =>
+        Promise.resolve({ kind: 'personal' }),
+    },
+  ),
+);
+
+jest.mock('../../installed-items/installed-item-admission', () =>
+  mockWhileInstalledItemsActive(
+    jest.requireActual<object>(
+      '../../installed-items/installed-item-admission',
+    ),
+    {
+      installedItemMutationAdmission:
+        () =>
+        (context: unknown): Promise<object> =>
+          Promise.resolve({
+            requestedScope: context,
+            validateCurrent: (): Promise<void> => Promise.resolve(),
+          }),
+    },
+  ),
+);
+
+jest.mock('../../installed-items/installed-item-service', () =>
+  mockWhileInstalledItemsActive(
+    jest.requireActual<object>('../../installed-items/installed-item-service'),
+    {
+      canonicalUninstallTarget:
+        () =>
+        (target: unknown): Promise<unknown> =>
+          Promise.resolve(target),
+      installedItemService: () => ({
+        uninstall: mockInstalledItems.uninstall,
+      }),
+    },
+  ),
+);
+
+jest.mock('../../canopy-runtime/mcp-removal-dispatch', () =>
+  mockWhileInstalledItemsActive(
+    jest.requireActual<object>('../../canopy-runtime/mcp-removal-dispatch'),
+    { forceMcpRemovalThroughCore: () => mockInstalledItems.forceRemoval },
+  ),
+);
+
 import {
   AgentPortError,
   createSharedRunCommentsActionFamily,
@@ -343,7 +427,11 @@ import {
   createApprovalSession,
   type ApprovalSessionHandle,
 } from '../../approvals/approval-service';
-import { requestChatApproval } from '../../approvals/approval-session-registry';
+import {
+  reevaluatePendingApprovalsForChat,
+  requestChatApproval,
+} from '../../approvals/approval-session-registry';
+import { createDesktopInstalledItemsPort } from '../desktop-installed-items-port';
 import { createDesktopSharedRunCommentsPort } from '../desktop-shared-run-comments-port';
 import { createDesktopSharedArtifactsPort } from '../desktop-shared-artifacts-port';
 import { desktopAgentActionPorts } from '../desktop-host';
@@ -893,6 +981,7 @@ function makeDesktopHost(world: ConformanceWorld): {
       projectId: world.current.workspaceId,
       worktreeId: world.current.worktreeId,
       chatId: world.current.chatId,
+      chatTurn: true,
     },
   };
   const openedSettings: unknown[] = [];
@@ -1544,6 +1633,7 @@ describe('shared run comments desktop boundaries', () => {
             projectId,
             worktreeId: chat.worktreeId,
             chatId: chat.chatId,
+            chatTurn: true,
             provider: 'claude',
             workspaceRoot: process.cwd(),
             mode: options.mode ?? 'ask',
@@ -2219,6 +2309,552 @@ describe('shared run comments desktop boundaries', () => {
     ).resolves.toMatchObject({
       ok: true,
       result: { comments: { commentThreads: [] } },
+    });
+  });
+});
+
+// Both removals ask in the calling chat's own approval session, and always
+// ask, whatever the chat's mode (CAN-10224, D-4).
+describe('installed item removal approvals in the calling chat', () => {
+  const chat = {
+    projectId: 'removals-project',
+    worktreeId: 'removals-worktree',
+    chatId: 'removals-chat',
+  };
+  const SAVED_ALLOW_PROJECT = 'removals-saved-allow';
+  const sender = {
+    isCrashed: (): boolean => false,
+    isDestroyed: (): boolean => false,
+    send: jest.fn(),
+    mainFrame: { detached: false, isDestroyed: (): boolean => false },
+  };
+  const chatWindow = { isDestroyed: (): boolean => false, webContents: sender };
+  const responder = { id: 'webcontents:removals', owners: [sender] };
+  type Port = ReturnType<typeof createDesktopInstalledItemsPort>;
+  const removals = [
+    {
+      toolName: 'installed_items.uninstall',
+      write: (): jest.Mock => mockInstalledItems.uninstall,
+      run: (
+        port: Port,
+        call: AgentActionCall<CanopyInjectedToolRuntime>,
+      ): Promise<unknown> =>
+        port.uninstall(
+          { target: { kind: 'mcp-server', serverId: 'removals-server' } },
+          call,
+        ),
+    },
+    {
+      toolName: 'installed_items.force_mcp_removal',
+      write: (): jest.Mock => mockInstalledItems.forceRemoval,
+      run: (
+        port: Port,
+        call: AgentActionCall<CanopyInjectedToolRuntime>,
+      ): Promise<unknown> => {
+        const force = port.forceMcpRemoval;
+        if (!force) throw new Error('the desktop port has no forced removal');
+        return force(
+          {
+            serverId: 'removals-server',
+            mode: 'preserve-evidence',
+            inspectedState: '00000000-0000-4000-8000-000000000001',
+          },
+          call,
+        );
+      },
+    },
+  ] as const;
+
+  type Outcome = { ok: true } | { ok: false; code: string };
+  const settle = (promise: Promise<unknown>): Promise<Outcome> =>
+    promise.then(
+      (): Outcome => ({ ok: true }),
+      (error: unknown): Outcome => ({
+        ok: false,
+        code: error instanceof AgentPortError ? error.code : String(error),
+      }),
+    );
+  // Resolves with what the promise settled to, or 'still waiting'.
+  const within = <T>(promise: Promise<T>): Promise<T | 'still waiting'> =>
+    Promise.race([
+      promise,
+      new Promise<'still waiting'>((resolve) =>
+        setTimeout(() => resolve('still waiting'), 1_000),
+      ),
+    ]);
+
+  const sessions: ApprovalSessionHandle[] = [];
+  const controllers: AbortController[] = [];
+
+  function cards(): ApprovalRequestEvent[] {
+    return sender.send.mock.calls
+      .filter(([channel]) => channel === 'approval:request')
+      .map(([, payload]) => payload as ApprovalRequestEvent);
+  }
+
+  async function card(count = 1): Promise<ApprovalRequestEvent> {
+    for (let i = 0; i < 200 && cards().length < count; i += 1)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    const asked = cards()[count - 1];
+    if (!asked) throw new Error(`no approval card ${count}`);
+    return asked;
+  }
+
+  async function answer(
+    event: ApprovalRequestEvent,
+    behavior: 'allow' | 'deny',
+    stopTurn?: true,
+  ): Promise<void> {
+    await expect(
+      resolveApproval(
+        event.requestId,
+        { behavior, scope: 'once', ...(stopTurn ? { stopTurn } : {}) },
+        responder,
+        {
+          projectId: event.projectId,
+          worktreeId: chat.worktreeId,
+          chatId: chat.chatId,
+        },
+        event.policyRevision,
+      ),
+    ).resolves.toBe(true);
+  }
+
+  const other = { kind: 'tool', toolName: 'removals_other_tool' } as const;
+  const otherDisplay = {
+    title: 'Other',
+    details: { kind: 'tool', toolName: other.toolName, inputSummary: '{}' },
+  } as const;
+
+  // A widening releases cards only once its transcript receipt commits.
+  function acceptWideningReceipts(): jest.SpyInstance {
+    return jest
+      .spyOn(getChatStateService(), 'updateCompatibilityTab')
+      .mockResolvedValue({
+        updated: true,
+        tabsFile: { version: 1, tabs: [], activeTabId: chat.chatId },
+      });
+  }
+
+  function widenToFullAccess(): Promise<void> {
+    return reevaluatePendingApprovalsForChat(
+      chat.projectId,
+      chat.worktreeId,
+      chat.chatId,
+      'full-access',
+      'ask',
+    );
+  }
+
+  function setup(
+    removal: (typeof removals)[number],
+    options: {
+      projectId?: string;
+      windowOpen?: false;
+      mode?: ApprovalMode;
+      sessionRules?: ApprovalRule[];
+      liveSession?: false;
+      turnKnown?: false;
+      // The turn a managed Claude terminal is running for this chat.
+      terminalTurn?: string;
+    } = {},
+  ): {
+    session: ApprovalSessionHandle | undefined;
+    controller: AbortController;
+    dispatcher: { instruction: jest.Mock };
+    terminal: { interruptTurn: jest.Mock };
+    remove: () => Promise<Outcome>;
+  } {
+    const projectId = options.projectId ?? chat.projectId;
+    const getWindow = (): typeof chatWindow | null =>
+      options.windowOpen === false ? null : chatWindow;
+    const session =
+      options.liveSession === false
+        ? undefined
+        : createApprovalSession({
+            sessionKey: `removals-provider-${sessions.length}`,
+            projectId,
+            worktreeId: chat.worktreeId,
+            chatId: chat.chatId,
+            chatTurn: true,
+            provider: 'claude',
+            workspaceRoot: process.cwd(),
+            mode: options.mode ?? 'ask',
+            sessionRules: options.sessionRules ?? [],
+            getWindow,
+          });
+    if (session) sessions.push(session);
+    const controller = new AbortController();
+    controllers.push(controller);
+    const call: AgentActionCall<CanopyInjectedToolRuntime> = {
+      host: {
+        worktreeActionRuntime: {
+          projectId,
+          worktreeId: chat.worktreeId,
+          chatId: chat.chatId,
+          cwd: process.cwd(),
+          getWindow,
+        },
+      } as unknown as CanopyInjectedToolRuntime,
+      scope: {
+        workspaceId: projectId,
+        worktreeId: chat.worktreeId,
+        chatId: chat.chatId,
+      },
+      toolUseId: 'toolu_removal',
+      toolUseIdStable: true,
+      // As the desktop surface resolves it for these removals.
+      ...(options.turnKnown === false
+        ? {}
+        : { turnKey: `${chat.chatId}:removal-turn-1` }),
+      signal: controller.signal,
+    };
+    const dispatcher = { instruction: jest.fn(() => Promise.resolve({})) };
+    const terminal = {
+      runningTurnUserMessageId: jest.fn(() => options.terminalTurn),
+      interruptTurn: jest.fn(() => Promise.resolve()),
+    };
+    const port = createDesktopInstalledItemsPort({
+      runtime: () => dispatcher as unknown as DesktopCanopyDispatcher,
+      terminal: () => terminal,
+    });
+    return {
+      session,
+      controller,
+      dispatcher,
+      terminal,
+      remove: () => settle(removal.run(port, call)),
+    };
+  }
+
+  beforeAll(async () => {
+    await writeWorkspaceApprovals(SAVED_ALLOW_PROJECT, {
+      version: 1,
+      rules: removals.map(({ toolName }) => ({
+        id: `removals-saved-allow-${toolName}`,
+        behavior: 'allow' as const,
+        target: { kind: 'tool' as const, toolName },
+        createdAt: CREATED_AT,
+        origin: 'settings' as const,
+      })),
+    });
+  });
+
+  // The calling chat isn't in this world's chat state; pausing its turn
+  // while a card stands is chat state's own concern (CAN-5827).
+  let pause: jest.SpyInstance;
+  beforeEach(() => {
+    sender.send.mockClear();
+    resetApprovals();
+    mockInstalledItems.active = true;
+    mockInstalledItems.uninstall
+      .mockReset()
+      .mockResolvedValue({ success: true, removed: [], errors: [] });
+    mockInstalledItems.forceRemoval
+      .mockReset()
+      .mockResolvedValue({ serverId: 'removals-server', status: 'complete' });
+    pause = jest
+      .spyOn(getChatStateService(), 'commitTurnPause')
+      .mockResolvedValue(undefined);
+    setDesktopChatWaitPresence({
+      getMainWindow: () => chatWindow,
+      remoteControllerAttached: () => false,
+    });
+  });
+  afterEach(() => {
+    for (const controller of controllers.splice(0)) controller.abort();
+    for (const session of sessions.splice(0)) session.dispose();
+    resetApprovals();
+    mockInstalledItems.active = false;
+    pause.mockRestore();
+    setDesktopChatWaitPresence(null);
+  });
+
+  describe.each(removals)('$toolName', (removal) => {
+    it('asks in the chat window, then removes on allow', async () => {
+      const { remove } = setup(removal);
+      const removed = remove();
+      const asked = await card();
+      expect(asked.details).toMatchObject({
+        kind: 'tool',
+        toolName: removal.toolName,
+      });
+      // An always-asked removal offers no "always allow".
+      expect(asked.suggestedTarget).toBeUndefined();
+      expect(removal.write()).not.toHaveBeenCalled();
+      await answer(asked, 'allow');
+      expect(await within(removed)).toEqual({ ok: true });
+      expect(removal.write()).toHaveBeenCalledTimes(1);
+    });
+
+    it('removes nothing when the person declines, and stops no turn', async () => {
+      const { dispatcher, terminal, remove } = setup(removal);
+      const removed = remove();
+      await answer(await card(), 'deny');
+      expect(await within(removed)).toEqual({
+        ok: false,
+        code: 'authorization_conflict',
+      });
+      expect(removal.write()).not.toHaveBeenCalled();
+      expect(dispatcher.instruction).not.toHaveBeenCalled();
+      expect(terminal.interruptTurn).not.toHaveBeenCalled();
+    });
+
+    it('stops the calling turn, and only it, on Deny and stop, and removes nothing', async () => {
+      const { dispatcher, remove } = setup(removal);
+      const removed = remove();
+      await answer(await card(), 'deny', true);
+      expect(await within(removed)).toEqual({
+        ok: false,
+        code: 'authorization_conflict',
+      });
+      expect(removal.write()).not.toHaveBeenCalled();
+      expect(dispatcher.instruction).toHaveBeenCalledTimes(1);
+      expect(dispatcher.instruction).toHaveBeenCalledWith(
+        'core.chat.turn.cancel',
+        { chatId: chat.chatId, turnId: 'removal-turn-1', reason: 'user' },
+        expect.objectContaining({
+          caller: expect.objectContaining({
+            grants: ['core.chat.write'],
+          }) as unknown,
+        }),
+      );
+
+      // With no known calling turn there is nothing to name: refused, no Stop.
+      sender.send.mockClear();
+      resetApprovals();
+      const unknown = setup(removal, { turnKnown: false });
+      const refused = unknown.remove();
+      await answer(await card(), 'deny', true);
+      expect(await within(refused)).toEqual({
+        ok: false,
+        code: 'authorization_conflict',
+      });
+      expect(unknown.dispatcher.instruction).not.toHaveBeenCalled();
+      expect(removal.write()).not.toHaveBeenCalled();
+    });
+
+    it('stops a Claude terminal turn on Deny and stop through its terminal, and only that turn', async () => {
+      const { dispatcher, terminal, remove } = setup(removal, {
+        terminalTurn: 'removal-turn-1',
+      });
+      const removed = remove();
+      await answer(await card(), 'deny', true);
+      expect(await within(removed)).toEqual({
+        ok: false,
+        code: 'authorization_conflict',
+      });
+      expect(terminal.interruptTurn).toHaveBeenCalledWith({
+        projectId: chat.projectId,
+        worktreeId: chat.worktreeId,
+        chatId: chat.chatId,
+        userMessageId: 'removal-turn-1',
+      });
+      expect(dispatcher.instruction).not.toHaveBeenCalled();
+      expect(removal.write()).not.toHaveBeenCalled();
+
+      // The terminal running another turn: the native exact-turn Stop as before.
+      sender.send.mockClear();
+      resetApprovals();
+      const other = setup(removal, { terminalTurn: 'removal-turn-2' });
+      const refused = other.remove();
+      await answer(await card(), 'deny', true);
+      expect(await within(refused)).toMatchObject({ ok: false });
+      expect(other.terminal.interruptTurn).not.toHaveBeenCalled();
+      expect(other.dispatcher.instruction).toHaveBeenCalledWith(
+        'core.chat.turn.cancel',
+        { chatId: chat.chatId, turnId: 'removal-turn-1', reason: 'user' },
+        expect.anything(),
+      );
+      expect(removal.write()).not.toHaveBeenCalled();
+    });
+
+    it("withdraws the card when the chat's turn stops, and removes nothing", async () => {
+      const { session, remove } = setup(removal);
+      const removed = remove();
+      await card();
+      session?.invalidatePending?.();
+      expect(await within(removed)).toEqual({
+        ok: false,
+        code: 'authorization_conflict',
+      });
+      expect(removal.write()).not.toHaveBeenCalled();
+    });
+
+    it("leaves the chat's other approvals to the chat's own session while a card stands", async () => {
+      const { remove } = setup(removal, {
+        sessionRules: [
+          {
+            id: 'chat-allows-other',
+            behavior: 'allow',
+            target: other,
+            createdAt: CREATED_AT,
+            origin: 'prompt',
+          },
+        ],
+      });
+      const removed = remove();
+      const asked = await card();
+      const outcome = await within(
+        requestChatApproval(
+          chat.projectId,
+          chat.worktreeId,
+          chat.chatId,
+          other,
+          otherDisplay,
+        ),
+      );
+      expect(outcome).toMatchObject({ decision: 'allow' });
+      expect(cards()).toHaveLength(1);
+      await answer(asked, 'deny');
+      expect(await within(removed)).toEqual({
+        ok: false,
+        code: 'authorization_conflict',
+      });
+    });
+
+    it("keeps one attempt's card when another attempt of the same tool call settles", async () => {
+      const { remove } = setup(removal);
+      const first = remove();
+      const firstCard = await card();
+      const second = remove();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await answer(firstCard, 'allow');
+      expect(await within(first)).toEqual({ ok: true });
+      // The chat's session asks one card at a time: the second attempt's is next.
+      await answer(await card(2), 'allow');
+      expect(await within(second)).toEqual({ ok: true });
+      expect(removal.write()).toHaveBeenCalledTimes(2);
+    });
+
+    it("applies the chat's session deny rule over a saved allow rule", async () => {
+      const { remove } = setup(removal, {
+        projectId: SAVED_ALLOW_PROJECT,
+        windowOpen: false,
+        sessionRules: [
+          {
+            id: 'chat-denies-removal',
+            behavior: 'deny',
+            target: { kind: 'tool', toolName: removal.toolName },
+            createdAt: CREATED_AT,
+            origin: 'prompt',
+          },
+        ],
+      });
+      expect(await within(remove())).toEqual({
+        ok: false,
+        code: 'authorization_conflict',
+      });
+      expect(removal.write()).not.toHaveBeenCalled();
+      expect(cards()).toEqual([]);
+    });
+
+    it("asks whatever the chat's mode: Full Access still shows the card", async () => {
+      const { remove } = setup(removal, { mode: 'full-access' });
+      const removed = remove();
+      const asked = await card();
+      expect(removal.write()).not.toHaveBeenCalled();
+      await answer(asked, 'deny');
+      expect(await within(removed)).toEqual({
+        ok: false,
+        code: 'authorization_conflict',
+      });
+      expect(removal.write()).not.toHaveBeenCalled();
+    });
+
+    it('keeps the card standing when the chat widens to Full Access while it is up', async () => {
+      const receipt = acceptWideningReceipts();
+      try {
+        // An older session of the chat holds an ordinary card, which the
+        // widening must release: proof the release really ran.
+        const older = setup(removal).session;
+        const { session, remove } = setup(removal);
+        if (!older || !session) throw new Error('no chat sessions');
+        const released = within(older.check(other, otherDisplay));
+        await card();
+        const removed = remove();
+        const asked = await card(2);
+        expect(asked.details).toMatchObject({ toolName: removal.toolName });
+        older.setMode('full-access');
+        session.setMode('full-access');
+        await widenToFullAccess();
+        expect(await released).toMatchObject({ decision: 'allow' });
+        expect(await within(removed)).toBe('still waiting');
+        expect(removal.write()).not.toHaveBeenCalled();
+        await answer(asked, 'deny');
+        expect(await within(removed)).toEqual({
+          ok: false,
+          code: 'authorization_conflict',
+        });
+        expect(removal.write()).not.toHaveBeenCalled();
+      } finally {
+        receipt.mockRestore();
+      }
+    });
+
+    it('still asks when its turn in the queue comes after the chat widened to Full Access', async () => {
+      const receipt = acceptWideningReceipts();
+      try {
+        const { session, remove } = setup(removal);
+        if (!session) throw new Error('no chat session');
+        const released = within(
+          requestChatApproval(
+            chat.projectId,
+            chat.worktreeId,
+            chat.chatId,
+            other,
+            otherDisplay,
+          ),
+        );
+        await card();
+        // Queued behind the ordinary card: the chat asks one card at a time.
+        const removed = remove();
+        session.setMode('full-access');
+        await widenToFullAccess();
+        expect(await released).toMatchObject({ decision: 'allow' });
+        const asked = await card(2);
+        expect(asked.details).toMatchObject({ toolName: removal.toolName });
+        expect(removal.write()).not.toHaveBeenCalled();
+        await answer(asked, 'deny');
+        expect(await within(removed)).toEqual({
+          ok: false,
+          code: 'authorization_conflict',
+        });
+        expect(removal.write()).not.toHaveBeenCalled();
+      } finally {
+        receipt.mockRestore();
+      }
+    });
+
+    it('removes nothing for a chat with no live approval session', async () => {
+      const { remove } = setup(removal, { liveSession: false });
+      expect(await within(remove())).toEqual({
+        ok: false,
+        code: 'authorization_conflict',
+      });
+      expect(removal.write()).not.toHaveBeenCalled();
+      expect(cards()).toEqual([]);
+    });
+
+    it('removes nothing after a Stop, whether it lands while asking or right after the allow', async () => {
+      const asking = setup(removal);
+      const stopped = asking.remove();
+      await card();
+      asking.controller.abort();
+      expect(await within(stopped)).toMatchObject({ ok: false });
+      expect(removal.write()).not.toHaveBeenCalled();
+
+      sender.send.mockClear();
+      resetApprovals();
+      const approved = setup(removal);
+      const removed = approved.remove();
+      await answer(await card(), 'allow');
+      approved.controller.abort();
+      expect(await within(removed)).toEqual({
+        ok: false,
+        code: 'authorization_conflict',
+      });
+      expect(removal.write()).not.toHaveBeenCalled();
     });
   });
 });

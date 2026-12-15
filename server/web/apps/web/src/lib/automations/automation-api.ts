@@ -7,7 +7,9 @@ import {
   type SharedResourceOwnerRecord,
 } from '@/lib/shared-resources/shared-resource-auth';
 import {
+  SHARED_AUTOMATION_READER_VERSION,
   automationSharePath,
+  validatePipelinePluginPins,
   type SharedAutomationPublicShareInfo,
   validateSharedAutomationDocument,
   type AutomationShareOwner,
@@ -16,6 +18,7 @@ import {
   type SharedAutomationDocument,
   type SharedAutomationSummary,
 } from '@canopy/protocol/automations';
+import type { PinnedShareablePluginRef } from '@canopy/protocol/plugins';
 import type { Prisma } from '../../../generated/client';
 
 export const AUTOMATION_INCLUDE = {
@@ -147,8 +150,13 @@ export function toAutomationOwnerApi(
  */
 export function readStoredAutomationDocument(
   automation: Pick<AutomationRecord, 'rawAutomation'>,
+  readerVersion = 1,
 ): SharedAutomationDocument {
-  const result = validateSharedAutomationDocument(automation.rawAutomation);
+  // CAN-10044 rules A1/A4: only a pin-reading reader parses pins, so a bad
+  // stored pin never hides a share from earlier readers.
+  const result = validateSharedAutomationDocument(automation.rawAutomation, {
+    keepPluginPins: readerVersion >= SHARED_AUTOMATION_READER_VERSION,
+  });
   if (!result.ok) {
     throw new Error(`Stored automation document is invalid: ${result.error}`);
   }
@@ -212,9 +220,56 @@ export function toSharedAutomationDetail(
   automation: AutomationRecord,
   currentUser: CurrentCanopyApiUser,
   accessMode: ResourceAccessMode = 'standard',
+  readerVersion = 1,
 ): SharedAutomationDetail {
+  const document = readStoredAutomationDocument(automation, readerVersion);
   return {
     ...toSharedAutomationSummary(automation, currentUser, accessMode),
-    automation: readStoredAutomationDocument(automation),
+    automation: document,
+    ...(readerVersion >= SHARED_AUTOMATION_READER_VERSION
+      ? storedPipelinePluginPins(
+          automation.pipelinePluginPins,
+          document,
+          automation.contentHash,
+        )
+      : {}),
   };
+}
+
+/**
+ * CAN-10044 rule B1: what the pins column stores. The pins are kept with
+ * the content hash they were reviewed with.
+ */
+export function storedPipelinePluginPinsValue(
+  contentHash: string,
+  pins: PinnedShareablePluginRef[],
+): { contentHash: string; pins: PinnedShareablePluginRef[] } {
+  return { contentHash, pins };
+}
+
+/**
+ * CAN-10044 rules B1/A4: the stored workflow plugin pins a pin-reading
+ * reader gets beside the document. Checked as they are read: pins stored
+ * for other content (a writer that doesn't know the column changed it),
+ * pins that aren't valid, or a document that isn't a workflow give none,
+ * so that reader installs as an earlier one does.
+ */
+export function storedPipelinePluginPins(
+  value: unknown,
+  document: SharedAutomationDocument,
+  contentHash: string,
+): Pick<SharedAutomationDetail, 'pipelinePluginPins'> {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    !('contentHash' in value) ||
+    !('pins' in value) ||
+    value.contentHash !== contentHash ||
+    document.action.type !== 'worktree_pipeline'
+  )
+    return {};
+  const pins = validatePipelinePluginPins(value.pins);
+  return pins.ok && pins.value.length > 0
+    ? { pipelinePluginPins: pins.value }
+    : {};
 }

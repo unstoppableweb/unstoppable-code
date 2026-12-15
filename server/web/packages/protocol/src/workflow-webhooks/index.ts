@@ -106,20 +106,6 @@ export function isWorkflowWebhookTerminalState(
   return WORKFLOW_WEBHOOK_TERMINAL_STATES.has(state);
 }
 
-/**
- * States that hold the binding's one slot: from the moment the worker claims
- * a request to the moment its run settles. A paused or reconciling run keeps
- * the slot, so no second run starts while the first might still be live.
- */
-export const WORKFLOW_WEBHOOK_SLOT_STATES: ReadonlySet<WorkflowWebhookRunState> =
-  new Set([
-    'starting',
-    'running',
-    'needs_approval',
-    'waiting_for_input',
-    'reconciling',
-  ]);
-
 /** Why a queued request hasn't started. */
 export const WORKFLOW_WEBHOOK_QUEUE_REASONS = ['busy', 'offline'] as const;
 export type WorkflowWebhookQueueReason =

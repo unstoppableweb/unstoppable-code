@@ -19,6 +19,8 @@ import {
 } from '@canopy/core-runtime/node';
 import { createRecordedWorkerGitHosts } from '@canopy/core-runtime/node/git';
 import { withGitHomeCheckouts } from './git-home-checkout';
+import { daemonGitRecordFiles } from './git-no-follow-unlink';
+import { daemonFolderCommitAddon } from './companion-paths';
 import type { CanopyFramedConnection } from '@canopy/core-transport';
 import { CANOPY_IN_PROCESS_WORKER_TARGET_ID } from '@canopy/protocol/canopy-core';
 import {
@@ -137,6 +139,11 @@ export async function startCanopyDaemonWorker(
         arch: process.arch,
         git: inputs.git,
         writes: inputs.writes,
+        // CAN-9912 L6 (Ruling 20:24): the daemon's no-follow untracked unlink.
+        files: daemonGitRecordFiles({
+          os,
+          addonPath: daemonFolderCommitAddon(os),
+        }),
       }),
       {
         dataRoot,

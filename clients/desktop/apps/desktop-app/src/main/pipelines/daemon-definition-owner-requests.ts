@@ -31,22 +31,33 @@ import {
   type DaemonPipelineOwnerAnswer,
 } from './daemon-pipeline-owner';
 import {
+  pendingCompensation,
+  takeCompensationEffects,
   claimPendingDefinitionOwner,
   clearDefinitionOwnerInFlight,
   isDefinitionOwnerInFlight,
+  isOwnerlessDefinitionWrite,
   markDefinitionOwnerInFlight,
   pendingDefinitionOwner,
 } from './daemon-definition-pending-owners';
+import { recordRoutedPipelineEnabled } from './pipeline-enablement-commit';
+import {
+  isPipelineDefinitionClaimed,
+  openInstallDefinitionIds,
+  whenPipelineDefinitionRecovered,
+} from './pipeline-install-intents';
 import {
   deleteUserPipelineLocalMetadata,
   recordUserPipelineOwnerReported,
   userPipelineLocalMetadataIds,
 } from './pipeline-local-metadata-store';
 import {
+  copyPackageInstall,
   listPackageInstalls,
   removePackageInstall,
 } from './pipeline-package-service';
 import { pipelineResourceContextEnabled } from './resource-lanes';
+import { assertStoredPipelineContext } from './pipeline-install-context';
 
 /*
  * Electron main answers the definitions' owner requests (CAN-7522) for a
@@ -73,8 +84,73 @@ type PrecheckAnswer = Extract<
   { kind: 'definition.precheck' }
 >['answer'];
 
+type CopyPin = Extract<
+  WorkerPipelineOwnerResult,
+  { kind: 'definition.effects' }
+>['pinned'];
+
+type CopyOrigin = NonNullable<DefinitionAction['origin']>;
+
+const PACKAGE_MOVED = 'Source workflow no longer matches its installed package';
+
+async function packageInstallOf(
+  localPipelineId: string,
+): Promise<
+  Awaited<ReturnType<typeof listPackageInstalls>>[number] | undefined
+> {
+  return (await listPackageInstalls()).find(
+    (install) => install.localPipelineId === localPipelineId,
+  );
+}
+
+/** Whether `id`'s stored bytes are the ones `contentHash` pins. */
+function holdsPinnedBytes(id: string, contentHash: string): boolean {
+  const text = getStoredPipelineText(id);
+  return (
+    text.success &&
+    text.data !== undefined &&
+    hashPipelinePackageYaml(text.data) === contentHash
+  );
+}
+
+/**
+ * The pin of a copy's package-installed source (CAN-7590): the hash its
+ * install record pins, bound to the source, while the source still holds
+ * those bytes. A stored source with no install record has none.
+ */
+async function sourcePin(origin: CopyOrigin): Promise<CopyPin | 'moved'> {
+  if (origin.source !== 'user' && origin.source !== 'bundled') return undefined;
+  const record = await packageInstallOf(origin.definitionId);
+  if (!record) return undefined;
+  if (!holdsPinnedBytes(origin.definitionId, record.pipelineContentHash))
+    return 'moved';
+  return {
+    definitionId: origin.definitionId,
+    contentHash: record.pipelineContentHash,
+  };
+}
+
 function precheckResult(answer: PrecheckAnswer): WorkerPipelineHostResult {
   return { status: 'owner', value: { kind: 'definition.precheck', answer } };
+}
+
+/**
+ * A stored workflow a copy reads must be one the copy's workspace may use,
+ * as main's read of it checked before the daemon held the definitions
+ * (CAN-9910); one it may not is refused as a context mismatch.
+ */
+async function assertStoredCopyContext(
+  definitionId: string,
+  workspaceId: string | undefined,
+): Promise<void> {
+  try {
+    await assertStoredPipelineContext(definitionId, workspaceId);
+  } catch (error) {
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.contextMismatch',
+      error instanceof Error ? error.message : 'Workflow unavailable.',
+    );
+  }
 }
 
 async function precheck(
@@ -90,29 +166,84 @@ async function precheck(
         pipelineResourceContextEnabled()
       )
         await assertPersonalProjectCopy(action.scope.workspaceId);
+      // The daemon reads a stored source itself, so the copy's workspace
+      // check is made here, as main's own read of it made it (CAN-9910).
+      if (action.origin.source === 'user')
+        await assertStoredCopyContext(
+          action.origin.definitionId,
+          action.scope.workspaceId,
+        );
       const source = await readPipelineCopySource(
         action.origin,
         action.scope,
         signal,
       );
-      return precheckResult({ allowed: true, ...(source && { source }) });
+      const pinned = await sourcePin(action.origin);
+      if (pinned === 'moved')
+        return precheckResult({
+          allowed: false,
+          code: 'packageMismatch',
+          message: `${PACKAGE_MOVED}. Update or reinstall the package, then copy it again.`,
+        });
+      return precheckResult({
+        allowed: true,
+        ...(source && { source }),
+        ...(pinned && { pinned }),
+      });
+    }
+    // A share link (CAN-7524, precheck revision 3): the share flow already
+    // checked the share's context and audience, so a link on a definition
+    // runs its context check, as an edit does, and a clear only unlinks.
+    if (action.op === 'remoteClear') return precheckResult({ allowed: true });
+    if (action.op === 'remoteSet') {
+      if (action.definitionId === null)
+        throw new Error('A share link names its definition.');
+      await assertWritableContext(action.definitionId);
+      return precheckResult({ allowed: true });
     }
     if (action.definitionId === null)
       throw new Error('An edit or delete names its definition.');
-    await assertWritableContext(action.definitionId);
+    // The install journal undo this app sent puts back the state from before
+    // the install, so its context check is skipped (CAN-7524). Every other
+    // edit or delete runs it.
+    const compensation = pendingCompensation(
+      action.ownerKey,
+      action.definitionId,
+      action.op,
+    );
+    if (!compensation?.journal)
+      await assertWritableContext(action.definitionId);
+    if (compensation?.unlistedSha256)
+      return precheckResult({
+        allowed: true,
+        unlistedSha256: compensation.unlistedSha256,
+      });
+    if (!compensation) {
+      const installState = isPipelineDefinitionClaimed(action.definitionId)
+        ? 'installing'
+        : await whenPipelineDefinitionRecovered(action.definitionId);
+      if (installState !== 'ready' && installState !== 'removed')
+        throw new PipelineDefinitionSourceError(
+          'core.pipeline.sourceUnavailable',
+          "Couldn't save the workflow while its installation is pending.",
+        );
+    }
     return precheckResult({ allowed: true });
   } catch (error) {
     if (
       error instanceof PipelineDefinitionSourceError &&
       (error.code === 'core.pipeline.contextMismatch' ||
-        error.code === 'core.pipeline.definitionNotFound')
+        error.code === 'core.pipeline.definitionNotFound' ||
+        error.code === 'core.pipeline.sourceUnavailable')
     )
       return precheckResult({
         allowed: false,
         code:
           error.code === 'core.pipeline.contextMismatch'
             ? 'contextMismatch'
-            : 'definitionNotFound',
+            : error.code === 'core.pipeline.sourceUnavailable'
+              ? 'packageMismatch'
+              : 'definitionNotFound',
         message: error.message.slice(0, 1024),
       });
     throw error;
@@ -129,30 +260,95 @@ async function applyEffects(
   }
   const { definitionId } = action;
   if (definitionId === null) throw new Error('A write names its definition.');
-  if (action.phase === 'beforeCommit' && action.ownerKey !== undefined)
-    recordPendingOwner(action.ownerKey, definitionId);
-  else if (action.phase === 'afterCommit')
+  if (action.op === 'setEnabled') {
+    if (action.enabled === undefined)
+      throw new Error('A setEnabled names its state.');
+    await recordRoutedPipelineEnabled(
+      action.ownerKey,
+      definitionId,
+      action.enabled,
+    );
+    return;
+  }
+  if (action.phase === 'beforeCommit' && action.ownerKey !== undefined) {
+    assertOwnerRegistered(action.ownerKey, action.ownerRequired === true);
+    const compensation = pendingCompensation(
+      action.ownerKey,
+      definitionId,
+      action.op,
+    );
+    if (compensation) compensation.armed = true;
+    else recordPendingOwner(action.ownerKey, definitionId);
+  } else if (action.phase === 'afterCommit')
     clearDefinitionOwnerInFlight(definitionId);
   switch (action.op) {
     case 'upsert':
-      if (action.phase === 'afterCommit')
-        applyUserPipelineSaveEffects(definitionId);
+      if (action.phase !== 'afterCommit') return;
+      if (takeCompensationEffects(action.ownerKey, definitionId, action.op))
+        notifyDesktopInventoryChanged(['pipelines']);
+      else applyUserPipelineSaveEffects(definitionId);
       return;
     case 'import':
       if (action.phase === 'afterCommit')
         notifyDesktopInventoryChanged(['pipelines']);
       return;
     case 'delete':
-      if (action.phase === 'afterCommit')
-        await applyUserPipelineDeleteEffects(definitionId);
+      if (action.phase !== 'afterCommit') return;
+      if (takeCompensationEffects(action.ownerKey, definitionId, action.op))
+        notifyDesktopInventoryChanged(['pipelines']);
+      else await applyUserPipelineDeleteEffects(definitionId);
       return;
     case 'duplicate':
-      if (action.phase === 'beforeCommit' && action.origin)
+      // A copy refused before its commit leaves no package install.
+      if (action.phase === 'rollback') {
+        if (readDefinitionPresence(definitionId) === 'absent')
+          await removePackageInstall(definitionId);
+        return;
+      }
+      if (action.phase === 'beforeCommit' && action.origin) {
         await recordPipelineCopyOrigin(action.origin, definitionId);
-      else if (action.phase === 'afterCommit')
+        // A stored source's package install carries over before the copy
+        // commits (CAN-7590), so no committed copy lacks its record.
+        if (
+          action.origin.source === 'user' ||
+          action.origin.source === 'bundled'
+        ) {
+          await copyPackageInstall(action.origin.definitionId, definitionId);
+          // A run can drop the record before the copy holds the bytes it
+          // pins; the copy is refused for a resend rather than committed
+          // without it.
+          if (
+            (await packageInstallOf(action.origin.definitionId)) &&
+            !(await packageInstallOf(definitionId))
+          )
+            throw new PipelineDefinitionSourceError(
+              'core.pipeline.sourceUnavailable',
+              'The workflow copy lost its package install before it was saved.',
+            );
+        }
+      } else if (action.phase === 'afterCommit')
         notifyDesktopInventoryChanged(['pipelines']);
       return;
   }
+}
+
+/**
+ * A write main sent is marked as its own (CAN-7524, CAN-7729): its effect is
+ * refused, so nothing commits, unless main still holds what it registered
+ * for it, an owner or no owner to record. Lost on a restart, or gone once
+ * expired or released, it is resent with the same key. Another client's
+ * write is never marked.
+ */
+function assertOwnerRegistered(ownerKey: string, required: boolean): void {
+  if (
+    required &&
+    pendingDefinitionOwner(ownerKey) === undefined &&
+    !isOwnerlessDefinitionWrite(ownerKey)
+  )
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      'This app no longer holds the owner of the workflow change it sent, so nothing was changed. Try again.',
+    );
 }
 
 /**
@@ -219,7 +415,9 @@ function readDefinitionPresence(id: string): DefinitionPresence {
  * Each definition's absence is read from the store right before its
  * sidecar is removed, never inferred from a listing. A definition that can't
  * be read keeps everything, and the pass fails so the next attach asks
- * again. A withdrawn request stops before its next removal.
+ * again. A definition an open install names keeps all of them until the
+ * install settles (CAN-7524). A withdrawn request stops before its next
+ * removal.
  */
 export async function reconcileDaemonDefinitionOwnerState(
   signal: AbortSignal,
@@ -229,10 +427,20 @@ export async function reconcileDaemonDefinitionOwnerState(
     throw new Error(
       `The workflow list is ${status}, so nothing was reconciled.`,
     );
+  // A definition an open install names is mid-change: its install record,
+  // local metadata and other records are the install journal's to put back
+  // or finish (CAN-7524). The installs are read from their records on disk,
+  // so this holds at startup, before recovery has listed them.
+  const open = await openInstallDefinitionIds();
+  if (open === null)
+    throw new Error(
+      'An install record could not be read, so nothing was reconciled.',
+    );
   const unreadable = new Set<string>();
   // Each read and the removal it allows run with no await between them.
   const absent = (id: string): boolean => {
     signal.throwIfAborted();
+    if (open.has(id)) return false;
     const presence = readDefinitionPresence(id);
     if (presence === 'unreadable') unreadable.add(id);
     return presence === 'absent';
@@ -240,6 +448,7 @@ export async function reconcileDaemonDefinitionOwnerState(
 
   for (const install of await listPackageInstalls()) {
     const id = install.localPipelineId;
+    if (open.has(id)) continue;
     if (absent(id)) {
       // A bundled definition keeps its install; a user copy shadows it.
       if (getStoredPipelineIndexEntry(id, 'bundled') === null)
@@ -339,6 +548,57 @@ async function alone(run: () => Promise<void>): Promise<void> {
   return turn;
 }
 
+/**
+ * Finishes the package install of a resent copy this app sent (CAN-7590):
+ * carried over when a crash or an older build left the copy without it,
+ * taken back when the source no longer holds the bytes it pins. Answers the
+ * pin the copy's record holds now. A key this app holds no registration
+ * for, as for another client's copy, is refused.
+ */
+async function finishCopy(
+  action: Extract<DefinitionAction, { action: 'owner.definition.effects' }>,
+): Promise<CopyPin> {
+  const { origin, definitionId, ownerKey } = action;
+  if (!origin || definitionId === null || ownerKey === undefined)
+    throw new Error("A copy's finish names the copy, its source and its key.");
+  if (
+    pendingDefinitionOwner(ownerKey) === undefined &&
+    !isOwnerlessDefinitionWrite(ownerKey)
+  )
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      'This app did not send this workflow copy, so it was not finished.',
+    );
+  if (origin.source !== 'user' && origin.source !== 'bundled') return undefined;
+  if (!(await packageInstallOf(origin.definitionId))) return undefined;
+  const held = await packageInstallOf(definitionId);
+  if (held && holdsPinnedBytes(definitionId, held.pipelineContentHash))
+    return {
+      definitionId: origin.definitionId,
+      contentHash: held.pipelineContentHash,
+    };
+  await copyPackageInstall(origin.definitionId, definitionId);
+  const record = await packageInstallOf(definitionId);
+  if (!record) {
+    if (!(await packageInstallOf(origin.definitionId))) return undefined;
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      'The workflow copy lost its package install while it was finished.',
+    );
+  }
+  if (!holdsPinnedBytes(origin.definitionId, record.pipelineContentHash)) {
+    await removePackageInstall(definitionId);
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      PACKAGE_MOVED,
+    );
+  }
+  return {
+    definitionId: origin.definitionId,
+    contentHash: record.pipelineContentHash,
+  };
+}
+
 /** One definition owner request, answered (CAN-7522). */
 export async function answerDaemonDefinitionOwnerRequest(
   request: WorkerPipelineHostRequest,
@@ -352,8 +612,25 @@ export async function answerDaemonDefinitionOwnerRequest(
   if (action.action === 'owner.definition.effects') {
     if (action.op === 'reconcile')
       await alone(() => applyEffects(action, signal));
-    else await besideOtherRequests(() => applyEffects(action, signal));
+    else if (action.phase === 'finish') {
+      const pinned = await besideOtherRequests(() => finishCopy(action));
+      return {
+        result: {
+          status: 'owner',
+          value: { kind: 'definition.effects', ...(pinned && { pinned }) },
+        },
+      };
+    } else await besideOtherRequests(() => applyEffects(action, signal));
     return { result: EFFECTS_APPLIED };
+  }
+  // The daemon's reads of what only main reads (CAN-9910).
+  if (
+    action.action === 'owner.definition.sources' ||
+    action.action === 'owner.definition.visibility'
+  ) {
+    const { answerDaemonDefinitionOwnerRead } =
+      await import('./daemon-definition-owner-reads');
+    return { result: await answerDaemonDefinitionOwnerRead(action, signal) };
   }
   return {
     result: {

@@ -16,18 +16,20 @@ export const CLEARED_CLOUD_GATEWAY_KEY_FIELDS = {
 } as const;
 
 /**
- * Clear the cloud chats keys stored for an organization's gateway, for every
- * member or only `userId`, inside the caller's transaction. Used when the
- * gateway is removed, so a key saved for it cannot come back if the same URL
- * is added again. Members without a row need none.
+ * Clear the cloud chats keys stored for some of an organization's gateways,
+ * for every member, inside the caller's transaction. Used when a gateway is
+ * removed, so a key saved for it cannot come back if the same URL is added
+ * again; the organization's other gateways keep their keys. Members without a
+ * row need none.
  */
 export async function clearCloudGatewayKeyRows(
   tx: Prisma.TransactionClient,
   organizationId: number,
-  userId?: number,
+  gatewayIds: readonly string[],
 ): Promise<void> {
+  if (gatewayIds.length === 0) return;
   await tx.cloudAiGatewayKey.updateMany({
-    where: { organizationId, ...(userId === undefined ? {} : { userId }) },
+    where: { organizationId, gatewayId: { in: [...gatewayIds] } },
     data: { ...CLEARED_CLOUD_GATEWAY_KEY_FIELDS, revision: { increment: 1 } },
   });
 }

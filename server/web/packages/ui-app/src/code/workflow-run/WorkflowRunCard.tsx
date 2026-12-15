@@ -2,11 +2,12 @@
 
 import { useState, type ComponentProps, type JSX, type ReactNode } from 'react';
 import {
-  ControlButton,
   Surface,
   ThinkingSpinner,
+  TranscriptCard,
+  TranscriptCardFold,
 } from '@canopy/ui-shared/components';
-import { ChevronIcon, WorkflowIcon } from '@canopy/ui-shared/icons';
+import { WorkflowIcon } from '@canopy/ui-shared/icons';
 import {
   WorkflowRunView,
   type WorkflowAgentTranscriptRenderer,
@@ -52,51 +53,33 @@ export function WorkflowRunCard({
   const total = run?.agents.length ?? run?.agentCount ?? 0;
 
   return (
-    <div className="py-1 empty:hidden">
-      <Surface
+    <div className="py-1">
+      <TranscriptCard
         data-testid="workflow-block"
         data-tool-use-id={toolUseId}
         data-launched={launched ? 'true' : 'false'}
-        variant="subtle"
       >
-        <ControlButton
-          type="button"
-          onClick={() => setExpanded((prev) => !prev)}
-          aria-expanded={expanded}
-          presentation="workflow-chat-toggle"
+        <TranscriptCardFold
+          expanded={expanded}
+          onToggle={() => setExpanded((prev) => !prev)}
+          label={`${expanded ? 'Collapse' : 'Expand'} ${workflowName}`}
+          icon={<WorkflowIcon />}
+          title={workflowName}
+          detail={summary}
+          end={
+            isRunning || (launched && total > 0) ? (
+              <>
+                {isRunning && <ThinkingSpinner tone="accent" />}
+                {launched && total > 0 && (
+                  <span className="tabular-nums">
+                    {doneCount}/{total}
+                  </span>
+                )}
+              </>
+            ) : undefined
+          }
         >
-          <span className="flex-shrink-0">
-            <ChevronIcon open={expanded} />
-          </span>
-          <span className="flex-shrink-0 fg-special">
-            <WorkflowIcon />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="flex items-center gap-2">
-              <span className="text-xs font-semibold fg-primary/80">
-                Workflow
-              </span>
-              <span className="truncate text-xs fg-secondary">
-                {workflowName}
-              </span>
-              {isRunning && (
-                <ThinkingSpinner tone="accent" className="flex-shrink-0" />
-              )}
-            </span>
-            {summary && (
-              <span className="mt-0.5 block truncate text-2xs fg-secondary">
-                {summary}
-              </span>
-            )}
-          </span>
-          {launched && total > 0 && (
-            <span className="flex-shrink-0 text-2xs fg-secondary">
-              {doneCount}/{total}
-            </span>
-          )}
-        </ControlButton>
-        {expanded && (
-          <Surface variant="section" boundary="top" padding="section-compact">
+          <Surface variant="section" padding="section-compact">
             {detailsElsewhere ? (
               <div className="py-2 text-xs fg-secondary">
                 Workflow details are on the other computer.
@@ -114,9 +97,13 @@ export function WorkflowRunCard({
               />
             )}
           </Surface>
-        )}
-        {footer}
-      </Surface>
+        </TranscriptCardFold>
+        {footer ? (
+          <Surface variant="section" boundary="top">
+            {footer}
+          </Surface>
+        ) : null}
+      </TranscriptCard>
     </div>
   );
 }

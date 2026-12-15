@@ -20,8 +20,8 @@ export function automationOfferCardProps({
 }: AutomationOfferNoticeProps): SuggestionCardProps {
   return {
     testId,
-    title: 'Turn this into an automation?',
-    body: "You've run a similar task before. Make it an automation to run it on a schedule.",
+    title: 'Turn this into a workflow?',
+    body: "You've run a similar task before. Make it a workflow to run it on a schedule.",
     ...(onDismissForever
       ? {
           permanentDismiss: {
@@ -37,7 +37,7 @@ export function automationOfferCardProps({
       testId: `${testId}-dismiss`,
     },
     primaryAction: {
-      label: 'Create automation',
+      label: 'Create workflow',
       onClick: onCreate,
       testId: `${testId}-create`,
     },

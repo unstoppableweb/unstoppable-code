@@ -19,6 +19,7 @@ import {
   getRemoteControlTurnOutcomeSteps,
 } from '@canopy/app-state';
 import type { AgentArtifactReceiptV1 } from '@canopy/protocol/agent-artifacts';
+import { AgentSentRunsProvider } from '@canopy/ui-shared';
 import type {
   RemoteControlChatMessage,
   RemoteControlChatTurnGroup,
@@ -26,7 +27,6 @@ import type {
 import {
   ChatCopyAction,
   ChatToolStepGroup,
-  CollapsibleBlockBody,
   PlanCopyAction,
   CollapsedTurnSummary,
   getElapsedSecond,
@@ -37,6 +37,9 @@ import {
   parseAskUserQuestionTexts,
   TurnFooterReveal,
   TurnFooterRow,
+  TurnTextDrawingScope,
+  useTurnTextDrawing,
+  useLiveThinkingDue,
   WakeTurnBoundary,
   TurnWorkHeader,
   ToolApprovalWaitProvider,
@@ -52,7 +55,10 @@ import {
 } from '@canopy/ui-shared/components';
 import { ChatMessageView, normalizeChatMessageParts } from './ChatMessageView';
 import {
-  readPartText,
+  chatAgentSentRunText,
+  useChatAgentSentRunRows,
+} from './AgentSentRunFrame';
+import {
   ToolTurnSettledContext,
   useAskUserQuestionInteraction,
   useTurnWorkingStatus,
@@ -601,6 +607,15 @@ function TurnGroupViewImpl({
         : [...intermediates, ...finals]
     ).filter((message) => message !== trailingTimer),
   );
+  // Agent-sent steers group into runs among the rows the fold shows now;
+  // a step group or any other row ends a run.
+  const agentSentRows = useChatAgentSentRunRows(
+    cleanSegments.map((segment) =>
+      segment.kind === 'message' && segment.message.role === 'user'
+        ? segment.message
+        : null,
+    ),
+  );
   const lastCleanSegment = cleanSegments[cleanSegments.length - 1];
   const liveRun =
     !complete && lastCleanSegment?.kind === 'steps'
@@ -621,46 +636,55 @@ function TurnGroupViewImpl({
   // a step line above already says what the turn does.
   const liveLineInSteps =
     (!groupToolCalls || recentSteps) && lastCleanSegment?.kind === 'steps';
-  // Compact: one status line, always in the row under the turn, says what
-  // the turn does now. Its runs stay closed lines that only count their
-  // steps, so nothing changes place while the turn streams.
   const compact = groupToolCalls && !recentSteps;
-  // A paused turn is not working, so its row holds no "Thinking". Compact's
-  // status line stays: it is where a held call says it waits.
-  const timerRowHoldsNoLine =
-    liveLineInSteps ||
-    (!compact &&
-      isTurnTimerPaused({
-        pausedAt: timer.pausedAt,
-        resumedAt: timer.resumedAt,
-      }));
-  // The line opens to the run's latest thought, so thinking can be read
-  // while the turn runs without a row of its own coming and going.
-  const liveThoughts =
-    compact && liveRun
-      ? stepParts(liveRun)
-          .filter((part) => part.kind === 'thinking')
-          .map((part) => (isRecord(part.data) ? readPartText(part.data) : ''))
-          .filter((text) => text.trim() !== '')
-      : [];
-  const liveThought = liveThoughts[liveThoughts.length - 1];
+  // A paused turn is not working, so it shows no "Thinking".
+  const turnPaused = isTurnTimerPaused({
+    pausedAt: timer.pausedAt,
+    resumedAt: timer.resumedAt,
+  });
+  // Compact: one line a run, in the run's own place. The run the turn is
+  // adding to says what the turn does now (and where a held call says it
+  // waits); after a reply the same place reads "Thinking" until the next run
+  // takes it over, so the work never swaps a row under the turn for one
+  // inside it. The row under the turn then holds no line.
+  // A starting turn already reads "Starting…", and the transcript's own
+  // fallback row covers the gap before the turn's timer: one status at a time.
+  const liveLineAfterSteps =
+    compact &&
+    !showStarting &&
+    workingSlot == null &&
+    liveRun === undefined &&
+    !turnPaused;
+  // Compact names a run's line by what comes before it, not by its first
+  // step, so the "Thinking" line after a reply and the run that takes its
+  // place are one row: its held words, its wipe and its open state carry
+  // over when the first call arrives.
+  const lineKeyAfter = (index: number): string =>
+    `clean-run-after-${index === 0 ? 'start' : cleanSegments[index - 1].key}`;
+  const timerRowHoldsNoLine = compact || liveLineInSteps || turnPaused;
+  // Recent and Detailed: the "Thinking" line stands apart from the steps
+  // and shows only after a quiet moment with none running, so it does not
+  // flash between two quick calls. A wait the host names ("Compacting
+  // context…") shows at once.
+  const thinkingDue = useLiveThinkingDue(!complete && !stepShimmersOnScreen);
   const liveLine =
-    !complete && (compact || !stepShimmersOnScreen) ? (
-      // The timer row sits inside its message's text inset already.
+    !complete &&
+    (compact
+      ? liveLineAfterSteps
+      : thinkingDue || (workingStatus !== null && !stepShimmersOnScreen)) ? (
       <ChatToolStepGroup
+        // A line of its own after each reply, so the words it held for the
+        // run before never follow it down the turn.
+        key={
+          compact
+            ? lineKeyAfter(cleanSegments.length)
+            : `clean-live-${lastCleanSegment?.key ?? 'start'}`
+        }
         summary=""
-        inset={liveLineInSteps}
-        bareChildren
-        live={cleanLiveActivity(
-          compact ? liveRun : undefined,
-          workingStatus,
-          approvalWait,
-        )}
-      >
-        {liveThought ? (
-          <CollapsibleBlockBody content={liveThought} nested />
-        ) : null}
-      </ChatToolStepGroup>
+        // The timer row sits inside its message's text inset already.
+        inset={liveLineInSteps || compact}
+        live={cleanLiveActivity(undefined, workingStatus, approvalWait)}
+      />
     ) : null;
   // Read aloud reads the reply's prose, even on a plan turn (CAN-8467).
   const readAloud =
@@ -671,6 +695,9 @@ function TurnGroupViewImpl({
         text={replyCopyText}
       />
     ) : null;
+  // The reply is still typing in (Smooth streaming): its Copy and Read aloud
+  // wait, as the timer row's do.
+  const textDrawing = useTurnTextDrawing();
   const fallbackCopy =
     planCopy !== undefined ? (
       <PlanCopyAction
@@ -786,7 +813,12 @@ function TurnGroupViewImpl({
             )
           )}
 
-          <>
+          {/* Agent-sent steers group into runs among the rows the fold
+              shows now; a step group or any other row ends a run. */}
+          <AgentSentRunsProvider
+            rows={agentSentRows}
+            messageText={chatAgentSentRunText}
+          >
             {foldable && (
               <CollapsedTurnSummary
                 summary={summary}
@@ -802,7 +834,10 @@ function TurnGroupViewImpl({
                   : { elapsedMs: timer.elapsedMs })}
               />
             )}
-            {cleanSegments.map((segment) => {
+            {/* One keyed list, the line after the last reply at its end, so
+                that line is matched with the run that replaces it. */}
+            {[...cleanSegments, null].map((segment, index) => {
+              if (segment === null) return liveLineAfterSteps ? liveLine : null;
               if (segment.kind === 'message') {
                 return (
                   <ChatMessageView
@@ -842,15 +877,13 @@ function TurnGroupViewImpl({
               }
               // The line counts only the steps the window hides, so the
               // running step is said once, in its own row.
-              // Compact, on the running turn's last run: only the steps
-              // already done, and no line until one is; the status line
-              // says what runs now.
-              const settledOnly = compact && segment === liveRun;
               const done = describeCleanTurnSteps(
                 recent?.hidden ?? segment,
                 outcomeEvidence,
-                settledOnly,
               );
+              // Compact: the run the turn is adding to says what the turn
+              // does now, in the place its count takes once it is done.
+              const liveHere = compact && segment === liveRun;
               // A call reveal opens the folded line that holds the call.
               const holdsRevealedCall =
                 revealRequest !== undefined &&
@@ -862,21 +895,24 @@ function TurnGroupViewImpl({
                       part.data.toolUseId === revealRequest.toolUseId,
                   ),
                 );
-              // An empty line stays away, unless a reveal is opening it.
-              if (settledOnly && done.label === '' && !holdsRevealedCall)
-                return null;
               return (
                 <ChatToolStepGroup
-                  key={`clean-steps-${segment.key}`}
+                  key={
+                    compact ? lineKeyAfter(index) : `clean-steps-${segment.key}`
+                  }
                   summary={done.label}
                   trailingActivity={recent !== undefined ? liveLine : undefined}
                   failedCount={done.failed}
                   blockedCount={done.blocked}
                   collapsedStepCount={
-                    // Compact keeps a run one closed line, except a run
-                    // that only thought: its thoughts stay their own rows.
+                    // Compact keeps a run one closed line, except a finished
+                    // run that only thought: its thoughts stay their own
+                    // rows. The running turn's tail is a line even then, so
+                    // a thought never swaps a row for a line when the first
+                    // call follows it.
                     compact
-                      ? stepParts(segment).some(
+                      ? liveHere ||
+                        stepParts(segment).some(
                           (part) => part.kind !== 'thinking',
                         )
                         ? undefined
@@ -898,13 +934,22 @@ function TurnGroupViewImpl({
                   {...(recent !== undefined
                     ? { liveSteps: renderSteps(recent.shown) }
                     : {})}
+                  {...(liveHere
+                    ? {
+                        live: cleanLiveActivity(
+                          segment,
+                          workingStatus,
+                          approvalWait,
+                        ),
+                      }
+                    : {})}
                 >
                   {renderSteps(segment.messages)}
                 </ChatToolStepGroup>
               );
             })}
             {foldable && !isExpanded && visualHost && collapsedVisuals}
-          </>
+          </AgentSentRunsProvider>
 
           <TurnAgentArtifacts
             messages={assistantMessages}
@@ -952,20 +997,26 @@ function TurnGroupViewImpl({
               />
             )}
 
-            {!showStarting && workingSlot}
+            {/* Compact: a live run's line already says what the turn does,
+                so the transcript's fallback row steps aside for it. */}
+            {!showStarting &&
+              !(compact && liveRun !== undefined) &&
+              workingSlot}
 
             {/* Without a timer row, Copy, the actions and thumbs get a row of
           their own. */}
             {!inTimerRow &&
-              (actions || feedback || fallbackCopy) &&
+              (actions || feedback || (fallbackCopy && !textDrawing)) &&
               !!complete && (
                 <TurnFooterRow
                   variant="actions"
                   data-testid="chat-turn-actions"
                 >
                   <>
-                    {fallbackCopy}
-                    {readAloud}
+                    {/* Like the timer row's, Copy and Read aloud wait until
+                        the reply has finished typing in. */}
+                    {textDrawing ? null : fallbackCopy}
+                    {textDrawing ? null : readAloud}
                     <TurnFooterReveal
                       completed={complete}
                       completionStatus={outcome}
@@ -1057,5 +1108,16 @@ function readTurnHeaderTimer(data: unknown): {
   };
 }
 
-/** Memoized so settled turn groups skip re-render during streaming (CLAUDE.md). */
-export const TurnGroupView = memo(TurnGroupViewImpl);
+/**
+ * Memoized so settled turn groups skip re-render during streaming (CLAUDE.md).
+ * The scope lets the turn's footer wait for a reply that is still typing in.
+ */
+export const TurnGroupView = memo(function TurnGroupView(
+  props: TurnGroupViewProps,
+): JSX.Element {
+  return (
+    <TurnTextDrawingScope>
+      <TurnGroupViewImpl {...props} />
+    </TurnTextDrawingScope>
+  );
+});

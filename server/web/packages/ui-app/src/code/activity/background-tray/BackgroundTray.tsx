@@ -281,16 +281,15 @@ export function BackgroundTray({
   const tab = presentation === 'tab' || grouped;
   // A tab or the work pills report their card's state here; the drawer's
   // own list shares the composer drawer's open state, so it stays as the
-  // user left it across sends, chats, tabs and worktrees.
+  // user left it across sends, chats, tabs and worktrees. It lists running
+  // work, so it opens only when Running is the kind the user chose, never
+  // for another kind such as Queued (composer-work-drawer-open.ts).
   const [cardExpanded, setCardExpanded] = useState(false);
   const sharedOpenKind = useComposerWorkDrawerOpenKind();
-  const expandedState = tab ? cardExpanded : sharedOpenKind !== null;
+  const expandedState = tab ? cardExpanded : sharedOpenKind === 'running';
   const setExpanded = (next: boolean): void => {
     if (tab) setCardExpanded(next);
-    else
-      setComposerWorkDrawerOpenKind(
-        next ? (sharedOpenKind ?? 'running') : null,
-      );
+    else setComposerWorkDrawerOpenKind(next ? 'running' : null);
   };
   // In a tab the list is the whole surface, so it is always open.
   const expanded = grouped ? expandedState : tab || expandedState;

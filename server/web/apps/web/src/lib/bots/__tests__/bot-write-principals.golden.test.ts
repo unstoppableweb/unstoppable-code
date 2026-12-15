@@ -12,6 +12,11 @@
  * before it reads the body or calls the Bot service, so none of them can
  * create, own, share or publish a Bot. A person writes as before, and reads
  * stay open: a guest still lists its (empty) Bots.
+ *
+ * Bot pictures for Slack: only a signed-in person stores a Bot's image
+ * avatar with their profile pictures (`POST /bots/avatars`). It is stored
+ * as a PNG keyed by its content hash under their own profile pictures,
+ * after the profile picture safety check, and a repeat upload finds it.
  */
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
@@ -20,6 +25,11 @@ jest.mock('@/lib/share-analytics/share-analytics-service', () => ({
 }));
 jest.mock('@/lib/observability/api-route', () => ({
   v1Route: (_name: string, handler: unknown) => handler,
+}));
+// The public share route's brand check passes; it is not what these test.
+jest.mock('@/lib/brand', () => ({
+  ...jest.requireActual<object>('@/lib/brand'),
+  requireBrandForRoute: () => Promise.resolve({}),
 }));
 
 let mockUser: Record<string, unknown> = {};
@@ -38,7 +48,53 @@ const mockService = {
   deleteSharedBot: jest.fn(),
   publishBotPublicShare: jest.fn(),
   revokeBotPublicShare: jest.fn(),
+  storeBotAvatarImage: jest.fn(),
 };
+/** The private and public stores, and what the safety check saw. */
+const mockStores = {
+  private: new Map<string, Buffer>(),
+  public: new Map<string, Buffer>(),
+};
+const mockModeration: { safe: boolean; keys: string[] } = {
+  safe: true,
+  keys: [],
+};
+jest.mock('@/lib/object-storage', () => ({
+  getObjectStore: (name: 'private' | 'public') =>
+    Promise.resolve({
+      head: (key: string) => {
+        const bytes = mockStores[name].get(key);
+        return bytes === undefined
+          ? Promise.reject(Object.assign(new Error('missing'), { code: 404 }))
+          : Promise.resolve({ sizeBytes: bytes.byteLength });
+      },
+      put: (key: string, bytes: Uint8Array) => {
+        mockStores[name].set(key, Buffer.from(bytes));
+        return Promise.resolve();
+      },
+      publicUrl: (key: string) => `https://storage.test/${key}`,
+    }),
+}));
+jest.mock('@/lib/uploads/gcs-storage', () => ({
+  moderateAndPublish: (key: string) => {
+    mockModeration.keys.push(key);
+    const bytes = mockStores.private.get(key);
+    mockStores.private.delete(key);
+    if (!mockModeration.safe || bytes === undefined) {
+      return Promise.resolve({ isSafe: false });
+    }
+    mockStores.public.set(key, bytes);
+    return Promise.resolve({
+      isSafe: true,
+      url: `https://storage.test/${key}`,
+    });
+  },
+}));
+jest.mock('@/lib/bots/bot-avatar-image', () => ({
+  ...jest.requireActual<object>('@/lib/bots/bot-avatar-image'),
+  storeBotAvatarImage: (...args: unknown[]) =>
+    mockService.storeBotAvatarImage(...args),
+}));
 jest.mock('@/lib/bots/bot-service', () => ({
   ...jest.requireActual<object>('@/lib/bots/bot-service'),
   listSharedBots: (...args: unknown[]) => mockService.listSharedBots(...args),
@@ -63,7 +119,11 @@ import * as keyedFenceRoute from '@/app/api/v1/bots/keyed/[createKey]/route';
 import * as publicShareRoute from '@/app/api/v1/bots/[botId]/public-share/route';
 import * as reviewedBotRoute from '@/app/api/v1/bots/[botId]/reviewed/route';
 import * as reviewedPublicShareRoute from '@/app/api/v1/bots/[botId]/public-share/reviewed/route';
+import * as publicSnapshotRoute from '@/app/api/v1/[brandNamespace]/public-shares/bots/[externalId]/route';
+import * as botAvatarsRoute from '@/app/api/v1/bots/avatars/route';
 import { createHash } from 'crypto';
+import sharp from 'sharp';
+import { isOwnBotAvatarKey } from '@/lib/uploads/gcs-config';
 import { prisma } from '@/lib/prisma';
 import type * as BotService from '@/lib/bots/bot-service';
 import {
@@ -71,8 +131,20 @@ import {
   serializeSharedBotForHash,
   sharedBotIdForCreateKey,
   SHARED_BOT_CREATE_STOPPED_CODE,
+  SHARED_BOT_READER_VERSION_HEADER,
+  BOT_AVATAR_IMAGE_REFUSED,
+  validateSharedBotDocument,
   type SharedBotDocument,
 } from '@canopy/protocol/bots';
+import { BotAgentGlyphSchema } from '@canopy/protocol/canopy-core';
+import * as agentsRoute from '@/app/api/v1/[brandNamespace]/agents/route';
+import * as agentRoute from '@/app/api/v1/[brandNamespace]/agents/[agentId]/route';
+import * as publicAgentRoute from '@/app/api/v1/[brandNamespace]/public-shares/agents/[externalId]/route';
+import {
+  serializeSharedAgentForHash,
+  type SharedAgentDocument,
+} from '@canopy/protocol/agents';
+import { SHARED_AGENT_READER_VERSION_HEADER } from '@canopy/protocol/canopy-core';
 
 const BOT_ID = 'bot_01m989c9m0zc6vwdz24r4730bx';
 const BASE = 'https://canopy.test/api/v1/bots';
@@ -106,6 +178,8 @@ interface Write {
   service: keyof typeof mockService;
   call: () => Promise<Response>;
   ok: number;
+  /** Who the service is called for; the person by default. */
+  caller?: (user: Record<string, unknown>) => unknown;
 }
 
 const body = () => JSON.stringify({ bot: {}, shareScope: 'private' });
@@ -206,6 +280,19 @@ const WRITES: Write[] = [
       ),
     ok: 204,
   },
+  {
+    name: 'POST /bots/avatars',
+    service: 'storeBotAvatarImage',
+    call: () =>
+      botAvatarsRoute.POST(
+        new Request(`${BASE}/avatars`, {
+          method: 'POST',
+          body: JSON.stringify({ mediaType: 'image/png', data: 'AAAA' }),
+        }),
+      ),
+    ok: 200,
+    caller: (user) => user.externalId,
+  },
 ];
 
 beforeEach(() => {
@@ -221,6 +308,10 @@ beforeEach(() => {
   mockService.deleteSharedBot.mockResolvedValue(undefined);
   mockService.publishBotPublicShare.mockResolvedValue({ url: 'u' });
   mockService.revokeBotPublicShare.mockResolvedValue(undefined);
+  mockService.storeBotAvatarImage.mockResolvedValue({
+    ok: true,
+    body: { url: 'https://storage.test/bots/a.png' },
+  });
 });
 
 describe.each(PRINCIPALS)('%s', (_label, principal) => {
@@ -258,7 +349,9 @@ describe('a signed-in person', () => {
       const response = await write.call();
       expect(response.status).toBe(write.ok);
       expect(mockService[write.service]).toHaveBeenCalledTimes(1);
-      expect(mockService[write.service].mock.calls[0]?.[0]).toBe(mockUser);
+      expect(mockService[write.service].mock.calls[0]?.[0]).toBe(
+        write.caller === undefined ? mockUser : write.caller(mockUser),
+      );
     },
   );
 });
@@ -625,6 +718,152 @@ describe('the reviewed version is compared under the row lock (CAN-9525)', () =>
       });
       expect(late.status).toBe(409);
     });
+
+    describe('a retry of an update that already saved is not a conflict (CAN-9583)', () => {
+      const edited = { ...document, instructions: 'Be brief.' };
+      const others = { ...document, instructions: 'Be thorough.' };
+      const hashOf = (bot: SharedBotDocument) =>
+        createHash('sha256')
+          .update(serializeSharedBotForHash(bot))
+          .digest('hex');
+      const reviewed = {
+        expectedContentHash: HASH,
+        expectedUpdatedAt: T1,
+        expectedPublicShareId: LINK.externalId,
+      };
+      const original = (body: object) =>
+        botRoute.PUT(
+          new Request(`${BASE}/${SHARED_ID}`, {
+            method: 'PUT',
+            body: JSON.stringify(body),
+          }),
+          at(),
+        );
+      // The whole stored row, so each retry runs against what the first
+      // try really left.
+      let row: Omit<ReturnType<typeof locked>, 'publicShare'> & typeof stored;
+      const writes = () =>
+        tx.customBot.updateMany.mock.calls.length +
+        tx.customBot.update.mock.calls.length +
+        tx.customBotPublicShare.updateMany.mock.calls.length +
+        tx.customBotPublicShare.upsert.mock.calls.length;
+
+      beforeEach(() => {
+        row = { ...locked(), publicShare: LINK };
+        tx.customBot.findUnique.mockImplementation(() => Promise.resolve(row));
+        tx.customBot.update.mockImplementation(
+          (args: { data: Partial<typeof row> }) => {
+            row = { ...row, ...args.data };
+            return Promise.resolve({});
+          },
+        );
+        tx.customBot.updateMany.mockImplementation(
+          (args: { data: Partial<typeof row> }) => {
+            row = { ...row, ...args.data };
+            return Promise.resolve({ count: 1 });
+          },
+        );
+        // A content update pins the new version to the link.
+        tx.customBotPublicShare.updateMany.mockImplementation(
+          (args: { data: { pinnedContentHash: string } }) => {
+            const link = row.publicShare;
+            if (link === null) return Promise.resolve({ count: 0 });
+            const { pinnedContentHash } = args.data;
+            row = { ...row, publicShare: { ...link, pinnedContentHash } };
+            return Promise.resolve({ count: 1 });
+          },
+        );
+        tx.customBotPublicShare.deleteMany.mockImplementation(() => {
+          const count = row.publicShare === null ? 0 : 1;
+          row = { ...row, publicShare: null };
+          return Promise.resolve({ count });
+        });
+      });
+
+      it('on either route it returns the stored Bot at its stored revision, and writes nothing', async () => {
+        expect((await update({ bot: edited, ...reviewed })).status).toBe(200);
+        expect(row.contentHash).toBe(hashOf(edited));
+        const saved = row;
+        const before = writes();
+        for (const replay of [
+          () => update({ bot: edited, ...reviewed }),
+          () => original({ bot: edited, expectedContentHash: HASH }),
+          () => original({ bot: edited, expectedUpdatedAt: T1 }),
+        ]) {
+          const response = await replay();
+          expect(response.status).toBe(200);
+          expect(await response.json()).toEqual(
+            expect.objectContaining({
+              bot: edited,
+              contentHash: hashOf(edited),
+              updatedAt: saved.updatedAt.toISOString(),
+              publicShare: expect.objectContaining({ upToDate: true }),
+            }),
+          );
+        }
+        expect(row).toBe(saved);
+        expect(writes()).toBe(before);
+      });
+
+      it('after an audience write and a revoke it shows the Bot as it is now, and no link comes back', async () => {
+        expect((await update({ bot: edited, ...reviewed })).status).toBe(200);
+        expect(
+          (await original({ bot: edited, shareScope: 'private' })).status,
+        ).toBe(200);
+        expect((await revoke()).status).toBe(204);
+        const saved = row;
+        const before = writes();
+        const response = await update({ bot: edited, ...reviewed });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual(
+          expect.objectContaining({
+            publicShare: null,
+            updatedAt: saved.updatedAt.toISOString(),
+          }),
+        );
+        expect(row).toBe(saved);
+        expect(writes()).toBe(before);
+      });
+
+      it('other content saved in between is still a conflict, also after an audience write and a revoke', async () => {
+        expect((await update({ bot: edited, ...reviewed })).status).toBe(200);
+        expect((await original({ bot: others })).status).toBe(200);
+        expect((await update({ bot: edited, ...reviewed })).status).toBe(409);
+        expect(
+          (await original({ bot: others, shareScope: 'private' })).status,
+        ).toBe(200);
+        expect((await update({ bot: edited, ...reviewed })).status).toBe(409);
+        expect((await revoke()).status).toBe(204);
+        expect((await update({ bot: edited, ...reviewed })).status).toBe(409);
+        expect(row.contentHash).toBe(hashOf(others));
+      });
+
+      it('a retry that names an audience or revokes a link keeps the version check', async () => {
+        expect((await update({ bot: edited, ...reviewed })).status).toBe(200);
+        const saved = row;
+        for (const more of [
+          { shareScope: 'private' },
+          {
+            revokePublicShare: { externalId: LINK.externalId, updatedAt: T1 },
+          },
+        ]) {
+          const response = await update({ bot: edited, ...reviewed, ...more });
+          expect(response.status).toBe(409);
+        }
+        expect(row).toBe(saved);
+      });
+
+      it('a caller who can no longer edit the Bot is refused before it', async () => {
+        expect((await update({ bot: edited, ...reviewed })).status).toBe(200);
+        mockUser = person({ id: 8, externalId: 'user-8' });
+        tx.user.findUnique.mockResolvedValue({
+          id: 8,
+          organizationUsers: [],
+          organizationTeamUsers: [],
+        });
+        expect((await update({ bot: edited, ...reviewed })).status).toBe(404);
+      });
+    });
   });
 
   describe('rule Q′: a create key is claimed once, forever', () => {
@@ -877,5 +1116,620 @@ describe('the reviewed version is compared under the row lock (CAN-9525)', () =>
       expect(tx.customBot.create).not.toHaveBeenCalled();
       expect(claims.size).toBe(0);
     });
+  });
+});
+
+/**
+ * CAN-9947: a shared Bot's image avatar reaches only a reader that says it
+ * reads images. Every client before it parses strictly, so it gets the
+ * stored document with the default mark, and the hash of exactly that
+ * document, which it recomputes and compares before it installs.
+ */
+describe('a shared Bot with an image avatar is served by reader version (CAN-9947)', () => {
+  const service = jest.requireActual<typeof BotService>(
+    '@/lib/bots/bot-service',
+  );
+  const SHARED_ID = '22222222-2222-4222-8222-222222222222';
+  const T0 = '2026-12-07T09:00:00.000Z';
+  // A PNG signature and a 64x64 IHDR chunk: what the image check reads.
+  const png = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png);
+  png.writeUInt32BE(13, 8);
+  png.write('IHDR', 12, 'latin1');
+  png.writeUInt32BE(64, 16);
+  png.writeUInt32BE(64, 20);
+  const stored: SharedBotDocument = {
+    version: SHARED_BOT_DOCUMENT_VERSION,
+    id: BOT_ID,
+    name: 'Crab',
+    description: null,
+    glyph: {
+      kind: 'image',
+      mediaType: 'image/png',
+      data: png.toString('base64'),
+    },
+    instructions: 'Help.',
+    plugins: [],
+    routines: [],
+  };
+  const hashOf = (document: SharedBotDocument): string =>
+    createHash('sha256')
+      .update(serializeSharedBotForHash(document))
+      .digest('hex');
+  const STORED_HASH = hashOf(stored);
+  const row = () => ({
+    id: 1,
+    externalId: SHARED_ID,
+    name: stored.name,
+    description: null,
+    contentHash: STORED_HASH,
+    createdAt: new Date(T0),
+    updatedAt: new Date(T0),
+    createdByUserId: 7,
+    ownerType: 'USER',
+    ownerUserId: 7,
+    ownerOrganizationTeamId: null,
+    ownerOrganizationId: null,
+    sharedByUserId: null,
+    createdByUser: { externalId: 'user-7', name: null, email: null },
+    ownerUser: { externalId: 'user-7', name: null },
+    ownerOrganizationTeam: null,
+    ownerOrganization: null,
+    publicShare: null,
+    rawBot: stored,
+  });
+  const headersFor = (reader: string | null): HeadersInit =>
+    reader === null ? {} : { [SHARED_BOT_READER_VERSION_HEADER]: reader };
+  /** What a client before CAN-9947 accepts: the glyph kinds it knows. */
+  const oldClientReads = (document: unknown): boolean => {
+    const checked = validateSharedBotDocument(document);
+    return (
+      checked.ok &&
+      BotAgentGlyphSchema.safeParse(checked.document.glyph).success
+    );
+  };
+
+  beforeEach(() => {
+    mockUser = person();
+    mockService.getSharedBot.mockImplementation(service.getSharedBot);
+    Object.assign(prisma, {
+      customBot: { findUnique: () => Promise.resolve(row()) },
+      customBotPublicShare: {
+        findFirst: () =>
+          Promise.resolve({
+            bot: { externalId: SHARED_ID },
+            pinnedBot: stored,
+            pinnedContentHash: STORED_HASH,
+            updatedAt: new Date(T0),
+            publishedByUser: null,
+          }),
+      },
+    });
+  });
+
+  async function read(
+    route: 'detail' | 'public',
+    reader: string | null,
+  ): Promise<{ bot: SharedBotDocument; contentHash: string }> {
+    const response =
+      route === 'detail'
+        ? await botRoute.GET(
+            new Request(`${BASE}/${SHARED_ID}`, {
+              headers: headersFor(reader),
+            }),
+            { params: Promise.resolve({ botId: SHARED_ID }) },
+          )
+        : await publicSnapshotRoute.GET(
+            new Request(
+              `https://canopy.test/api/v1/canopy/public-shares/bots/${SHARED_ID}`,
+              { headers: headersFor(reader) },
+            ),
+            {
+              params: Promise.resolve({
+                brandNamespace: 'canopy',
+                externalId: SHARED_ID,
+              }),
+            },
+          );
+    expect(response.status).toBe(200);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- the route's JSON reply, checked by the assertions below.
+    return response.json();
+  }
+
+  it.each(['detail', 'public'] as const)(
+    'the %s read serves the image to a version 2 reader, with the stored hash',
+    async (route) => {
+      const served = await read(route, '2');
+      expect(served.bot).toEqual(stored);
+      expect(served.contentHash).toBe(STORED_HASH);
+    },
+  );
+
+  it.each(['detail', 'public'] as const)(
+    'the %s read serves an older reader the default mark, with the hash of what it serves, which that reader accepts',
+    async (route) => {
+      for (const reader of [null, '1', 'two', '2.0']) {
+        const served = await read(route, reader);
+        expect(served.bot).toEqual({ ...stored, glyph: { kind: 'default' } });
+        expect(served.contentHash).toBe(hashOf(served.bot));
+        expect(served.contentHash).not.toBe(STORED_HASH);
+        expect(oldClientReads(served.bot)).toBe(true);
+      }
+      // The stored document itself is one an older reader refuses.
+      expect(oldClientReads(stored)).toBe(false);
+    },
+  );
+
+  it('a write reviewed at the hash a reader was served passes the version check; any other hash is still refused', async () => {
+    const tx = {
+      $executeRaw: () => Promise.resolve(1),
+      customBot: {
+        findUnique: () => Promise.resolve(row()),
+        updateMany: () => Promise.resolve({ count: 1 }),
+        update: () => Promise.resolve({}),
+      },
+      customBotPublicShare: {
+        upsert: () =>
+          Promise.resolve({
+            externalId: '33333333-3333-4333-8333-333333333333',
+            pinnedContentHash: STORED_HASH,
+            createdAt: new Date(T0),
+            updatedAt: new Date(T0),
+          }),
+      },
+      user: {
+        findUnique: () =>
+          Promise.resolve({
+            id: 7,
+            organizationUsers: [],
+            organizationTeamUsers: [],
+          }),
+      },
+    };
+    Object.assign(prisma, {
+      $transaction: (run: (client: typeof tx) => Promise<unknown>) => run(tx),
+    });
+    mockService.publishBotPublicShare.mockImplementation(
+      service.publishBotPublicShare,
+    );
+    mockService.updateSharedBot.mockImplementation(service.updateSharedBot);
+    const publish = (expectedContentHash: string) =>
+      reviewedPublicShareRoute.POST(
+        new Request(`${BASE}/${SHARED_ID}/public-share/reviewed`, {
+          method: 'POST',
+          body: JSON.stringify({
+            expectedContentHash,
+            expectedUpdatedAt: T0,
+            expectedPublicShareId: null,
+          }),
+        }),
+        { params: Promise.resolve({ botId: SHARED_ID }) },
+      );
+    const servedToOlder = (await read('detail', null)).contentHash;
+    expect((await publish(servedToOlder)).status).toBe(200);
+    expect((await publish(STORED_HASH)).status).toBe(200);
+    expect((await publish(hashOf({ ...stored, name: 'Other' }))).status).toBe(
+      409,
+    );
+    // Without the revision, the served hash is also an older version's (the
+    // same Bot with the default mark), so only the stored hash passes.
+    const unpinned = (expectedContentHash: string) =>
+      botRoute.PUT(
+        new Request(`${BASE}/${SHARED_ID}`, {
+          method: 'PUT',
+          body: JSON.stringify({ bot: stored, expectedContentHash }),
+        }),
+        { params: Promise.resolve({ botId: SHARED_ID }) },
+      );
+    expect((await unpinned(servedToOlder)).status).toBe(409);
+    // With an earlier revision it is that older version: this update changed
+    // the mark to the image and is already saved, so its retry succeeds
+    // (CAN-9583). From the stored hash it changed nothing, and is refused.
+    const retried = (expectedContentHash: string) =>
+      reviewedBotRoute.PUT(
+        new Request(`${BASE}/${SHARED_ID}/reviewed`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            bot: stored,
+            expectedContentHash,
+            expectedUpdatedAt: '2026-12-01T00:00:00.000Z',
+            expectedPublicShareId: null,
+          }),
+        }),
+        { params: Promise.resolve({ botId: SHARED_ID }) },
+      );
+    expect((await retried(servedToOlder)).status).toBe(200);
+    expect((await retried(STORED_HASH)).status).toBe(409);
+  });
+});
+
+describe("a Bot picture is stored as a PNG with the person's profile pictures", () => {
+  const { storeBotAvatarImage } = jest.requireActual<
+    typeof import('@/lib/bots/bot-avatar-image')
+  >('@/lib/bots/bot-avatar-image');
+  const OWNER = '0f8e3a52-7c1d-4b6e-9a2f-5d4c3b2a1908';
+  const PNG_SIGNATURE = '89504e470d0a1a0a';
+  const webpGlyph = async (side: number) => ({
+    mediaType: 'image/webp',
+    data: (
+      await sharp({
+        create: {
+          width: side,
+          height: side,
+          channels: 4,
+          background: '#3366ff',
+        },
+      })
+        .webp()
+        .toBuffer()
+    ).toString('base64'),
+  });
+
+  beforeEach(() => {
+    mockStores.private.clear();
+    mockStores.public.clear();
+    mockModeration.safe = true;
+    mockModeration.keys = [];
+  });
+
+  it("converts a WebP avatar to a PNG under the person's Bot pictures, and finds it again", async () => {
+    const body = JSON.stringify(await webpGlyph(256));
+    const first = await storeBotAvatarImage(OWNER, body);
+    if (!first.ok) throw new Error(first.error);
+    const key = first.body.url.replace('https://storage.test/', '');
+    expect(isOwnBotAvatarKey(key, OWNER)).toBe(true);
+    expect(isOwnBotAvatarKey(key, 'someone-else')).toBe(false);
+    // The stored bytes are a PNG of at most 128 pixels a side, through the
+    // safety check, and nothing is left in the private store.
+    const stored = mockStores.public.get(key);
+    if (stored === undefined) throw new Error('not stored');
+    expect(stored.subarray(0, 8).toString('hex')).toBe(PNG_SIGNATURE);
+    expect(await sharp(stored).metadata()).toMatchObject({
+      format: 'png',
+      width: 128,
+      height: 128,
+    });
+    expect(mockModeration.keys).toEqual([key]);
+    expect(mockStores.private.size).toBe(0);
+    // The same picture again: its URL, with no second check.
+    await expect(storeBotAvatarImage(OWNER, body)).resolves.toEqual(first);
+    expect(mockModeration.keys).toEqual([key]);
+  });
+
+  it('refuses a picture the safety check refuses, and a body that is not a Bot image avatar', async () => {
+    mockModeration.safe = false;
+    await expect(
+      storeBotAvatarImage(OWNER, JSON.stringify(await webpGlyph(64))),
+    ).resolves.toMatchObject({
+      ok: false,
+      status: 422,
+      code: BOT_AVATAR_IMAGE_REFUSED,
+    });
+    expect(mockStores.public.size).toBe(0);
+    for (const body of [
+      'not json',
+      JSON.stringify({ mediaType: 'image/svg+xml', data: 'PHN2Zz4=' }),
+      // Not square.
+      JSON.stringify({
+        mediaType: 'image/png',
+        data: (
+          await sharp({
+            create: { width: 64, height: 32, channels: 3, background: '#000' },
+          })
+            .png()
+            .toBuffer()
+        ).toString('base64'),
+      }),
+      JSON.stringify({ ...(await webpGlyph(64)), extra: true }),
+    ]) {
+      await expect(storeBotAvatarImage(OWNER, body)).resolves.toMatchObject({
+        ok: false,
+        status: 400,
+      });
+    }
+  });
+});
+
+/**
+ * CAN-10044 slice 3: the web keeps the commit each plugin of a shared Agent
+ * was reviewed at and serves it only to a reader that reads pins (the
+ * slice-2 daemon). The hash leaves pins out, so every client keeps comparing
+ * the hash of what it reviews; a pin-only change is still written.
+ */
+describe('a shared Agent keeps its plugin pins and serves them by reader version (CAN-10044)', () => {
+  const AGENT_ID = '3c4d5e6f-7081-4a92-8b3c-4d5e6f708192';
+  const T0 = '2026-12-12T09:00:00.000Z';
+  const PIN = 'a'.repeat(40);
+  const NEXT_PIN = 'b'.repeat(40);
+  const plugin = {
+    type: 'claude_plugin',
+    marketplace: { type: 'github', repo: 'acme/plugins' },
+    plugin_name: 'ops',
+  } as const;
+  const document = (pin?: string) => ({
+    version: 1 as const,
+    id: 'agent_model_ops',
+    name: 'Ops',
+    baseModel: 'sonnet',
+    instructions: 'Deploy carefully.',
+    plugins: [pin === undefined ? plugin : { ...plugin, revision: pin }],
+  });
+  /** The hash every client compared before pins existed. */
+  const UNPINNED_HASH = createHash('sha256')
+    .update(serializeSharedAgentForHash(document()))
+    .digest('hex');
+  const params = { params: Promise.resolve({ brandNamespace: 'canopy' }) };
+  const detailParams = {
+    params: Promise.resolve({ brandNamespace: 'canopy', agentId: AGENT_ID }),
+  };
+  let state: { rawAgent: unknown; contentHash: string } | null;
+  let revisions: number;
+  let link: {
+    externalId: string;
+    pinnedAgent: unknown;
+    pinnedContentHash: string;
+    createdAt: Date;
+    updatedAt: Date;
+  } | null;
+
+  const row = () =>
+    state === null
+      ? null
+      : {
+          id: 1,
+          externalId: AGENT_ID,
+          name: 'Ops',
+          modelId: 'agent_model_ops',
+          baseModel: 'sonnet',
+          rawAgent: state.rawAgent,
+          contentHash: state.contentHash,
+          ownerType: 'USER',
+          ownerUserId: 7,
+          ownerOrganizationTeamId: null,
+          ownerOrganizationId: null,
+          createdByUserId: 7,
+          sharedByUserId: 7,
+          createdAt: new Date(T0),
+          updatedAt: new Date(T0),
+          createdByUser: { externalId: 'user-7', name: 'Ada', email: null },
+          ownerUser: { externalId: 'user-7', name: 'Ada' },
+          ownerOrganizationTeam: null,
+          ownerOrganization: null,
+          publicShare: link,
+          packageLink: null,
+        };
+
+  beforeEach(() => {
+    mockUser = person();
+    state = null;
+    revisions = 0;
+    link = null;
+    Object.assign(prisma, {
+      $transaction: (run: (client: unknown) => Promise<unknown>) => run(prisma),
+      $executeRaw: () => Promise.resolve(1),
+      user: {
+        findUnique: () =>
+          Promise.resolve({
+            id: 7,
+            organizationUsers: [],
+            organizationTeamUsers: [],
+          }),
+      },
+      customAgent: {
+        findUnique: () => Promise.resolve(row()),
+        create: ({
+          data,
+        }: {
+          data: { rawAgent: unknown; contentHash: string };
+        }) => {
+          state = { rawAgent: data.rawAgent, contentHash: data.contentHash };
+          return Promise.resolve({ id: 1, externalId: AGENT_ID });
+        },
+        updateMany: ({
+          where,
+          data,
+        }: {
+          where: { contentHash: string };
+          data: { rawAgent?: unknown; contentHash?: string };
+        }) => {
+          if (state === null || where.contentHash !== state.contentHash)
+            return Promise.resolve({ count: 0 });
+          state = {
+            rawAgent: data.rawAgent ?? state.rawAgent,
+            contentHash: data.contentHash ?? state.contentHash,
+          };
+          return Promise.resolve({ count: 1 });
+        },
+      },
+      customAgentRevision: {
+        create: () => {
+          revisions += 1;
+          return Promise.resolve({});
+        },
+      },
+    });
+  });
+
+  const create = (agent: unknown) =>
+    agentsRoute.POST(
+      new Request('https://canopy.test/api/v1/canopy/agents', {
+        method: 'POST',
+        body: JSON.stringify({ agent, shareScope: 'private' }),
+      }),
+      params,
+    );
+  const update = (agent: unknown, expectedContentHash: string) =>
+    agentRoute.PUT(
+      new Request(`https://canopy.test/api/v1/canopy/agents/${AGENT_ID}`, {
+        method: 'PUT',
+        body: JSON.stringify({ agent, expectedContentHash }),
+      }),
+      detailParams,
+    );
+  async function read(
+    reader: string | null,
+  ): Promise<{ agent: SharedAgentDocument; contentHash: string }> {
+    const response = await agentRoute.GET(
+      new Request(`https://canopy.test/api/v1/canopy/agents/${AGENT_ID}`, {
+        headers:
+          reader === null
+            ? {}
+            : { [SHARED_AGENT_READER_VERSION_HEADER]: reader },
+      }),
+      detailParams,
+    );
+    expect(response.status).toBe(200);
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- the route's JSON reply, checked by the assertions below.
+    return response.json();
+  }
+
+  it('stores the pin, with the hash of the Agent without it', async () => {
+    expect((await create(document(PIN.toUpperCase()))).status).toBe(201);
+    expect(state?.rawAgent).toEqual(document(PIN));
+    expect(state?.contentHash).toBe(UNPINNED_HASH);
+    expect(revisions).toBe(1);
+  });
+
+  it('an unpinned Agent is stored and hashed as before', async () => {
+    expect((await create(document())).status).toBe(201);
+    expect(JSON.stringify(state?.rawAgent)).toBe(
+      serializeSharedAgentForHash(document()),
+    );
+    expect(state?.contentHash).toBe(UNPINNED_HASH);
+  });
+
+  it('refuses a change of pin reviewed against another version', async () => {
+    await create(document(PIN));
+    const response = await update(document(NEXT_PIN), 'f'.repeat(64));
+    expect(response.status).toBe(409);
+    expect(state?.rawAgent).toEqual(document(PIN));
+  });
+
+  it.each([
+    ['a branch name', { ...plugin, revision: 'main' }],
+    ['a short commit', { ...plugin, revision: 'abc1234' }],
+    [
+      'a pin on a skill',
+      {
+        type: 'skill',
+        source: { type: 'github', repo: 'acme/skills' },
+        skill_name: 'deploy',
+        revision: PIN,
+      },
+    ],
+  ])('refuses %s with a 400 and stores nothing', async (_name, ref) => {
+    const response = await create({ ...document(), plugins: [ref] });
+    expect(response.status).toBe(400);
+    expect(JSON.stringify(await response.json())).not.toContain('abc1234');
+    expect(state).toBeNull();
+  });
+
+  it('serves the pin only to a reader of version 2, with one hash', async () => {
+    await create(document(PIN));
+    const pinned = await read('2');
+    expect(pinned.agent).toEqual(document(PIN));
+    expect(pinned.contentHash).toBe(UNPINNED_HASH);
+    for (const reader of [null, '1', 'x', '02']) {
+      const served = await read(reader);
+      expect(served.agent).toEqual(document());
+      expect(JSON.stringify(served.agent)).not.toContain('revision');
+      expect(served.contentHash).toBe(UNPINNED_HASH);
+    }
+  });
+
+  it('writes a change of pin alone, with no revision, and an older app drops it', async () => {
+    await create(document(PIN));
+    expect((await update(document(NEXT_PIN), UNPINNED_HASH)).status).toBe(200);
+    expect(state?.rawAgent).toEqual(document(NEXT_PIN));
+    expect(state?.contentHash).toBe(UNPINNED_HASH);
+    // An app that doesn't read pins sends none: the Agent it saw is kept.
+    expect((await update(document(), UNPINNED_HASH)).status).toBe(200);
+    expect(state?.rawAgent).toEqual(document());
+    expect(state?.contentHash).toBe(UNPINNED_HASH);
+    expect(revisions).toBe(1);
+  });
+
+  it('a public link serves its pins only to a reader of version 2 (slice 4)', async () => {
+    Object.assign(prisma, {
+      customAgentPublicShare: {
+        findFirst: () =>
+          Promise.resolve({
+            agent: { externalId: AGENT_ID },
+            externalId: AGENT_ID,
+            pinnedAgent: document(PIN),
+            pinnedContentHash: UNPINNED_HASH,
+            updatedAt: new Date(T0),
+            packageLink: null,
+            publishedByUser: null,
+          }),
+      },
+    });
+    const readLink = async (
+      reader: string | null,
+    ): Promise<{ agent: SharedAgentDocument; contentHash: string }> => {
+      const response = await publicAgentRoute.GET(
+        new Request(
+          `https://canopy.test/api/v1/canopy/public-shares/agents/${AGENT_ID}`,
+          {
+            headers:
+              reader === null
+                ? {}
+                : { [SHARED_AGENT_READER_VERSION_HEADER]: reader },
+          },
+        ),
+        {
+          params: Promise.resolve({
+            brandNamespace: 'canopy',
+            externalId: AGENT_ID,
+          }),
+        },
+      );
+      expect(response.status).toBe(200);
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- the route's JSON reply, checked by the assertions below.
+      return response.json();
+    };
+    const pinned = await readLink('2');
+    expect(pinned.agent).toEqual(document(PIN));
+    expect(pinned.contentHash).toBe(UNPINNED_HASH);
+    // The share page and older apps send no header: unchanged bytes.
+    for (const reader of [null, '1', 'x']) {
+      const served = await readLink(reader);
+      expect(served.agent).toEqual(document());
+      expect(served.contentHash).toBe(UNPINNED_HASH);
+    }
+  });
+
+  it('a public link reads as out of date when only its pins differ (slice 4)', async () => {
+    await create(document(NEXT_PIN));
+    const linkInfo = async (): Promise<unknown> => {
+      const response = await agentRoute.GET(
+        new Request(`https://canopy.test/api/v1/canopy/agents/${AGENT_ID}`),
+        detailParams,
+      );
+      const body: unknown = await response.json();
+      return typeof body === 'object' && body !== null && 'publicShare' in body
+        ? body.publicShare
+        : undefined;
+    };
+    const published = (pinnedAgent: unknown) => ({
+      externalId: 'link-1',
+      pinnedAgent,
+      pinnedContentHash: UNPINNED_HASH,
+      createdAt: new Date(T0),
+      updatedAt: new Date(T0),
+    });
+    // Published at the older pin: same hash, other pin.
+    link = published(document(PIN));
+    expect(await linkInfo()).toMatchObject({ upToDate: false });
+    // Republished: the link names the Agent's pins again.
+    link = published(document(NEXT_PIN));
+    expect(await linkInfo()).toMatchObject({ upToDate: true });
+    // Neither side pinned (a link from before pins): unchanged.
+    await update(document(), UNPINNED_HASH);
+    link = published(document());
+    expect(await linkInfo()).toMatchObject({ upToDate: true });
+    // A stored ref this build can't read counts as no pin; nothing throws.
+    link = published({ plugins: [{ type: 'unknown' }] });
+    expect(await linkInfo()).toMatchObject({ upToDate: true });
   });
 });

@@ -85,11 +85,19 @@ import {
   STANDALONE_CHAT_PROJECT_ID,
   WORKSPACE_ROOT_REPO_ID,
 } from '@canopy/desktop-shared/types';
+import type * as AutomationDaemon from './helpers/automation-daemon';
 
 const mockHandlers = new Map<
   string,
   (event: unknown, request: unknown) => Promise<unknown>
 >();
+jest.mock('../lib/daemon-automation-store-route', () =>
+  jest.requireActual<typeof AutomationDaemon>('./helpers/automation-daemon'),
+);
+jest.mock('../lib/daemon-automation-run-route', () =>
+  jest.requireActual<typeof AutomationDaemon>('./helpers/automation-daemon'),
+);
+
 jest.mock('../ipc/register', () => ({
   registerIpcHandler: (
     channel: string,
@@ -7840,14 +7848,33 @@ describe('canonical worktree reads fail closed for local windows (CAN-9913 PR 7.
     expect(inProcessCalls()).toBe(0);
   });
 
-  it('still reads in process where the daemon does not serve the read: unadvertised or capability_unavailable', async () => {
+  // CAN-9912 D3-1: worktree list and get have no in-process path for a
+  // window; a daemon that does not serve them refuses typed. Only the
+  // summary read still reads in process there.
+  it('refuses an unadvertised or capability_unavailable worktree list and get as typed capability_unavailable with no in-process read; summary.get still reads in process', async () => {
+    const unserved = {
+      payload: {
+        kind: 'capability_unavailable',
+        retry: { kind: 'after_refresh', resource: 'core.runtime.manifest.get' },
+      },
+    };
     const unadvertised = jest.fn();
     session(unadvertised, undefined, []);
-    for (const operation of OPERATIONS) {
-      await expect(reads()[operation](windowCaller)).resolves.toBeDefined();
+    for (const operation of [
+      'core.worktree.list',
+      'core.worktree.get',
+    ] as const) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unserved,
+      );
     }
+    await expect(
+      reads()['core.summary.get'](windowCaller),
+    ).resolves.toBeDefined();
     expect(unadvertised).not.toHaveBeenCalled();
-    expect(inProcessCalls()).toBe(3);
+    expect(listInProcess).not.toHaveBeenCalled();
+    expect(getInProcess).not.toHaveBeenCalled();
+    expect(summaryInProcess).toHaveBeenCalledTimes(1);
 
     spies.splice(0).forEach((spy) => spy.mockRestore());
     spies.push(
@@ -7866,11 +7893,21 @@ describe('canonical worktree reads fail closed for local windows (CAN-9913 PR 7.
       ),
     );
     session(refused);
-    for (const operation of OPERATIONS) {
-      await expect(reads()[operation](windowCaller)).resolves.toBeDefined();
+    for (const operation of [
+      'core.worktree.list',
+      'core.worktree.get',
+    ] as const) {
+      await expect(reads()[operation](windowCaller)).rejects.toMatchObject(
+        unserved,
+      );
     }
+    await expect(
+      reads()['core.summary.get'](windowCaller),
+    ).resolves.toBeDefined();
     expect(refused).toHaveBeenCalledTimes(3);
-    expect(inProcessCalls()).toBe(6);
+    expect(listInProcess).not.toHaveBeenCalled();
+    expect(getInProcess).not.toHaveBeenCalled();
+    expect(summaryInProcess).toHaveBeenCalledTimes(2);
   });
 
   it("keeps a Remote Control bridge caller and a legacy projection on today's path: a latched daemon still reads in process", async () => {

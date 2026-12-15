@@ -2,7 +2,6 @@ import type { SkillShareNudgeAPI } from '@canopy/desktop-shared/lib/skill-share-
 import type { SkillSuggestionsAPI } from '@canopy/desktop-shared/lib/skill-suggestions';
 import { type ElectronAPI } from '@electron-toolkit/preload';
 import { type CanopyApi } from '@canopy/desktop-shared/types';
-import type { BundlesAPI } from './api/bundles-api';
 import type { CollectionsAPI } from './api/collections-api';
 import type { PipelinesAPI } from './api/pipelines-api';
 import type { PluginsAPI } from './api/plugins-api';
@@ -51,12 +50,6 @@ declare global {
      */
     canopyClientTransport?: RemoteIpcTransport;
     canopyCore: CanopyCoreRelayApi;
-    /**
-     * @deprecated Use `window.collections` for new code. `window.bundles` is
-     * preserved as a deprecated alias during the staged Bundles → Collections
-     * migration so unmigrated renderer paths still resolve at runtime.
-     */
-    bundles: BundlesAPI;
     collections: CollectionsAPI;
     pipelines: PipelinesAPI;
     plugins: PluginsAPI;

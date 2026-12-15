@@ -421,6 +421,7 @@ export async function dismissChatQuestionFromRenderer(
   options: {
     remoteController?: true;
     remoteInput?: true;
+    legacyCodexEffort?: true;
     canCommitSend?: () => boolean;
   } = {},
 ): Promise<void> {
@@ -463,6 +464,7 @@ export async function answerChatQuestionFromRenderer(
   options: {
     remoteController?: true;
     remoteInput?: true;
+    legacyCodexEffort?: true;
     canCommitSend?: () => boolean;
   } = {},
 ): Promise<McpAnswerUserResponse> {

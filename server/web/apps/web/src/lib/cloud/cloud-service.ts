@@ -226,9 +226,11 @@ import {
   legacyChatPluginSelectionOverrides,
   inheritedPluginSelections,
   isEmptyPluginSelection,
+  keepOverridesMcpServerChoice,
   legacyPluginSelectionOverrides,
   NO_PLUGIN_SELECTION_OVERRIDES,
   organizationDefaultsBehind,
+  pluginDefaultsRevision,
   parsePluginSelectionOverrides,
   samePluginSelectionOverrides,
   samePluginSelections,
@@ -244,6 +246,7 @@ import {
   CAPABILITY_BUNDLE_CORE_HANDOFF_TIMEOUT_MS,
   beginCapabilityBundleDeliveryHandoff,
   claimCapabilityBundleDelivery,
+  claimCapabilityBundleFence,
   getCapabilityBundleReplayDigest,
   markCapabilityBundleDeliveryAcceptanceUnknown,
   releaseCapabilityBundleDelivery,
@@ -966,6 +969,13 @@ export interface CloudChatSummary {
    * defaults, so the picker can mark inherited entries.
    */
   readonly inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections;
+  /**
+   * The stamp of the defaults `capabilitySelections` was worked out from
+   * ({@link pluginDefaultsRevision}), which the picker names on its save
+   * (CAN-9977). Present only when the selection was built from the current
+   * defaults, never from a bundle.
+   */
+  readonly capabilityDefaultsRevision?: string;
   /** The (pending, else active) bundle's producer warnings. */
   readonly capabilityWarnings?: string[];
   /**
@@ -1379,6 +1389,12 @@ export interface OwnedChat {
    */
   readonly workspaceOwnDefaultPluginSelections?: RemoteControlChatTabPluginSelections | null;
   /**
+   * The project's stored "All projects" fills (CAN-7661), unparsed, read with
+   * its defaults: which of them a scheduled run leaves out (CAN-10104).
+   * Absent (fixtures) reads as none.
+   */
+  readonly workspaceMcpScopeFills?: unknown;
+  /**
    * The owner organization's defaults as of this read (CAN-6237); null for a
    * Personal workspace and an organization without defaults. Absent reads as
    * null.
@@ -1613,10 +1629,20 @@ async function withCapabilityDetails(
               : { capabilityUnavailable: details.unavailable }),
           };
     if (source === undefined) return withWarnings;
+    // Every answer read with the defaults carries their stamp, whatever it
+    // shows of the selection, so a picker opened on it names them on its save
+    // (CAN-9977).
+    const stamped: CloudChatSummary =
+      source.defaultsRevision === undefined
+        ? withWarnings
+        : {
+            ...withWarnings,
+            capabilityDefaultsRevision: source.defaultsRevision,
+          };
     // A digest whose details could not be read leaves the chat's own
     // selection unknown for a pre-override chat, so it stays refs-only.
     if (digest !== undefined && details === undefined && !source.overrides) {
-      return withWarnings;
+      return stamped;
     }
     const overrides =
       source.overrides ??
@@ -1632,10 +1658,10 @@ async function withCapabilityDetails(
       !hasDefaults &&
       isEmptyPluginSelection(effective)
     ) {
-      return withWarnings;
+      return stamped;
     }
     return {
-      ...withWarnings,
+      ...stamped,
       capabilitySelections: effective,
       ...(hasDefaults
         ? {
@@ -1662,14 +1688,40 @@ interface ChatSelectionSource {
    */
   readonly ownDefaults?: RemoteControlChatTabPluginSelections | null;
   readonly organizationDefaults?: OrganizationDefaultsLayer | null;
+  /** The stamp of `defaults` ({@link pluginDefaultsRevision}). */
+  readonly defaultsRevision?: string;
 }
 
-/** Single-summary convenience over {@link withCapabilityDetails}. */
+/** What `chat`'s selection derives from, as the listing reads it. */
+function selectionSourceOf(chat: OwnedChat): ChatSelectionSource {
+  return {
+    defaults: chat.workspaceDefaultPluginSelections ?? null,
+    ownDefaults: workspaceOwnDefaultsOf(chat),
+    organizationDefaults: chat.organizationDefaults ?? null,
+    overrides: chat.pluginSelectionOverrides ?? null,
+    defaultsRevision: pluginDefaultsRevision(
+      chat.workspaceDefaultPluginSelectionsRevision ?? 0,
+      chat.organizationDefaults,
+    ),
+  };
+}
+
+/**
+ * {@link withCapabilityDetails} for one chat answer a client files, with the
+ * selection the chat's current defaults give and their stamp, as the listing
+ * has them (CAN-9977). A chat that can no longer be read keeps refs only.
+ */
 async function withCapabilityDetail(
+  userId: number,
   summary: CloudChatSummary,
   catalogBrand: string | null,
 ): Promise<CloudChatSummary> {
-  const [enriched] = await withCapabilityDetails([summary], [catalogBrand]);
+  const owned = await getOwnedChat(userId, summary.externalId);
+  const [enriched] = await withCapabilityDetails(
+    [summary],
+    [owned?.catalogBrand ?? catalogBrand],
+    [owned === null ? undefined : selectionSourceOf(owned)],
+  );
   return enriched;
 }
 
@@ -2519,6 +2571,10 @@ export async function listWorkspaces(
         defaults,
         ownDefaults,
         organizationDefaults: layer,
+        defaultsRevision: pluginDefaultsRevision(
+          workspace.defaultPluginSelectionsRevision,
+          layer,
+        ),
         overrides: withOnlyAllowedOrganizationOverrides(
           parsePluginSelectionOverrides(chat.pluginSelectionOverrides),
           layer,
@@ -5418,6 +5474,7 @@ export async function createChat(
       });
       return {
         chat: await withCapabilityDetail(
+          userId,
           toChatSummary({ ...settled, worktree }),
           settled.catalogBrand?.key ?? null,
         ),
@@ -5789,7 +5846,7 @@ export async function createChat(
   return {
     // Projected for the brand the chat stored, which is null when the
     // request's brand has no row, as every later projection does.
-    chat: await withCapabilityDetail(summary, catalogBrand),
+    chat: await withCapabilityDetail(userId, summary, catalogBrand),
     ...(capabilityBundle === undefined
       ? {}
       : { capabilityWarnings: capabilityBundle.payload.warnings }),
@@ -6010,6 +6067,7 @@ export async function getOwnedChat(
     workspaceDefaultPluginSelectionsRevision:
       chat.workspace.defaultPluginSelectionsRevision ?? 0,
     workspaceOwnDefaultPluginSelections,
+    workspaceMcpScopeFills: chat.workspace.mcpScopeFills,
     organizationDefaults,
     // An organization ref the layer no longer holds leaves the chat's own
     // additions too, so a pick does not outlive its removal (CAN-6240).
@@ -6138,6 +6196,27 @@ async function persistStreamAfter(
   }
 }
 
+/**
+ * Whether Core definitively did not take a turn's post: it was never sent,
+ * the chat's send fence refused it, or Core refused it outright. A timeout,
+ * a transport failure, a 5xx or any other refusal may still have landed.
+ */
+function corePostNotAccepted(error: unknown, postAttempted: boolean): boolean {
+  return (
+    !postAttempted ||
+    // The send fence refused it before Core was called (CAN-6332).
+    isChatSendFenceRefusal(error) ||
+    (error instanceof CoreApiError &&
+      error.status === 409 &&
+      (error.code === 'AGENT_SESSION_ALREADY_TERMINAL' ||
+        // Core emits the KEY spelling; retain the legacy code during rollout.
+        error.code === 'IDEMPOTENCY_KEY_CONFLICT' ||
+        error.code === 'IDEMPOTENCY_CONFLICT' ||
+        // Core refused a superseded command (CAN-6856).
+        error.code === 'CONVERSATION_COMMAND_FENCED'))
+  );
+}
+
 async function releaseCapabilityDeliveryBestEffort(
   lease: CapabilityBundleDeliveryLease,
 ): Promise<void> {
@@ -6173,6 +6252,7 @@ type PostTurnResult<TResult extends PostTurnReceipt> = TResult & {
   capabilityBundleStateVersion?: number;
   capabilitySelections?: RemoteControlChatTabPluginSelections;
   inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections;
+  capabilityDefaultsRevision?: string;
   capabilityUnavailable?: CapabilityUnavailable[];
   warnings?: string[];
 };
@@ -6207,6 +6287,15 @@ interface PostTurnOptions<TResult extends PostTurnReceipt> {
   readonly onEffect?: () => void;
   /** Aborts the turn's Core post; an aborted post may still have landed. */
   readonly signal?: AbortSignal;
+  /**
+   * A scheduled run's turn that leaves out accounts an "All projects" fill
+   * added (CAN-10104): it runs on exactly the capability state its reconcile
+   * read. A staged bundle that can't be loaded refuses it instead of sending
+   * it without one, and with nothing staged a fence holds every other
+   * handoff off until Core has taken the message, so Core's admission
+   * snapshot is the bundle the reconcile checked.
+   */
+  readonly holdCapabilityState?: boolean;
 }
 
 function coreRequestOptions(
@@ -6435,6 +6524,7 @@ async function committedCapabilityResponse(
   CommittedCapabilityState & {
     capabilitySelections?: RemoteControlChatTabPluginSelections;
     inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections;
+    capabilityDefaultsRevision?: string;
     capabilityUnavailable?: CapabilityUnavailable[];
     warnings?: string[];
   }
@@ -6463,15 +6553,18 @@ async function committedCapabilityResponse(
  * The part of `selections`, the bundle `chat` delivered, that its workspace
  * defaults supply (REG-3015), on the terms the capabilities PUT reports it:
  * only when the workspace has defaults and `chat` is not behind them, so they
- * are the ones the bundle was built from.
+ * are the ones the bundle was built from. Not behind, the answer also names
+ * those defaults' stamp, as a save's does (CAN-9977).
  */
 function inheritedSelectionFields(
   chat: OwnedChat,
   selections: RemoteControlChatTabPluginSelections,
-): { inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections } {
+): {
+  inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections;
+  capabilityDefaultsRevision?: string;
+} {
   const defaults = chat.workspaceDefaultPluginSelections ?? null;
   if (
-    isEmptyPluginSelection(defaults) ||
     (chat.appliedDefaultsRevision ?? 0) <
       (chat.workspaceDefaultPluginSelectionsRevision ?? 0) ||
     organizationDefaultsBehind(
@@ -6481,7 +6574,15 @@ function inheritedSelectionFields(
   ) {
     return {};
   }
+  const stamp = {
+    capabilityDefaultsRevision: pluginDefaultsRevision(
+      chat.workspaceDefaultPluginSelectionsRevision ?? 0,
+      chat.organizationDefaults,
+    ),
+  };
+  if (isEmptyPluginSelection(defaults)) return stamp;
   return {
+    ...stamp,
     inheritedCapabilitySelections: inheritedPluginSelections(
       defaults,
       chat.pluginSelectionOverrides ??
@@ -6811,6 +6912,7 @@ async function postTurnToCore(
   // logged skip rather than blocking the user's paid message.
   let capabilityBundle: SessionCapabilityBundle | undefined;
   let deliveryLease: CapabilityBundleDeliveryLease | undefined;
+  let fence: CapabilityBundleDeliveryLease | undefined;
   const pendingDigest =
     chat.pendingCapabilityBundleDigest ??
     chat.retryCapabilityBundleDigest ??
@@ -6871,6 +6973,21 @@ async function postTurnToCore(
         error: error instanceof Error ? error.message : String(error),
       });
     }
+    if (
+      options?.holdCapabilityState === true &&
+      capabilityBundle === undefined
+    ) {
+      await releaseCapabilityDeliveryBestEffort(deliveryLease);
+      throw new CloudCapabilityDeliveryBusyError();
+    }
+  } else if (options?.holdCapabilityState === true) {
+    fence =
+      (await claimCapabilityBundleFence(
+        chat.chatId,
+        chat.activeCapabilityBundleDigest,
+        chat.capabilityBundleStateVersion,
+      )) ?? undefined;
+    if (fence === undefined) throw new CloudCapabilityDeliveryBusyError();
   }
   if (deliveryLease !== undefined && options?.signal?.aborted === true) {
     await releaseCapabilityDeliveryBestEffort(deliveryLease);
@@ -6912,7 +7029,8 @@ async function postTurnToCore(
         : { additionalContext: input.additionalContext }),
       ...(input.sender === undefined ? {} : { sender: input.sender }),
     };
-    if (deliveryLease === undefined) {
+    // A fenced post is bounded like a handoff, inside its lease.
+    if (deliveryLease === undefined && fence === undefined) {
       result = await measureCloudLatency(
         'core_post_message',
         { chatId: chat.chatId, agentSessionId: chat.coreAgentSessionId },
@@ -6950,19 +7068,12 @@ async function postTurnToCore(
       );
     }
   } catch (error) {
+    const messageNotAccepted = corePostNotAccepted(error, postAttempted);
+    // A fence is held exactly while Core may still admit the post: one Core
+    // may yet take runs out on its own, after the handoff timeout.
+    if (fence !== undefined && messageNotAccepted)
+      await releaseCapabilityDeliveryBestEffort(fence);
     if (deliveryLease !== undefined && capabilityBundle !== undefined) {
-      // Core emits the KEY spelling; retain the legacy code during rollout.
-      const messageNotAccepted =
-        !postAttempted ||
-        // The send fence refused it before Core was called (CAN-6332).
-        isChatSendFenceRefusal(error) ||
-        (error instanceof CoreApiError &&
-          error.status === 409 &&
-          (error.code === 'AGENT_SESSION_ALREADY_TERMINAL' ||
-            error.code === 'IDEMPOTENCY_KEY_CONFLICT' ||
-            error.code === 'IDEMPOTENCY_CONFLICT' ||
-            // Core refused a superseded command (CAN-6856).
-            error.code === 'CONVERSATION_COMMAND_FENCED'));
       if (messageNotAccepted) {
         try {
           await resolveCapabilityBundleDelivery(
@@ -7006,6 +7117,7 @@ async function postTurnToCore(
     if (handoffTimeout !== undefined) clearTimeout(handoffTimeout);
     stopFollowingCaller();
   }
+  if (fence !== undefined) await releaseCapabilityDeliveryBestEffort(fence);
   recordCloudLatency('core_accepted', {
     chatId: chat.chatId,
     agentSessionId: chat.coreAgentSessionId,
@@ -7177,6 +7289,8 @@ export async function postConversationTurn(
     readonly keepChatSettings?: boolean;
     /** Announce `secret_requests` to Core with the post (agent secret requests). */
     readonly secretRequests?: boolean;
+    /** See `postTurn` (CAN-10104). */
+    readonly holdCapabilityState?: boolean;
   },
 ): Promise<
   ConversationAcceptedTurn & {
@@ -7184,6 +7298,7 @@ export async function postConversationTurn(
     readonly capabilityBundleStateVersion?: number;
     readonly capabilitySelections?: RemoteControlChatTabPluginSelections;
     readonly inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections;
+    readonly capabilityDefaultsRevision?: string;
     readonly warnings?: string[];
   }
 > {
@@ -7208,6 +7323,9 @@ export async function postConversationTurn(
         : { onEffect: options.onEffect }),
       ...(options?.signal === undefined ? {} : { signal: options.signal }),
       ...(options?.keepChatSettings === true ? { keepChatSettings: true } : {}),
+      ...(options?.holdCapabilityState === true
+        ? { holdCapabilityState: true }
+        : {}),
       postMessage: async (policyInput, requestOptions) => {
         const conversationInput = {
           clientRequestId: input.clientRequestId,
@@ -7823,6 +7941,36 @@ export interface StageCapabilityBundleOptions {
    * a newer choice the user made in the meantime.
    */
   readonly expectedVersion?: number;
+  /**
+   * Commit only while the workspace's defaults are still those `selection`
+   * was split against (CAN-9977); see {@link holdDefaultsRevision}.
+   */
+  readonly holdDefaultsRevision?: true;
+}
+
+/**
+ * The one check that a chat's selection save was worked out from the
+ * workspace defaults still stored (CAN-9977). Holds the workspace row for the
+ * rest of `tx`, so no defaults write lands before the chat row's does, and
+ * refuses unless its defaults revision is `revision`, the one the save split
+ * against. FOR KEY SHARE waits for the FOR UPDATE every defaults writer takes
+ * (`lockCloudWorkspace`), not for plain workspace updates. Taken first, as
+ * every writer orders these rows: workspace, worktree, chat.
+ */
+async function holdDefaultsRevision(
+  tx: Prisma.TransactionClient,
+  chatExternalId: string,
+  revision: number,
+): Promise<void> {
+  const rows = await tx.$queryRaw<{ revision: number }[]>`
+    SELECT w.default_plugin_selections_revision AS revision
+    FROM cloud_workspaces w JOIN cloud_chats c ON c.workspace_id = w.id
+    WHERE c.external_id = ${chatExternalId}::uuid
+    FOR KEY SHARE OF w`;
+  if (rows[0]?.revision !== revision)
+    throw new CloudWorkspaceDefaultsConflictError(
+      WORKSPACE_DEFAULTS_CONFLICT_CODES.changed,
+    );
 }
 
 /** The fresh state, unless the caller's snapshot guard says to give up. */
@@ -7892,17 +8040,30 @@ export async function stageChatCapabilityBundle(
         state.retryPending,
         client,
       );
+    const combineGuarded = !(
+      next.pendingDigest === null ||
+      unchanged ||
+      chat.worktree == null
+    );
+    const heldRevision =
+      options?.holdDefaultsRevision === true
+        ? options.selection?.appliedDefaultsRevision
+        : undefined;
     const committedVersion =
-      next.pendingDigest === null || unchanged || chat.worktree == null
+      !combineGuarded && heldRevision === undefined
         ? await transition()
         : await prisma.$transaction(async (tx) => {
+            if (heldRevision !== undefined)
+              await holdDefaultsRevision(tx, chat.chatId, heldRevision);
             // Add repository: a new staged bundle would hold a combine's
             // COMMIT with no turn to deliver it. Serialized with the
             // combine's claim, which refuses a staged bundle under this lock.
-            const owner = await tx.cloudChat.findUnique({
-              where: { externalId: chat.chatId },
-              select: { cloudWorktreeId: true },
-            });
+            const owner = combineGuarded
+              ? await tx.cloudChat.findUnique({
+                  where: { externalId: chat.chatId },
+                  select: { cloudWorktreeId: true },
+                })
+              : null;
             if (owner?.cloudWorktreeId != null) {
               await lockCloudWorktree(tx, owner.cloudWorktreeId, null);
               const worktree = await tx.cloudWorktree.findUnique({
@@ -7936,7 +8097,7 @@ export async function stageChatCapabilityBundle(
 export async function recordChatPluginSelectionState(
   chat: OwnedChat,
   selection: ChatPluginSelectionState,
-  options?: { readonly expectedVersion?: number },
+  options?: Omit<StageCapabilityBundleOptions, 'selection'>,
 ): Promise<CommittedCapabilityState> {
   for (
     let attempt = 0;
@@ -7950,18 +8111,31 @@ export async function recordChatPluginSelectionState(
     if (sameSelectionState(state.selection, selection)) {
       return committedStateOf(state);
     }
-    const committedVersion = await transitionChatCapabilityState(
-      chat.chatId,
-      state.version,
-      {
-        activeDigest: state.activeDigest,
-        pendingDigest: state.pendingDigest,
-        retryDigest: state.retryDigest,
-        retryPending: state.retryPending,
-        selection,
-      },
-      state.retryPending,
-    );
+    const transition = (client?: Prisma.TransactionClient) =>
+      transitionChatCapabilityState(
+        chat.chatId,
+        state.version,
+        {
+          activeDigest: state.activeDigest,
+          pendingDigest: state.pendingDigest,
+          retryDigest: state.retryDigest,
+          retryPending: state.retryPending,
+          selection,
+        },
+        state.retryPending,
+        client,
+      );
+    const committedVersion =
+      options?.holdDefaultsRevision === true
+        ? await prisma.$transaction(async (tx) => {
+            await holdDefaultsRevision(
+              tx,
+              chat.chatId,
+              selection.appliedDefaultsRevision,
+            );
+            return transition(tx);
+          })
+        : await transition();
     if (committedVersion !== null) {
       return {
         capabilityBundles: sessionStateOf(state),
@@ -8722,20 +8896,6 @@ export async function forkCloudChat(
     thinkingLevel: source.thinkingLevel,
     fastMode: source.fastMode,
     taskChatExternalId: null,
-    activeCapabilityBundleDigest: source.activeCapabilityBundleDigest,
-    pendingCapabilityBundleDigest: source.pendingCapabilityBundleDigest,
-    // The fork runs the source's bundle, so it also carries the choices that
-    // bundle was built from (REG-3015); a pre-override source stays one.
-    ...(source.pluginSelectionOverrides === null
-      ? {}
-      : {
-          pluginSelectionOverrides: toStorablePluginSelectionOverrides(
-            source.pluginSelectionOverrides,
-          ),
-        }),
-    appliedDefaultsRevision: source.appliedDefaultsRevision,
-    // The source's bundle was built against its catalog brand (REG-3042).
-    catalogBrandId: source.catalogBrandId,
     ...(options.agentLineage === undefined
       ? {}
       : {
@@ -8863,6 +9023,17 @@ export async function forkCloudChat(
         return tx.cloudChat.create({
           data: {
             ...claimData,
+            // The fork runs the source's bundle with the choices it was built
+            // from (REG-3015), as they are under this lock: a fill since the
+            // first read may have pinned them (CAN-7661).
+            activeCapabilityBundleDigest:
+              currentSource.activeCapabilityBundleDigest,
+            pendingCapabilityBundleDigest:
+              currentSource.pendingCapabilityBundleDigest,
+            pluginSelectionOverrides:
+              currentSource.pluginSelectionOverrides ?? undefined,
+            appliedDefaultsRevision: currentSource.appliedDefaultsRevision,
+            catalogBrandId: currentSource.catalogBrandId,
             modelDefinitionId,
             protocolVersion,
             ...worktreeColumns,
@@ -8887,7 +9058,9 @@ export async function forkCloudChat(
       workspaceExternalId: source.workspaceExternalId,
       chatExternalId: summary.externalId,
     });
-    return summary;
+    // Filed as a new chat, so it answers the selection and defaults stamp the
+    // listing would, for a picker opened on it before the next one (CAN-10037).
+    return withCapabilityDetail(userId, summary, null);
   };
   if ('ready' in claimed) return announce(claimed.ready);
   const chat = claimed.claim;
@@ -9150,7 +9323,11 @@ export async function getChatSummary(
   userId: number,
   chatExternalId: string,
 ): Promise<CloudChatSummary> {
-  return toChatSummary(await getOwnedChatRow(userId, chatExternalId));
+  return withCapabilityDetail(
+    userId,
+    toChatSummary(await getOwnedChatRow(userId, chatExternalId)),
+    null,
+  );
 }
 
 /** Rename a chat — the sidebar's "Set label". `null` clears the custom title. */
@@ -9569,7 +9746,7 @@ export async function archiveWorkspace(
  * older writer used. Degrade to "no defaults" rather than throwing: a chat
  * create must not be blocked by a preference it can simply not apply.
  */
-function storedPluginSelections(
+export function storedPluginSelections(
   workspaceExternalId: string,
   value: Prisma.JsonValue | null,
 ): RemoteControlChatTabPluginSelections | null {
@@ -10539,7 +10716,7 @@ interface WorkspacePluginDefaultsWrite {
  * outgoing defaults first and the revision advances; a reorder or re-save of
  * the same refs is not a change, so it advances nothing.
  */
-async function writeWorkspacePluginDefaults(
+export async function writeWorkspacePluginDefaults(
   tx: Prisma.TransactionClient,
   workspaceId: number,
   write: WorkspacePluginDefaultsWrite,
@@ -10934,9 +11111,60 @@ const OVERRIDES_CHAT_SELECT = {
   pluginSelectionOverrides: true,
 } satisfies Prisma.CloudChatSelect;
 
+/** Most chats one fill keeps as they are; with more, it changes nothing. */
+const KEPT_CHATS_MAX = 1000;
+
+/**
+ * Apply {@link keepOverridesMcpServerChoice} to a locked workspace's chats, before a
+ * fill moves its defaults from `previous` to `next` in this transaction. A
+ * chat created before overrides is pinned first: what it runs is its choice.
+ */
+export async function keepChatMcpServerChoices(
+  tx: Prisma.TransactionClient,
+  workspaceId: number,
+  serverId: string,
+  previous: RemoteControlChatTabPluginSelections | null,
+  next: RemoteControlChatTabPluginSelections,
+): Promise<void> {
+  const locked = await tx.$queryRaw<{ id: number }[]>`
+    SELECT id FROM cloud_chats
+    WHERE workspace_id = ${workspaceId} AND purged_at IS NULL
+      AND (plugin_selection_overrides IS NULL OR jsonb_path_exists(
+        plugin_selection_overrides,
+        '$.*.mcpServerRefs[*] ? (@.serverId == $server || @.serverId starts with "account:")',
+        jsonb_build_object('server', ${serverId}::text)))
+    ORDER BY id LIMIT ${KEPT_CHATS_MAX + 1} FOR UPDATE`;
+  if (locked.length > KEPT_CHATS_MAX)
+    throw new Error(`More than ${KEPT_CHATS_MAX} chats to keep as they are`);
+  await normalizeLegacyChatSelectionOverrides(tx, workspaceId, previous);
+  const chats = await tx.cloudChat.findMany({
+    where: { id: { in: locked.map(({ id }) => id) } },
+    select: OVERRIDES_CHAT_SELECT,
+  });
+  for (const chat of chats) {
+    const read = chat.pluginSelectionOverrides;
+    const overrides = parsePluginSelectionOverrides(read);
+    if (read === null || overrides === null) continue;
+    const kept = keepOverridesMcpServerChoice(
+      overrides,
+      serverId,
+      previous,
+      next,
+    );
+    if (samePluginSelectionOverrides(overrides, kept)) continue;
+    // Only a handoff resolved meanwhile can miss: its lease isn't locked.
+    if (!(await writeGuardedChatOverrides(tx, chat, { equals: read }, kept)))
+      throw new CloudWorkspaceDefaultsConflictError(
+        WORKSPACE_DEFAULTS_CONFLICT_CODES.chatsBusy,
+      );
+  }
+}
+
 /**
  * Take `ref` out of the additions and removals of every chat its owner holds
- * with overrides. Guarded like the legacy normalization, on the version and on
+ * with overrides. A curated server has other accounts, so there the ref stays
+ * turned off: it reaches nothing any more, and records that the chat chose
+ * (CAN-7661). Guarded like the legacy normalization, on the version and on
  * the exact overrides read, so a write that landed in between is re-read and
  * retried; one that keeps moving past the bounded rounds refuses the removal.
  */
@@ -10981,14 +11209,19 @@ async function removeMcpServerRefFromChatOverrides(
       const read = chat.pluginSelectionOverrides;
       const overrides = parsePluginSelectionOverrides(read);
       if (read === null || overrides === null) continue;
+      const removed = withoutMcpServerRef(overrides.removed, ref);
+      if (!ref.serverId.startsWith('custom:'))
+        removed.mcpServerRefs?.push(...contains);
+      const next = {
+        added: withoutMcpServerRef(overrides.added, ref),
+        removed,
+      };
+      if (samePluginSelectionOverrides(overrides, next)) continue;
       const written = await writeGuardedChatOverrides(
         tx,
         chat,
         { equals: read },
-        {
-          added: withoutMcpServerRef(overrides.added, ref),
-          removed: withoutMcpServerRef(overrides.removed, ref),
-        },
+        next,
       );
       if (!written) missed.push(chat.id);
     }
@@ -11017,11 +11250,16 @@ async function removeMcpServerRefFromChatOverrides(
  *
  * Throws `CloudWorkspaceDefaultsConflictError` (`chatsBusy`) when a chat kept
  * moving; the caller's transaction then changes nothing and a retry clears it.
+ *
+ * With `filledBy`, only the projects whose stored fill names that connection
+ * give up the ref (CAN-7661), and chats keep their own picks: "All projects"
+ * put it there for that account, so it must not reach another one.
  */
 export async function removeMcpServerRefFromCloudSelections(
   tx: Prisma.TransactionClient,
   userId: number,
   ref: McpServerRef,
+  filledBy?: string,
 ): Promise<void> {
   const workspaces = await tx.cloudWorkspace.findMany({
     where: {
@@ -11031,6 +11269,14 @@ export async function removeMcpServerRefFromCloudSelections(
         path: ['mcpServerRefs'],
         array_contains: [{ serverId: ref.serverId, configId: ref.configId }],
       },
+      ...(filledBy === undefined
+        ? {}
+        : {
+            mcpScopeFills: {
+              path: [ref.serverId, 'filled', 'connectionId'],
+              equals: filledBy,
+            },
+          }),
     },
     select: { id: true },
     orderBy: { id: 'asc' },
@@ -11041,7 +11287,8 @@ export async function removeMcpServerRefFromCloudSelections(
         current === null ? null : withoutMcpServerRef(current, ref),
     });
   }
-  await removeMcpServerRefFromChatOverrides(tx, userId, ref);
+  if (filledBy === undefined)
+    await removeMcpServerRefFromChatOverrides(tx, userId, ref);
 }
 
 /** The settings dialog's read (REG-2847). */
@@ -13309,7 +13556,7 @@ async function loadUnmarkedChatBootstrap(
     if (isUnstartedContinuation(chat, session, chain.currentLink)) {
       // No turn to attach to, and reporting liveness as unknown would park
       // the queued send that is supposed to start this fork.
-      return withOwnedChatExecutionHarness(
+      return await withOwnedChatExecutionHarness(
         chat.accountId,
         messages,
         activity,
@@ -13326,7 +13573,7 @@ async function loadUnmarkedChatBootstrap(
       // Core defers an empty Cowork session until its first explicit Send.
       // Attaching a live stream here queues that Send behind a nonexistent turn.
       if (chat.worktree == null)
-        return withOwnedChatExecutionHarness(
+        return await withOwnedChatExecutionHarness(
           chat.accountId,
           messages,
           activity,
@@ -13347,7 +13594,7 @@ async function loadUnmarkedChatBootstrap(
           (firstMessage?.status === 'withdrawn' && firstMessage.attempts === 0))
       ) {
         // The deferred root has no turn until its first send.
-        return withOwnedChatExecutionHarness(
+        return await withOwnedChatExecutionHarness(
           chat.accountId,
           messages,
           activity,
@@ -13377,7 +13624,7 @@ async function loadUnmarkedChatBootstrap(
         // Replaying from event zero cannot dedupe against hydrated Core
         // message ids. Preserve an existing attachment, but do not cold-open
         // without the authoritative cursor.
-        return withOwnedChatExecutionHarness(
+        return await withOwnedChatExecutionHarness(
           chat.accountId,
           messages,
           activity,
@@ -13387,14 +13634,19 @@ async function loadUnmarkedChatBootstrap(
           },
         );
       }
-      return withOwnedChatExecutionHarness(chat.accountId, messages, activity, {
-        activeStream:
-          chat.streamAfter == null ? {} : { after: chat.streamAfter },
-        ...activeTurn,
-      });
+      return await withOwnedChatExecutionHarness(
+        chat.accountId,
+        messages,
+        activity,
+        {
+          activeStream:
+            chat.streamAfter == null ? {} : { after: chat.streamAfter },
+          ...activeTurn,
+        },
+      );
     }
     if (isIdleChatSession(session)) {
-      return withOwnedChatExecutionHarness(
+      return await withOwnedChatExecutionHarness(
         chat.accountId,
         messages,
         activity,
@@ -13402,9 +13654,14 @@ async function loadUnmarkedChatBootstrap(
       );
     }
     if (!isTerminalChatSessionStatus(status)) {
-      return withOwnedChatExecutionHarness(chat.accountId, messages, activity, {
-        livenessUnknown: true,
-      });
+      return await withOwnedChatExecutionHarness(
+        chat.accountId,
+        messages,
+        activity,
+        {
+          livenessUnknown: true,
+        },
+      );
     }
     terminalStatus = status;
   } catch {

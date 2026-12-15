@@ -253,3 +253,104 @@ export function clearDefinitionOwnerInFlight(definitionId: string): void {
 export function isDefinitionOwnerInFlight(definitionId: string): boolean {
   return live(inFlight.get(definitionId));
 }
+
+const ownerless = new Map<string, Entry>();
+
+/**
+ * Registers a routed write main sends with no owner to record (CAN-7524,
+ * CAN-7729), such as an edit, under its owner key: its effect is answered
+ * and records nothing, where an effect with no registration is refused.
+ * Released as an owner registration is.
+ */
+export function registerOwnerlessDefinitionWrite(
+  ownerKey: string,
+): PendingDefinitionOwnerRelease {
+  prune(ownerless);
+  if (!ownerless.has(ownerKey) && ownerless.size >= PENDING_MAX)
+    throw pipelineDefinitionError(
+      'core.pipeline.sourceUnavailable',
+      'Too many workflow changes are waiting to be saved. Try again in a moment.',
+    );
+  const registered = entry();
+  ownerless.set(ownerKey, registered);
+  return (outcome) => {
+    if (outcome === 'settled' && ownerless.get(ownerKey) === registered)
+      ownerless.delete(ownerKey);
+  };
+}
+
+/** Whether a write with no owner to record is registered under this key. */
+export function isOwnerlessDefinitionWrite(ownerKey: string): boolean {
+  return live(ownerless.get(ownerKey));
+}
+
+/** The definition write an install journal undo is. */
+export interface JournalUndoTarget {
+  readonly definitionId: string;
+  /** A restore is an upsert; a removal is a delete. */
+  readonly op: 'upsert' | 'delete';
+  readonly unlistedSha256?: string;
+}
+
+// Only main's journal and startup recovery create these registrations.
+// Suppression lasts through the matching commit or a late, uncertain reply.
+// A definite refusal releases the entire registration, including its mark.
+type Compensation = Entry &
+  JournalUndoTarget & {
+    readonly journal: boolean;
+    armed?: boolean;
+  };
+const compensations = new Map<string, Compensation>();
+
+function registerCompensation(
+  journal: boolean,
+  ownerKey: string,
+  target: JournalUndoTarget,
+): PendingDefinitionOwnerRelease {
+  prune(compensations);
+  const registered = { ...entry(), ...target, journal };
+  compensations.set(ownerKey, registered);
+  return (outcome) => {
+    if (outcome === 'settled' && compensations.get(ownerKey) === registered)
+      compensations.delete(ownerKey);
+  };
+}
+
+export function registerJournalUndoWrite(
+  key: string,
+  target: JournalUndoTarget,
+): PendingDefinitionOwnerRelease {
+  return registerCompensation(true, key, target);
+}
+
+export function registerRecoveryWrite(
+  key: string,
+  target: JournalUndoTarget,
+): PendingDefinitionOwnerRelease {
+  return registerCompensation(false, key, target);
+}
+
+export function pendingCompensation(
+  ownerKey: string | undefined,
+  definitionId: string,
+  op: string,
+): Compensation | undefined {
+  const match = ownerKey && compensations.get(ownerKey);
+  return match &&
+    live(match) &&
+    match.definitionId === definitionId &&
+    match.op === op
+    ? match
+    : undefined;
+}
+
+export function takeCompensationEffects(
+  ownerKey: string | undefined,
+  definitionId: string,
+  op: string,
+): boolean {
+  const match = pendingCompensation(ownerKey, definitionId, op);
+  if (!match?.armed) return false;
+  match.armed = false;
+  return true;
+}

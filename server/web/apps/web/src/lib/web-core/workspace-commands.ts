@@ -368,12 +368,16 @@ export function refuseUnservedWorktreeParams(
   params: {
     readonly scope?: CanopyWorkspaceScope;
     readonly expectedCreatedAt?: string;
+    readonly worktreeOrder?: readonly string[];
   },
 ): void {
   const scope = unservedScope(session, params.scope, []);
   if (scope) throw scope;
   if (params.expectedCreatedAt !== undefined)
     throw notServed(['expectedCreatedAt']);
+  // `core.worktree.update` schema revision 2 (CAN-9912): the cloud keeps no
+  // worktree order, and the web core does not advertise the revision.
+  if (params.worktreeOrder !== undefined) throw notServed(['worktreeOrder']);
 }
 
 /** A cloud refusal as the catalog's typed error; anything else propagates. */

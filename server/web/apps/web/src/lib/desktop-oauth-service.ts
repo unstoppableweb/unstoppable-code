@@ -6,6 +6,7 @@ import type {
   CanopyOrganizationSummary,
   CanopyTeamSummary,
 } from '@canopy/protocol/pipelines';
+import type { Prisma } from '../../generated/client';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   generateApiKey,
@@ -227,6 +228,79 @@ function buildApiUserFromOAuthCode(
   };
 }
 
+/**
+ * The redirect URI recorded on codes minted without a browser redirect: an
+ * in-app email-password sign-in or second-factor verification (CAN-10018).
+ * Such a code is returned in a direct HTTPS response to the desktop that holds
+ * its PKCE verifier, so there is no callback to bind. The exchange still
+ * requires an exact match, so a direct code can never be redeemed as a
+ * loopback code or the reverse. Old desktops never send it.
+ */
+export const DESKTOP_DIRECT_REDIRECT_URI = 'urn:x-desktop-auth:direct';
+
+function isAcceptedTokenRedirectUri(uri: string): boolean {
+  return (
+    uri === DESKTOP_DIRECT_REDIRECT_URI || validateLoopbackRedirectUri(uri)
+  );
+}
+
+export interface DesktopOAuthCodeIssueInput {
+  userId: number;
+  /** The desktop's raw loopback `state`, only hashed into a correlation id. */
+  state: string;
+  codeChallenge: string;
+  redirectUri: string;
+  clientName: string;
+  clientDeviceId?: string | null;
+  clientVersion?: string | null;
+  clientHostname?: string | null;
+  createdIp: string | null;
+  userAgent: string | null;
+  guestUserId: number | null;
+}
+
+/**
+ * Writes one desktop authorization code row in the caller's transaction and
+ * returns the raw code. Every issuer (the legacy consent page and the in-app
+ * flows) validates its own inputs first; this only re-checks the invariants
+ * the token exchange depends on.
+ */
+export async function issueDesktopOAuthCode(
+  tx: Prisma.TransactionClient,
+  input: DesktopOAuthCodeIssueInput,
+): Promise<string> {
+  if (!isAcceptedTokenRedirectUri(input.redirectUri)) {
+    throw new DesktopOAuthServiceError(
+      400,
+      'Invalid redirect URI',
+      'invalid_redirect_uri',
+    );
+  }
+  const code = randomBytes(DESKTOP_OAUTH_CODE_BYTES).toString('base64url');
+  await tx.desktopOAuthCode.create({
+    data: {
+      codeHash: hashApiKey(code),
+      stateCorrelationId: createHash('sha256')
+        .update(input.state)
+        .digest('hex')
+        .slice(0, 16),
+      codeChallenge: input.codeChallenge,
+      codeChallengeMethod: 'S256',
+      redirectUri: input.redirectUri,
+      clientName: input.clientName,
+      clientDeviceId: normalizeOptionalString(input.clientDeviceId, 256),
+      clientVersion: normalizeOptionalString(input.clientVersion, 128),
+      clientHostname: normalizeOptionalString(input.clientHostname, 256),
+      createdIp: input.createdIp,
+      userAgent: normalizeOptionalString(input.userAgent, 512),
+      expiresAt: new Date(Date.now() + DESKTOP_OAUTH_CODE_TTL_MS),
+      userId: input.userId,
+      guestUserId: input.guestUserId,
+    },
+  });
+  return code;
+}
+
 export async function createDesktopOAuthAuthorization(
   input: DesktopOAuthAuthorizeInput,
 ): Promise<{ redirectUrl: string }> {
@@ -266,39 +340,36 @@ export async function createDesktopOAuthAuthorization(
     256,
   );
 
-  const code = randomBytes(DESKTOP_OAUTH_CODE_BYTES).toString('base64url');
-  const expiresAt = new Date(Date.now() + DESKTOP_OAUTH_CODE_TTL_MS);
   // Consume the guest-link ticket and create the code atomically: all throwing
   // validation above has already passed, so the single-use ticket is only ever
   // burned when the code row is actually written. If the create fails the
   // transaction rolls back and the ticket stays available for a retry.
-  const guestTicketRejected = await prisma.$transaction(async (tx) => {
-    const guestUserId = input.guestLinkTicket
-      ? await consumeGuestLinkTicket(input.guestLinkTicket, tx)
-      : null;
-    await tx.desktopOAuthCode.create({
-      data: {
-        codeHash: hashApiKey(code),
-        stateCorrelationId: createHash('sha256')
-          .update(state)
-          .digest('hex')
-          .slice(0, 16),
+  const { code, guestTicketRejected } = await prisma.$transaction(
+    async (tx) => {
+      const guestUserId = input.guestLinkTicket
+        ? await consumeGuestLinkTicket(input.guestLinkTicket, tx)
+        : null;
+      const issued = await issueDesktopOAuthCode(tx, {
+        userId: input.userId,
+        state,
         codeChallenge,
-        codeChallengeMethod: input.codeChallengeMethod,
         redirectUri: input.redirectUri,
         clientName,
-        clientDeviceId: normalizeOptionalString(input.clientDeviceId, 256),
-        clientVersion: normalizeOptionalString(input.clientVersion, 128),
-        clientHostname: normalizeOptionalString(input.clientHostname, 256),
+        clientDeviceId: input.clientDeviceId,
+        clientVersion: input.clientVersion,
+        clientHostname: input.clientHostname,
         createdIp: input.createdIp,
-        userAgent: normalizeOptionalString(input.userAgent, 512),
-        expiresAt,
-        userId: input.userId,
+        userAgent: input.userAgent,
         guestUserId,
-      },
-    });
-    return Boolean(input.guestLinkTicket && guestUserId === null);
-  });
+      });
+      return {
+        code: issued,
+        guestTicketRejected: Boolean(
+          input.guestLinkTicket && guestUserId === null,
+        ),
+      };
+    },
+  );
   if (guestTicketRejected) {
     recordDesktopOAuthRequestDiagnostic(
       'warn',
@@ -364,7 +435,7 @@ function validateTokenInput(input: DesktopOAuthTokenInput): void {
       'code_verifier_invalid',
     );
   }
-  if (!validateLoopbackRedirectUri(input.redirectUri)) {
+  if (!isAcceptedTokenRedirectUri(input.redirectUri)) {
     throw new DesktopOAuthServiceError(
       400,
       'Invalid redirect URI',

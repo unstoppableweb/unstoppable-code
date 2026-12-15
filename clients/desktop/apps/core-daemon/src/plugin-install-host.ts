@@ -16,11 +16,13 @@ import { BUILTIN_PLUGIN_MARKETPLACE_ID } from '@canopy/core-runtime/node/catalog
 import type { MarketplaceMutationLock } from '@canopy/core-runtime/node/catalog/marketplace-service';
 import type { PluginCacheStore } from '@canopy/core-runtime/node/catalog/plugin-cache-store';
 import type { PluginPayloadPort } from '@canopy/core-runtime/node/catalog/plugin-install-copy';
+import type { CoreCatalogHost } from '@canopy/core-runtime/node/catalog/host';
 import { createPluginInstallService } from '@canopy/core-runtime/node/catalog/plugin-install-service';
 import type { CoreCatalogPluginWriteHost } from '@canopy/core-runtime/node/catalog/plugin-write-host';
 import {
   STRICT_REMOTE_CONFIG,
   stripUrlCredentialsForRemote,
+  type PluginDnsLookup,
 } from '@canopy/core-runtime/node/catalog/plugin-write-security';
 import type { InstalledItemRef } from '@canopy/protocol/installed-items';
 import { CORE_CATALOG_PLUGIN_WRITE_CODES } from '@canopy/protocol/canopy-core';
@@ -36,6 +38,7 @@ import {
   matchPluginSources,
   stripPluginSourceCredentials,
 } from '@canopy/execution-engine/node/plugins/plugin-copy';
+import { sweepPluginCache } from '@canopy/execution-engine/node/plugins/plugin-copy-sweep';
 import { scanPluginDetails } from '@canopy/execution-engine/node/plugins/plugin-scanner';
 import { marketplacePluginKeys } from '@canopy/execution-engine/plugin-refs';
 import {
@@ -43,6 +46,10 @@ import {
   createBuiltInMarketplaceScan,
   type CodexPluginList,
 } from '@canopy/execution-engine/node/plugins/builtin-marketplace-scan';
+import {
+  credentialsRequired,
+  isCredentialRefusal,
+} from './marketplace-host-declines';
 import { marketplaceRemovalPorts } from './marketplace-remove-host';
 
 /*
@@ -104,11 +111,14 @@ export function createDaemonPluginInstallHost(options: {
   readonly store: PluginCacheStore;
   readonly lock: MarketplaceMutationLock;
   readonly git: DaemonPluginGit;
+  readonly afterInstall?: () => Promise<void>;
   readonly builtIn?: DaemonPluginBuiltIn;
   /** From the daemon's preference document, never a second reader. */
   pendingUninstalls(): Promise<readonly { target: InstalledItemRef }[]>;
   /** The marketplace refresh main ran after an install (detached there). */
   refresh(): Promise<unknown>;
+  /** The address check for a restricted source; the system resolver by default. */
+  readonly dnsLookup?: PluginDnsLookup;
 }): Pick<
   CoreCatalogPluginWriteHost,
   | 'installExternalPlugin'
@@ -116,7 +126,9 @@ export function createDaemonPluginInstallHost(options: {
   | 'readStoredPluginSource'
   | 'credentialFreeGitUrl'
   | 'scrubRemoteErrorText'
-> {
+> &
+  // CAN-9911 I3: the catalog alias, from the same service instance.
+  Pick<CoreCatalogHost, 'findPlugin' | 'installPlugin'> {
   const cacheRoot = join(options.dataRoot, 'plugin-cache');
   const compatRoot = join(cacheRoot, 'codex-compatibility');
   const run = async (
@@ -203,7 +215,13 @@ export function createDaemonPluginInstallHost(options: {
           await rename(join(root, '.git'), join(cachePath, '.git'));
       } catch (error) {
         await rm(cachePath, { recursive: true, force: true });
-        throw error;
+        // TRANSITIONAL (S1 Q1): nothing is published yet; main reruns this
+        // install with its own secrets once the stage below is removed.
+        throw isCredentialRefusal(
+          error instanceof Error ? error.message : undefined,
+        )
+          ? credentialsRequired()
+          : error;
       } finally {
         await rm(stage, { recursive: true, force: true });
       }
@@ -402,32 +420,98 @@ export function createDaemonPluginInstallHost(options: {
       noteDirectPluginAdd: () => undefined,
     },
     credentialFreeGitUrl: stripUrlCredentialsForRemote,
+    ...(options.dnsLookup && { dnsLookup: options.dnsLookup }),
     scrubRemoteErrorText: (text, url) =>
       text.split(url).join(stripUrlCredentialsForRemote(url)),
     sharedPinKeys: marketplacePluginKeys,
     noteMutation: () => undefined,
     refreshAfterExternal: () => options.refresh().then(() => undefined),
   });
+  // A host whose Git cannot run with an owned tree is hostless, as S1.
+  const gitRuns = (): Promise<unknown> =>
+    run(['--version']).catch(() => {
+      throw declined('hostUnattached');
+    });
+  // I2: built-in Claude facets only, once main registered the marketplace.
+  const managedHere = (
+    marketplaceId: string,
+    providers: readonly string[],
+  ): void => {
+    if (!builtIn) throw declined('hostUnattached');
+    if (
+      marketplaceId !== BUILTIN_PLUGIN_MARKETPLACE_ID ||
+      providers.some((provider) => provider !== 'claude') ||
+      !registeredByMain()
+    )
+      throw declined('hostDeclined');
+  };
+  // The service has released its mutation slot. Finish maintenance before
+  // replying so main learns the token after any retirement publication.
+  async function installed<T>(
+    work: Promise<T>,
+    succeeded: (result: T) => boolean,
+  ): Promise<T> {
+    const result = await work;
+    if (succeeded(result)) await options.afterInstall?.();
+    return result;
+  }
   return {
     credentialFreeGitUrl: service.credentialFreeGitUrl,
     scrubRemoteErrorText: service.scrubRemoteErrorText,
     readStoredPluginSource: service.readStoredPluginSource,
     installBuiltInPlugin: async (request) => {
-      if (!builtIn) throw declined('hostUnattached');
-      if (
-        request.marketplaceId !== BUILTIN_PLUGIN_MARKETPLACE_ID ||
-        request.providers.some((provider) => provider !== 'claude') ||
-        !registeredByMain()
-      )
-        throw declined('hostDeclined');
-      return service.installBuiltInPlugin(request).catch(skillsToMain);
+      managedHere(request.marketplaceId, request.providers);
+      return installed(
+        service.installBuiltInPlugin(request).catch(skillsToMain),
+        (result) => result.success,
+      );
     },
     installExternalPlugin: async (request) => {
-      // A host whose Git cannot run with an owned tree is hostless, as S1.
-      await run(['--version']).catch(() => {
-        throw declined('hostUnattached');
-      });
-      return service.installExternalPlugin(request).catch(skillsToMain);
+      await gitRuns();
+      return installed(
+        service.installExternalPlugin(request).catch(skillsToMain),
+        (result) => result.success,
+      );
+    },
+    findPlugin: service.findPlugin,
+    // I3: the alias keeps each install kind's own guards.
+    installPlugin: async (target, providers) => {
+      if (target.install === 'external') await gitRuns();
+      else managedHere(target.marketplaceId, providers);
+      return installed(
+        service.installPlugin(target, providers).catch(skillsToMain),
+        () => true,
+      );
     },
   };
+}
+
+/** Called inside D3. The daemon shares main's evidence and removal gate.
+ * Retired rows are pruned through the same token-fenced T03 store. */
+export async function sweepDaemonPluginCopies(options: {
+  dataRoot: string;
+  environment: Readonly<Record<string, string | undefined>>;
+  store: PluginCacheStore;
+  listCodexPlugins(): Promise<unknown>;
+}): Promise<void> {
+  const { dataRoot, environment, store } = options;
+  const plugins = join(
+    environment.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), '.claude'),
+    'plugins',
+  );
+  const expected = await store.token();
+  await sweepPluginCache({
+    dataRoot,
+    managedRoot: join(dataRoot, 'plugin-cache'),
+    claude: {
+      installedPlugins: join(plugins, 'installed_plugins.json'),
+      knownMarketplaces: join(plugins, 'known_marketplaces.json'),
+    },
+    provider: { listCodexPlugins: () => options.listCodexPlugins() },
+    removeCopy: (candidate) =>
+      rm(candidate, { recursive: true, force: true, maxRetries: 3 }),
+    publish: async (index) => {
+      await store.publishPair({ form: 'host', expected, index });
+    },
+  });
 }

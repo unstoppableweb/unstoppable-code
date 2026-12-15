@@ -27,7 +27,7 @@ import {
   findPreRegisteredClient,
   textContentCompatibilityEnabled,
 } from '@/lib/oauth-server/pre-registered-clients';
-import { messagingFirstPartyChannelOf } from '@/lib/messaging-channels/first-party-clients';
+import { channelLinkFirstPartyChannelOf } from '@/lib/messaging-channels/first-party-clients';
 import { externalAgentAccessFromPolicy } from './policy';
 
 export { CONFIRMATION_CLASSES_BY_SERVER };
@@ -151,7 +151,7 @@ function policyAccessSummary(
 function firstPartyClientField(
   connection: Pick<ExternalAgentConnectionRecord, 'oauthClient'>,
 ): Pick<ExternalAgentConnectionSummary, 'firstPartyClient'> {
-  const channel = messagingFirstPartyChannelOf(connection.oauthClient);
+  const channel = channelLinkFirstPartyChannelOf(connection.oauthClient);
   return channel === null ? {} : { firstPartyClient: channel };
 }
 
@@ -192,7 +192,7 @@ export function projectExternalAgentConnectionSummary(input: {
 export function isFirstPartyExternalAgentConnection(
   connection: Pick<ExternalAgentConnectionRecord, 'oauthClient'>,
 ): boolean {
-  return messagingFirstPartyChannelOf(connection.oauthClient) !== null;
+  return channelLinkFirstPartyChannelOf(connection.oauthClient) !== null;
 }
 
 export function projectExternalAgentAccessGroups(

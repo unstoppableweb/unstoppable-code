@@ -36,6 +36,11 @@ export interface WorkspaceContextOrganizations {
    */
   personalOrganizationId: string | null;
   workspaceContext: WorkspaceContext;
+  /**
+   * `workspaceContext` serialized once the selection saved for this account
+   * is restored; null before, while the first render still shows Personal.
+   */
+  settledScopeKey?: string | null;
   setWorkspaceContext: (context: WorkspaceContext) => void;
   /** Observe explicit choices, including reselecting the current context. */
   subscribeToContextChoice?: (listener: () => void) => () => void;

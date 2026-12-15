@@ -540,7 +540,10 @@ async function authorizeCollection(
         if (output === null || output.receipt.projectId === null) {
           return { ok: false, error: unknownOutcome(context, input) };
         }
-        return authorizeManagedWriteProject(context, output.receipt.projectId);
+        return await authorizeManagedWriteProject(
+          context,
+          output.receipt.projectId,
+        );
       }
       const progress = parseProgress(existing.resultJson, input);
       if (progress !== null) {
@@ -550,7 +553,10 @@ async function authorizeCollection(
         ) {
           return { ok: false, error: invalidWorkEntryFields() };
         }
-        return authorizeManagedWriteProject(context, progress.target.projectId);
+        return await authorizeManagedWriteProject(
+          context,
+          progress.target.projectId,
+        );
       }
     }
 
@@ -564,7 +570,10 @@ async function authorizeCollection(
     ) {
       return { ok: false, error: invalidWorkEntryFields() };
     }
-    return authorizeManagedWriteProject(context, target.workspace.externalId);
+    return await authorizeManagedWriteProject(
+      context,
+      target.workspace.externalId,
+    );
   } catch {
     return {
       ok: false,

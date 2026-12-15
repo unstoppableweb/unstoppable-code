@@ -4,9 +4,11 @@ import type {
   HelperPolicyPreflight,
   HelperRouteHost,
   HelperRouteLease,
+  HelperRouteRequest,
   StructuredHelperRunner,
 } from '@canopy/core-runtime/node/agent/helpers';
 import type * as ObservedTasksModule from '../lib/helper-observed-task';
+import type { ResolveHelperInvocationOptions } from '../ollama/helper-invocation';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { runInHelperWorker } from '@canopy/desktop-shared/node/lib/helper-worker-context';
 
@@ -16,7 +18,9 @@ import { runInHelperWorker } from '@canopy/desktop-shared/node/lib/helper-worker
  * Credits, account proxy, organization and Personal gateways) that stay in
  * main; only the SDK model, harness, Codex provider block and loopback proxy
  * env go back to the in-process host. The daemon owner channel never passes
- * a proxy, gateway or AI Credits route on (electron-daemon-owner.ts, QR-4).
+ * a proxy, gateway or AI Credits route on (electron-daemon-owner.ts, QR-4),
+ * so a portable helper request on one of those routes runs here instead
+ * (daemon-helper-request-route.ts).
  * The modules load at call time: they import back
  * into the runtime that composes these ports.
  */
@@ -30,33 +34,45 @@ export interface DesktopStructuredHelperPorts {
   runner: StructuredHelperRunner;
 }
 
+/**
+ * The invocation options a helper route request resolves with. A portable
+ * helper request classifies its route with the same options
+ * (daemon-helper-request-route.ts), so both lookups agree.
+ */
+export function helperRouteInvocationOptions(
+  request: HelperRouteRequest,
+  signal: AbortSignal,
+): ResolveHelperInvocationOptions {
+  const { routing } = request;
+  return {
+    ...(routing.allowNoNativeAuthFallback !== undefined
+      ? { allowNoNativeAuthFallback: routing.allowNoNativeAuthFallback }
+      : {}),
+    ...(routing.onDeviceOnly || routing.preserveModelSelection
+      ? { preserveModelSelection: true }
+      : {}),
+    ...(routing.personalGatewaySwap !== undefined
+      ? { personalGatewaySwap: routing.personalGatewaySwap }
+      : {}),
+    ...(request.workspaceId !== undefined
+      ? { workspaceId: request.workspaceId }
+      : {}),
+    ...(request.workOwner !== undefined
+      ? { workOwner: request.workOwner }
+      : {}),
+    signal,
+  };
+}
+
 export function createDesktopStructuredHelperPorts(): DesktopStructuredHelperPorts {
   const routes: HelperRouteHost = {
     async resolve(request, signal): Promise<HelperRouteLease> {
       const { resolveHelperInvocation } =
         await import('../ollama/helper-invocation');
-      const { routing } = request;
       const invocation = await resolveHelperInvocation(
         request.model,
         undefined,
-        {
-          ...(routing.allowNoNativeAuthFallback !== undefined
-            ? { allowNoNativeAuthFallback: routing.allowNoNativeAuthFallback }
-            : {}),
-          ...(routing.onDeviceOnly || routing.preserveModelSelection
-            ? { preserveModelSelection: true }
-            : {}),
-          ...(routing.personalGatewaySwap !== undefined
-            ? { personalGatewaySwap: routing.personalGatewaySwap }
-            : {}),
-          ...(request.workspaceId !== undefined
-            ? { workspaceId: request.workspaceId }
-            : {}),
-          ...(request.workOwner !== undefined
-            ? { workOwner: request.workOwner }
-            : {}),
-          signal,
-        },
+        helperRouteInvocationOptions(request, signal),
       );
       return {
         harness: invocation.harness,
@@ -186,6 +202,7 @@ export function createDesktopStructuredHelperPorts(): DesktopStructuredHelperPor
           claudeEnvOverride: route.envOverride,
           waitForQuotaRecovery: route.waitForQuotaRecovery,
           permission: structuredHelperReportOnlyPermission(),
+          ...(request.isolated ? { isolated: true } : {}),
           abortController,
           timeoutMs: request.timeoutMs,
         });

@@ -6,6 +6,7 @@ import {
 } from './catalog-plugin-detail';
 import type { CatalogPluginDetailModel } from './catalog-plugin-detail-model';
 import type { CuratedPluginEntry } from '@canopy/protocol/plugin-catalog';
+import { SHARED_BOT_READER_VERSION } from '@canopy/protocol/bots';
 import { headers } from 'next/headers';
 import { isUuid } from '@/lib/uuid';
 import type { RemoteControlPluginsPrincipal } from '@/app/(protected)/portal/plugins/plugins-access';
@@ -103,10 +104,12 @@ async function readPublicDetail(
       const data = await getPublicWorkspaceTemplateShare(id);
       return data ? { kind, data, itemId: id } : null;
     }
-    // Found by its share id or its Bot's id; its links use the Bot's id.
+    // Rule T (CAN-9780): found only by its link id, which is also its page's
+    // canonical id; `data.externalId` (the Bot's id) keys the counters.
     case 'bot': {
-      const data = await getPublicBotShare(id);
-      return data ? { kind, data, itemId: data.externalId } : null;
+      // The page renders here, in this build, so it reads every glyph.
+      const data = await getPublicBotShare(id, SHARED_BOT_READER_VERSION);
+      return data ? { kind, data, itemId: id.toLowerCase() } : null;
     }
   }
 }
@@ -212,7 +215,10 @@ export async function resolveMarketplaceShare(
         }
         // Team and organization Bots (CAN-9526): not behind a rollout flag.
         case 'bot':
-          return { kind, data: await getSharedBot(user, id) };
+          return {
+            kind,
+            data: await getSharedBot(user, id, SHARED_BOT_READER_VERSION),
+          };
       }
     })();
     if (

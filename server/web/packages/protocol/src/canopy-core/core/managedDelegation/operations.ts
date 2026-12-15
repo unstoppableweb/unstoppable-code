@@ -38,7 +38,9 @@ import {
  * delegation API exists (CAN-6293). The desktop dispatcher serves the user
  * reads and controls from its delegation broker and answers
  * `capability_unavailable` for the ones only a calling agent's own turn can
- * make (spawn, output, models, steering, workspace). The daemon serves none.
+ * make (spawn, output, models, steering, workspace). core-daemon serves
+ * `message`, `stop` and `stopAll` for the launching desktop's proven peer
+ * (CAN-9909); it serves the desktop viewer reads and change feeds in `./reads`.
  *
  * The caller's chat turn, tool call, depth and delegation record come from
  * the binding, never from params. CAN-6107's native agent task operations
@@ -48,6 +50,7 @@ import {
 export const MANAGED_DELEGATION_GRANTS = {
   read: 'core.managedDelegation.read',
   control: 'core.managedDelegation.control',
+  host: 'core.managedDelegation.host',
 } as const;
 
 /** The most delegations one `core.managedDelegation.list` page holds. */
@@ -76,16 +79,22 @@ export const MANAGED_DELEGATION_ERROR_CODES = [
     (code) => `core.managedDelegation.${camel(code)}` as const,
   ),
   'core.managedDelegation.notFound',
+  'core.managedDelegation.busy',
+  'core.managedDelegation.discarded',
+  'core.managedDelegation.ownerUnavailable',
+  'core.managedDelegation.scopeClosing',
 ] as const;
 
 export const ManagedDelegationErrorCodeSchema = z.enum(
   MANAGED_DELEGATION_ERROR_CODES,
 );
 
-const QueryErrorSchema = CanopyErrorPayloadSchema.extend({
-  code: ManagedDelegationErrorCodeSchema.optional(),
-  retry: CanopyQueryRetryDirectiveSchema,
-});
+/** Error payload shared by every `core.managedDelegation` query and stream. */
+export const ManagedDelegationQueryErrorSchema =
+  CanopyErrorPayloadSchema.extend({
+    code: ManagedDelegationErrorCodeSchema.optional(),
+    retry: CanopyQueryRetryDirectiveSchema,
+  });
 
 const InstructionErrorSchema = CanopyErrorPayloadSchema.extend({
   code: ManagedDelegationErrorCodeSchema.optional(),
@@ -227,11 +236,20 @@ export const ManagedDelegationMessageResultSchema = z.object({
   /** The run the message started or reached. */
   runGeneration: z.number().int().positive(),
   phase: AgentDelegationPhaseSchema.optional(),
+  /** Full snapshot when returned by the local core-daemon receipt controller. */
+  snapshot: AgentDelegationSnapshotSchema.optional(),
 });
 
 export const ManagedDelegationStopParamsSchema = z.strictObject({
   ...chat,
   delegationId: DelegationIdentifierSchema,
+  /** When set, stops only if the delegation is still on that run generation. */
+  expectedRunGeneration: z
+    .number()
+    .int()
+    .min(1)
+    .max(Number.MAX_SAFE_INTEGER)
+    .optional(),
   _meta: keyedMeta,
 });
 
@@ -285,7 +303,7 @@ export const CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS =
       placement: 'core-only',
       params: ManagedDelegationGetParamsSchema,
       result: AgentDelegationSnapshotSchema,
-      error: QueryErrorSchema,
+      error: ManagedDelegationQueryErrorSchema,
       idempotency: 'inherent',
       requiredGrants: [MANAGED_DELEGATION_GRANTS.read],
     }),
@@ -296,7 +314,7 @@ export const CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS =
       placement: 'core-only',
       params: ManagedDelegationListParamsSchema,
       result: ManagedDelegationListResultSchema,
-      error: QueryErrorSchema,
+      error: ManagedDelegationQueryErrorSchema,
       idempotency: 'inherent',
       requiredGrants: [MANAGED_DELEGATION_GRANTS.read],
     }),
@@ -307,7 +325,7 @@ export const CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS =
       placement: 'core-only',
       params: ManagedDelegationModelsListParamsSchema,
       result: ManagedDelegationModelsListResultSchema,
-      error: QueryErrorSchema,
+      error: ManagedDelegationQueryErrorSchema,
       idempotency: 'inherent',
       requiredGrants: [MANAGED_DELEGATION_GRANTS.read],
     }),
@@ -318,7 +336,7 @@ export const CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS =
       placement: 'core-only',
       params: ManagedDelegationOutputReadParamsSchema,
       result: GetDelegateOutputValueSchema,
-      error: QueryErrorSchema,
+      error: ManagedDelegationQueryErrorSchema,
       idempotency: 'inherent',
       requiredGrants: [MANAGED_DELEGATION_GRANTS.read],
     }),
@@ -329,7 +347,7 @@ export const CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS =
       placement: 'core-only',
       params: ManagedDelegationLifetimeGetParamsSchema,
       result: ManagedDelegationLifetimeGetResultSchema,
-      error: QueryErrorSchema,
+      error: ManagedDelegationQueryErrorSchema,
       idempotency: 'inherent',
       requiredGrants: [MANAGED_DELEGATION_GRANTS.read],
     }),

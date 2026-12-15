@@ -92,6 +92,7 @@ import {
   resolveDefaultChatInterfaceMode,
   resolveDeferredToolsAllowedDefault,
   resolveTabDefaults,
+  resolveProviderDefaults,
 } from '../defaults';
 import {
   applyResolvedApprovalModeForNewTab,
@@ -113,6 +114,7 @@ import {
   isPristineChatTab,
   isTabAiCreditsRouted,
   resolveTabProviderType,
+  resetPersistentForModelChange,
   selectMessagesForForkOrBranch,
   usesStampedChatDefault,
 } from '../tab-utils';
@@ -3805,27 +3807,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       pluginSupportIndex,
     );
 
-    // Config normalization, not a fork clone. `forkTab` copies thinking level,
-    // model config and fast-mode verbatim, which is correct same-harness and
-    // wrong across harnesses. Mirror `setModel`'s provider-change path instead:
-    // provider-normalized model config, target-provider fast-mode default, and
-    // no carried interface mode / terminal state / session id.
-    //
-    // Thinking level CARRIES from the source and is clamped to the target.
-    //
-    // `resolveProviderModelConfig` prefers `modelConfig.thinkingLevel` over its
-    // `thinkingLevel` argument, and every tab that reaches this point has a
-    // `modelConfig`: `createEmptyTab` sets one and `restoreTab` resolves one, so
-    // although the field is optional on the type it is always present at
-    // runtime. An earlier version also computed a per-provider default and
-    // passed it alongside; it could never win, so it is gone rather than left
-    // implying a behavior the code does not have.
-    //
-    // This matches `setModel`'s provider-change path exactly, which spreads
-    // `...t.modelConfig` the same way (`slices/models.ts`). That is the point:
-    // continuing onto Codex and switching a fresh chat to Codex should not
-    // disagree about thinking level. `normalizeThinkingForProvider` inside the
-    // resolver still clamps, so a Claude-only `ultrathink` cannot leak across.
+    // Ordinary effort carries over. A model-specific Persistent choice stays
+    // on the source and the continuation takes the destination's default.
     const state = get();
     // Codex speed follows the target provider's default record, read
     // speed-first (an Ultra fast default projects `fastMode: false`), never
@@ -3836,16 +3819,27 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           targetProviderType
         ],
       ) ?? DEFAULT_CODEX_SPEED;
-    const nextModelConfig = resolveProviderModelConfig(
-      targetProviderType,
-      {
-        modelConfig: {
-          ...currentSource.modelConfig,
-          ...codexSpeedFields(targetDefaultSpeed),
+    const nextModelConfig =
+      resetPersistentForModelChange(
+        currentSource,
+        targetModel,
+        targetProviderType,
+        resolveProviderDefaults(
+          sel.projectId,
+          state.modelDefaults,
+          targetProviderType,
+        ).thinkingLevel,
+      )?.modelConfig ??
+      resolveProviderModelConfig(
+        targetProviderType,
+        {
+          modelConfig: {
+            ...currentSource.modelConfig,
+            ...codexSpeedFields(targetDefaultSpeed),
+          },
         },
-      },
-      state.modelDefaults?.modelConfigDefaultsByProvider,
-    );
+        state.modelDefaults?.modelConfigDefaultsByProvider,
+      );
 
     // Billing framework is SEEDED like any other fresh chat, not carried from
     // the source. Without either bit the tab falls through to the global

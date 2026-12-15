@@ -8,6 +8,7 @@ import {
   deviceRelaySubprotocols,
   parseDeviceRelayServerMessage,
   type DeviceRelayDeviceInfo,
+  type DeviceRelayLiveShareGrant,
   type DeviceKind,
   type DeviceRelayServerMessage,
 } from '@canopy/protocol/device-relay';
@@ -76,6 +77,26 @@ export function createTestToken(
       userId,
       deviceId,
       expiresAt: options.expiresAt ?? Date.now() + DEVICE_RELAY_TOKEN_TTL_MS,
+    },
+    options.secret ?? TEST_TOKEN_SECRET,
+  );
+}
+
+/** A live-share viewer token (CAN-10166) for one grant. */
+export function createLiveShareTestToken(
+  userId: string,
+  deviceId: string,
+  liveShare: DeviceRelayLiveShareGrant,
+  options: { expiresAt?: number; secret?: string } = {},
+): string {
+  return signDeviceRelayToken(
+    {
+      v: 2,
+      userId,
+      deviceId,
+      expiresAt: options.expiresAt ?? Date.now() + DEVICE_RELAY_TOKEN_TTL_MS,
+      kind: 'desktop',
+      liveShare,
     },
     options.secret ?? TEST_TOKEN_SECRET,
   );
@@ -183,8 +204,12 @@ export class RelayTestClient {
     return { client, ready };
   }
 
-  sendHello(device: DeviceRelayDeviceInfo): void {
-    this.sendJson({ type: 'hello', device });
+  sendHello(device: DeviceRelayDeviceInfo, features?: string[]): void {
+    this.sendJson({
+      type: 'hello',
+      device,
+      ...(features === undefined ? {} : { features }),
+    });
   }
 
   sendJson(message: unknown): void {

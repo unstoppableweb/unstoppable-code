@@ -176,15 +176,33 @@ import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import {
   AutomationServiceError,
   createSharedAutomation,
+  getSharedAutomation,
   serializeAutomationError,
   updateSharedAutomation,
 } from '../automation-service';
+import {
+  automationReaderVersion,
+  parseSharedAutomation,
+} from '../automation-parser';
 import {
   createCuratedAutomation,
   updateCuratedAutomation,
 } from '@/lib/curated-automations/admin/automation-admin-service';
 import { AutomationCatalogError } from '@/lib/curated-automations/admin/errors';
 import { libraryWriteError } from '@/lib/mcp-server/tools/library/write-common';
+import {
+  createSharedPlugin,
+  getPublicPluginShare,
+  getSharedPluginDetail,
+  pluginReaderVersion,
+  publishSharedPluginPublicShare,
+  SharedPluginServiceError,
+  updateSharedPlugin,
+} from '@/lib/plugins/shared-plugin-service';
+import {
+  getShareablePluginRefKey,
+  SHARED_PLUGIN_READER_VERSION_HEADER,
+} from '@canopy/protocol';
 
 const user: CurrentCanopyApiUser = {
   apiKeyId: 1,
@@ -423,5 +441,657 @@ describe('curated automation writes', () => {
         7,
       ),
     ).rejects.toMatchObject({ code: 'INVALID_AUTOMATION' });
+  });
+});
+
+// CAN-10044 slice 4d: a publication through the REST routes keeps each valid
+// GitHub plugin pin; the hash leaves pins out; only a reader of version 2
+// reads them; the library tools and older readers never see one.
+describe('shared automation plugin pins (CAN-10044)', () => {
+  const commit = 'a'.repeat(40);
+  const github = {
+    type: 'plugin' as const,
+    marketplace: { type: 'github' as const, repo: 'acme/marketplace' },
+    plugin_name: 'reviewer',
+  };
+  const skill = {
+    type: 'skill' as const,
+    source: { type: 'github' as const, repo: 'acme/skills' },
+    skill_name: 'notes',
+  };
+  const unpinned = chat(worktree('Review', { plugins: [github, skill] }));
+  const pinned = chat(
+    worktree('Review', { plugins: [{ ...github, revision: commit }, skill] }),
+  );
+  const body = (automation: unknown) =>
+    JSON.stringify({ automation, shareScope: 'private' });
+  const pluginsOf = (automation: SharedAutomationDocument): unknown =>
+    automation.action.type === 'worktree_pipeline'
+      ? []
+      : automation.action.plugins;
+
+  it('keeps a publication pin, hashes without it and serves it to reader 2 only', async () => {
+    const created = await createSharedAutomation(
+      user,
+      body(pinned),
+      'standard',
+      { keepPluginPins: true },
+    );
+    expect(created.contentHash).toBe(
+      parseSharedAutomation(unpinned).contentHash,
+    );
+    expect(pluginsOf(created.automation)).toEqual([github, skill]);
+    const stored = mockShares.get(created.id)?.rawAutomation;
+    expect(JSON.stringify(stored)).toContain(commit);
+
+    const reader2 = await getSharedAutomation(user, created.id, 'standard', 2);
+    expect(pluginsOf(reader2.automation)).toEqual([
+      { ...github, revision: commit },
+      skill,
+    ]);
+    const reader1 = await getSharedAutomation(user, created.id);
+    expect(pluginsOf(reader1.automation)).toEqual([github, skill]);
+  });
+
+  it('stores no pin from the library tools and refuses an invalid publication pin without echoing it', async () => {
+    const tools = await createSharedAutomation(user, body(pinned));
+    expect(
+      JSON.stringify(mockShares.get(tools.id)?.rawAutomation),
+    ).not.toContain(commit);
+
+    const invalid = chat(
+      worktree('Review', { plugins: [{ ...github, revision: 'not-a-sha' }] }),
+    );
+    const error: unknown = await createSharedAutomation(
+      user,
+      body(invalid),
+      'standard',
+      { keepPluginPins: true },
+    ).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    const response = serializeAutomationError(error);
+    expect(response?.status).toBe(400);
+    const text = JSON.stringify(await response?.json());
+    expect(text).toContain(
+      'Automation plugins must all be shareable plugin refs.',
+    );
+    expect(text).not.toContain('not-a-sha');
+  });
+
+  it('keeps a content update with the same hash from rewriting stored pins', async () => {
+    const created = await createSharedAutomation(
+      user,
+      body(pinned),
+      'standard',
+      { keepPluginPins: true },
+    );
+    // An older app republishes the document without pins: same hash.
+    const kept = await updateSharedAutomation(
+      user,
+      created.id,
+      JSON.stringify({ automation: unpinned }),
+      'standard',
+      { keepPluginPins: true },
+    );
+    expect(kept.contentHash).toBe(created.contentHash);
+    expect(JSON.stringify(mockShares.get(created.id)?.rawAutomation)).toContain(
+      commit,
+    );
+  });
+
+  it('reads the reader version a request names, capped and defaulting to 1', () => {
+    const header = 'X-Shared-Automation-Reader-Version';
+    const read = (value?: string) =>
+      automationReaderVersion(
+        new Request('https://example.test', {
+          headers: value === undefined ? {} : { [header]: value },
+        }),
+      );
+    expect(read()).toBe(1);
+    expect(read('2')).toBe(2);
+    expect(read('99')).toBe(2);
+    expect(read('0')).toBe(1);
+    expect(read('2x')).toBe(1);
+  });
+});
+
+// CAN-10044 slice 4e: a workflow's plugin pins travel in the publication
+// body and are stored beside the document, so the document, its hash and
+// every earlier reader stay as they were; only reader 2 gets them.
+describe('shared workflow plugin pins (CAN-10044)', () => {
+  const commit = 'b'.repeat(40);
+  const pin = {
+    type: 'plugin' as const,
+    marketplace: { type: 'github' as const, repo: 'acme/marketplace' },
+    plugin_name: 'reviewer',
+    revision: commit,
+  };
+  const body = (
+    automation: SharedAutomationDocument,
+    pipelinePluginPins?: unknown,
+  ) =>
+    JSON.stringify({ automation, shareScope: 'private', pipelinePluginPins });
+  const publish = (
+    automation: SharedAutomationDocument,
+    pipelinePluginPins?: unknown,
+  ) =>
+    createSharedAutomation(
+      user,
+      body(automation, pipelinePluginPins),
+      'standard',
+      { keepPluginPins: true },
+    );
+  const refusal = async (write: Promise<unknown>): Promise<string> => {
+    const error: unknown = await write.then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    const response = serializeAutomationError(error);
+    expect(response?.status).toBe(400);
+    return JSON.stringify(await response?.json());
+  };
+
+  it('stores pins beside the document, out of its hash, for reader 2 only', async () => {
+    const created = await publish(workflow, [pin]);
+    expect(created.contentHash).toBe(
+      parseSharedAutomation(workflow).contentHash,
+    );
+    const row = mockShares.get(created.id);
+    expect(JSON.stringify(row?.rawAutomation)).not.toContain(commit);
+    expect(row?.pipelinePluginPins).toEqual({
+      contentHash: created.contentHash,
+      pins: [pin],
+    });
+
+    const reader2 = await getSharedAutomation(user, created.id, 'standard', 2);
+    expect(reader2.pipelinePluginPins).toEqual([pin]);
+    expect(reader2.automation).toEqual(created.automation);
+    const reader1 = await getSharedAutomation(user, created.id);
+    expect(reader1).not.toHaveProperty('pipelinePluginPins');
+
+    // Pins stored for other content (an older server changed the document
+    // without knowing the column) are never served.
+    if (row)
+      row.pipelinePluginPins = { contentHash: 'c'.repeat(64), pins: [pin] };
+    expect(
+      await getSharedAutomation(user, created.id, 'standard', 2),
+    ).not.toHaveProperty('pipelinePluginPins');
+  });
+
+  it('stores none from the library tools and refuses invalid pins without echoing them', async () => {
+    const tools = await createSharedAutomation(user, body(workflow, [pin]));
+    expect(mockShares.get(tools.id)?.pipelinePluginPins).toBeUndefined();
+
+    for (const invalid of [
+      [{ ...pin, revision: 'not-a-sha' }],
+      [{ ...pin, marketplace: { type: 'url', url: 'https://not-a-sha.test' } }],
+      [pin, pin],
+      'not-a-sha',
+      [],
+    ]) {
+      if (Array.isArray(invalid) && invalid.length === 0) {
+        // An empty list (or null) stores nothing.
+        const empty = await publish(workflow, invalid);
+        expect(mockShares.get(empty.id)?.pipelinePluginPins).toBeUndefined();
+        continue;
+      }
+      const text = await refusal(publish(workflow, invalid));
+      expect(text).toContain(
+        'Workflow plugin pins must all be GitHub plugin refs with a reviewed commit.',
+      );
+      expect(text).not.toContain('not-a-sha');
+    }
+    expect(await refusal(publish(convertible, [pin]))).toContain(
+      'Only a workflow schedule carries workflow plugin pins.',
+    );
+  });
+
+  it('replaces pins with a content change and keeps them without one', async () => {
+    const created = await publish(workflow, [pin]);
+    const kept = await updateSharedAutomation(
+      user,
+      created.id,
+      JSON.stringify({ automation: workflow }),
+      'standard',
+      { keepPluginPins: true },
+    );
+    expect(kept.contentHash).toBe(created.contentHash);
+    expect(
+      (await getSharedAutomation(user, created.id, 'standard', 2))
+        .pipelinePluginPins,
+    ).toEqual([pin]);
+
+    // An older app's content change sends no pins: the stored ones go.
+    await updateSharedAutomation(
+      user,
+      created.id,
+      JSON.stringify({ automation: { ...workflow, name: 'Renamed' } }),
+      'standard',
+      { keepPluginPins: true },
+    );
+    expect(
+      await getSharedAutomation(user, created.id, 'standard', 2),
+    ).not.toHaveProperty('pipelinePluginPins');
+  });
+});
+
+// CAN-10044 slice 4g: a plugin link keeps the commit its GitHub plugin was
+// reviewed at beside its ref (never in it), only from the REST routes, reads
+// it back only while it names the same plugin, copies it into a public link
+// and serves it to a reader of version 2 only.
+describe('shared plugin link pins (CAN-10044)', () => {
+  const commit = 'b'.repeat(40);
+  const later = 'c'.repeat(40);
+  const github = {
+    type: 'plugin' as const,
+    marketplace: { type: 'github' as const, repo: 'acme/marketplace' },
+    plugin_name: 'reviewer',
+  };
+  const other = { ...github, plugin_name: 'linter' };
+  const plugins = new Map<string, Record<string, unknown>>();
+  // The JSON null a nullable column gets: Prisma's DbNull, or none at all.
+  const jsonColumn = (value: unknown): unknown =>
+    typeof value === 'object' && value !== null && 'type' in value
+      ? value
+      : null;
+  const pluginRecord = (row: Record<string, unknown>) => ({
+    ...row,
+    ownerUser: { externalId: 'u-1', name: 'Author' },
+    ownerOrganizationTeam: null,
+    ownerOrganization: null,
+    createdByUser: { externalId: 'u-1', name: 'Author', publicProfile: null },
+  });
+  beforeAll(() => {
+    Object.assign(mockDb, {
+      sharedPlugin: {
+        findUnique: ({
+          where,
+        }: {
+          where: {
+            externalId?: string;
+            createdByUserId_refKey?: { refKey: string };
+          };
+        }) => {
+          const row = [...plugins.values()].find((entry) =>
+            where.externalId !== undefined
+              ? entry.externalId === where.externalId
+              : entry.refKey === where.createdByUserId_refKey?.refKey,
+          );
+          return Promise.resolve(row ? pluginRecord(row) : null);
+        },
+        findFirst: ({ where }: { where: { externalId: string } }) => {
+          const row = plugins.get(where.externalId);
+          return Promise.resolve(row ? pluginRecord(row) : null);
+        },
+        create: ({ data }: { data: Record<string, unknown> }) => {
+          const id = mockNextId++;
+          const externalId = `00000000-0000-4000-9000-${String(id).padStart(12, '0')}`;
+          const row = {
+            ...data,
+            id,
+            externalId,
+            reviewedRef: jsonColumn(data.reviewedRef),
+            ownerType: 'USER',
+            ownerUserId: user.id,
+            publicShare: null,
+            createdAt: new Date(0),
+            updatedAt: new Date(0),
+          };
+          plugins.set(externalId, row);
+          return Promise.resolve(pluginRecord(row));
+        },
+        update: ({
+          where,
+          data,
+        }: {
+          where: { id: number };
+          data: Record<string, unknown>;
+        }) => {
+          const row = [...plugins.values()].find(
+            (entry) => entry.id === where.id,
+          );
+          if (!row) throw new Error('no row');
+          Object.assign(row, data);
+          if ('reviewedRef' in data)
+            row.reviewedRef = jsonColumn(data.reviewedRef);
+          return Promise.resolve(pluginRecord(row));
+        },
+      },
+      sharedPluginPublicShare: {
+        upsert: ({
+          where,
+          create,
+          update,
+        }: {
+          where: { sharedPluginId: number };
+          create: Record<string, unknown>;
+          update: Record<string, unknown>;
+        }) => {
+          const row = [...plugins.values()].find(
+            (entry) => entry.id === where.sharedPluginId,
+          );
+          if (!row) throw new Error('no row');
+          const existing = row.publicShare;
+          const share =
+            typeof existing === 'object' && existing !== null
+              ? {
+                  ...existing,
+                  ...update,
+                  pinnedReviewedRef: jsonColumn(update.pinnedReviewedRef),
+                }
+              : {
+                  ...create,
+                  externalId: '00000000-0000-4000-a000-000000000001',
+                  pinnedReviewedRef: jsonColumn(create.pinnedReviewedRef),
+                  createdAt: new Date(0),
+                  updatedAt: new Date(0),
+                };
+          row.publicShare = share;
+          return Promise.resolve(share);
+        },
+      },
+    });
+  });
+  beforeEach(() => plugins.clear());
+
+  const body = (ref: unknown) =>
+    JSON.stringify({ ref, name: 'Reviewer', shareScope: 'private' });
+  const storedRow = (externalId: string) => plugins.get(externalId);
+
+  it('keeps a REST pin beside the ref, copies it into the link and serves it to reader 2 only', async () => {
+    const { plugin } = await createSharedPlugin(
+      user,
+      body({ ...github, revision: commit }),
+      { keepPluginPins: true },
+    );
+    // The ref, its key and every read of the plugin stay unpinned.
+    expect(plugin.ref).toEqual(github);
+    expect(storedRow(plugin.externalId)?.ref).toEqual(github);
+    expect(storedRow(plugin.externalId)?.reviewedRef).toEqual({
+      ...github,
+      revision: commit,
+    });
+    await publishSharedPluginPublicShare(user, plugin.externalId);
+    const reader1 = await getPublicPluginShare(plugin.externalId);
+    const reader2 = await getPublicPluginShare(plugin.externalId, 2);
+    expect(reader1?.ref).toEqual(github);
+    expect(reader2?.ref).toEqual({ ...github, revision: commit });
+    expect({ ...reader2, ref: github }).toEqual(reader1);
+    // The header picks the reader; anything else reads as version 1.
+    const request = (value?: string) =>
+      new Request('https://example.test', {
+        headers:
+          value === undefined
+            ? {}
+            : { [SHARED_PLUGIN_READER_VERSION_HEADER]: value },
+      });
+    expect(pluginReaderVersion(request('2'))).toBe(2);
+    expect(pluginReaderVersion(request('9'))).toBe(2);
+    expect(pluginReaderVersion(request('x'))).toBe(1);
+    expect(pluginReaderVersion(request())).toBe(1);
+  });
+
+  it('stores no pin from the library tools and refuses an invalid one without echoing it', async () => {
+    const { plugin } = await createSharedPlugin(
+      user,
+      body({ ...github, revision: commit }),
+    );
+    expect(storedRow(plugin.externalId)?.reviewedRef).toBeNull();
+
+    plugins.clear();
+    const refused = await createSharedPlugin(
+      user,
+      body({ ...github, revision: 'not-a-commit<script>' }),
+      { keepPluginPins: true },
+    ).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(SharedPluginServiceError);
+    expect(refused).toMatchObject({
+      status: 400,
+      message: 'plugin ref is not portable/shareable',
+    });
+    expect(plugins.size).toBe(0);
+  });
+
+  it('refreshes the pin on a re-share and an update, marks the link out of date, and drops it from an older app', async () => {
+    const { plugin } = await createSharedPlugin(
+      user,
+      body({ ...github, revision: commit }),
+      { keepPluginPins: true },
+    );
+    await publishSharedPluginPublicShare(user, plugin.externalId);
+    // Sharing it again with a newer reviewed commit reuses the row.
+    const reused = await createSharedPlugin(
+      user,
+      body({ ...github, revision: later }),
+      { keepPluginPins: true },
+    );
+    expect(reused.created).toBe(false);
+    expect(reused.plugin.publicShare?.upToDate).toBe(false);
+    await publishSharedPluginPublicShare(user, plugin.externalId);
+    expect((await getPublicPluginShare(plugin.externalId, 2))?.ref).toEqual({
+      ...github,
+      revision: later,
+    });
+
+    // An older app's update sends no pin: the stored one goes.
+    await updateSharedPlugin(user, plugin.externalId, body(github), {
+      keepPluginPins: true,
+    });
+    expect(storedRow(plugin.externalId)?.reviewedRef).toBeNull();
+  });
+
+  it('never pairs a stored pin with another plugin', async () => {
+    const { plugin } = await createSharedPlugin(
+      user,
+      body({ ...github, revision: commit }),
+      { keepPluginPins: true },
+    );
+    // A writer that doesn't know the column (an older server) changes the
+    // ref and leaves the pin.
+    const row = storedRow(plugin.externalId);
+    if (!row) throw new Error('no row');
+    Object.assign(row, { ref: other, refKey: getShareablePluginRefKey(other) });
+    await publishSharedPluginPublicShare(user, plugin.externalId);
+    expect((await getPublicPluginShare(plugin.externalId, 2))?.ref).toEqual(
+      other,
+    );
+  });
+
+  it('checks a public link pin against the link as it is read', async () => {
+    const { plugin } = await createSharedPlugin(
+      user,
+      body({ ...github, revision: commit }),
+      { keepPluginPins: true },
+    );
+    await publishSharedPluginPublicShare(user, plugin.externalId);
+    // An older server republishes another plugin and leaves the link's pin.
+    const share = storedRow(plugin.externalId)?.publicShare;
+    if (typeof share !== 'object' || share === null) throw new Error('no link');
+    Object.assign(share, {
+      pinnedRef: other,
+      pinnedRefKey: getShareablePluginRefKey(other),
+    });
+    expect((await getPublicPluginShare(plugin.externalId, 2))?.ref).toEqual(
+      other,
+    );
+  });
+});
+
+// CAN-10142 rule S1: a team or organization plugin link is the plugin's own
+// detail read, so it serves the pin rule L3 checks, to reader 2 only.
+describe('scoped plugin link pins (CAN-10142)', () => {
+  const commit = 'd'.repeat(40);
+  const github = {
+    type: 'plugin' as const,
+    marketplace: { type: 'github' as const, repo: 'acme/marketplace' },
+    plugin_name: 'reviewer',
+  };
+  const other = { ...github, plugin_name: 'linter' };
+  const rows = new Map<string, Record<string, unknown>>();
+  const jsonColumn = (value: unknown): unknown =>
+    typeof value === 'object' && value !== null && 'type' in value
+      ? value
+      : null;
+  const team = {
+    externalId: '00000000-0000-4000-b000-000000000007',
+    name: 'Reviewers',
+    organization: {
+      externalId: '00000000-0000-4000-b000-000000000003',
+      name: 'Acme',
+    },
+  };
+  const record = (row: Record<string, unknown>) => ({
+    ...row,
+    ownerUser: { externalId: 'u-1', name: 'Author' },
+    ownerOrganizationTeam: row.ownerType === 'TEAM' ? team : null,
+    ownerOrganization: null,
+    createdByUser: { externalId: 'u-1', name: 'Author', publicProfile: null },
+  });
+  beforeAll(() => {
+    Object.assign(mockDb, {
+      sharedPlugin: {
+        findUnique: ({
+          where,
+        }: {
+          where: {
+            externalId?: string;
+            createdByUserId_refKey?: { refKey: string };
+          };
+        }) => {
+          const row = [...rows.values()].find((entry) =>
+            where.externalId !== undefined
+              ? entry.externalId === where.externalId
+              : entry.refKey === where.createdByUserId_refKey?.refKey,
+          );
+          return Promise.resolve(row ? record(row) : null);
+        },
+        create: ({ data }: { data: Record<string, unknown> }) => {
+          const id = mockNextId++;
+          const externalId = `00000000-0000-4000-9000-${String(id).padStart(12, '0')}`;
+          const row = {
+            ...data,
+            id,
+            externalId,
+            reviewedRef: jsonColumn(data.reviewedRef),
+            ownerType: 'USER',
+            ownerUserId: user.id,
+            publicShare: null,
+            createdAt: new Date(0),
+            updatedAt: new Date(0),
+          };
+          rows.set(externalId, row);
+          return Promise.resolve(record(row));
+        },
+        update: ({
+          where,
+          data,
+        }: {
+          where: { id: number };
+          data: Record<string, unknown>;
+        }) => {
+          const row = [...rows.values()].find((entry) => entry.id === where.id);
+          if (!row) throw new Error('no row');
+          Object.assign(row, data);
+          if ('reviewedRef' in data)
+            row.reviewedRef = jsonColumn(data.reviewedRef);
+          return Promise.resolve(record(row));
+        },
+      },
+    });
+  });
+  beforeEach(() => rows.clear());
+
+  const body = (ref: unknown) =>
+    JSON.stringify({ ref, name: 'Reviewer', shareScope: 'private' });
+
+  it('serves the stored pin to reader 2 only; every other read is unchanged', async () => {
+    const { plugin } = await createSharedPlugin(
+      user,
+      body({ ...github, revision: commit }),
+      { keepPluginPins: true },
+    );
+    const plain = await getSharedPluginDetail(user, plugin.externalId);
+    expect(plain.ref).toEqual(github);
+    expect(await getSharedPluginDetail(user, plugin.externalId, 1)).toEqual(
+      plain,
+    );
+    // Only the ref gains the commit; its key and every other field stay.
+    expect(await getSharedPluginDetail(user, plugin.externalId, 2)).toEqual({
+      ...plain,
+      ref: { ...github, revision: commit },
+    });
+    // Whoever can't read the plugin still gets a 404, pin reader or not.
+    const stranger = { ...user, id: 2, externalId: 'u-2' };
+    await expect(
+      getSharedPluginDetail(stranger, plugin.externalId, 2),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('serves a team link the pin through membership, read as it is asked', async () => {
+    const { plugin } = await createSharedPlugin(
+      user,
+      body({ ...github, revision: commit }),
+      { keepPluginPins: true },
+    );
+    // Shared with team 7, as the REST route records a team audience.
+    const row = rows.get(plugin.externalId);
+    if (!row) throw new Error('no row');
+    Object.assign(row, {
+      ownerType: 'TEAM',
+      ownerUserId: null,
+      ownerOrganizationTeamId: 7,
+      ownerOrganizationId: 3,
+    });
+    const member = {
+      ...user,
+      id: 2,
+      externalId: 'u-2',
+      organizationIds: [3],
+      organizationTeamIds: [7],
+    };
+    const plain = await getSharedPluginDetail(member, plugin.externalId);
+    expect(plain).toMatchObject({ shareScope: 'team', ref: github });
+    expect(await getSharedPluginDetail(member, plugin.externalId, 2)).toEqual({
+      ...plain,
+      ref: { ...github, revision: commit },
+    });
+    // Removed from the team: the read refuses before any pin is read.
+    await expect(
+      getSharedPluginDetail(
+        { ...member, organizationTeamIds: [] },
+        plugin.externalId,
+        2,
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('serves no pin the row has not kept for its current plugin', async () => {
+    // Shared by an older app or the library tools: nothing kept.
+    const { plugin: unpinned } = await createSharedPlugin(
+      user,
+      body({ ...github, revision: commit }),
+    );
+    expect(
+      (await getSharedPluginDetail(user, unpinned.externalId, 2)).ref,
+    ).toEqual(github);
+
+    rows.clear();
+    const { plugin } = await createSharedPlugin(
+      user,
+      body({ ...github, revision: commit }),
+      { keepPluginPins: true },
+    );
+    // A library edit names another plugin and leaves the column (rule L3).
+    await updateSharedPlugin(user, plugin.externalId, body(other));
+    expect(
+      (await getSharedPluginDetail(user, plugin.externalId, 2)).ref,
+    ).toEqual(other);
+    // Back to the reviewed plugin: its own reviewed commit, never another's.
+    await updateSharedPlugin(user, plugin.externalId, body(github));
+    expect(
+      (await getSharedPluginDetail(user, plugin.externalId, 2)).ref,
+    ).toEqual({ ...github, revision: commit });
   });
 });

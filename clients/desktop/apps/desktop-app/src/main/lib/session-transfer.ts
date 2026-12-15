@@ -1,3 +1,4 @@
+import { isCodexPersistentSendRoute } from './codex-persistent-route';
 import { portableChatMessage } from './portable-chat-message';
 import { stripPendingBind } from './remote-turn-pending-bind';
 import { constants as fsConstants } from 'node:fs';
@@ -59,7 +60,7 @@ import {
   getModelSource,
   hasAnySelections,
   inferLegacyExecutionHarness,
-  isThinkingLevel,
+  isChatThinkingLevel,
   isTerminalBackedInterfaceMode,
   type ChatSessionCloudExportDeleteResponse,
   type ChatSessionCloudExportListRequest,
@@ -1373,12 +1374,12 @@ function isPersistedChatTab(value: unknown): value is PersistedChatTab {
     (value.planMode === undefined || typeof value.planMode === 'boolean') &&
     (value.thinkingLevel === undefined ||
       (typeof value.thinkingLevel === 'string' &&
-        isThinkingLevel(value.thinkingLevel))) &&
+        isChatThinkingLevel(value.thinkingLevel))) &&
     (value.modelConfig === undefined ||
       (isRecord(value.modelConfig) &&
         (value.modelConfig.thinkingLevel === undefined ||
           (typeof value.modelConfig.thinkingLevel === 'string' &&
-            isThinkingLevel(value.modelConfig.thinkingLevel))) &&
+            isChatThinkingLevel(value.modelConfig.thinkingLevel))) &&
         (value.modelConfig.speed === undefined ||
           isCodexSpeed(value.modelConfig.speed)) &&
         (value.modelConfig.fastMode === undefined ||
@@ -1533,6 +1534,9 @@ function parseSessionExportManifest(raw: string): SessionExportManifest | null {
     typeof parsed.source.chatId !== 'string' ||
     typeof parsed.source.workspaceName !== 'string' ||
     !isPersistedChatTab(parsed.tab) ||
+    ((parsed.tab.thinkingLevel === 'persistent' ||
+      parsed.tab.modelConfig?.thinkingLevel === 'persistent') &&
+      !isCodexPersistentSendRoute(parsed.tab)) ||
     !Array.isArray(parsed.repos) ||
     (parsed.workspaceType === 'cowork'
       ? parsed.repos.length !== 0

@@ -57,7 +57,7 @@ export function CustomizeSharedByMeSubtitle({
       className={`relative mt-0.5 flex min-w-0 items-center overflow-hidden whitespace-nowrap text-xs fg-tertiary ${REPLAY_BLOCK_CLASS}`}
     >
       {audience !== undefined && (
-        <Tooltip label={audience} allowShrink replayBlock>
+        <Tooltip whenClipped label={audience} allowShrink replayBlock>
           <span
             ref={audienceRef}
             data-testid={`customize-row-audience-${entryId}`}

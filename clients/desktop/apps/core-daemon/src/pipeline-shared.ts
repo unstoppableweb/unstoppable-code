@@ -24,34 +24,52 @@ import {
   PIPELINE_PACKAGE_VERSION_HEADER,
 } from '@canopy/protocol/pipelines';
 
-interface RequestOptions {
+export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
   body?: object;
   version?: number;
   /** The caller's validator; a 304 answers `not-modified`. */
   ifNoneMatch?: string;
+  /** A write's precondition; the cloud answers 412 when it fails. */
+  ifMatch?: string;
 }
-type SendResult =
+export type SendResult =
   | { status: 'fresh'; body: unknown; etag: string | null }
   | { status: 'not-modified' };
 
+/** A hosted share family: its cloud resource, codes and service name. */
+export interface DaemonCloudShareFamily {
+  resource: 'pipelines' | 'automations';
+  code: 'core.pipeline.shared' | 'core.automation.shared';
+  service: 'workflow' | 'automation';
+}
+const PIPELINES: DaemonCloudShareFamily = {
+  resource: 'pipelines',
+  code: 'core.pipeline.shared',
+  service: 'workflow',
+};
+
 function mismatch(
+  family: DaemonCloudShareFamily,
   authorizationRefusal?: 'signed-out' | 'session-expired' | 'stale-lease',
 ): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
-    code: 'core.pipeline.shared.accountMismatch',
+    code: `${family.code}.accountMismatch`,
     message: 'The signed-in account changed.',
     retry: { kind: 'never' },
     ...(authorizationRefusal && { details: { authorizationRefusal } }),
   });
 }
 
-function unavailable(networkFailure = false): CanopyOperationError {
+function unavailable(
+  family: DaemonCloudShareFamily,
+  networkFailure = false,
+): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
-    code: 'core.pipeline.shared.cloudUnavailable',
-    message: 'The workflow service is unavailable.',
+    code: `${family.code}.cloudUnavailable`,
+    message: `The ${family.service} service is unavailable.`,
     ...(networkFailure && { details: { networkFailure: true } }),
     retry: { kind: 'never' },
   });
@@ -108,7 +126,11 @@ function token(value: unknown): string | undefined {
     : undefined;
 }
 
-function failure(response: Response, body: unknown): CanopyOperationError {
+function failure(
+  family: DaemonCloudShareFamily,
+  response: Response,
+  body: unknown,
+): CanopyOperationError {
   const json =
     response.headers
       .get('content-type')
@@ -157,12 +179,12 @@ function failure(response: Response, body: unknown): CanopyOperationError {
     kind,
     code:
       kind === 'not_found'
-        ? 'core.pipeline.shared.notFound'
+        ? `${family.code}.notFound`
         : kind === 'unavailable'
-          ? 'core.pipeline.shared.cloudUnavailable'
+          ? `${family.code}.cloudUnavailable`
           : kind === 'invalid_argument' || kind === 'conflict'
-            ? 'core.pipeline.shared.invalidRequest'
-            : 'core.pipeline.shared.capabilityUnavailable',
+            ? `${family.code}.invalidRequest`
+            : `${family.code}.capabilityUnavailable`,
     message:
       validatedServerError &&
       status >= 400 &&
@@ -171,7 +193,7 @@ function failure(response: Response, body: unknown): CanopyOperationError {
       !/bearer\s|authorization:|api[_-]?key\s*[=:]/i.test(message) &&
       !CREDENTIAL.test(message)
         ? message.trim().slice(0, 1024)
-        : 'The workflow service declined the request.',
+        : `The ${family.service} service declined the request.`,
     retry: { kind: 'never' },
     details: {
       httpStatus: status,
@@ -188,30 +210,58 @@ function failure(response: Response, body: unknown): CanopyOperationError {
   });
 }
 
-function parse<T>(
-  schema: {
-    safeParse(body: unknown): { success: true; data: T } | { success: false };
-  },
+interface ResultSchema<T> {
+  safeParse(body: unknown): { success: true; data: T } | { success: false };
+}
+
+/** A share family's signed cloud requests (createDaemonCloudShareTransport). */
+export interface DaemonCloudShareTransport {
+  send: (
+    ctx: CanopyHandlerContext,
+    generation: number,
+    path: string,
+    opts?: RequestOptions,
+  ) => Promise<SendResult>;
+  /** A 2xx body; a conditional read never comes here. */
+  fresh: (
+    ctx: CanopyHandlerContext,
+    generation: number,
+    path: string,
+    opts?: RequestOptions,
+  ) => Promise<unknown>;
+  parse: <T>(schema: ResultSchema<T>, body: unknown) => T;
+}
+
+function parseWith<T>(
+  family: DaemonCloudShareFamily,
+  schema: ResultSchema<T>,
   body: unknown,
 ): T {
   const parsed = schema.safeParse(body);
   if (!parsed.success)
     throw new CanopyOperationError({
       kind: 'internal',
-      code: 'core.pipeline.shared.failed',
-      message: 'The workflow service returned an invalid response.',
+      code: `${family.code}.failed`,
+      message: `The ${family.service} service returned an invalid response.`,
       retry: { kind: 'never' },
       details: { invalidCloudResult: true },
     });
   return parsed.data;
 }
 
-export function createDaemonPipelineSharedModule(
+/**
+ * One signed request at a time to a hosted share family, under the daemon's
+ * cloud account: the generation lease, account fence and failure mapping the
+ * shared workflow ops proved (CAN-9910).
+ */
+export function createDaemonCloudShareTransport(
   { authority }: DaemonCloudAccountServices,
   cloud: DaemonCloudEndpoint,
-): RuntimeModule {
+  family: DaemonCloudShareFamily,
+): DaemonCloudShareTransport {
   const auth = createCloudAccountAuthorizationPort(authority);
-  const base = cloud.baseUrl + '/api/v1/' + cloud.apiNamespace + '/pipelines';
+  const base =
+    cloud.baseUrl + '/api/v1/' + cloud.apiNamespace + '/' + family.resource;
   // The daemon keeps no pages. Electron main keeps each lane's page and ETag
   // keyed by account and context, and sends the ETag back as `ifNoneMatch`;
   // a 304 is only trusted after the server authorized this generation.
@@ -263,7 +313,7 @@ export function createDaemonPipelineSharedModule(
     opts: RequestOptions = {},
   ): Promise<SendResult> {
     const expected = ctx.metadata.expectedCloudAccountId;
-    if (!expected) throw mismatch();
+    if (!expected) throw mismatch(family);
     const method = opts.method ?? 'GET';
     const probe = authority.beginProbe();
     const lease = await auth.lease(generation).catch((error: unknown) => {
@@ -273,10 +323,10 @@ export function createDaemonPipelineSharedModule(
           error.reason === 'session-expired' ||
           error.reason === 'stale-lease')
       )
-        throw mismatch(error.reason);
+        throw mismatch(family, error.reason);
       throw new CanopyOperationError({
         kind: 'unavailable',
-        code: 'core.pipeline.shared.hostUnattached',
+        code: `${family.code}.hostUnattached`,
         message: 'Cloud account unavailable.',
         retry: { kind: 'never' },
       });
@@ -285,10 +335,11 @@ export function createDaemonPipelineSharedModule(
     if (opts.version)
       headers.set(PIPELINE_PACKAGE_VERSION_HEADER, String(opts.version));
     if (opts.ifNoneMatch) headers.set('If-None-Match', opts.ifNoneMatch);
+    if (opts.ifMatch) headers.set('If-Match', opts.ifMatch);
     if (opts.body) headers.set('Content-Type', 'application/json');
     const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(15000)]);
     try {
-      if (lease.accountId !== expected) throw mismatch();
+      if (lease.accountId !== expected) throw mismatch(family);
       try {
         lease.apply(headers);
       } catch (error) {
@@ -298,10 +349,10 @@ export function createDaemonPipelineSharedModule(
           error instanceof CloudAccountAuthorizationError &&
           error.reason === 'stale-lease'
         )
-          throw mismatch('stale-lease');
+          throw mismatch(family, 'stale-lease');
         throw new CanopyOperationError({
           kind: 'unavailable',
-          code: 'core.pipeline.shared.hostUnattached',
+          code: `${family.code}.hostUnattached`,
           message: 'Cloud account unavailable.',
           retry: { kind: 'never' },
         });
@@ -318,7 +369,7 @@ export function createDaemonPipelineSharedModule(
         });
         body = await readJson(response);
       } catch {
-        throw unavailable(true);
+        throw unavailable(family, true);
       }
       const current = await auth.current();
       if (
@@ -327,11 +378,11 @@ export function createDaemonPipelineSharedModule(
         current.accountId !== expected ||
         current.sessionExpired
       )
-        throw unavailable();
+        throw unavailable(family);
       if (response.status === 304 && opts.ifNoneMatch)
         return { status: 'not-modified' };
       if (!response.ok) {
-        const refusal = failure(response, body);
+        const refusal = failure(family, response, body);
         if (refusal.payload.kind === 'unauthenticated') {
           await authority
             .recordCredentialRejected(generation, 'rejected', probe)
@@ -342,7 +393,7 @@ export function createDaemonPipelineSharedModule(
       return { status: 'fresh', body, etag: response.headers.get('etag') };
     } catch (error) {
       if (error instanceof CanopyOperationError) throw error;
-      throw unavailable();
+      throw unavailable(family);
     } finally {
       lease.release();
     }
@@ -356,10 +407,26 @@ export function createDaemonPipelineSharedModule(
   ): Promise<unknown> {
     const result = await send(ctx, generation, path, opts);
     // Only a conditional read can answer 304, and it never comes here.
-    if (result.status !== 'fresh') throw unavailable();
+    if (result.status !== 'fresh') throw unavailable(family);
     return result.body;
   }
 
+  return {
+    send,
+    fresh,
+    parse: (schema, body) => parseWith(family, schema, body),
+  };
+}
+
+export function createDaemonPipelineSharedModule(
+  services: DaemonCloudAccountServices,
+  cloud: DaemonCloudEndpoint,
+): RuntimeModule {
+  const { send, fresh, parse } = createDaemonCloudShareTransport(
+    services,
+    cloud,
+    PIPELINES,
+  );
   return defineRuntimeModule({
     name: 'core.pipeline.shared',
     plane: 'core',

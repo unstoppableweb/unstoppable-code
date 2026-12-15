@@ -8,6 +8,7 @@ import {
   type BotMode,
   type EffectiveBotMode,
 } from '@canopy/protocol/bots/bot-mode';
+import type { BotModeNudgeClass } from '@canopy/protocol/bots/bot-mode-nudge';
 import {
   BotModeAsksFirstIcon,
   BotModeAutopilotIcon,
@@ -119,3 +120,22 @@ export function botModeUseDefaultLabel(
       : 'your';
   return `Use ${owner} default (${botModeLabel(fallback.mode)})`;
 }
+
+/**
+ * The approval-streak card's words for each class (CAN-10160): what was
+ * approved, after "You approved N of N", and what Autopilot would let the
+ * Bot do. A closed table; nothing here comes from the Bot or the call.
+ */
+export const BOT_MODE_NUDGE_COPY: Readonly<
+  Record<BotModeNudgeClass, { readonly approved: string; readonly ask: string }>
+> = {
+  merge: { approved: 'merges', ask: 'Let it merge on its own?' },
+  'send-message': {
+    approved: 'messages',
+    ask: 'Let it send messages on its own?',
+  },
+  'share-settings-delete': {
+    approved: 'sharing, settings and delete changes',
+    ask: 'Let it share, change settings and delete on its own?',
+  },
+};

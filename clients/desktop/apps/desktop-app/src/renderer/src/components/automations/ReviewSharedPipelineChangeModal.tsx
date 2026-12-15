@@ -18,7 +18,7 @@ import { InlinePipelineYamlPreview } from './InlinePipelineYamlPreview';
 
 export const SHARED_PIPELINE_REVIEW_TITLE = 'Review workflow update';
 export const SHARED_PIPELINE_REVIEW_EXPLANATION =
-  'This workflow was updated. Take a look and approve it to keep your automation running.';
+  'This workflow was updated. Take a look and approve it to keep your schedule running.';
 export const SHARED_PIPELINE_REVIEW_NEEDED_MESSAGE =
   'This workflow was updated, so take a look before it runs again.';
 
@@ -85,7 +85,7 @@ export function ReviewSharedPipelineChangeModal({
     if (!remoteId) {
       setResolveState({
         status: 'error',
-        message: 'This automation does not use a shared workflow.',
+        message: 'This schedule does not use a shared workflow.',
       });
       return (): void => {
         cancelled = true;
@@ -131,7 +131,7 @@ export function ReviewSharedPipelineChangeModal({
     onApproved?.(result.activity);
     if (result.runError) {
       setApprovedRunError(
-        `Workflow approved, but the automation could not run: ${result.runError}`,
+        `Workflow approved, but the schedule could not run: ${result.runError}`,
       );
       return;
     }

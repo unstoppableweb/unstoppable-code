@@ -21,6 +21,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type * as ArchiveIoWorker from '../archive-io-worker';
+import type * as GitExecutable from '../../lib/git-executable';
 import type { ArchiveGitCaptureRepositoryInput } from '../archive-io-protocol';
 
 class FakeParentPort extends EventEmitter {
@@ -59,6 +60,25 @@ function mockForkArchiveWorker(): EventEmitter {
   return child;
 }
 
+const mockLogMainProcessWarn = jest.fn<void, [string, unknown?]>();
+const mockCaptureInstrumentationError = jest.fn<void, unknown[]>();
+const mockLogMainProcessInfo = jest.fn<void, [string, unknown?]>();
+jest.mock('../../lib/main-process-logging', () => ({
+  ...jest.requireActual<object>('../../lib/main-process-logging'),
+  logMainProcessWarn: (message: string, context?: unknown): void => {
+    mockLogMainProcessWarn(message, context);
+  },
+  logMainProcessInfo: (message: string, context?: unknown): void => {
+    mockLogMainProcessInfo(message, context);
+  },
+}));
+jest.mock('@canopy/desktop-instrumentation/node', () => ({
+  ...jest.requireActual<object>('@canopy/desktop-instrumentation/node'),
+  captureDesktopInstrumentationError: (...args: unknown[]): void => {
+    mockCaptureInstrumentationError(...args);
+  },
+}));
+
 jest.mock('../../lib/helper-process', () => ({
   forkHelperProcess: (): EventEmitter => mockForkArchiveWorker(),
 }));
@@ -69,9 +89,11 @@ import {
   shutdownArchiveIoRunner,
 } from '../archive-io-runner';
 import {
-  assertWorktreeSnapshotSupported,
   gitVersionSupportsAttributeSource,
   parseGitVersionNumbers,
+} from '@canopy/protocol/git-executable';
+import {
+  assertWorktreeSnapshotSupported,
   resolveRestoreAttributeSource,
   restoreIndexAndWorkingTreeSnapshot,
 } from '../../lib/git-tree-snapshot';
@@ -80,6 +102,10 @@ import {
   runWithGitAttributeSources,
 } from '../../lib/git-attribute-source-scope';
 import { createWorktreeFromStartPoint } from '../../lib/git';
+import {
+  recordArchiveGitCaptureRefusal,
+  withArchiveFailureTelemetry,
+} from '../../lib/archive-failure-telemetry';
 import {
   isWorktreeSnapshotRefusalError,
   redactWorktreeSnapshotRefusalMessage,
@@ -1013,6 +1039,48 @@ it.each([
   },
 );
 
+// CAN-10194: a refusal sends the archive to files-only recovery; when that
+// fails too, the failure's local log line still says why Git was not captured
+// and with which Git, while instrumentation receives neither.
+it('logs a Git snapshot refusal with the archive failure that follows it, outside instrumentation', async () => {
+  writeFileSync(join(checkout, 'private-name.txt'), 'later\n');
+  git(checkout, 'add', '-N', 'private-name.txt');
+  const refusal = worktreeSnapshotRefusalDiagnostic(
+    await capture([captureInput('repo', checkout)]).then(
+      () => undefined,
+      (error: unknown) => error,
+    ),
+  );
+  if (!refusal) throw new Error('The capture was not refused');
+  mockLogMainProcessWarn.mockClear();
+  mockCaptureInstrumentationError.mockClear();
+
+  await expect(
+    withArchiveFailureTelemetry({}, () => {
+      recordArchiveGitCaptureRefusal({
+        message: refusal.message,
+        gitExecutable: '/opt/git/bin/git',
+      });
+      return Promise.reject(new Error('Files-only recovery failed.'));
+    }),
+  ).rejects.toThrow('Files-only recovery failed.');
+
+  const logged = mockLogMainProcessWarn.mock.calls.filter(
+    ([message]) => message === 'Worktree archive failed',
+  );
+  expect(logged).toHaveLength(1);
+  expect(logged[0]?.[1]).toMatchObject({
+    git_capture_refusal_message: refusal.message,
+    git_executable: '/opt/git/bin/git',
+  });
+  expect(refusal.message).toMatch(/intent-to-add/i);
+  expect(refusal.message).not.toContain('private-name');
+  expect(mockCaptureInstrumentationError).toHaveBeenCalledTimes(1);
+  expect(
+    JSON.stringify(mockCaptureInstrumentationError.mock.calls),
+  ).not.toMatch(/git_capture_refusal_message|git_executable|\/opt\/git/);
+});
+
 it('keeps a failed rollback fatal when the capture failure was a refusal', async () => {
   writeFileSync(join(checkout, 'later.txt'), 'later\n');
   git(checkout, 'add', '-N', 'later.txt');
@@ -1180,6 +1248,106 @@ it.each([
       assertWorktreeSnapshotSupported(checkout, 'negotiate'),
     ).rejects.toMatchObject({ code: 'GIT_CAPTURE_DIRTY_SUBMODULE' });
     expect(existsSync(fsmonitorRan)).toBe(false);
+  },
+);
+
+// CAN-10194: an archive spawns the Git the desktop selects. A saved Git older
+// than 2.41 that an earlier discovery left behind (an unlinked Homebrew keg)
+// refused every checkout with an in-tree `text eol=lf`; selection now prefers
+// an installed Git that can ignore in-tree attributes. The scripts below stand
+// in for both installs, and only macOS discovery replaces a saved Git.
+const macTest = process.platform === 'darwin' ? it : it.skip;
+macTest(
+  'archives an in-tree text eol=lf checkout byte for byte through the Git selected over a saved Git older than 2.41',
+  async () => {
+    writeFileSync(
+      join(checkout, '.gitattributes'),
+      'generated.json linguist-generated=true text eol=lf\n',
+    );
+    writeFileSync(join(checkout, 'generated.json'), '{"a":1}\n');
+    git(checkout, 'add', '.gitattributes', 'generated.json');
+    git(checkout, 'commit', '-q', '-m', 'generated');
+    // An unstaged CRLF edit that only a lossless capture keeps as written.
+    writeFileSync(join(checkout, 'generated.json'), '{"a":2}\r\n');
+
+    // Each script runs the Git on this PATH by its absolute path.
+    const realGit = execFileSync('/usr/bin/which', ['git'], {
+      encoding: 'utf8',
+    }).trim();
+    const install = (name: string, script: string): string => {
+      const directory = join(root, name);
+      mkdirSync(directory);
+      writeFileSync(join(directory, 'git'), `#!/bin/sh\n${script}`, {
+        mode: 0o755,
+      });
+      return join(directory, 'git');
+    };
+    const stale = install(
+      'stale',
+      `if [ "$1" = "--version" ]; then echo "git version 2.36.1"; exit 0; fi\nexec '${realGit}' "$@"\n`,
+    );
+    const current = install('current', `exec '${realGit}' "$@"\n`);
+    const preferences = { gitExecutablePath: stale };
+    const published = process.env.CANOPY_GIT_EXECUTABLE;
+    delete process.env.CANOPY_GIT_EXECUTABLE;
+    let selection: typeof GitExecutable | undefined;
+    jest.isolateModules(() => {
+      jest.doMock('../../lib/preferences-store', () => ({
+        readPreferencesFile: (): Promise<typeof preferences> =>
+          Promise.resolve({ ...preferences }),
+        updatePreferencesFile: (
+          update: (
+            previous: typeof preferences,
+          ) => Partial<typeof preferences> | null,
+        ): Promise<typeof preferences> => {
+          Object.assign(preferences, update({ ...preferences }));
+          return Promise.resolve({ ...preferences });
+        },
+      }));
+      jest.doMock('@canopy/execution-engine/pipelines/config-paths', () => ({
+        ...jest.requireActual<object>(
+          '@canopy/execution-engine/pipelines/config-paths',
+        ),
+        getLoginShellPath: (): string => join(root, 'current'),
+      }));
+      selection = jest.requireActual<typeof GitExecutable>(
+        '../../lib/git-executable',
+      );
+    });
+    jest.dontMock('../../lib/preferences-store');
+    jest.dontMock('@canopy/execution-engine/pipelines/config-paths');
+    if (!selection) throw new Error('Git selection did not load');
+    let executable: string;
+    try {
+      await selection.detectGitExecutable({ force: true });
+      executable = await selection.getResolvedGitExecutableForSpawn(
+        process.env,
+      );
+    } finally {
+      if (published === undefined) delete process.env.CANOPY_GIT_EXECUTABLE;
+      else process.env.CANOPY_GIT_EXECUTABLE = published;
+    }
+
+    const { repositories } = await captureArchiveGit({
+      git: { executable, env: gitEnvironment() },
+      stagedDescriptorPath: join(root, 'descriptor.json'),
+      repositories: [captureInput('repo', checkout)],
+      signal: new AbortController().signal,
+      child: { started: () => undefined, exited: () => undefined },
+    });
+    const [repository] = repositories;
+    if (!repository) throw new Error('Missing captured repository');
+    expect(repository.attributePolicy).toBe('ignore-in-tree-attributes');
+    expect(
+      snapshotBlob(repository.worktreeSnapshotCommit, 'generated.json'),
+    ).toBe(Buffer.from('{"a":2}\r\n').toString('base64'));
+    // The newer install is selected and saved in place of the stale one.
+    expect(executable).toBe(realpathSync(current));
+    expect(preferences.gitExecutablePath).toBe(realpathSync(current));
+    expect(mockLogMainProcessInfo).toHaveBeenCalledWith(
+      'Replaced the saved Git with a newer one that can archive losslessly',
+      expect.objectContaining({ saved: 'git version 2.36.1' }),
+    );
   },
 );
 

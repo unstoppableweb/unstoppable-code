@@ -1,13 +1,6 @@
 'use client';
 
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type JSX,
-} from 'react';
+import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import type { SharedArtifactInitialState } from '@canopy/app-state/shared-artifacts';
 import {
   SHARED_ARTIFACT_SITE_ENTRY_PATH,
@@ -34,7 +27,9 @@ import {
   isAllowedChatVisualLink,
   SHARED_ARTIFACT_FRAME_PATH,
 } from '@/lib/canopy-client/chat-visual-links';
+import { composeBrandTitle } from '@/lib/brand-title';
 import { listShareTargets, loadOrganizationAccess } from '@/lib/share-targets';
+import { SHARED_ARTIFACT_GENERIC_TITLE } from '@/lib/shared-artifacts/link-preview-title';
 import {
   copySharedArtifactText,
   createBoundWebSharedArtifactsClient,
@@ -209,16 +204,22 @@ function useSiteLocation(
 
 /**
  * The page's own chrome for the viewer's bar (CAN-8229): the active brand's
- * name and mark, home, and the tab title, which goes back to the server's
- * generic title when the viewer lets it go.
+ * name and mark, home, and the tab title. The title takes the server
+ * metadata's form (`composeBrandTitle`), so the two agree whichever lands
+ * last, and goes back to the generic title when the viewer lets it go (the
+ * artifact was unshared or became unreadable).
  */
 function useViewerChrome(): SharedArtifactChromeHost {
   const brand = useBrand();
-  const genericTitleRef = useRef<string | null>(null);
-  const setDocumentTitle = useCallback((title: string | null): void => {
-    genericTitleRef.current ??= document.title;
-    document.title = title ?? genericTitleRef.current;
-  }, []);
+  const setDocumentTitle = useCallback(
+    (title: string | null): void => {
+      document.title = composeBrandTitle(
+        title ?? SHARED_ARTIFACT_GENERIC_TITLE,
+        brand,
+      );
+    },
+    [brand],
+  );
   return useMemo(
     (): SharedArtifactChromeHost => ({
       homeHref: '/',

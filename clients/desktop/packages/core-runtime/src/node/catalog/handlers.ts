@@ -312,6 +312,9 @@ export function createCoreCatalogSourceListQuery(
   };
 }
 
+/** A workspace selection save refused before its W5 write (CAN-9911 T05). */
+export const CATALOG_SELECTION_NOT_WRITTEN = { reason: 'not_written' } as const;
+
 export function createCoreCatalogHandlers(options: {
   host: CoreCatalogHost;
   runs: CatalogMutationRuns;
@@ -322,16 +325,33 @@ export function createCoreCatalogHandlers(options: {
 
   const writeWorkspaceSelection = async (
     scope: Extract<CatalogSelectionScope, { kind: 'workspace' }>,
-    params: { expectedRevision: number; selectedItemIds: string[] },
+    params: {
+      expectedRevision: number;
+      selectedItemIds: string[];
+      _meta: { pluginDefaultsPreimage?: string | undefined };
+    },
     context: CanopyHandlerContext,
     key: string,
   ): Promise<CatalogSelectionRead> => {
-    const current = await readSelection(host, scope);
-    const snapshot = await readSnapshotCovering(
-      host,
-      params.selectedItemIds.map(entryIdKind),
-    );
-    const refs = resolveIds(params.selectedItemIds, snapshot, current);
+    let refs: CatalogSelectionRefs;
+    try {
+      const current = await readSelection(host, scope);
+      const snapshot = await readSnapshotCovering(
+        host,
+        params.selectedItemIds.map(entryIdKind),
+      );
+      refs = resolveIds(params.selectedItemIds, snapshot, current);
+    } catch (error) {
+      // Refused before the W5 write was dispatched: the caller's prepared
+      // preimage was not used. The detail survives keyed normalization.
+      throw error instanceof CanopyOperationError &&
+        error.payload.kind === 'unavailable'
+        ? new CanopyOperationError(
+            { ...error.payload, details: CATALOG_SELECTION_NOT_WRITTEN },
+            error.runtimeCause,
+          )
+        : error;
+    }
     try {
       return await host.replaceWorkspaceSelection({
         workspaceId: scope.workspaceId,
@@ -339,6 +359,7 @@ export function createCoreCatalogHandlers(options: {
         refs,
         idempotencyKey: `catalog-selection:${key}`,
         caller: context.caller,
+        pluginDefaultsPreimage: params._meta.pluginDefaultsPreimage,
       });
     } catch (error) {
       const unavailable = (cause: unknown): CanopyOperationError =>

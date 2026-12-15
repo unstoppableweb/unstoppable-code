@@ -282,7 +282,7 @@ export const SHARED_ARTIFACT_COPY = {
     'This artifact has a public link. Runs update what anyone with the link sees, without asking.',
   autoUpdateStoppedTitle: 'Updates stopped',
   autoUpdateStoppedBody:
-    'This automation can’t update the artifact anymore. The artifact may have been deleted, you may no longer be able to edit it, or an agent changed the workflow since you set this up.',
+    'This schedule can’t update the artifact anymore. The artifact may have been deleted, you may no longer be able to edit it, or an agent changed the workflow since you set this up.',
   // The old grant can still work if the revoke request did not reach the server.
   autoUpdateReselectionTitle: 'Updates may still be running',
   autoUpdateReselectionBody:
@@ -293,17 +293,17 @@ export const SHARED_ARTIFACT_COPY = {
   autoUpdateReadFailed:
     'Couldn’t check this artifact right now. Runs will still try to update it.',
   autoUpdateSaveFailed:
-    'The automation saved, but it couldn’t be set up to update this artifact. Save again to try again.',
+    'The workflow saved, but it couldn’t be set up to update this artifact. Save again to try again.',
   // A superseded request discards the submitted choice, so saving alone cannot retry it.
   autoUpdateChoiceSuperseded:
     "Couldn't apply the artifact choice because the schedule or workflow changed. Review the saved schedule and choose the artifact again before saving.",
   // Interrupted replacements leave the previous grant refused until a new choice.
   autoUpdateReselectAfterFailure:
-    'The automation saved. To finish setting up artifact updates, choose the artifact again and save.',
+    'The workflow saved. To finish setting up artifact updates, choose the artifact again and save.',
   autoUpdateWorkflowSource:
     'Only workflows saved in this app can keep an artifact updated.',
   autoUpdateSignedOut:
-    'The automation saved, but you need to be signed in to keep an artifact updated.',
+    'The workflow saved, but you need to be signed in to keep an artifact updated.',
 } as const;
 
 export const SHARED_ARTIFACT_KIND_LABELS: Readonly<

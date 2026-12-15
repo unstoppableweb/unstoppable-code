@@ -302,6 +302,7 @@ export const PRISMA_CLOUD_RUN_CHAT_HOST_PORTS: CloudRunChatHostPorts = {
         : { pipelineName: dispatch.pipelineName }),
       ...(dispatch.message === undefined ? {} : { message: dispatch.message }),
       ...(dispatch.signal === undefined ? {} : { signal: dispatch.signal }),
+      ...(dispatch.unattended === true ? { unattended: true } : {}),
     });
     const parsed: unknown = JSON.parse(result.text);
     if (typeof parsed !== 'object' || parsed === null)

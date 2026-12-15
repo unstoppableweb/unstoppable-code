@@ -15,6 +15,7 @@ import type { PairedSnapshotWorkspace } from '@canopy/desktop-shared/lib/project
 import type { SnapshotWorktree } from '@canopy/ui-app';
 import {
   forgetPairedTaskCatalogs,
+  forgetPairedPersistentModels,
   publishPairedComputerProviderAvailability,
   pairedTaskCatalogKey,
   publishPairedTaskCatalog,
@@ -826,6 +827,29 @@ function boundedCatalog(
 const taskKey = (task: PairedAvailabilityTarget): string =>
   pairedTaskCatalogKey(task.workspaceLocalId, task.worktreeLocalId);
 
+function persistentChatModels(
+  task: PairedAvailabilityTarget,
+  rows: unknown,
+): ReadonlyMap<string, string> {
+  const models = new Map<string, string>();
+  if (!Array.isArray(rows)) return models;
+  for (const row of rows) {
+    if (
+      isRecord(row) &&
+      row.scope === 'worktree' &&
+      row.workspaceLocalId === task.workspaceLocalId &&
+      row.worktreeLocalId === task.worktreeLocalId &&
+      row.codexPersistentAvailable === true &&
+      row.providerType === 'codex' &&
+      row.modelSelectionMode !== 'auto' &&
+      typeof row.chatId === 'string' &&
+      typeof row.model === 'string'
+    )
+      models.set(row.chatId, row.model);
+  }
+  return models;
+}
+
 /** Each open paired chat's task on a computer, once each (CAN-8352). */
 function registeredTasks(deviceId: string): PairedAvailabilityTarget[] {
   const tasks = new Map<string, PairedAvailabilityTarget>();
@@ -863,6 +887,7 @@ interface Followed {
    * before a drop never sets availability, however late it arrives.
    */
   connectionEpoch: number;
+  persistentServed: boolean;
   /** The computer announced the approvals capability in its last connected state. */
   approvalsServed: boolean;
   /** Pending tool approvals by request id, to the task each waits in. */
@@ -995,6 +1020,7 @@ export class PairedComputersSidebarFollower {
       readApprovalsAgain: false,
       connected: false,
       connectionEpoch: 0,
+      persistentServed: false,
       approvalsServed: false,
       approvals: new Map(),
       approvalJournal: null,
@@ -1124,6 +1150,8 @@ export class PairedComputersSidebarFollower {
     if (state.status === 'connected')
       entry.approvalsServed = state.capabilities.includes(APPROVALS_CAPABILITY);
     const connected = status === 'connected';
+    entry.persistentServed =
+      state.status === 'connected' && state.codexPersistentEffort === true;
     if (entry.connected && !connected) {
       // A suspended or dropped link closes the provider rows and catalogs
       // at once.
@@ -1163,6 +1191,7 @@ export class PairedComputersSidebarFollower {
       (update.type === 'push' && update.channel === SNAPSHOT_STALE_CHANNEL)
     ) {
       entry.approvalResyncs = 0;
+      forgetPairedPersistentModels(deviceId);
       this.read(deviceId, entry);
       this.readAvailability(deviceId, entry);
     }
@@ -1423,6 +1452,9 @@ export class PairedComputersSidebarFollower {
         {
           workspaceLocalId: task.workspaceLocalId,
           worktreeLocalId: task.worktreeLocalId,
+          ...(entry.persistentServed
+            ? { includeChatSummaries: true, compactChats: true }
+            : {}),
         },
       ])
       .then(
@@ -1441,6 +1473,11 @@ export class PairedComputersSidebarFollower {
               Array.isArray(sent) && sent.length > 0 && catalog?.length === 0
                 ? undefined
                 : catalog,
+              entry.persistentServed &&
+                !entry.readingTasks.get(key) &&
+                isRecord(reply)
+                ? persistentChatModels(task, reply.chatSummaries)
+                : undefined,
             );
           if (forAvailability())
             publishPairedComputerProviderAvailability(

@@ -1,6 +1,7 @@
 'use client';
 import type { JSX } from 'react';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   Button,
   Tooltip,
@@ -24,6 +25,8 @@ export interface OrchestratorNavControlsProps {
   onCreateWorkEntry: () => void;
 }
 
+const DEFAULT_SETTINGS_LABEL = `${ORCHESTRATOR_LABEL} settings`;
+
 /** Exact web counterpart of desktop AppAdvisorTitlebarCorner controls. */
 export function OrchestratorNavControls({
   presentation = 'toolbar',
@@ -31,9 +34,13 @@ export function OrchestratorNavControls({
   onBack,
   onToggleCollapsed,
   onOpenSettings,
-  settingsLabel = `${ORCHESTRATOR_LABEL} settings`,
+  settingsLabel = DEFAULT_SETTINGS_LABEL,
   onCreateWorkEntry,
 }: OrchestratorNavControlsProps): JSX.Element {
+  // A custom Bot's label holds its name. The button shows only an icon, so
+  // the mask hides just that label from session replay.
+  const settingsMask =
+    settingsLabel === DEFAULT_SETTINGS_LABEL ? '' : REPLAY_MASK_CLASS;
   if (presentation === 'titlebar') {
     return (
       <>
@@ -45,14 +52,16 @@ export function OrchestratorNavControls({
           data-testid="app-advisor-nav-collapse"
           tooltipLabel=""
         />
-        <TitlebarIconButton
-          onClick={onOpenSettings}
-          icon={SettingsIcon}
-          iconSize={14}
-          aria-label={settingsLabel}
-          tooltipLabel="Settings"
-          data-testid="app-advisor-nav-settings"
-        />
+        <span className={`contents ${settingsMask}`}>
+          <TitlebarIconButton
+            onClick={onOpenSettings}
+            icon={SettingsIcon}
+            iconSize={14}
+            aria-label={settingsLabel}
+            tooltipLabel="Settings"
+            data-testid="app-advisor-nav-settings"
+          />
+        </span>
         <TitlebarIconButton
           onClick={onCreateWorkEntry}
           icon={PlusMediumIcon}
@@ -91,18 +100,20 @@ export function OrchestratorNavControls({
       >
         <SidebarHiddenLeftWideIcon size={16} aria-hidden="true" />
       </Button>
-      <Tooltip label="Settings">
-        <Button
-          variant="ghost"
-          size="compact"
-          iconOnly
-          onClick={onOpenSettings}
-          aria-label={settingsLabel}
-          data-testid="remote-control-app-advisor-nav-settings"
-        >
-          <SettingsIcon size={14} aria-hidden="true" />
-        </Button>
-      </Tooltip>
+      <span className={`contents ${settingsMask}`}>
+        <Tooltip label="Settings">
+          <Button
+            variant="ghost"
+            size="compact"
+            iconOnly
+            onClick={onOpenSettings}
+            aria-label={settingsLabel}
+            data-testid="remote-control-app-advisor-nav-settings"
+          >
+            <SettingsIcon size={14} aria-hidden="true" />
+          </Button>
+        </Tooltip>
+      </span>
       <Tooltip label="New work entry">
         <Button
           variant="ghost"

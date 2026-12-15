@@ -1,7 +1,9 @@
 import { lockCloudWorkspace } from '@/lib/cloud/cloud-lifecycle-service';
 import { randomUUID } from 'node:crypto';
 import {
+  SHARED_WORKSPACE_TEMPLATE_READER_VERSION,
   validateSharedWorkspaceTemplateDocument,
+  workspaceTemplateForReader,
   WORKSPACE_LABEL,
   WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER,
   workspaceTemplateSharePath,
@@ -332,16 +334,27 @@ function inputJson(value: unknown): Prisma.InputJsonValue {
   return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 }
 
-function validatedDocument(value: unknown): SharedWorkspaceTemplateDocument {
-  const result = validateSharedWorkspaceTemplateDocument(value);
+function validatedDocument(
+  value: unknown,
+  keepPluginPins = false,
+): SharedWorkspaceTemplateDocument {
+  const result = validateSharedWorkspaceTemplateDocument(value, {
+    keepPluginPins,
+  });
   if (!result.ok) throw new WorkspaceTemplateServiceError(400, result.error);
   return result.document;
 }
 
+/**
+ * CAN-10044 rule W4: a desktop's publication keeps the plugin pins its main
+ * process read from its own catalog (`keepPluginPins`); a cloud workspace's
+ * has no reviewed commit to pin, so it keeps the unpinned read.
+ */
 function validatedPublicationDocument(
   value: unknown,
+  keepPluginPins = false,
 ): SharedWorkspaceTemplateDocument {
-  const document = validatedDocument(value);
+  const document = validatedDocument(value, keepPluginPins);
   return {
     ...document,
     customSkills: document.customSkills.map((customSkill) => {
@@ -444,7 +457,7 @@ export async function createWorkspaceTemplateShare(
     );
     return shareInfo(published);
   }
-  const document = validatedPublicationDocument(value);
+  const document = validatedPublicationDocument(value, true);
   const secretRefusal = templatePublicationSecretRefusal(document);
   if (secretRefusal) throw secretRefusal;
   const pinnedContentHash = hashDocument(document);
@@ -927,7 +940,12 @@ export async function republishWorkspaceTemplateShare(
 ): Promise<{ pinnedContentHash: string }> {
   const [share, document] = await Promise.all([
     mutableShare(user, externalId),
-    Promise.resolve(validatedPublicationDocument(value)),
+    Promise.resolve(
+      validatedPublicationDocument(
+        value,
+        options.sourceCloudWorkspaceId === undefined,
+      ),
+    ),
   ]);
   const secretRefusal = templatePublicationSecretRefusal(document);
   const pinnedContentHash = hashDocument(document);
@@ -1080,6 +1098,8 @@ async function readWorkspaceTemplateShareSnapshot(
   options: {
     clientPackageVersion?: number | null;
     user?: CurrentCanopyApiUser;
+    /** CAN-10044: 2 reads plugin pins; anything less, or absent, doesn't. */
+    readerVersion?: number;
   } = {},
 ): Promise<PublicWorkspaceTemplateShareSnapshot | null> {
   if (!isUuid(externalId)) return null;
@@ -1122,7 +1142,12 @@ async function readWorkspaceTemplateShareSnapshot(
     !canReadWorkspaceTemplateShare(options.user, share)
   )
     return null;
-  const parsed = validateSharedWorkspaceTemplateDocument(share.pinnedDocument);
+  // A reader 1 parses exactly as before, so a stored pin it can't read never
+  // hides the share from it.
+  const readerVersion = options.readerVersion ?? 1;
+  const parsed = validateSharedWorkspaceTemplateDocument(share.pinnedDocument, {
+    keepPluginPins: readerVersion >= SHARED_WORKSPACE_TEMPLATE_READER_VERSION,
+  });
   if (!parsed.ok) return null;
   const profile = share.createdByUser?.publicProfile;
   const packageSummary = toPipelinePackageSummary(share.packageLink);
@@ -1152,8 +1177,13 @@ async function readWorkspaceTemplateShareSnapshot(
   return {
     entity: 'workspace',
     externalId: share.externalId,
-    template: parsed.document,
+    template: workspaceTemplateForReader(parsed.document, readerVersion),
     contentHash: share.pinnedContentHash,
+    // CAN-10044 rule U1: say that this template is a reader-2 projection, so
+    // a reader compares pins only with a web that stores and serves them.
+    ...(readerVersion >= SHARED_WORKSPACE_TEMPLATE_READER_VERSION
+      ? { readerVersion: SHARED_WORKSPACE_TEMPLATE_READER_VERSION }
+      : {}),
     ...(packageSummary
       ? {
           distributionMode: packageReadable
@@ -1170,7 +1200,10 @@ async function readWorkspaceTemplateShareSnapshot(
 
 export async function getPublicWorkspaceTemplateShare(
   externalId: string,
-  options: { clientPackageVersion?: number | null } = {},
+  options: {
+    clientPackageVersion?: number | null;
+    readerVersion?: number;
+  } = {},
 ): Promise<PublicWorkspaceTemplateShareSnapshot | null> {
   return readWorkspaceTemplateShareSnapshot(externalId, options);
 }
@@ -1179,7 +1212,10 @@ export async function getPublicWorkspaceTemplateShare(
 export async function getReadableWorkspaceTemplateShare(
   user: CurrentCanopyApiUser,
   externalId: string,
-  options: { clientPackageVersion?: number | null } = {},
+  options: {
+    clientPackageVersion?: number | null;
+    readerVersion?: number;
+  } = {},
 ): Promise<PublicWorkspaceTemplateShareSnapshot | null> {
   return readWorkspaceTemplateShareSnapshot(externalId, { ...options, user });
 }

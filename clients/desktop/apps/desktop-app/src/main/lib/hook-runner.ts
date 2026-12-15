@@ -596,6 +596,27 @@ export interface DaemonHookTeardownHandlers {
 const daemonHookTeardowns = new Set<DaemonHookTeardownHandlers>();
 
 /**
+ * Runs an admitted firing on `core-daemon` (CAN-9909 H1), already inside its
+ * target's turn. `null` means nothing was sent and it runs in process.
+ */
+export type DaemonHookExecutor = (
+  options: RunHookOptions,
+  control: InitiatedWorkRunControl,
+) => Promise<HookRunResponse | null>;
+
+let daemonHookExecutor: DaemonHookExecutor | null = null;
+
+/** Connects the daemon hook route as the executor of automatic firings. */
+export function registerDaemonHookExecutor(
+  executor: DaemonHookExecutor,
+): () => void {
+  daemonHookExecutor = executor;
+  return (): void => {
+    if (daemonHookExecutor === executor) daemonHookExecutor = null;
+  };
+}
+
+/**
  * Connects daemon-hosted hook runs to Electron's worktree, repository and
  * shutdown teardown hooks so removing a checkout awaits daemon cancellation.
  */
@@ -634,6 +655,12 @@ async function executeHookActionsSerialized(
   const { signal } = control;
   registeredRun.running = true;
   notifyActiveHookRunsChanged();
+
+  // Automatic firings run on the daemon; manual and Portal runs stay here.
+  if (options.invocation === 'automatic' && daemonHookExecutor) {
+    const onDaemon = await daemonHookExecutor(options, control);
+    if (onDaemon !== null) return onDaemon;
+  }
 
   let hookLogRef: Awaited<ReturnType<typeof startHookRunLog>> | null = null;
   let stoppedBy: 'commandGate' | undefined;

@@ -29,14 +29,14 @@ export const CHAT_FORM_AUTOMATION_RETIRED_CODE = 'CHAT_FORM_AUTOMATION_RETIRED';
  * updating it is the fix.
  */
 export const CHAT_FORM_AUTOMATION_RETIRED_MESSAGE =
-  "Couldn't share this automation from this version of the app. Update the app, then share it again.";
+  "Couldn't share this workflow from this version of the app. Update the app, then share it again.";
 
 /**
  * The library tools' version: the agent calling them can't update an app,
  * but it can send the workflow form instead.
  */
 export const CHAT_FORM_AUTOMATION_RETIRED_TOOL_MESSAGE =
-  "Couldn't save this automation as a chat action. Send it as a workflow: a worktree_pipeline action with a global target and the workflow inline.";
+  "Couldn't save this schedule as a chat action. Send it as a workflow: a worktree_pipeline action with a global target and the workflow inline.";
 
 /** Whether the guard refuses storing `document`. */
 export async function isRetiredChatFormAutomation(

@@ -243,18 +243,6 @@ const AdoptedPanelTabContent = memo(function AdoptedPanelTabContent({
   );
 });
 
-/**
- * Whether `element` is a vertical scroller whose top meets the title strip
- * (within 4px of the group body's top), so content scrolling in it passes
- * under the strip.
- */
-function scrollerMeetsTitleStrip(element: Element, body: Element): boolean {
-  if (element.scrollHeight <= element.clientHeight + 1) return false;
-  return (
-    element.getBoundingClientRect().top - body.getBoundingClientRect().top < 4
-  );
-}
-
 /** Upper bound on the elements one title-edge measurement visits. */
 const TITLE_EDGE_SCAN_LIMIT = 400;
 
@@ -288,7 +276,10 @@ function isTitleStripScrollerScrolled(body: HTMLElement): boolean {
       continue;
     }
     if (element.getBoundingClientRect().top - bodyTop >= 4) continue;
-    if (scrollerMeetsTitleStrip(element, body) && element.scrollTop > 0) {
+    if (
+      element.scrollTop > 0 &&
+      element.scrollHeight > element.clientHeight + 1
+    ) {
       return true;
     }
     queue.push(...Array.from(element.children));

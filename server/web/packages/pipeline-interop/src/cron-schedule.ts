@@ -257,8 +257,9 @@ export const CRON_NO_FUTURE_RUNS = 'Scheduled trigger has no future runs.';
  * never reports the missing wall-clock minute, while in a fall-back overlap
  * each pass is its own real-time minute and each can match. A local day
  * whose month, day of month and day of week can't match is skipped whole,
- * so a schedule with no run (such as `0 9 31 2 *`) costs one check per day
- * of the lookahead, not one per minute.
+ * or in parts when the clock changes during it, so a schedule with no run
+ * (such as `0 9 31 2 *`) costs about one check per day of the lookahead,
+ * not one per minute, and no minute that could match is skipped.
  *
  * `withinMinutes` bounds the lookup, from the minute after `after`, for a
  * caller that scans in steps (a preview); the default is
@@ -298,15 +299,10 @@ function advanceToNextCronMatch(
 
   while (candidate.getTime() <= limit) {
     if (!matchesCronDayAtLocalTime(parsed, candidate)) {
-      // No minute of this local day matches: go to the first whole minute of
-      // the next local day. `new Date(y, m, d + 1)` is that day's midnight,
-      // or the first instant after it when a clock change skips midnight.
-      const nextDay = new Date(
-        candidate.getFullYear(),
-        candidate.getMonth(),
-        candidate.getDate() + 1,
+      // No minute of this local day matches: jump, passing only its minutes.
+      candidate.setTime(
+        candidate.getTime() + minutesLeftInLocalDay(candidate) * MINUTE_MS,
       );
-      candidate.setTime(Math.ceil(nextDay.getTime() / MINUTE_MS) * MINUTE_MS);
       continue;
     }
     if (matchesCronTimeAtLocalTime(parsed, candidate)) {
@@ -316,6 +312,35 @@ function advanceToNextCronMatch(
   }
 
   return null;
+}
+
+/**
+ * How far, in minutes, a lookup can jump from `when` and pass only minutes of
+ * its local day. At least 1, which passes none. To local midnight when the
+ * UTC offset is the same there: clock changes are days apart, so none falls
+ * on the way. Otherwise one does, and from then on the clock can show another
+ * day, or this one again; halving the jump ends it before the change.
+ */
+function minutesLeftInLocalDay(when: Date): number {
+  let minutes = 24 * 60 - when.getHours() * 60 - when.getMinutes();
+  while (
+    minutes > 1 &&
+    !hasSameUtcOffset(when, new Date(when.getTime() + minutes * MINUTE_MS))
+  ) {
+    minutes = Math.floor(minutes / 2);
+  }
+  return minutes;
+}
+
+/**
+ * Whether two whole-minute instants have the same UTC offset. The seconds
+ * count too: `getTimezoneOffset` drops those of an old local mean time.
+ */
+function hasSameUtcOffset(a: Date, b: Date): boolean {
+  return (
+    a.getTimezoneOffset() === b.getTimezoneOffset() &&
+    a.getSeconds() === b.getSeconds()
+  );
 }
 
 function matchesCronTimeAtLocalTime(parsed: ParsedCron, when: Date): boolean {

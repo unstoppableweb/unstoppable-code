@@ -122,7 +122,7 @@ function clampRetentionDays(value: number): number {
   return rounded;
 }
 
-async function readAuditRetentionDays(
+export async function readAuditRetentionDays(
   host: DaemonObservabilityReadHost,
 ): Promise<number> {
   let raw: string;

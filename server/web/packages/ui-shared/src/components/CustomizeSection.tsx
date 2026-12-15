@@ -10,7 +10,8 @@ import { Divider } from '../primitives/Surface';
 export interface CustomizeSectionProps {
   /** Stable DOM id; also the target of `#customize-section-<id>` anchors. */
   readonly domId: string;
-  readonly title: string;
+  /** Text truncates with a tooltip; other content sizes itself. */
+  readonly title: ReactNode;
   /** Matching entries before any preview, shown beside the title. */
   readonly count?: number;
   /** Trailing heading controls (Update all, pipeline filters). */
@@ -44,9 +45,13 @@ export function CustomizeSection({
   const collapsed = collapsible?.collapsed === true;
   const heading = (
     <span className="flex min-w-0 items-center gap-2">
-      <span className="truncate" title={title}>
-        {title}
-      </span>
+      {typeof title === 'string' ? (
+        <span className="truncate" title={title}>
+          {title}
+        </span>
+      ) : (
+        title
+      )}
       {count !== undefined && (
         <span
           data-testid={`${domId}-count`}

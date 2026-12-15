@@ -1540,7 +1540,7 @@ async function runCreate(
         },
       );
       if (result.kind !== 'completed') {
-        return stepFailure(context, input, claimToken, receipt, result);
+        return await stepFailure(context, input, claimToken, receipt, result);
       }
       const response = isRecord(result.response) ? result.response : {};
       saved = await persistCreateGroupOutcome(
@@ -1608,7 +1608,7 @@ async function runCreate(
         ) {
           return { ok: false, error: outcomeUnknown(receipt, taskId) };
         }
-        return createSuccess(
+        return await createSuccess(
           context,
           input,
           active.remote,
@@ -1668,7 +1668,7 @@ async function runCreate(
         if (refused !== null) return { ok: false, error: refused };
       }
       if (result.kind !== 'completed') {
-        return stepFailure(context, input, claimToken, receipt, result);
+        return await stepFailure(context, input, claimToken, receipt, result);
       }
       const response = isRecord(result.response) ? result.response : {};
       saved = await persistCreateGroupOutcome(
@@ -1760,7 +1760,7 @@ async function runCreate(
           return { ok: false, error: outcomeUnknown(receipt, taskId) };
         }
         delivery = firstChatResult.delivery;
-        return createSuccess(
+        return await createSuccess(
           context,
           input,
           active.remote,
@@ -1825,7 +1825,7 @@ async function runCreate(
       saved = { ...saved, setup };
       await persistCreateProgress(context, operationKey, claimToken, saved);
       if (setup === 'failed') {
-        return createSuccess(
+        return await createSuccess(
           context,
           input,
           active.remote,
@@ -1873,7 +1873,14 @@ async function runCreate(
           deadline,
         });
         if (tab.kind !== 'completed') {
-          return stepFailure(context, input, claimToken, receipt, tab, taskId);
+          return await stepFailure(
+            context,
+            input,
+            claimToken,
+            receipt,
+            tab,
+            taskId,
+          );
         }
       }
 
@@ -1926,7 +1933,7 @@ async function runCreate(
           },
         );
         if (send.kind !== 'completed') {
-          return stepFailure(
+          return await stepFailure(
             context,
             input,
             claimToken,
@@ -1957,7 +1964,7 @@ async function runCreate(
       return { ok: false, error: outcomeUnknown(receipt, taskId) };
     }
     const currentSetup = kind === 'worktree' ? setup : null;
-    return createSuccess(
+    return await createSuccess(
       context,
       input,
       active.remote,

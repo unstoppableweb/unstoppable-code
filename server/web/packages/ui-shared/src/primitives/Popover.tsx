@@ -15,6 +15,7 @@ import {
   type MenuPlacement,
   type MenuPoint,
 } from './Menu';
+import { OverlayScrollArea } from './OverlayScrollArea';
 
 interface PopoverBaseProps {
   readonly open: boolean;
@@ -143,6 +144,7 @@ export function Popover(props: PopoverProps): JSX.Element {
   } = props;
   const pointAnchorRef = useRef<HTMLSpanElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const anchorRef = props.anchorRef ?? pointAnchorRef;
   // Only a point popover closes on a window resize or blur, as a context
   // menu does. A box popover holds a draft (a review or plan comment), which
@@ -238,11 +240,14 @@ export function Popover(props: PopoverProps): JSX.Element {
         outsidePressSwallowsClick={outsidePressSwallowsClick}
         placement={placement}
         interaction="manual"
+        contentViewportRef={viewportRef}
         trapFocus
         openOnArrowKeys={false}
         motion={motion}
         role="dialog"
-        padding={inset === 'flush' ? 'none' : 'readout'}
+        // The inset sits in the scroller below, so it scrolls with the
+        // content and the thumb rides the surface edge.
+        padding="none"
         id={id}
         aria-label={props['aria-label']}
         aria-labelledby={props['aria-labelledby']}
@@ -255,21 +260,30 @@ export function Popover(props: PopoverProps): JSX.Element {
               onClick: stopAtSurface,
             }
           : {})}
-        // `manual` turns off Menu's scroll viewport, so the surface
-        // scrolls itself within the max height Menu measures for the
-        // window: a tall popover in a short window keeps every control
-        // reachable.
         className={
           width === 'sm'
-            ? 'w-56 overflow-y-auto overscroll-contain'
+            ? 'flex w-56 flex-col overflow-hidden'
             : width === 'lg'
-              ? 'w-80 overflow-y-auto overscroll-contain'
+              ? 'flex w-80 flex-col overflow-hidden'
               : width === 'content'
-                ? 'w-max overflow-y-auto overscroll-contain'
-                : 'w-72 overflow-y-auto overscroll-contain'
+                ? 'flex w-max flex-col overflow-hidden'
+                : 'flex w-72 flex-col overflow-hidden'
         }
       >
-        {children}
+        {/* `manual` turns off Menu's scroll viewport, so the popover brings
+            its own, within the max height Menu measures for the window: a
+            tall popover in a short window keeps every control reachable. */}
+        <OverlayScrollArea
+          viewportRef={viewportRef}
+          viewportClassName={
+            inset === 'flush' ? 'overscroll-contain' : 'overscroll-contain p-3'
+          }
+          keyboardScrollLabel={props['aria-label'] ?? 'Details'}
+          // Clear of the surface's 12px corners.
+          thumbEndInset={12}
+        >
+          {children}
+        </OverlayScrollArea>
       </Menu>
     </>
   );

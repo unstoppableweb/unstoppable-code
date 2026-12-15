@@ -11,6 +11,7 @@ import { Network } from '@canopy/ui-shared/icons/AppIcons';
 import {
   AI_GATEWAY_PRESETS,
   type AiGatewayPreset,
+  type AiGatewayPresetId,
 } from '@canopy/protocol/model-gateway/presets';
 
 export interface AiGatewayPresetPickerProps {
@@ -22,6 +23,11 @@ export interface AiGatewayPresetPickerProps {
   /** One click opens that provider's key step. */
   readonly onChoose: (preset: AiGatewayPreset) => void;
   readonly onCustom: () => void;
+  /**
+   * Presets the owner already has (CAN-10012). They say Added and stay
+   * selectable: a second LiteLLM is fine.
+   */
+  readonly addedPresetIds?: ReadonlySet<AiGatewayPresetId>;
 }
 
 /** The gateway's own brand mark, beside its name. */
@@ -49,6 +55,7 @@ export function AiGatewayPresetPicker({
   layout,
   onChoose,
   onCustom,
+  addedPresetIds,
 }: AiGatewayPresetPickerProps): JSX.Element {
   return (
     <div
@@ -65,6 +72,7 @@ export function AiGatewayPresetPicker({
             trailing="open"
             data-testid={`ai-gateway-preset-${preset.id}`}
             onClick={() => onChoose(preset)}
+            {...(addedPresetIds?.has(preset.id) ? { meta: 'Added' } : {})}
             label={
               <SettingsMarkLabel
                 mark={

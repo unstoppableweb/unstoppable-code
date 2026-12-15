@@ -13,20 +13,9 @@
 // Logs carry the outcome only: never the post or a term.
 // ---------------------------------------------------------------------------
 
-import { app } from 'electron';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import type { SlackInterestTerm } from '@canopy/protocol/canopy-core';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
-import { getExecutionHarnessForModel } from '@canopy/desktop-shared/types';
-import {
-  linkHelperAbort,
-  runHelperThroughWorker,
-} from '../helper-runs/helper-runs';
-import {
-  codexStructuredHelperRunner,
-  runStructuredHelper,
-  structuredHelperReportOnlyPermission,
-} from '../integration/structured-helper-dispatch';
 import {
   readLocalMemoryEnabledPreference,
   readPreferencesFile,
@@ -34,10 +23,8 @@ import {
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isRecord } from '../lib/type-guards';
-import {
-  resolveHelperInvocation,
-  resolveHelperWorkOwner,
-} from '../ollama/helper-invocation';
+import { runPortableHelper } from '../lib/daemon-helper-request-route';
+import { resolveHelperWorkOwner } from '../ollama/helper-invocation';
 
 /**
  * How long a score may take. The web waits 15 seconds for every asked
@@ -132,80 +119,33 @@ export async function scoreSlackRelevance(
   deadline.addEventListener('abort', () => abortController.abort(), {
     once: true,
   });
-  const system = SYSTEM_PROMPT;
-  const prompt = userPrompt(post, terms);
   try {
-    const response = await runHelperThroughWorker({
-      kind: 'slack_relevance',
-      model,
-      scope: { workspaceId: APP_ADVISOR_PROJECT_ID },
-      origin: 'system',
-      ...(workOwner === undefined ? {} : { workOwner }),
-      signal: abortController.signal,
-      launch: async (workerSignal) => {
-        const unlink = linkHelperAbort(workerSignal, abortController);
-        const invocation = await resolveHelperInvocation(model, undefined, {
-          signal: abortController.signal,
-          workspaceId: APP_ADVISOR_PROJECT_ID,
-          ...(workOwner === undefined ? {} : { workOwner }),
-        });
-        try {
-          const localMemoryEnabled = await readLocalMemoryEnabledPreference();
-          return getExecutionHarnessForModel(model) === 'codex'
-            ? await codexStructuredHelperRunner.run<ScoreResponse>({
-                repoPath: app.getPath('userData'),
-                model: invocation.sdkModel ?? model,
-                systemPrompt: system,
-                userMessage: prompt,
-                combinedPrompt: `${system}\n\n${prompt}\n\nRespond with ONLY a JSON object: {"score":0}`,
-                schema: SCORE_SCHEMA,
-                thinkingLevel: preferences.branchNamingThinkingLevel,
-                workspaceId: APP_ADVISOR_PROJECT_ID,
-                localMemoryEnabled,
-                permissionMode: 'report-only',
-                ...(invocation.codexConfig === undefined
-                  ? {}
-                  : { codexConfigOverride: invocation.codexConfig }),
-                waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-                abortController,
-                isResult: isScoreResponse,
-              })
-            : await runStructuredHelper<ScoreResponse>({
-                kind: 'slack_relevance',
-                label: 'Slack Relevance',
-                repoPath: app.getPath('userData'),
-                model: invocation.sdkModel ?? model,
-                provider:
-                  invocation.providerType === 'ollama' ? 'ollama' : 'claude',
-                executionHarness: invocation.harness,
-                maxTurns: 2,
-                systemPrompt: system,
-                userMessage: prompt,
-                schema: SCORE_SCHEMA,
-                thinkingLevel: preferences.branchNamingThinkingLevel,
-                localMemoryEnabled,
-                abortController,
-                timeoutMs: SLACK_RELEVANCE_TIMEOUT_MS,
-                workspaceId: APP_ADVISOR_PROJECT_ID,
-                claudeEnvOverride: invocation.envOverride,
-                waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-                isResult: isScoreResponse,
-                permission: structuredHelperReportOnlyPermission(),
-                settingSources: [],
-                strictMcpConfig: true,
-              });
-        } finally {
-          invocation.dispose?.();
-          unlink();
-        }
+    // `slack_relevance` is in HELPER_DAEMON_KINDS (CAN-9909 H): it runs on
+    // core-daemon, or in main on a route only main can run.
+    const response = await runPortableHelper(
+      {
+        kind: 'slack_relevance',
+        label: 'Slack Relevance',
+        model,
+        thinkingLevel: preferences.branchNamingThinkingLevel,
+        workspaceId: APP_ADVISOR_PROJECT_ID,
+        ...(workOwner && { workOwner }),
+        systemPrompt: SYSTEM_PROMPT,
+        userMessage: userPrompt(post, terms),
+        schema: SCORE_SCHEMA,
+        maxTurns: 2,
+        timeoutMs: SLACK_RELEVANCE_TIMEOUT_MS,
+        localMemoryEnabled: await readLocalMemoryEnabledPreference(),
+        routing: { onDeviceOnly: false },
       },
-      usageOf: (result) => result.usage,
-    });
-    return response.value === null ? null : response.value.score;
-  } catch (error) {
-    logMainProcessWarn('Slack relevance score failed', {
-      error: error instanceof Error ? error.name : 'unknown',
-    });
+      isScoreResponse,
+      abortController.signal,
+    );
+    return response === null ? null : response.score;
+  } catch {
+    // runPortableHelper logs a failure; the only cancel here is the deadline.
+    if (abortController.signal.aborted)
+      logMainProcessWarn('Slack relevance score timed out');
     return null;
   }
 }

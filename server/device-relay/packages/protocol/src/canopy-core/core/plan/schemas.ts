@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { boundedRecord } from '../../bounded-record';
 import { CanopyStreamCursorSchema } from '../../definitions';
 import type { UsageInitiationSource } from '../../../observability';
 import { isSafePortableRelativePath } from '../../../safe-relative-path';
@@ -365,3 +366,51 @@ export const PlanEventSchema = z.discriminatedUnion('type', [
   }),
 ]);
 export type PlanEvent = z.output<typeof PlanEventSchema>;
+
+/**
+ * One write to a worktree's tracked-plans file beside the lifecycle
+ * operations (CAN-9910): a record its host merged itself (share state,
+ * comment threads) replaced against the hash it read, a diagram stored or
+ * removed, the file cleared, or restored plans installed. Records travel as
+ * the stored JSON; the writer checks their shape.
+ */
+const storedPlan = (): z.ZodRecord<z.ZodString, z.ZodUnknown> =>
+  boundedRecord(z.record(z.string(), z.unknown()), 256);
+export const PlanRecordWriteSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('replace'),
+    planId: id,
+    expectedHash: z.string().regex(/^[0-9a-f]{64}$/),
+    plan: storedPlan(),
+  }),
+  z.strictObject({
+    kind: z.literal('diagram'),
+    planId: id,
+    key: PlanDiagramKindSchema,
+    artifact: PlanDiagramArtifactSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('removeDataModelDiagram'),
+    planId: id,
+    expectedRevision: z.number().int().min(0),
+  }),
+  z.strictObject({ kind: z.literal('clear') }),
+  z.strictObject({
+    kind: z.literal('install'),
+    plans: z.array(storedPlan()).max(10_000),
+  }),
+]);
+export const PlanRecordWriteParamsSchema = z.strictObject({
+  scope: PlanScopeSchema,
+  write: PlanRecordWriteSchema,
+});
+export type PlanCreateParams = z.output<typeof PlanCreateParamsSchema>;
+export type PlanUpdateParams = z.output<typeof PlanUpdateParamsSchema>;
+export type PlanDeleteParams = z.output<typeof PlanDeleteParamsSchema>;
+export type PlanRecordWriteParams = z.output<
+  typeof PlanRecordWriteParamsSchema
+>;
+export const PlanRecordWriteResultSchema = z.strictObject({
+  /** The written plan's stored record, or null when the scope lacks it. */
+  plan: z.record(z.string(), z.unknown()).nullable(),
+});

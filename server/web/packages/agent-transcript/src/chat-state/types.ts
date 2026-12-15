@@ -4,6 +4,10 @@ import type {
   CodeGraphSnapshotState,
 } from '@canopy/protocol/code-graph-state';
 import type { AgentArtifactCarryByTurn } from '@canopy/protocol/agent-artifacts';
+import type {
+  BotModeOrigins,
+  StoredBotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
 import type { AgentModelConfig } from '@canopy/protocol/agent-model-config';
 import type {
   AgentProviderType,
@@ -65,6 +69,7 @@ import type {
   ChatTurnPhase,
   QueuedMessageWaitingReason,
   QueuedMessageRetryBlockedReason,
+  QueuedMessageSteerRefusal,
   SettingsHeldChange,
   TrackedPlanImplementationInput,
   ChatPlanReviewApproval,
@@ -73,7 +78,6 @@ import type {
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import type { ChatWatcherFiredInfo } from '@canopy/protocol/remote-control/shell/input-delivery';
 import type { RunShareScope } from '@canopy/protocol/runs';
-import type { SharedContainerType } from '@canopy/protocol/shared-containers';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
 import type {
   TurnFeedbackRating,
@@ -114,6 +118,13 @@ import type { MemorySyncMode, MemorySyncScopeState } from './memory-sync';
 import type { ModelHarness } from './model-harnesses';
 import type { PipelinePackageCapabilityOverlay } from './pipeline';
 import type { PrimaryChatRefusal, BotId } from '@canopy/protocol/chat-targets';
+export type {
+  AgentModelConfig,
+  AgentProviderType,
+  ChatInterfaceMode,
+  ChatModel,
+  PersistedChatMessage,
+};
 
 export type TargetUpdateRelation = 'upgrade' | 'current' | 'downgrade';
 
@@ -267,6 +278,12 @@ export type AgentSenderProvenance = {
   capturedAt: string;
   /** Stable accepted-input identity used across retries and terminal delivery. */
   acceptedInputId: string;
+  /**
+   * The Bots this input carries (CAN-10162): the sending turn's set plus the
+   * sending Bot. Read with `parseBotModeOrigins`; absent on inputs accepted
+   * before the field existed.
+   */
+  botModeOrigins?: BotModeOrigins;
 } & (
   | {
       sender: Extract<ChatAgentSentInfo['sender'], { kind: 'project' }>;
@@ -359,6 +376,8 @@ export interface ChatSendAdmittedApproval {
 }
 
 export interface ChatSendMessageRequest {
+  /** Host-only: an older controller cannot acknowledge Persistent effort. */
+  legacyCodexEffort?: true;
   projectId: string;
   worktreeId: string;
   chatId: string;
@@ -514,6 +533,15 @@ export interface ChatSendMessageRequest {
    * so usage metrics and transcript markers can distinguish them.
    */
   initiationSource?: UsageInitiationSource;
+  /**
+   * Renderer-supplied (CAN-10162 C1c): the Bots a send the renderer made for
+   * a Bot's tool call carries, from the set main put on that call. The
+   * `chat:send-message` handler takes it off every request before its
+   * untrusted-input check; it keeps it only from this computer's own app
+   * window on an `app_advisor` send and writes it into the main-owned
+   * `botModeOrigins`. Nothing else reads it.
+   */
+  routedBotModeOrigins?: BotModeOrigins;
   /** Host-created delivery identity. Persisted queue replay must recheck live ownership. */
   managedDelegationDeliveryId?: string;
   /**
@@ -544,6 +572,15 @@ export interface ChatSendMessageRequest {
   /** Host-only origin for a scheduler send on the retained native route. */
   nativeAutomationRunInputId?: string;
   /**
+   * Host-only (CAN-10162 C2a): the Bot mode origins of an automation's run
+   * that main fires on the retained native route, kept on its user message
+   * with any its captured sender carries. Every ingress must reject it. C3:
+   * main also sets it to the Bots that started the work this message
+   * delivers (a watcher's arming turn, a fork's source turn); read and
+   * validated at each call, it only adds limits.
+   */
+  botModeOrigins?: StoredBotModeOrigins;
+  /**
    * Main-only: an accepted agent send held until its code task finishes
    * setup. `startedChat` marks the first message of a chat the sender started
    * in a new worktree, admitted with the sender's approvals carried there.
@@ -556,6 +593,12 @@ export interface ChatSendMessageRequest {
    * dispatch can tell an admitted approval override from a captured copy.
    */
   turnOverride?: ChatSendTurnOverride;
+  /**
+   * Main-only: run this turn quickly (see {@link ChatSendMessageCommand.quickTurn}).
+   * The request keeps the chat's own settings; the turn caps them once they
+   * are resolved, and the live session records the chat's own.
+   */
+  quickTurn?: true;
   /**
    * Main-only: an automation's own send facts (CAN-4549). Its fields are
    * already applied to this request; kept so a queued or setup-held row
@@ -653,6 +696,18 @@ export interface ChatSendMessageRequest {
       }
     | {
         kind: 'file-comment-instructions';
+        text: string;
+      }
+    | {
+        /**
+         * Main-only (CAN-10119): the live share message the owner attached,
+         * as `core.liveShareComment.owner.quote` wraps it from the core
+         * store (attributed, untrusted data). Main resolves it at the turn's
+         * provider chokepoint from the quote marker's comment id; no request
+         * carries it, and renderer, Portal and tool ingress reject it, so no
+         * caller supplies quote text.
+         */
+        kind: 'live-share-quote';
         text: string;
       };
   /**
@@ -1510,6 +1565,21 @@ export interface ChatRuntimeState {
   emptyCompletionRecovery?: EmptyCompletionRecovery;
   deferredToolsReload?: DeferredToolsReloadState;
   lastActivityAt?: number;
+  /**
+   * The chat's automatic transient-error retry while one is live, as the
+   * retry scheduler last reported it (CAN-7735); absent when none runs.
+   */
+  transientRetry?: ChatTransientRetryRuntime;
+}
+
+/** A live retry's state as the chat runtime keeps it (CAN-7735). */
+export interface ChatTransientRetryRuntime {
+  provider: AgentProviderType;
+  active: boolean;
+  attempt: number;
+  maxAttempts: number;
+  nextRetryAt: number | null;
+  exhausted: boolean;
 }
 
 /**
@@ -1650,6 +1720,28 @@ export interface PersistedCommandReceipt {
    * conflicts across process restarts (CAN-7907).
    */
   createRequestFingerprint?: string;
+  /**
+   * Host-only sha256 binding of the core-daemon queue request that wrote this
+   * receipt: its operation name and canonical params (CAN-9199 S29a). The
+   * daemon replays a receipt only under the same binding, so a reused command
+   * ID under another operation or other params conflicts instead of
+   * acknowledging work it never did.
+   */
+  queueRequestFingerprint?: string;
+  /**
+   * Host-only sha256 binding of the core-daemon chat lifecycle request
+   * (create, update, fork, archive, delete) that wrote this receipt: its
+   * operation name and canonical params (CAN-9199 S29a). The daemon replays
+   * it only under the same binding, across restarts.
+   */
+  lifecycleRequestFingerprint?: string;
+  /**
+   * Host-only sha256 binding of the core-daemon `core.chat.message.send`
+   * request that wrote this receipt: its operation name and canonical params
+   * (CAN-9199 S31a). The daemon replays it only under the same binding, so a
+   * reused command ID with other text or origin conflicts across restarts.
+   */
+  sendRequestFingerprint?: string;
 }
 
 export interface RemoteControlChatSendIdentity {
@@ -1965,6 +2057,8 @@ export interface ApprovalRequestEvent {
   details: ApprovalRequestDetails;
   /** Pre-computed rule candidate for the prompt's "always" buttons. */
   suggestedTarget?: ApprovalRuleTarget;
+  /** CAN-9953: the card offers Always allow Bot changes; kept in main. */
+  offersBotAlwaysAllow?: true;
   toolUseId?: string;
   /**
    * Set when the tool call that triggered this approval originated from a
@@ -2070,50 +2164,6 @@ export interface ChatActivePlanContext {
   planId: string;
   viewedRevisionNumber?: number;
 }
-
-// ---------------------------------------------------------------------------
-// Shared containers (CAN-2546).
-// ---------------------------------------------------------------------------
-
-export type SharedContainerBlockedReason =
-  | 'no-cloud-account'
-  | 'account-unavailable'
-  | 'guest-account'
-  | 'no-organization'
-  | 'unsupported-capability'
-  | 'sync-disabled'
-  | 'sync-blocked-by-org'
-  | 'not-yet-synced'
-  | 'registration-failed'
-  | 'anchored-to-other-organization'
-  | 'insufficient-role'
-  | 'blocked-by-org-billing'
-  | 'github-not-ready'
-  | 'external-sharing-disabled';
-
-/**
- * Who an invite reaches. Team and Organization pick people from that scope;
- * Public takes an email address and creates a direct grant or a pending
- * invite outside the organization.
- */
-export type SharedContainerInviteAudience = 'team' | 'organization' | 'public';
-
-export type SharedContainerAccessBlockReason =
-  | 'update-required'
-  | 'unsupported-remote-host'
-  | 'github-not-connected'
-  | 'repository-access-missing'
-  | 'commit-unavailable'
-  | 'lfs-unsupported'
-  | 'symlink-unsupported'
-  | 'git-credentials-missing';
-
-/**
- * How the recipient reached a container. `direct` shares are not tied to the
- * recipient's organization membership, so organization reconciliation never
- * purges them. Absent (legacy records) means `organization`.
- */
-export type SharedContainerAccess = 'organization' | 'direct';
 
 /**
  * UI-facing graph state. `'partial'` applies only at the aggregate summary
@@ -2928,82 +2978,6 @@ export interface AppAdvisorUiStateSnapshot {
     /** Further organization notices waiting until this one closes. */
     queued: number;
   };
-  /**
-   * Sanitized state for the "Invite a teammate" shared-container modal
-   * (CAN-2546). Reported through the `sharedContainers.inviteModal` component
-   * slice. Identifiers, counts, the container display name, and up to 50 loaded
-   * recipient names/user ids only — member search text, recipient emails, and
-   * the approved file scope never cross the provider boundary. Email
-   * recipients are reported by grant id and status alone.
-   */
-  sharedContainersInviteModal?: {
-    open: boolean;
-    projectId?: string;
-    worktreeId?: string;
-    containerType?: SharedContainerType;
-    containerName?: string;
-    /** Owning organization; absent for a personal container. */
-    organizationId?: string;
-    /** Selected invite audience (Team, Organization, or Public by email). */
-    audience?: SharedContainerInviteAudience;
-    /** Audiences the account can use for this container right now. */
-    availableAudiences?: SharedContainerInviteAudience[];
-    /** Invite lifecycle; publish progress is reported separately by the UI. */
-    status?: 'idle' | 'sharing' | 'error';
-    /** At least one invite landed during this open dialog session. */
-    committed?: boolean;
-    blockedReason?: SharedContainerBlockedReason;
-    containerId?: string;
-    recipientCount?: number;
-    recipients?: Array<
-      | { userId: string; name: string }
-      | { grantId: string; kind: 'email'; status: 'invited' }
-    >;
-    selectedRecipientUserId?: string;
-    /** Whether receivers open to the publisher's preferred layout. */
-    preferredLayoutEnabled?: boolean;
-    /** ISO timestamp of the pinned preferred layout, when one is pinned. */
-    preferredLayoutPinnedAt?: string;
-  };
-  /**
-   * Sanitized state for the shared-container recipient surface (CAN-2550),
-   * reported through the `sharedContainers.recipientSurface` component slice.
-   * Identifiers, the low-sensitivity list title, replica status, and counts
-   * only — no replica file contents, paths, or transcript text ever cross the
-   * provider boundary.
-   */
-  sharedContainersRecipientSurface?: {
-    open: boolean;
-    containerId?: string;
-    organizationId?: string;
-    containerType?: SharedContainerType;
-    containerTitle?: string;
-    status?:
-      | 'loading'
-      | 'nothing-published'
-      | 'available'
-      | 'pinned'
-      | 'blocked';
-    blockedReason?: SharedContainerAccessBlockReason;
-    withheldFileCount?: number;
-    /** Shared containers listed in the sidebar's "Shared with you" section. */
-    listedContainerCount?: number;
-    /** The recipient's Past shares page is open. */
-    pastSharesOpen?: boolean;
-    /** Shares the recipient removed and may still restore. */
-    removedShareCount?: number;
-    /** Bounded low-sensitivity rows Advisor can use to open an unopened share. */
-    listedContainers?: Array<{
-      containerId: string;
-      /** Owning organization; absent for a personal container. */
-      organizationId?: string;
-      /** Authorization path used for open/retry and replica retention. */
-      access?: SharedContainerAccess;
-      containerType: SharedContainerType;
-      title: string;
-    }>;
-  };
-
   /** Sanitized state for the visible Code Graph detail panel. */
   codeGraphPanel?: {
     snapshotState?: CodeGraphSnapshotState;
@@ -4134,6 +4108,11 @@ export interface HostQueuedMessageView {
    * only (CAN-7947).
    */
   heldRemoteSenderLabel?: string;
+  /**
+   * Transient, with `waitingReason: 'steer_unavailable'`: why this typed
+   * steer was refused, while the turn that refused it runs (CAN-9857).
+   */
+  steerRefusal?: QueuedMessageSteerRefusal;
   /** Transient host-owned send restriction; never persisted with the queue. */
   retryBlockedReason?: QueuedMessageRetryBlockedReason;
   /** A held row still requires explicit Retry after funding is confirmed. */
@@ -4357,10 +4336,29 @@ export interface ChatSendMessageCommand {
    */
   turnOverride?: ChatSendTurnOverride;
   /**
+   * Main-only: run this one turn quickly, with low thinking and fast speed
+   * where the provider has it, without changing the chat's settings. Voice
+   * mode's lookup handoffs set it, since the person is waiting to hear the
+   * answer. Renderer IPC, Portal commands and public tool schemas must
+   * reject it.
+   */
+  quickTurn?: true;
+  /**
    * Main-only: accepted only with an automation-only pipeline sender.
    * Renderer IPC, Portal commands and public tool schemas must reject it.
    */
   automationDispatch?: ChatSendAutomationDispatch;
+  /**
+   * Main-only: a send main starts on its own, such as an automatic transient
+   * retry (CAN-7735). It classifies the turn as automation without the
+   * automation-only dispatch block and publishes no `chat.initiated`. Renderer
+   * IPC, Portal commands, Remote Control, public tool schemas and the core send
+   * op must reject it.
+   */
+  systemInitiation?: {
+    origin: OperationOrigin & { kind: 'system' };
+    initiationSource: 'automation';
+  };
 }
 
 /**
@@ -4449,7 +4447,11 @@ export type ChatCommand =
       preserveModelSelectionMode?: true;
       /** Main-only: the user message whose turn Auto routed to this model. */
       autoRoutedMessageId?: string;
-      /** Optional system notice persisted atomically with an automatic change. */
+      /**
+       * An automatic change with a validated notice persists it atomically
+       * and preserves the prior explicit-choice flag. Without a notice,
+       * the command sets that flag to true.
+       */
       notice?: ChatModelChangeNotice;
     }
   | {
@@ -4640,6 +4642,11 @@ export interface ChatCommandResult {
   messageId?: string;
   /** The `archivedAt` of the archive entries an archiving command wrote. */
   archivedAt?: string;
+  /**
+   * Set with `outcome: 'applied'` when a send was admitted but its dispatch
+   * then failed, so no provider turn runs; `reason` says why (CAN-7735).
+   */
+  turnDispatch?: 'failed';
 }
 
 export interface ChatStateSnapshot {
@@ -4703,6 +4710,8 @@ export type PreparedChatCreateTabResult =
     };
 
 export interface ChatCommandExecutionOptions {
+  /** Host-only: this caller cannot read the Persistent effort selection. */
+  legacyCodexEffort?: true;
   canCommitCreate?: () => boolean;
   /**
    * Optional async guard re-run at the durable publication boundary for
@@ -4800,6 +4809,11 @@ export interface ChatStateCommandPort {
     commandId: string;
     identity: RemoteControlChatSendIdentity;
   }): Promise<RemoteControlChatSendReceiptProbe>;
+  /**
+   * The `<projectId>/<worktreeId>` of every Bot scope with a chat in a turn,
+   * read in memory (CAN-9962). Absent on ports that hold no turn state.
+   */
+  workingBotScopes?(): string[];
   /** Read a durable command receipt without replaying the command's effects. */
   getCommandReceipt?(request: {
     projectId: string;

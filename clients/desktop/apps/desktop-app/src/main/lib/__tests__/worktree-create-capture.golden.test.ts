@@ -9,6 +9,7 @@ import { formatGitActionDispatchId } from '@canopy/core-runtime/node/git';
 import type * as IdentityTestHost from '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-test-commit-log-host';
 import type * as BotProposalsLazy from '../bot-proposals-lazy';
 import type * as BotProposalsLogic from '../bot-proposals-logic';
+import type { BotMonitorService } from '@canopy/core-runtime/node/bots/monitors';
 jest.mock('node:worker_threads', () =>
   jest
     .requireActual<
@@ -38,6 +39,53 @@ const mockBotRecords: Array<{
   primaryChatId: string;
   primaryRevision: number;
 }> = [];
+// CAN-9910 S-A: core-daemon is the Bot monitors' only writer. While a case
+// sets this, main's owner session reaches a daemon fake that runs
+// core-runtime's own monitor service, as core-daemon does.
+let mockBotMonitorDaemon: BotMonitorService | null = null;
+function mockBotMonitorDaemonClient(service: BotMonitorService): object {
+  return {
+    signal: new AbortController().signal,
+    manifest: {
+      has: (_kind: string, operation: string): boolean =>
+        operation.startsWith('core.bots.monitors.'),
+      schemaRevisions: new Map(),
+    },
+    query: (): Promise<never> => Promise.reject(new Error('unused')),
+    instruction: (
+      operation: string,
+      params: Parameters<BotMonitorService['start']>[0],
+    ): Promise<unknown> =>
+      operation === 'core.bots.monitors.start'
+        ? service.start(params)
+        : Promise.resolve({ accepted: true }),
+    openStream: (): Promise<object> => Promise.resolve({ close: () => {} }),
+  };
+}
+jest.mock('../../canopy-runtime/electron-daemon-owner', (): object => {
+  const actual = jest.requireActual<{
+    getDaemonPipelineOwnerClient: () => Promise<unknown>;
+  }>('../../canopy-runtime/electron-daemon-owner');
+  return {
+    ...actual,
+    getDaemonPipelineOwnerClient: (): Promise<unknown> =>
+      mockBotMonitorDaemon === null
+        ? actual.getDaemonPipelineOwnerClient()
+        : Promise.resolve(mockBotMonitorDaemonClient(mockBotMonitorDaemon)),
+  };
+});
+jest.mock('../../pipelines/daemon-pipeline-owner', (): object => {
+  const actual = jest.requireActual<{
+    ensureDaemonPipelineOwnerSettlement: () => Promise<void>;
+  }>('../../pipelines/daemon-pipeline-owner');
+  return {
+    ...actual,
+    ensureDaemonPipelineOwnerSettlement: (): Promise<void> =>
+      mockBotMonitorDaemon === null
+        ? actual.ensureDaemonPipelineOwnerSettlement()
+        : Promise.resolve(),
+  };
+});
 // CAN-10101: a stable build's IPC rejection, for the cases that read it.
 let mockStableAppErrors = false;
 jest.mock('../../ipc/app-error-policy', (): object => {
@@ -189,7 +237,9 @@ import {
   type AdvisorWorktreeActionCall,
 } from '../../app-advisor/advisor-worktree-actions';
 import { mainAdvisorWorktreeActionHost } from '../../app-advisor/advisor-worktree-action-host';
-import { getFallbackBotMonitorService as getBotMonitorService } from '../daemon-bots-route';
+import { createBotMonitorStore } from '@canopy/core-runtime/node/bots/monitor-store';
+import { getElectronDaemonHealth } from '../../canopy-runtime/electron-daemon-health';
+import { createBotMonitorService } from '@canopy/core-runtime/node/bots/monitors';
 import { CanopyClientError, type CanopyClient } from '@canopy/core-client';
 import {
   connectCanopyClient,
@@ -2517,6 +2567,43 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
           primaryChatId: 'bot-primary-chat',
           primaryRevision: 1,
         });
+        const daemonMonitors = createBotMonitorService({
+          store: createBotMonitorStore({
+            filePath: path.join(
+              process.env.CANOPY_DATA_DIR ?? os.tmpdir(),
+              'daemon',
+              'bot-monitors.json',
+            ),
+            now: () => new Date(),
+            isEnabled: () => mockBotsEnabled,
+            log: () => undefined,
+          }),
+          isEnabled: () => mockBotsEnabled,
+          readLivePrimary: (id) =>
+            Promise.resolve(
+              mockBotRecords.some((record) => record.botId === id)
+                ? {
+                    projectId: projectIdForBotId(botId),
+                    worktreeId: 'primary',
+                    chatId: 'bot-primary-chat',
+                  }
+                : null,
+            ),
+          sameProject: (left, right) => left === right,
+          deliver: () => Promise.resolve(),
+          schedule: (run, ms) => {
+            const timer = setTimeout(run, ms);
+            timer.unref?.();
+            return { cancel: (): void => clearTimeout(timer) };
+          },
+          log: () => undefined,
+        });
+        mockBotMonitorDaemon = daemonMonitors;
+        // A daemon earlier cases latched would refuse the monitor (there is
+        // no in-process monitor writer); this case's daemon is healthy.
+        const healthy = jest
+          .spyOn(getElectronDaemonHealth(), 'isLatched')
+          .mockReturnValue(false);
         try {
           const action = {
             type: 'worktree.create',
@@ -2550,7 +2637,7 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
             call('toolu_bot'),
           );
           expect(replay).toEqual(byBot);
-          expect(await getBotMonitorService().list(botId)).toEqual([
+          expect(await daemonMonitors.list(botId)).toEqual([
             expect.objectContaining({
               botId,
               projectId: SINGLE,
@@ -2604,8 +2691,11 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
             expect(row?.createdBy).toBeUndefined();
           }
           expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(3);
-          expect(await getBotMonitorService().list(botId)).toHaveLength(1);
+          expect(await daemonMonitors.list(botId)).toHaveLength(1);
         } finally {
+          healthy.mockRestore();
+          mockBotMonitorDaemon = null;
+          daemonMonitors.dispose();
           mockBotsEnabled = false;
           mockBotRecords.splice(0);
         }

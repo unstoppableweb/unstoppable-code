@@ -176,24 +176,26 @@ async function listCatalogCollections(): Promise<
 }
 
 async function readCatalogSkills(): Promise<RemoteControlPluginCatalogSkill[]> {
-  try {
-    const result = loadSkills();
-    if (result.success && result.data)
-      result.data = await filterStoredSkillContexts(result.data);
-    if (!result.success || !result.data) {
-      return [];
-    }
-    return result.data.map((skill) => ({
-      sourceId: skill.sourceId,
-      skillName: skill.name,
-      name: skill.name,
-      description: skill.description,
-      source: skill.source,
-      ...(skill.builtIn ? { builtIn: true } : {}),
-    }));
-  } catch {
-    return [];
-  }
+  return readCatalogSkillsStrict().catch(() => []);
+}
+
+/** The installed skills, or a throw when they can't be read (CAN-9911 T05). */
+async function readCatalogSkillsStrict(): Promise<
+  RemoteControlPluginCatalogSkill[]
+> {
+  const result = loadSkills();
+  if (result.success && result.data)
+    result.data = await filterStoredSkillContexts(result.data);
+  if (!result.success || !result.data)
+    throw new Error('The installed skills cannot be read right now.');
+  return result.data.map((skill) => ({
+    sourceId: skill.sourceId,
+    skillName: skill.name,
+    name: skill.name,
+    description: skill.description,
+    source: skill.source,
+    ...(skill.builtIn ? { builtIn: true } : {}),
+  }));
 }
 
 async function readCatalogPlugins(): Promise<
@@ -235,39 +237,131 @@ async function readCatalogPlugins(): Promise<
 async function readCachedCatalogPlugins(): Promise<
   RemoteControlPluginCatalogPlugin[]
 > {
-  try {
-    const { loadMarketplacesCacheOnly } =
-      await import('../plugins/plugin-service');
-    const result = await loadMarketplacesCacheOnly();
-    if (!result.success || !result.data) {
-      return [];
+  return readCachedCatalogPluginsStrict().catch(() => []);
+}
+
+/** The cached plugin rows, or a throw when the cache can't be read (CAN-9911 T05). */
+async function readCachedCatalogPluginsStrict(): Promise<
+  RemoteControlPluginCatalogPlugin[]
+> {
+  const { loadMarketplacesCacheOnly } =
+    await import('../plugins/plugin-service');
+  const result = await loadMarketplacesCacheOnly();
+  if (!result.success || !result.data)
+    throw new Error('The plugin cache cannot be read right now.');
+  const rows: RemoteControlPluginCatalogPlugin[] = [];
+  for (const marketplace of result.data.marketplaces) {
+    for (const plugin of marketplace.plugins) {
+      rows.push({
+        marketplaceId: plugin.marketplaceId,
+        pluginName: plugin.name,
+        harnessCompatibility: parseHarnessCompatibility(
+          plugin.harnessCompatibility,
+        ),
+        name: plugin.name,
+        description: plugin.description ?? '',
+        marketplaceName: marketplace.name,
+        // Mirror the desktop chat Plugins-modal selectability rule
+        // (`pluginSelectorScope.ts` → `getUnsupportedReason`), which gates on
+        // provider support only. `codexCompatDisabled` gates real
+        // invocability elsewhere but is intentionally NOT applied here so the
+        // portal picker stays visually consistent with the desktop picker.
+        claudeSupported: plugin.providerSupport.claude === 'native',
+        codexSupported: plugin.providerSupport.codex !== 'none',
+      });
     }
-    const rows: RemoteControlPluginCatalogPlugin[] = [];
-    for (const marketplace of result.data.marketplaces) {
-      for (const plugin of marketplace.plugins) {
-        rows.push({
-          marketplaceId: plugin.marketplaceId,
-          pluginName: plugin.name,
-          harnessCompatibility: parseHarnessCompatibility(
-            plugin.harnessCompatibility,
-          ),
-          name: plugin.name,
-          description: plugin.description ?? '',
-          marketplaceName: marketplace.name,
-          // Mirror the desktop chat Plugins-modal selectability rule
-          // (`pluginSelectorScope.ts` → `getUnsupportedReason`), which gates on
-          // provider support only. `codexCompatDisabled` gates real
-          // invocability elsewhere but is intentionally NOT applied here so the
-          // portal picker stays visually consistent with the desktop picker.
-          claudeSupported: plugin.providerSupport.claude === 'native',
-          codexSupported: plugin.providerSupport.codex !== 'none',
-        });
-      }
-    }
-    return rows;
-  } catch {
-    return [];
   }
+  return rows;
+}
+
+/**
+ * How long the strict account read waits for the cloud: under core-daemon's
+ * 15 s main-facts deadline, so a slow list refuses the read in main first.
+ */
+export const CATALOG_STRICT_ACCOUNT_WAIT_MS = 10_000;
+
+/** Cloud refusals that mean "this person has no account connections here". */
+const NO_ACCOUNT_CONNECTIONS: ReadonlySet<string> = new Set([
+  'cloud-not-configured',
+  'missing-api-key',
+  'unsupported-capability',
+]);
+
+/**
+ * The account's MCP connections, strictly (CAN-9911 T05): none when hosted
+ * features are off, the person is signed out or the cloud has no account
+ * connections; any other error, or no answer within `waitMs`, throws, so a
+ * fail-closed read never stands in device rows for a list it couldn't read.
+ * A credential store that can't be read is such an error, not a sign-out:
+ * the list keeps its storage error, so only a stored-but-absent key reads as
+ * `missing-api-key`.
+ */
+async function readAccountMcpConnectionsStrict(
+  waitMs: number,
+): Promise<AccountMcpConnection[]> {
+  const { accountMcpConnectionsAvailable } =
+    await import('../mcp/account-catalog');
+  if (!accountMcpConnectionsAvailable()) return [];
+  const { listAccountMcpConnections } =
+    await import('../canopy-cloud/mcp-connections');
+  const { CanopyCloudClientError } = await import('../canopy-cloud/client');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      listAccountMcpConnections({ preserveAccountReadErrors: true }),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(new Error('The account MCP connections did not answer.')),
+          waitMs,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } catch (error) {
+    if (
+      error instanceof CanopyCloudClientError &&
+      NO_ACCOUNT_CONNECTIONS.has(error.code)
+    )
+      return [];
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * What core-daemon's catalog snapshot reads from Electron main (CAN-9911 T05,
+ * interim): the installed skills, the cached plugin rows with the bundled
+ * plugin overlay, and one row per hosted account the device lists no server
+ * for. Every list is read strictly: one that can't be read, account
+ * connections included, throws, and the daemon's read is refused. The
+ * picker's lenient account read (device rows stand) is unchanged elsewhere.
+ */
+export async function readCatalogMainSnapshotRows(
+  options: { accountWaitMs?: number } = {},
+): Promise<{
+  skills: RemoteControlPluginCatalogSkill[];
+  plugins: RemoteControlPluginCatalogPlugin[];
+  accountMcpServers: RemoteControlPluginCatalogMcpServer[];
+}> {
+  const [skills, plugins, device, connections] = await Promise.all([
+    readCatalogSkillsStrict(),
+    readCachedCatalogPluginsStrict(),
+    readCatalogDeviceMcpServers(),
+    readAccountMcpConnectionsStrict(
+      options.accountWaitMs ?? CATALOG_STRICT_ACCOUNT_WAIT_MS,
+    ),
+  ]);
+  return {
+    skills,
+    plugins,
+    accountMcpServers: mergeCatalogAccountMcpServers(
+      device.rows,
+      device.serverIds,
+      connections,
+    ).slice(device.rows.length),
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -2193,6 +2287,15 @@ export async function installRemoteControlBuiltInPluginWithOutcomes(
         };
       }),
   );
+}
+
+/** CAN-9911 I3: the Portal row of a plugin core-daemon installed, from this cache. */
+export async function remoteControlPluginRow(
+  marketplaceId: string,
+  pluginName: string,
+): Promise<RemoteControlPluginMutationResult> {
+  const { plugin } = await findCachedPlugin(marketplaceId, pluginName);
+  return { plugin: toPluginRow(plugin) };
 }
 
 /**

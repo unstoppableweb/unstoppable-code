@@ -26,6 +26,7 @@ export async function main(
     ...(config.revocations === undefined
       ? {}
       : { revocations: config.revocations }),
+    liveShareEnabled: config.liveShareEnabled,
     logger,
   });
   const stop = (): void => {

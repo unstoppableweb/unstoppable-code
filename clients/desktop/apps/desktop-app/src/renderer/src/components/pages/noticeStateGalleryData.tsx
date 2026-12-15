@@ -718,16 +718,6 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         actions: [{ label: 'Add gateway key', variant: 'primary' }],
       },
       {
-        id: 'approvals-upgrade',
-        title: 'Approvals upgrade notice',
-        intent: 'neutral',
-        heading: 'Approval defaults updated',
-        message:
-          'Existing profiles were set to Full access, so review them in Settings.',
-        actions: [{ label: 'Open settings' }],
-        dismissible: true,
-      },
-      {
         id: 'plan-detected',
         title: 'Plan document detected',
         intent: 'neutral',
@@ -1403,7 +1393,7 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       },
       {
         id: 'automation-installed-off',
-        title: 'Automations: installed from a share link, off',
+        title: 'Workflows: installed from a share link, off',
         note: 'Shown on Workflows → Library after a share-link install. A fresh install is always off.',
         intent: 'positive',
         heading: automationRevealNoticeCopy('installed', {
@@ -1420,7 +1410,7 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       },
       {
         id: 'automation-installed-on',
-        title: 'Automations: installed, turned on since',
+        title: 'Workflows: installed, turned on since',
         note: 'The message follows the live enabled state.',
         intent: 'positive',
         heading: automationRevealNoticeCopy('installed', {
@@ -1437,7 +1427,7 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       },
       {
         id: 'automation-updated-on',
-        title: 'Automations: updated, still on',
+        title: 'Workflows: updated, still on',
         note: 'A shared update kept the schedule, so the copy stayed on.',
         intent: 'positive',
         heading: automationRevealNoticeCopy('updated', {
@@ -1454,7 +1444,7 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       },
       {
         id: 'automation-updated-off',
-        title: 'Automations: updated, off',
+        title: 'Workflows: updated, off',
         note: 'A shared update changed the schedule, or the copy was already off.',
         intent: 'positive',
         heading: automationRevealNoticeCopy('updated', {
@@ -1471,7 +1461,7 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       },
       {
         id: 'automation-installed-other-context',
-        title: 'Automations: installed outside the selected context',
+        title: 'Workflows: installed outside the selected context',
         note: 'An organization is selected, so the row stays hidden and the notice names where it runs.',
         intent: 'positive',
         heading: automationRevealNoticeCopy('installed', {
@@ -1488,7 +1478,7 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       },
       {
         id: 'automation-installed-unavailable',
-        title: 'Automations: installed, row not found',
+        title: 'Workflows: installed, row not found',
         note: 'The install succeeded, but a refresh still did not return the row.',
         intent: 'positive',
         heading: automationRevealNoticeCopy('installed', {

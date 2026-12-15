@@ -39,10 +39,7 @@ import {
 import { listPipelineExecutionPage } from '@canopy/execution-engine/node/pipelines/execution-list';
 import { getDaemonPipelineExecutionHandle } from './daemon-pipeline-execution';
 import { resolvePipelineDaemonRoute } from './daemon-pipeline-route-context';
-import type {
-  DaemonPipelineLaunch,
-  DaemonPipelineStartResult,
-} from './daemon-pipeline-route';
+import type { DaemonPipelineLaunch } from './daemon-pipeline-route';
 export {
   definitionSourceOf,
   projectPipelineExecution,
@@ -695,10 +692,10 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
     launches.delete(params.executionId);
     const capture: HostCapture = {};
     captures.set(params.executionId, capture);
+    let handle: ExecutionHandle;
     if (launch.daemon) {
-      let routed: DaemonPipelineStartResult;
       try {
-        routed = await (
+        handle = await (
           await resolvePipelineDaemonRoute()
         ).startPipelineInDaemon({
           params,
@@ -712,13 +709,10 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
           ? error
           : pipelineStartFailedError(error);
       }
-      if (routed.kind === 'daemon') {
-        capture.handle = routed.handle;
-        attachPipelineHandle(routed.handle);
-        return projectPipelineExecution(routed.handle.getState());
-      }
+      capture.handle = handle;
+      attachPipelineHandle(handle);
+      return projectPipelineExecution(handle.getState());
     }
-    let handle: ExecutionHandle;
     try {
       handle = await executePipeline(
         launch.pipeline,

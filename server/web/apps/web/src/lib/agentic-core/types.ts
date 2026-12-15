@@ -27,9 +27,9 @@ import type {
   CloudCoreMessage,
 } from '@/lib/cloud/core-wire';
 import type { CapabilityBundleV1 } from '@canopy/protocol/capability-bundle';
-import type { ThinkingLevel } from '@canopy/protocol/thinking';
+import type { CoreThinkingLevel } from '@canopy/protocol/thinking';
 
-export type CoreThinkingLevel = Exclude<ThinkingLevel, 'ultra'>;
+export type { CoreThinkingLevel } from '@canopy/protocol/thinking';
 export type CoreThinkingUpdate = CoreThinkingLevel | null;
 
 /**

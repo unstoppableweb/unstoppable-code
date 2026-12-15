@@ -138,7 +138,6 @@ import type {
 import type { SerializedFileReference } from '@canopy/ui-rich/types';
 import { carriedComposerDrafts } from '@/lib/remote-control/composer-draft-cache';
 import { RemoteControlUsageLimitBanner } from './remote-control-usage-limit-banner';
-import { RemoteControlApprovalsUpgradeNotice } from './remote-control-approvals-upgrade-notice';
 import {
   OnboardingTipSlot,
   type OnboardingTipContext,
@@ -163,7 +162,10 @@ import {
   type WebComposerRecoveryInputs,
 } from './chat/chat-input';
 import { remoteControlScriptActionsTarget } from './chat/remote-control-script-typeahead';
-import type { RemoteControlPluginsPickerProps } from '@canopy/ui-app';
+import type {
+  PluginsPickerSaveBase,
+  RemoteControlPluginsPickerProps,
+} from '@canopy/ui-app';
 import { useCloudFileMentionSearch } from './chat/use-cloud-file-mention-search';
 import type { DirectoryPickerOption } from '@canopy/ui-app';
 import { BrandLogo } from '@/components/canopy-logo';
@@ -559,9 +561,6 @@ export interface RemoteControlSharedChatPanelProps {
    */
   readonly usageLimit?: RemoteControlChatUsageLimit;
   readonly claudeConnectorAvailability?: ClaudeConnectorAvailability;
-  /** Global one-time tool-approvals notice mirrored from desktop. */
-  readonly approvalsUpgradeNoticeVisible?: boolean;
-  readonly onDismissApprovalsUpgradeNotice?: () => void;
   /**
    * Connected session id + worktree scope, threaded into the unified
    * {@link ChatInput} composer so the `@`-mention and `/`-command typeaheads
@@ -614,9 +613,12 @@ export interface RemoteControlSharedChatPanelProps {
   readonly pluginSelections?: RemoteControlChatTabPluginSelections;
   /** Project-default part of `pluginSelections`; see `ChatInputProps`. */
   readonly inheritedPluginSelections?: RemoteControlChatTabPluginSelections;
+  /** The stamp of the defaults `pluginSelections` used (CAN-9977). */
+  readonly pluginDefaultsRevision?: string;
   readonly deferredPluginPolicy?: RemoteControlPluginsPickerProps['deferredTools'];
   readonly onChangePluginSelections?: (
     selections: RemoteControlChatTabPluginSelections,
+    base?: PluginsPickerSaveBase,
   ) => void | Promise<void>;
   /**
    * Sign-in on add for the MCP servers a picker save or a Getting started
@@ -719,8 +721,6 @@ export function RemoteControlSharedChatPanel({
   draftCarryKey,
   usageLimit,
   claudeConnectorAvailability,
-  approvalsUpgradeNoticeVisible = false,
-  onDismissApprovalsUpgradeNotice,
   snapshotMessages,
   watchedGitHubItems,
   onDeleteWatcher,
@@ -772,6 +772,7 @@ export function RemoteControlSharedChatPanel({
   onSelectAuto,
   pluginSelections,
   inheritedPluginSelections,
+  pluginDefaultsRevision,
   onChangePluginSelections,
   deferredPluginPolicy,
   mcpSignIn,
@@ -2353,16 +2354,6 @@ export function RemoteControlSharedChatPanel({
                                     }
                                   />
                                 </ComposerNoticeRank>
-                                {approvalsUpgradeNoticeVisible &&
-                                onDismissApprovalsUpgradeNotice ? (
-                                  <ComposerNoticeRank kind="approvals-upgrade">
-                                    <RemoteControlApprovalsUpgradeNotice
-                                      onDismiss={
-                                        onDismissApprovalsUpgradeNotice
-                                      }
-                                    />
-                                  </ComposerNoticeRank>
-                                ) : null}
                                 {usageLimit ? (
                                   <ComposerNoticeRank
                                     // A new limit event resets local dismissal.
@@ -2799,6 +2790,10 @@ export function RemoteControlSharedChatPanel({
                                     ? inheritedPluginSelections
                                     : undefined
                                 }
+                                {...(ownerControlsEnabled &&
+                                pluginDefaultsRevision !== undefined
+                                  ? { pluginDefaultsRevision }
+                                  : {})}
                                 deferredPluginPolicy={
                                   ownerControlsEnabled
                                     ? deferredPluginPolicy

@@ -38,6 +38,7 @@ export function settingsNavModelFromBootstrap(
       billingEnabled: bootstrap.account.billingEnabled,
       digestsEnabled: bootstrap.account.digestsEnabled,
       integrationsEnabled: bootstrap.account.integrationsEnabled,
+      gitEnabled: bootstrap.account.gitEnabled === true,
       delegationEnabled: bootstrap.account.delegationEnabled,
       providerApiKeys: bootstrap.account.providerApiKeys,
     },

@@ -1,21 +1,22 @@
 import type {
+  BotsArchiveFailureReason,
   BotsArchiveProgress,
   BotsArchiveResult,
   BotsClient,
   BotsSnapshot,
-  BotsWriteFailureReason,
   BotsWriteResult,
   ConnectionStatusEvent,
   Unsubscribe,
 } from '@canopy/app-core';
-import type { BotRecord } from '@canopy/protocol/canopy-core/core';
+import type { BotRecord } from '@canopy/protocol/canopy-core/core/bots/record';
 import type { RemoteControlConnectionStatus } from '@canopy/protocol/remote-control/shell';
-import { BotOperationErrorDetailsSchema } from '@canopy/protocol/canopy-core/core';
+import { BotOperationErrorDetailsSchema } from '@canopy/protocol/canopy-core/core/bots/operations';
 import {
   RemoteBotArchiveProgressReplySchema,
   RemoteBotArchiveReplySchema,
   RemoteBotListReplySchema,
 } from '@canopy/protocol/remote-control/bot-archive';
+import { RemoteSuggestedBotsReplySchema } from '@canopy/protocol/remote-control/suggested-bots';
 import { REMOTE_IPC_CHANNELS as C } from '@canopy/protocol/remote-control/channels';
 import {
   RemoteIpcChannelUnauthorizedError,
@@ -34,12 +35,25 @@ export interface ChannelBotsClientDeps {
    * Unarchive and the running archive of a custom Bot. Absent: never sent.
    */
   readonly botsArchiveSupport?: HostSupport;
+  /**
+   * `features.suggestedBots` (CAN-9877): the computer lists the
+   * organization's suggested Bots. Absent: `suggestedBots` stays unset.
+   */
+  readonly suggestedBotsSupported?: () => boolean;
   readonly subscribeConnectionStatus?: (
     handler: (event: ConnectionStatusEvent) => void,
   ) => Unsubscribe;
 }
 
 const KnownReasonSchema = BotOperationErrorDetailsSchema.shape.reason;
+/** A refused archive's reason, or null for one this client doesn't know. */
+function knownArchiveReason(reason: string): BotsArchiveFailureReason | null {
+  // CAN-9988: an archive whose share the computer couldn't stop.
+  if (reason === 'sharing_not_stopped' || reason === 'share_unconfirmed')
+    return reason;
+  const known = KnownReasonSchema.safeParse(reason);
+  return known.success ? known.data : null;
+}
 
 const UNAVAILABLE_WRITE: BotsWriteResult = { ok: false, reason: 'unavailable' };
 const UNAVAILABLE_ARCHIVE: BotsArchiveResult = {
@@ -127,21 +141,50 @@ export function createChannelBotsClient(
     const parsed = RemoteBotArchiveReplySchema.safeParse(reply);
     if (!parsed.success) return UNAVAILABLE_ARCHIVE;
     if (parsed.data.ok) return { ok: true, bot: parsed.data.bot };
-    const known = KnownReasonSchema.safeParse(parsed.data.reason);
-    const reason: BotsWriteFailureReason = known.success
-      ? known.data
-      : 'unavailable';
+    const reason = knownArchiveReason(parsed.data.reason) ?? 'unavailable';
+    // The host's own sentences, rebuilt there from fixed words.
     return {
       ok: false,
       reason,
       message:
-        reason === 'archive_incomplete' || reason === 'archive_in_progress'
+        reason === 'archive_incomplete' ||
+        reason === 'archive_in_progress' ||
+        reason === 'sharing_not_stopped' ||
+        reason === 'share_unconfirmed'
           ? parsed.data.message
           : null,
     };
   };
 
+  const suggestedBotsSupported = deps.suggestedBotsSupported;
+  const suggestions: Pick<BotsClient, 'suggestedBots'> =
+    suggestedBotsSupported === undefined
+      ? {}
+      : {
+          suggestedBots: async (request) => {
+            const status = currentStatus();
+            if (
+              (status !== null && status !== 'active') ||
+              !suggestedBotsSupported()
+            )
+              return null;
+            try {
+              const parsed = RemoteSuggestedBotsReplySchema.safeParse(
+                await channels.invoke(
+                  C.organizationSuggestedBotsList,
+                  anyReply(),
+                  request,
+                ),
+              );
+              return parsed.success ? parsed.data.bots : null;
+            } catch {
+              return null;
+            }
+          },
+        };
+
   return {
+    ...suggestions,
     list: async (): Promise<BotsSnapshot> => {
       const status = currentStatus();
       if (status !== null && status !== 'active') return readOnly();
@@ -201,9 +244,20 @@ export function createChannelBotsClient(
         if (primed && changed) listener();
       });
       primed = true;
+      // An Add on the computer sends this cue too, so the list it changed is
+      // read again with the suggestions (CAN-9877).
+      const stopCue =
+        suggestedBotsSupported === undefined
+          ? undefined
+          : channels.listen(
+              C.organizationSuggestedBotsChanged,
+              anyReply(),
+              listener,
+            );
       return (): void => {
         listeners.delete(listener);
         unsubscribe?.();
+        stopCue?.();
       };
     },
   };

@@ -697,13 +697,16 @@ const HOSTED_FILE_READ_FIELDS: ReadonlySet<string> = new Set([
 /**
  * A hosted file read is always held to one worktree's roots: the host reads
  * an unscoped `file:read-content` (no `workspaceTarget`) straight from disk,
- * and `allowedRoot` opens another root.
+ * and `allowedRoot` opens another root. A read naming its `file` may omit
+ * `absolutePath` (CAN-8398 R-a); one naming neither is refused.
  */
 function hostedFileReadAllowed(value: unknown): boolean {
   if (
     !isPlainRecord(value) ||
     !onlyFields(value, HOSTED_FILE_READ_FIELDS) ||
-    typeof value.absolutePath !== 'string'
+    (value.absolutePath === undefined
+      ? value.file === undefined
+      : typeof value.absolutePath !== 'string')
   )
     return false;
   const target = value.workspaceTarget;
@@ -1041,6 +1044,18 @@ export interface HostedSlackTurnStatus {
    */
   readonly agent?: HostedSlackTurnAgent;
   /**
+   * The picture of the agent the status names, as its owner's cloud account
+   * stores it: an absolute https URL, for the reply's attribution line. With
+   * an `agent` it is that Bot's; without one, the Orchestrator's. It is sent
+   * only when that avatar is an image its signed-in owner uploaded. It sits
+   * beside `agent`, not inside it, because a web that predates it drops an
+   * `agent` with an unknown field, and the line would name the Orchestrator;
+   * a web that predates the Orchestrator's picture drops it without an
+   * `agent`. The web uses it only when it is one of the owner's own Bot
+   * pictures; otherwise the line shows the owner's.
+   */
+  readonly agentImageUrl?: string;
+  /**
    * A follow-up's running turn has decided to reply (CAN-9846): it can no
    * longer end with only {@link SLACK_NO_REPLY_MARKER}, because it called a
    * tool or wrote other text. Only a running follow-up turn, or one waiting
@@ -1076,10 +1091,45 @@ function parseHostedSlackTurnAgent(
   return { kind: 'bot', name };
 }
 
-/** A malformed `agent` drops only that field: the line names the Orchestrator. */
-function withAgent(value: unknown): { readonly agent?: HostedSlackTurnAgent } {
-  const agent = parseHostedSlackTurnAgent(value);
-  return agent === null ? {} : { agent };
+/** The longest Bot picture URL a turn status carries. */
+const HOSTED_SLACK_TURN_AGENT_IMAGE_URL_MAX = 2_048;
+
+/** An absolute https URL within the cap, or null. */
+function parseAgentImageUrl(value: unknown): string | null {
+  if (
+    typeof value !== 'string' ||
+    value.length > HOSTED_SLACK_TURN_AGENT_IMAGE_URL_MAX
+  )
+    return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  return url.protocol === 'https:' ? value : null;
+}
+
+/**
+ * A malformed `agent` drops only that field and its picture: the line names
+ * the Orchestrator with the owner's picture, never a Bot's. A malformed
+ * `agentImageUrl` drops only itself. Without an `agent`, the picture is the
+ * Orchestrator's.
+ */
+function withAgent(
+  value: unknown,
+  imageUrl: unknown,
+): {
+  readonly agent?: HostedSlackTurnAgent;
+  readonly agentImageUrl?: string;
+} {
+  const agent = value === undefined ? null : parseHostedSlackTurnAgent(value);
+  if (value !== undefined && agent === null) return {};
+  const agentImageUrl = parseAgentImageUrl(imageUrl);
+  return {
+    ...(agent === null ? {} : { agent }),
+    ...(agentImageUrl === null ? {} : { agentImageUrl }),
+  };
 }
 
 /** What a settled Slack turn left armed in its tab. */
@@ -1126,7 +1176,7 @@ export function parseHostedSlackTurnStatus(
       : {}),
     ...(value.closed === true ? { closed: true } : {}),
     ...withWatchers(value.watchers),
-    ...withAgent(value.agent),
+    ...withAgent(value.agent, value.agentImageUrl),
     // Anything but `true` drops only this field: no pending mark.
     ...(value.replying === true ? { replying: true } : {}),
   };
@@ -1319,6 +1369,9 @@ function firstPartyCallAllowed(
       );
     case 'webhook-workflow':
       return workflowWebhookCallAllowed(channel, args);
+    // A Linear account link's connection (CAN-10227) never opens a session.
+    case 'linear':
+      return false;
     default: {
       // A new client fails to compile here until it has a reviewed profile,
       // and makes no calls if one ever arrives unchecked.

@@ -50,6 +50,7 @@ import {
   chatTabHasConversationContent,
   isTabAiCreditsRouted,
   resolveTabProviderType,
+  resetPersistentForModelChange,
 } from '../tab-utils';
 import {
   canSwitchChatProvider,
@@ -208,11 +209,11 @@ const MODEL_FAILURE_NOTICE = {
 } as const;
 
 /**
- * A paired computer's refusal of a model or Auto pick, under the chat
+ * A model or effort refusal, under the chat
  * (CAN-8345): its own reason when it gave one, such as Auto moving a
  * started chat to another provider.
  */
-function pairedModelFailure(
+function chatModelFailure(
   state: Pick<ChatState, 'chatStateNotices' | 'worktreeChats'>,
   target: { projectId: string; worktreeId: string; chatId: string },
   reason: string | undefined,
@@ -261,7 +262,7 @@ async function publishPairedModelFailure(
     return;
   if (!fence.isCurrent()) return;
   if (stillLatest?.() === false) return;
-  set((state) => pairedModelFailure(state, target, reason, title));
+  set((state) => chatModelFailure(state, target, reason, title));
 }
 
 /**
@@ -516,6 +517,13 @@ export const createModelsSlice: StateCreator<
       set((state) =>
         updateCapturedChatTab(state, context, (tab) => ({
           ...tab,
+          ...(nextProviderType &&
+            resetPersistentForModelChange(
+              tab,
+              persisted.model,
+              nextProviderType,
+              persisted.modelConfig?.thinkingLevel ?? persisted.thinkingLevel,
+            )),
           model: persisted.model,
           ...(nextProviderType ? { providerType: nextProviderType } : {}),
           ...(nextExecutionHarness
@@ -875,20 +883,27 @@ export const createModelsSlice: StateCreator<
                       ],
                     ) ?? DEFAULT_CODEX_SPEED)
                   : undefined);
-              const nextModelConfig = resolveProviderModelConfig(
-                selectionHarness,
-                {
-                  thinkingLevel,
-                  modelConfig:
-                    requestedSpeed === undefined
-                      ? t.modelConfig
-                      : {
-                          ...t.modelConfig,
-                          ...codexSpeedFields(requestedSpeed),
-                        },
-                },
-                state.modelDefaults?.modelConfigDefaultsByProvider,
-              );
+              const nextModelConfig =
+                resetPersistentForModelChange(
+                  t,
+                  model,
+                  selectionHarness,
+                  perProviderDefault,
+                )?.modelConfig ??
+                resolveProviderModelConfig(
+                  selectionHarness,
+                  {
+                    thinkingLevel,
+                    modelConfig:
+                      requestedSpeed === undefined
+                        ? t.modelConfig
+                        : {
+                            ...t.modelConfig,
+                            ...codexSpeedFields(requestedSpeed),
+                          },
+                  },
+                  state.modelDefaults?.modelConfigDefaultsByProvider,
+                );
               const nextTab: ChatTab = {
                 ...t,
                 ...selectedBilling,
@@ -951,7 +966,11 @@ export const createModelsSlice: StateCreator<
               if (selectionHarness === 'opencode') {
                 nextTab.executionHarness = 'opencode';
                 nextTab.executionHarnessExplicitlyChosen = true;
-              } else if (tabIsFresh) {
+              } else if (
+                tabIsFresh ||
+                (providerChanged &&
+                  resolveTabProviderType(t) !== newProviderType)
+              ) {
                 // A preallocated provider session does not capture a harness.
                 // Resolve the current assignment when the first turn starts.
                 if (executionHarness) {
@@ -1232,7 +1251,13 @@ export const createModelsSlice: StateCreator<
       model: ChatModel;
       notice?: ChatModelChangeNotice;
       /** A gateway id migration: the tab returns to this if main refuses. */
-      revertTo?: Pick<ChatTab, 'model' | 'providerType' | 'executionHarness'>;
+      revertTo?: Pick<ChatTab, 'model' | 'providerType' | 'executionHarness'> &
+        Partial<
+          Pick<
+            ChatTab,
+            'thinkingLevel' | 'modelConfig' | 'codexFastModeEnabled'
+          >
+        >;
       /** The harness a gateway id migration keeps. */
       executionHarness?: ChatTab['executionHarness'];
     }> = [];
@@ -1318,6 +1343,11 @@ export const createModelsSlice: StateCreator<
                 scopedProviderType === tab.executionHarness
                   ? tab.executionHarness
                   : resolveSnapshotHarness(scopedModel, scopedProviderType);
+              const reset = resetPersistentForModelChange(
+                tab,
+                scopedModel,
+                scopedProviderType,
+              );
               worktreeChanged = true;
               pendingDiscovery.push({
                 projectId,
@@ -1328,6 +1358,11 @@ export const createModelsSlice: StateCreator<
                 model: scopedModel,
                 ...(scopedHarness && { executionHarness: scopedHarness }),
                 revertTo: {
+                  ...(reset && {
+                    thinkingLevel: tab.thinkingLevel,
+                    modelConfig: tab.modelConfig,
+                    codexFastModeEnabled: tab.codexFastModeEnabled,
+                  }),
                   model: tab.model,
                   providerType: tab.providerType,
                   executionHarness: tab.executionHarness,
@@ -1336,6 +1371,7 @@ export const createModelsSlice: StateCreator<
               return {
                 ...tab,
                 ...clearedUnresolvedProviderError(tab),
+                ...reset,
                 model: scopedModel,
                 providerType: scopedProviderType,
                 executionHarness: scopedHarness,
@@ -1417,6 +1453,16 @@ export const createModelsSlice: StateCreator<
               thinkingLevel: normalizeThinkingForProvider(
                 tab.thinkingLevel,
                 nextProviderType,
+              ),
+              ...resetPersistentForModelChange(
+                tab,
+                firstAllowedModel,
+                nextProviderType,
+                resolveProviderDefaults(
+                  projectId,
+                  state.modelDefaults,
+                  nextProviderType,
+                ).thinkingLevel,
               ),
               // The old session ran on the blocked model; resuming it would
               // carry that model straight back into the next turn.
@@ -1970,24 +2016,54 @@ export const createModelsSlice: StateCreator<
       resolveDiscoveryProviderType(tab) ??
       'claude';
     const next = normalizeThinkingForProvider(level, providerType);
+    const modelConfig = { ...tab.modelConfig, thinkingLevel: next };
 
     set((state) =>
       updateCapturedChatTab(state, context, (t) => ({
         ...t,
         thinkingLevel: next,
         thinkingLevelExplicit: true,
-        modelConfig: { ...t.modelConfig, thinkingLevel: next },
+        modelConfig,
       })),
     );
 
-    await chatBackendFor(sel)
-      .chat.toggleThinkingLevel({
+    try {
+      await chatBackendFor(sel).chat.toggleThinkingLevel({
         projectId: sel.projectId,
         worktreeId: sel.worktreeId,
         chatId,
         level: next,
-      })
-      .catch(ignoreUnavailable);
+      });
+    } catch (error) {
+      if (next !== 'persistent') {
+        ignoreUnavailable(error);
+      } else {
+        reportClientAppError(error, { source: 'chat_mode.persistent_change' });
+        // Proof can expire between opening the picker and committing. A later
+        // pick (even another Persistent pick) owns a different config object.
+        set((state) => {
+          const shown = state.worktreeChats[context.key]?.tabs.find(
+            (candidate) => candidate.id === chatId,
+          );
+          if (shown?.modelConfig !== modelConfig) return {};
+          return {
+            ...updateCapturedChatTab(state, context, (current) => ({
+              ...current,
+              thinkingLevel: tab.thinkingLevel,
+              thinkingLevelExplicit: tab.thinkingLevelExplicit,
+              modelConfig: tab.modelConfig,
+            })),
+            ...chatModelFailure(
+              state,
+              capturedTarget,
+              "Couldn't turn on Persistent. Check your model and account, then try again.",
+              CHAT_STATE_COMMAND_FAILED_TITLE,
+            ),
+          };
+        });
+        return;
+      }
+    }
     // A live managed terminal only honors the new thinking level after a
     // relaunch with fresh CLI args.
     void restartClaudeTerminalForSettingsChange(sel, chatId).catch(

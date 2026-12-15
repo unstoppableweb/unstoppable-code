@@ -42,7 +42,7 @@ export const SHARED_RESOURCE_ERROR_COPY = {
   SKILLS_UNSUPPORTED: `${CLOUD_NAME} does not support shared skills.`,
   COLLECTIONS_UNSUPPORTED: `${CLOUD_NAME} does not support shared collections.`,
   AGENTS_UNSUPPORTED: `${CLOUD_NAME} does not support shared model presets.`,
-  AUTOMATIONS_UNSUPPORTED: `${CLOUD_NAME} does not support shared automations.`,
+  AUTOMATIONS_UNSUPPORTED: `${CLOUD_NAME} does not support shared workflows.`,
   SKILL_DELETE_CONFLICT:
     'This skill is used by one or more collections. Remove it from those collections before deleting it.',
 } as const;

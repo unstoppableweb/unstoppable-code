@@ -1,3 +1,4 @@
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import {
   CLAUDE_MODELS,
   CODEX_MODELS,
@@ -7,7 +8,6 @@ import {
   getProviderForModel,
   normalizeThinkingForProvider,
   requireProviderForModel,
-  type ThinkingLevel,
 } from '../types';
 
 /**
@@ -35,11 +35,15 @@ export function isNativeModelPreferenceOption(
 /** Thinking levels the preference row offers for an available model. */
 export function getModelPreferenceThinkingLevels(
   model: string,
-): readonly ThinkingLevel[] {
+): readonly StandardThinkingLevel[] {
   // Preferences can retain a removed model id; Claude is only this row's
   // explicit display fallback.
   const provider = getProviderForModel(model) ?? 'claude';
-  return getEffectiveSupportedThinkingLevelsForModel(model, false, provider);
+  return getEffectiveSupportedThinkingLevelsForModel(
+    model,
+    false,
+    provider,
+  ).filter((level) => level !== 'persistent');
 }
 
 /**
@@ -50,8 +54,8 @@ export function getModelPreferenceThinkingLevels(
  */
 export function thinkingLevelForChosenModel(
   model: string,
-  savedThinkingLevel: ThinkingLevel,
-): ThinkingLevel {
+  savedThinkingLevel: StandardThinkingLevel,
+): StandardThinkingLevel {
   const provider = requireProviderForModel(model);
   return getEffectiveSupportedThinkingLevelsForModel(model, false, provider)
     .length === 0

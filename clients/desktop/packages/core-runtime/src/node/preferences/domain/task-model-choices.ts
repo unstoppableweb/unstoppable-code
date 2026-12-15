@@ -6,7 +6,7 @@ import {
   type TaskModelChoices,
 } from '@canopy/protocol/preferences';
 import type { ChatModel } from '@canopy/protocol/chat-models';
-import type { ThinkingLevel } from '@canopy/protocol/thinking';
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type { DomainPreferencesData } from '../domain-preferences';
 import { DEFAULT_PREFERENCES } from './defaults';
 import { isRecord } from './field-normalizers';
@@ -45,7 +45,7 @@ type ModelKey = {
 }[keyof DomainPreferencesData];
 
 type ThinkingKey = {
-  [K in keyof DomainPreferencesData]-?: DomainPreferencesData[K] extends ThinkingLevel
+  [K in keyof DomainPreferencesData]-?: DomainPreferencesData[K] extends StandardThinkingLevel
     ? K
     : never;
 }[keyof DomainPreferencesData];
@@ -257,7 +257,10 @@ function migratedTaskModelChoices(
   };
 }
 
-function clampedThinking(level: ThinkingLevel, model: string): ThinkingLevel {
+function clampedThinking(
+  level: StandardThinkingLevel,
+  model: string,
+): StandardThinkingLevel {
   const facts = preferencesNormalizationEnvironment();
   return facts.resolveKnownModel(model)
     ? facts.clampThinkingLevel(level, model)

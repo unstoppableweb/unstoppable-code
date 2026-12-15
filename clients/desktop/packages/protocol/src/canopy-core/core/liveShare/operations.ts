@@ -177,12 +177,12 @@ export const LIVE_SHARE_ERROR_CODES = {
   /**
    * The server can't confirm who owns the entry's workspace: its project
    * binding is released, detached, malformed or ambiguous, or the owner left
-   * its organization. Nothing is shared (D28).
+   * its organization. Nothing is shared and nobody can be added (D28).
    */
   workspaceUnverified: 'core.liveShare.workspaceUnverified',
   /**
    * The entry's workspace now belongs to another organization (or none) than
-   * the share does. End the share and share again.
+   * the share does, so nobody can be added. End the share and share again.
    */
   organizationChanged: 'core.liveShare.organizationChanged',
 } as const;
@@ -262,6 +262,9 @@ export const CORE_LIVE_SHARE_INSTRUCTIONS = defineCanopyInstructionRegistry(
         LIVE_SHARE_ERROR_CODES.viewerLimit,
         LIVE_SHARE_ERROR_CODES.outsideSharingDisabled,
         LIVE_SHARE_ERROR_CODES.rateLimited,
+        // The share's workspace binding no longer stands (CAN-10177).
+        LIVE_SHARE_ERROR_CODES.workspaceUnverified,
+        LIVE_SHARE_ERROR_CODES.organizationChanged,
         LIVE_SHARE_ERROR_CODES.storeUnavailable,
       ]),
     }),

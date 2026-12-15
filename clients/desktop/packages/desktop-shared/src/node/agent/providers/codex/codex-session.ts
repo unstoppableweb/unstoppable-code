@@ -20,13 +20,16 @@ import {
 } from '@canopy/execution-engine/lib/codex-speed';
 import {
   admitCodexSpeed,
+  codexPersistentTurnGuard,
+  CodexPersistentUnavailableError,
+  type CodexPersistentAdmission,
   buildCodexSpeedRouteFacts,
   codexSpeedGatewayForOrigin,
   reportCodexSpeedTurnFailure,
 } from './speed-policy';
 import { resolveCodexContextWindowConfig } from './context-window';
 import type { CodexContextWindowSetting } from '@canopy/execution-engine/lib/codex-context-window';
-import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
+import { type CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
 import {
   APP_ADVISOR_TOOL_REGISTRY,
   getAppAdvisorLedgerToolNames,
@@ -394,6 +397,8 @@ const appliedCodexContextWindows = new WeakMap<
 >();
 
 interface QueuedCodexMessage {
+  thinkingLevel: ThinkingLevel;
+  persistentSelection?: { model: string | undefined; generation: number };
   text: string;
   submissionId: string;
   userMessageId?: string;
@@ -1213,6 +1218,9 @@ export class CodexProvider implements AgentProvider<
       projectId: opts.projectId,
       worktreeId: opts.worktreeId,
       chatId: opts.chatId,
+      // As its tool runtime declares (CAN-10162 C4): only the pipeline
+      // editor has no chat tab.
+      chatTurn: opts.assistantMode !== 'pipeline-editor',
       provider: 'codex',
       workspaceRoot: opts.cwd,
       mode: currentApprovalMode,
@@ -1567,7 +1575,20 @@ export class CodexProvider implements AgentProvider<
           sendOptions?.inMemoryAttachments,
         );
         clearIdleTimer();
+        const thinkingLevel =
+          sendOptions?.codexThinkingLevel ?? currentThinkingLevel;
         messageQueue.push({
+          thinkingLevel,
+          ...(thinkingLevel === 'persistent'
+            ? {
+                persistentSelection: {
+                  model: currentModel,
+                  generation:
+                    codexProviderHostPort().modelGatewayAndRouting.getCodexSpeedCatalogSnapshot()
+                      .generation,
+                },
+              }
+            : {}),
           text,
           submissionId: randomUUID(),
           countsTowardSkillUsage: sendOptions?.countsTowardSkillUsage === true,
@@ -3325,10 +3346,20 @@ export class CodexProvider implements AgentProvider<
                     ? { executionScope: 'directory' as const }
                     : {}),
                 }),
+                // Neither App Advisor nor the pipeline editor (above): this
+                // chat tab's own turns, declared so for the Bot mode gate
+                // and the rows its calls arm (CAN-10162 C4).
                 worktreeWatcherRuntime: {
                   projectId: opts.projectId,
                   worktreeId: opts.worktreeId,
                   chatId: opts.chatId,
+                  chatTurn: true,
+                },
+                botModeChat: {
+                  projectId: opts.projectId,
+                  worktreeId: opts.worktreeId,
+                  chatId: opts.chatId,
+                  chatTurn: true,
                 },
                 // Code graph stays worktree-only (no git repo in cowork).
                 ...(!isCoworkWorkspace(opts.projectId)
@@ -3965,20 +3996,44 @@ export class CodexProvider implements AgentProvider<
           // provider config, environment) before any thread or turn request.
           // Regular and Fast resolve immediately. A refused Ultra fast turn
           // ends visibly below; it is never downgraded or replayed.
-          const speedAdmission = await admitCodexSpeed(turnModelConfig.speed, {
-            selectedModel: selectedModel ?? null,
-            runtimeModel: turnModel ?? null,
-            harness: 'codex',
-            providerType: this.providerType,
-            gateway: aiCreditsRoutingApplied
-              ? codexSpeedGatewayForOrigin(
-                  resolveGatewayModelEntry(selectedModel)?.origin,
-                )
-              : null,
-            codexConfig: preparedInvocationState.threadConfig ?? null,
-            environment: preparedInvocationState.extraEnv,
-            mockProvider: Boolean(resolveCodexMockAppServerOverride()),
-          });
+          const routeEvidence: Parameters<typeof buildCodexSpeedRouteFacts>[0] =
+            {
+              selectedModel: selectedModel ?? null,
+              runtimeModel: turnModel ?? null,
+              harness: 'codex',
+              providerType: this.providerType,
+              gateway: aiCreditsRoutingApplied
+                ? codexSpeedGatewayForOrigin(
+                    resolveGatewayModelEntry(selectedModel)?.origin,
+                  )
+                : null,
+              codexConfig: preparedInvocationState.threadConfig ?? null,
+              environment: preparedInvocationState.extraEnv,
+              mockProvider: Boolean(resolveCodexMockAppServerOverride()),
+            };
+          const liveLevel = getThinkingLevel();
+          const thinkingLevel =
+            message.thinkingLevel === 'persistent' || liveLevel === 'persistent'
+              ? message.thinkingLevel
+              : liveLevel;
+          let persistentAdmission: CodexPersistentAdmission | undefined;
+          if (thinkingLevel === 'persistent') {
+            const routing = codexProviderHostPort().modelGatewayAndRouting;
+            const selection = message.persistentSelection;
+            if (!selection?.model || selection.model !== selectedModel) {
+              throw new CodexPersistentUnavailableError();
+            }
+            persistentAdmission = {
+              generation: selection.generation,
+              route: buildCodexSpeedRouteFacts(routeEvidence),
+            };
+            await routing.readCodexSpeedCatalog();
+            codexPersistentTurnGuard(persistentAdmission, turnModel)();
+          }
+          const speedAdmission = await admitCodexSpeed(
+            turnModelConfig.speed,
+            routeEvidence,
+          );
           getTurnPreparationSignal().throwIfAborted();
           const callIdRepair =
             repairCallIdsForThreadId && !managedDelegation?.activeCount
@@ -4029,7 +4084,8 @@ export class CodexProvider implements AgentProvider<
                     turnGatewayRoute.supportedThinkingLevels,
                 }
               : {}),
-            thinkingLevel: getThinkingLevel(),
+            thinkingLevel,
+            persistentAdmission,
             planMode: turnPlanMode,
             modelConfig: turnModelConfig,
             ultrafastAdmitted: speedAdmission.speed === 'ultrafast',

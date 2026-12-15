@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type JSX,
+} from 'react';
 import {
   useCanopyClient,
   useCapabilities,
@@ -9,22 +16,15 @@ import type {
   RecommendedConnectorScopeEntry,
 } from '@canopy/protocol/canopy-core';
 import {
-  Button,
-  Count,
-  CustomizeRowMenu,
-  Disclosure,
-  Divider,
-  Dot,
+  CustomizeRowFailureStatus,
+  type CustomizeRowFailure,
+  type CustomizeRowSplitAction,
   ErrorBanner,
-  Heading,
-  ListRowStatic,
-  StatusLabel,
+  type McpServerLogoProps,
 } from '@canopy/ui-shared/components';
+import { recordSurfacedError } from '@canopy/ui-shared/lib';
 import { WORKSPACE_LABEL, WORKSPACE_LABEL_PLURAL } from '@canopy/protocol';
-import {
-  REPLAY_BLOCK_CLASS,
-  REPLAY_MASK_CLASS,
-} from '@canopy/ui-shared/lib/replay-privacy';
+import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   buildMcpNeedsYouModel,
   recommendedScopeKey,
@@ -33,6 +33,17 @@ import {
   type McpNeedsYouRow,
   type ProjectSelection,
 } from './mcp-needs-you-model';
+import {
+  cachedRecommendedConnectors,
+  keepRecommendedConnectors,
+  recommendedConnectorsReadGeneration,
+} from './recommended-connectors-read-cache';
+import {
+  RecommendedConnectorsBand,
+  RecommendedConnectorsSetAside,
+  RecommendedConnectorTile,
+  type RecommendedConnectorEntryFor,
+} from './RecommendedConnectorTile';
 import type { McpNeedsYouConnectFinish } from './mcp-needs-you-connect-finish';
 
 /** What a Use here wrote, project by project. */
@@ -176,6 +187,9 @@ export interface McpNeedsYouSectionProps {
   /** Kept mounted but out of view, such as while a search is active. */
   readonly hidden?: boolean;
   readonly onVisibleChange?: (visible: boolean) => void;
+  readonly McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
+  /** The connector's own catalog entry, whose page the card opens. */
+  readonly entryFor?: RecommendedConnectorEntryFor;
 }
 
 const PROJECT = WORKSPACE_LABEL.toLowerCase();
@@ -234,31 +248,28 @@ export function summarizeUseHere(result: McpNeedsYouUseHereResult): string {
   return parts.join(' ');
 }
 
-export function ScopeMetadata({
-  scope,
-}: {
-  readonly scope: RecommendedConnectorScopeEntry;
-}): JSX.Element {
-  return scope.kind === 'project' ? (
-    <>
-      Recommended for{' '}
-      <span className={REPLAY_MASK_CLASS}>{scope.projectName}</span>
-    </>
-  ) : (
-    <>
-      Recommended for all{' '}
-      <span className={REPLAY_MASK_CLASS}>{scope.organizationName}</span>{' '}
-      projects
-    </>
-  );
-}
-
 /**
  * The sections reading through each port. A Not now that outlives its
  * section (another tab, then back) tells the sections mounted since to read
  * again once it settles, so they show what was saved.
  */
 const readers = new WeakMap<object, Set<() => void>>();
+
+/** A card's failure, on its status line. */
+const FAILURES = {
+  dismiss: {
+    label: 'Couldn’t set aside',
+    reason: 'Couldn’t set this connector aside. Try Not now again.',
+  },
+  undo: {
+    label: 'Couldn’t undo',
+    reason: 'Couldn’t undo Not now. Try Undo again.',
+  },
+  'open-connection': {
+    label: 'Couldn’t open',
+    reason: 'Couldn’t load connection details.',
+  },
+} as const;
 
 export function McpNeedsYouSection(
   props: McpNeedsYouSectionProps,
@@ -271,6 +282,8 @@ function McpNeedsYouConnected({
   host,
   hidden = false,
   onVisibleChange,
+  McpServerLogoComponent,
+  entryFor,
 }: McpNeedsYouSectionProps): JSX.Element | null {
   const client = useCanopyClient();
   const enabled = useCapabilities().recommendedConnectors === true;
@@ -322,17 +335,22 @@ function McpNeedsYouConnected({
     const load = (first: boolean): void => {
       const seq = ++revision.current;
       reading.current = seq;
+      const generation = recommendedConnectorsReadGeneration(port);
       const settle = (): boolean => {
         if (reading.current === seq) reading.current = 0;
         return active && seq === revision.current;
       };
       void port.list().then(
         (value) => {
-          if (settle()) setRead({ session, value });
+          if (!settle()) return;
+          keepRecommendedConnectors(port, 'list', undefined, generation, value);
+          setRead({ session, value });
         },
         () => {
           // A failed reread keeps what is shown.
-          if (settle() && first) setRead(null);
+          if (!settle() || !first) return;
+          keepRecommendedConnectors(port, 'list', undefined, generation, null);
+          setRead(null);
         },
       );
     };
@@ -349,7 +367,13 @@ function McpNeedsYouConnected({
       if (reload.current === reread) reload.current = null;
     };
   }, [port, session]);
-  const value = port && read?.session === session ? read.value : null;
+  // Until this mount's read lands, what the port last answered (All's read
+  // too), so switching tabs doesn't blank the section (CAN-10195).
+  const kept =
+    port && read?.session !== session
+      ? cachedRecommendedConnectors(port, 'list', undefined)
+      : null;
+  const value = port && read?.session === session ? read.value : kept;
   const model = buildMcpNeedsYouModel(
     value,
     host.accounts,
@@ -378,14 +402,20 @@ function McpNeedsYouConnected({
     scopeKey: string,
     dismissed: boolean,
   ): void =>
-    setRead((previous) =>
-      previous?.session !== session
+    setRead((previous) => {
+      const base =
+        previous?.session === session
+          ? previous.value
+          : port
+            ? cachedRecommendedConnectors(port, 'list', undefined)
+            : null;
+      return base === null
         ? previous
         : {
             session,
             value: {
-              ...previous.value,
-              items: previous.value.items.map((item) =>
+              ...base,
+              items: base.items.map((item) =>
                 item.serverKey !== serverKey
                   ? item
                   : {
@@ -398,8 +428,8 @@ function McpNeedsYouConnected({
                     },
               ),
             },
-          },
-    );
+          };
+    });
   const changeDismissal = async (
     row: McpNeedsYouRow,
     dismissed: boolean,
@@ -457,8 +487,10 @@ function McpNeedsYouConnected({
       // Held busy until it settles, so a retry can't race it.
       try {
         const seq = ++revision.current;
+        const generation = recommendedConnectorsReadGeneration(port);
         const value = await port.list();
         if (current.current !== session || seq !== revision.current) return;
+        keepRecommendedConnectors(port, 'list', undefined, generation, value);
         setRead({ session, value });
         const landed = value.items.find(
           (item) => item.serverKey === row.serverKey,
@@ -561,150 +593,203 @@ function McpNeedsYouConnected({
       void host.openConnect(row.serverKey);
     }
   };
-  const renderRow = (row: McpNeedsYouRow, aside: boolean): JSX.Element => (
-    <div
-      key={row.id}
-      data-testid="mcp-needs-you-row"
-      data-server-key={row.serverKey}
-    >
-      <ListRowStatic
-        size="lg"
-        description={
-          <span className="flex flex-col gap-1 text-pretty">
-            {row.scopes.map((scope) => (
-              <span key={recommendedScopeKey(scope)}>
-                <ScopeMetadata scope={scope} />
-              </span>
-            ))}
-            {row.deviceState === 'desktop-only' && (
-              <span>
-                Desktop only. This connector doesn’t support account
-                connections.
-              </span>
-            )}
-            {row.deviceState === 'device-copy' && row.action === 'connect' && (
-              // The existing detail decides if the local setup can move or
-              // needs a separate account connection (REG-3052).
-              <span>
-                Installed on desktop only. Connect it to your account to use it
-                on the web and in cloud chats.
-              </span>
-            )}
-            {(row.account?.label || row.action === 'review') && (
-              <span className="whitespace-normal">
-                {row.account?.label && (
-                  <span className={REPLAY_BLOCK_CLASS}>
-                    {row.account.label}
-                  </span>
-                )}
-                {row.action === 'review' && (
-                  <>
-                    {row.account?.label && ' · '}
-                    Your account is turned off
-                  </>
-                )}
-              </span>
-            )}
-          </span>
-        }
-        actions={
-          <>
-            <div className="flex items-center gap-2">
-              {row.action === 'sign-in' && (
-                <StatusLabel size="xs">Expired</StatusLabel>
-              )}
-              <Button
-                size="compact"
-                loading={openingConnectionId === row.id || undefined}
-                loadingSpinnerOnly
-                loadingLabel={
-                  failed?.id === row.id && failed.action === 'open-connection'
-                    ? 'Trying again…'
-                    : 'Opening connection…'
+  // A failure shows on its card's status line, recorded as the banner was.
+  useEffect(() => {
+    if (failed === null) return;
+    recordSurfacedError({
+      chokePoint: 'notice',
+      surface: 'inline',
+      identifier: 'mcp-needs-you',
+      text: FAILURES[failed.action].reason,
+      textIsSensitive: false,
+    });
+  }, [failed]);
+
+  const actionFor = (
+    row: McpNeedsYouRow,
+    aside: boolean,
+  ): CustomizeRowSplitAction => {
+    const opening = openingConnectionId === row.id;
+    const retryingOpen =
+      failed?.id === row.id && failed.action === 'open-connection';
+    const disabled =
+      !opening &&
+      (pendingId !== null ||
+        (!aside &&
+          row.action === 'connect' &&
+          host.canConnect?.(
+            row.serverKey,
+            row.deviceState === 'desktop-only',
+          ) === false) ||
+        // Without the host's accounts there is no account to open; Not now
+        // still works.
+        (!aside && row.action === 'open' && host.accounts === 'unknown') ||
+        (!aside &&
+          row.action === 'sign-in' &&
+          row.account !== null &&
+          host.canSignIn?.(row.account.connectionId) === false));
+    const run = (): void => {
+      if (aside) void changeDismissal(row, false);
+      else open(row);
+    };
+    const base = ((): Omit<CustomizeRowSplitAction, 'onPrimary'> => {
+      if (aside)
+        return {
+          label: 'Undo',
+          accessibleName: `Undo Not now for ${row.name}`,
+          primaryTestId: 'mcp-needs-you-undo',
+        };
+      switch (row.action) {
+        case 'sign-in':
+          return {
+            label: 'Log in',
+            accessibleName: `Log in to ${row.name}`,
+            tone: 'sign-in',
+            primaryTestId: 'mcp-needs-you-log-in',
+          };
+        // Neither host's account detail can turn an account back on yet,
+        // and an unread project selection can't say whether Use here
+        // applies, so these rows only open it.
+        case 'review':
+        case 'open':
+          return {
+            label: 'Open',
+            accessibleName: `Open ${row.name}`,
+            primaryTestId: 'mcp-needs-you-open',
+          };
+        case 'use-here':
+          return {
+            label: 'Use here',
+            accessibleName: `Use ${row.name} here`,
+            tone: 'add',
+            primaryTestId: 'mcp-needs-you-use-here',
+          };
+        case 'connect':
+          return retryingOpen
+            ? {
+                label: 'Try again',
+                accessibleName: `Try opening ${row.name} again`,
+                primaryTestId: 'mcp-needs-you-connect',
+              }
+            : row.deviceState
+              ? {
+                  label: 'View connection',
+                  accessibleName: `View the ${row.name} connection`,
+                  primaryTestId: 'mcp-needs-you-connect',
                 }
-                disabled={
-                  openingConnectionId !== row.id &&
-                  (pendingId !== null ||
-                    (!aside &&
-                      row.action === 'connect' &&
-                      host.canConnect?.(
-                        row.serverKey,
-                        row.deviceState === 'desktop-only',
-                      ) === false) ||
-                    // Without the host's accounts there is no account to open;
-                    // Not now still works.
-                    (!aside &&
-                      row.action === 'open' &&
-                      host.accounts === 'unknown') ||
-                    (!aside &&
-                      row.action === 'sign-in' &&
-                      row.account !== null &&
-                      host.canSignIn?.(row.account.connectionId) === false))
-                }
-                aria-busy={pendingId === row.id}
-                onClick={(): void => {
-                  if (aside) void changeDismissal(row, false);
-                  else open(row);
-                }}
-              >
-                {aside
-                  ? 'Undo'
-                  : row.action === 'sign-in'
-                    ? 'Log in'
-                    : row.action === 'review' || row.action === 'open'
-                      ? // Neither host's account detail can turn an account back
-                        // on yet, and an unread project selection can't say
-                        // whether Use here applies, so these rows only open it.
-                        'Open'
-                      : row.action === 'use-here'
-                        ? 'Use here'
-                        : failed?.id === row.id &&
-                            failed.action === 'open-connection'
-                          ? 'Try again'
-                          : row.deviceState
-                            ? 'View connection'
-                            : 'Connect'}
-              </Button>
-            </div>
-            {!aside &&
-              (row.scopes.length > 0 ? (
-                <CustomizeRowMenu
-                  entryName={row.name}
-                  idPrefix={`needs-you-${row.id}`}
-                  testId="mcp-needs-you-menu"
-                  items={[
-                    {
-                      id: 'not-now',
-                      label: 'Not now',
-                      disabled: pendingId !== null,
-                      onSelect: (): void => {
-                        void changeDismissal(row, true);
-                      },
-                    },
-                  ]}
-                />
-              ) : (
-                // Matches the compact icon-only button in CustomizeRowMenu.
-                <span aria-hidden="true" className="w-7 shrink-0" />
-              ))}
-          </>
+              : {
+                  label: 'Connect',
+                  accessibleName: `Connect ${row.name}`,
+                  tone: 'add',
+                  primaryTestId: 'mcp-needs-you-connect',
+                };
+        default: {
+          const unhandled: never = row.action;
+          return unhandled;
         }
-      >
-        <span className={REPLAY_BLOCK_CLASS}>{row.name}</span>
-      </ListRowStatic>
-      {failed?.id === row.id && (
-        <ErrorBanner
-          errorSource="mcp-needs-you"
-          error={
-            failed.action === 'dismiss'
-              ? 'Couldn’t set this connector aside. Try Not now again.'
-              : failed.action === 'undo'
-                ? 'Couldn’t undo Not now. Try Undo again.'
-                : 'Couldn’t load connection details.'
+      }
+    })();
+    return {
+      ...base,
+      onPrimary: run,
+      disabled,
+      ...(opening
+        ? {
+            busy: true,
+            label: retryingOpen ? 'Trying again…' : 'Opening connection…',
           }
+        : pendingId === row.id
+          ? { busy: true, label: 'Saving…' }
+          : {}),
+    };
+  };
+
+  // A connector can be in both lists (some scopes set aside), so each list
+  // keeps its own ids.
+  const sectionOf = (aside: boolean): string =>
+    aside ? 'needs-you-set-aside' : 'needs-you';
+
+  const statusFor = (
+    row: McpNeedsYouRow,
+    aside: boolean,
+  ): JSX.Element | undefined => {
+    if (failed?.id === row.id) {
+      const copy = FAILURES[failed.action];
+      const failure: CustomizeRowFailure = {
+        ...copy,
+        tone: 'attention',
+        // Opening a connection retries from the card's own Try again.
+        ...(failed.action === 'open-connection'
+          ? {}
+          : {
+              retry: (): void => {
+                void changeDismissal(row, failed.action === 'dismiss');
+              },
+            }),
+      };
+      return (
+        <CustomizeRowFailureStatus
+          entryId={`${sectionOf(aside)}:${row.serverKey}`}
+          name={row.name}
+          failure={failure}
         />
-      )}
-    </div>
+      );
+    }
+    const note =
+      row.deviceState === 'desktop-only'
+        ? 'Desktop only: no account connections'
+        : row.deviceState === 'device-copy' && row.action === 'connect'
+          ? // The existing detail decides if the local setup can move or
+            // needs a separate account connection (REG-3052).
+            'Installed on desktop only'
+          : null;
+    const label = row.account?.label;
+    const parts = [
+      row.action === 'sign-in' ? 'Expired' : null,
+      row.action === 'review' ? 'Your account is turned off' : null,
+      note,
+    ].filter((part): part is string => part !== null);
+    if (!label && parts.length === 0) return undefined;
+    return (
+      <span className="min-w-0 truncate">
+        {label && <span className={REPLAY_BLOCK_CLASS}>{label}</span>}
+        {label && parts.length > 0 && ' · '}
+        {parts.join(' · ')}
+      </span>
+    );
+  };
+
+  const renderTile = (row: McpNeedsYouRow, aside: boolean): JSX.Element => (
+    <RecommendedConnectorTile
+      sectionId={sectionOf(aside)}
+      serverKey={row.serverKey}
+      name={row.name}
+      logoUrl={
+        value?.items.find((item) => item.serverKey === row.serverKey)?.logoUrl
+      }
+      desktopOnly={row.deviceState === 'desktop-only'}
+      scopes={row.scopes}
+      entry={entryFor?.(row.serverKey)}
+      McpServerLogoComponent={McpServerLogoComponent}
+      testId="mcp-needs-you-row"
+      menuTestId="mcp-needs-you-menu"
+      status={statusFor(row, aside)}
+      action={actionFor(row, aside)}
+      menuItems={
+        !aside && row.scopes.length > 0
+          ? [
+              {
+                id: 'not-now',
+                label: 'Not now',
+                disabled: pendingId !== null,
+                onSelect: (): void => {
+                  void changeDismissal(row, true);
+                },
+              },
+            ]
+          : []
+      }
+    />
   );
   const used =
     (usedHere?.session === session ? usedHere : null) ??
@@ -715,45 +800,39 @@ function McpNeedsYouConnected({
   return (
     <section
       data-testid="mcp-needs-you"
-      aria-labelledby="mcp-needs-you-heading"
+      aria-labelledby="customize-section-needs-you-heading"
       hidden={hidden}
     >
-      <Heading level={2} variant="section" id="mcp-needs-you-heading">
-        <span className="flex items-center gap-2">
-          <Dot tone="attention" />
-          Needs you <Count value={model.count} />
-        </span>
-      </Heading>
-      <p className="py-2 text-xs fg-secondary text-pretty">
-        Use a recommended connector in your own chats in the listed projects,
-        with your own account.
-      </p>
-      <Divider />
-      <div className="pt-3">
-        {model.rows.map((row) => renderRow(row, false))}
-      </div>
-      {used &&
-        (used.result ? (
-          <p role="status" className="py-2 text-xs fg-secondary text-pretty">
-            <span className={REPLAY_BLOCK_CLASS}>{used.name}</span>{' '}
-            {summarizeUseHere(used.result)}
-          </p>
-        ) : (
-          <ErrorBanner
-            errorSource="mcp-needs-you"
-            error="Couldn’t turn this connector on. Try Use here again."
-          />
-        ))}
-      {model.setAside.length > 0 && (
-        <div className={model.count > 0 ? 'pt-2' : undefined}>
-          <Disclosure
-            dataTestId="mcp-needs-you-set-aside"
-            label={`Set aside (${model.setAside.length})`}
-          >
-            {model.setAside.map((row) => renderRow(row, true))}
-          </Disclosure>
-        </div>
-      )}
+      <RecommendedConnectorsBand
+        domId="customize-section-needs-you"
+        sectionId="needs-you"
+        owners={model.rows.length > 0 ? model.rows : model.setAside}
+        count={model.count}
+        description="Use a recommended connector in your own chats in the listed projects, with your own account."
+        items={model.rows}
+        renderTile={(row) => renderTile(row, false)}
+      >
+        {used &&
+          (used.result ? (
+            <p role="status" className="pt-3 text-xs fg-secondary text-pretty">
+              <span className={REPLAY_BLOCK_CLASS}>{used.name}</span>{' '}
+              {summarizeUseHere(used.result)}
+            </p>
+          ) : (
+            <div className="pt-3">
+              <ErrorBanner
+                errorSource="mcp-needs-you"
+                error="Couldn’t turn this connector on. Try Use here again."
+              />
+            </div>
+          ))}
+        <RecommendedConnectorsSetAside
+          sectionId="needs-you-set-aside"
+          testId="mcp-needs-you-set-aside"
+          items={model.setAside}
+          renderTile={(row) => renderTile(row, true)}
+        />
+      </RecommendedConnectorsBand>
     </section>
   );
 }

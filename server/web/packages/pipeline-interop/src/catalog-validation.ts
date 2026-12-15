@@ -220,7 +220,7 @@ export function validateCuratedPipeline(
     fail(
       'assets',
       'unsupported_reference',
-      'Curated definitions do not support file assets; share the automation that runs this pipeline instead',
+      'Curated definitions do not support file assets; share the schedule that runs this pipeline instead',
     );
   const name = optionalString(raw.name, 'name', 256).trim();
   if (!name) fail('name', 'required', 'Pipeline name is required');

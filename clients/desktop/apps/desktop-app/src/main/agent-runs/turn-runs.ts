@@ -292,7 +292,7 @@ const canonical = (path: string): Promise<string | null> =>
  * the tracking records the daemon reads; null when none matches. A Pipeline
  * Editor scope runs in its app-managed home instead (CAN-9113).
  */
-async function findWorkerRoot(
+export async function findWorkerRoot(
   scope: { workspaceId: string; worktreeId: string },
   cwd: string,
 ): Promise<{ id: string; path: string } | null> {

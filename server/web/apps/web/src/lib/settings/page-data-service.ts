@@ -30,6 +30,7 @@ import {
 } from '@/lib/settings-nav/load-organization-settings-nav-model';
 import {
   readAccountBillingPageData,
+  readAccountGitPageData,
   readAccountIdentityPageData,
   readAccountIntegrationsPageData,
   readAccountInvoicePageData,
@@ -144,6 +145,8 @@ async function loadAccountPageData(
         'account.integrations',
         await readAccountIntegrationsPageData(viewer),
       );
+    case 'git':
+      return withKind('account.git', readAccountGitPageData(viewer));
     case 'security':
       return settingsReadOk({
         kind: 'account.security',
@@ -636,6 +639,7 @@ export async function loadSettingsBootstrap(
       billingEnabled: navigation.account.billingEnabled,
       digestsEnabled: navigation.account.digestsEnabled,
       integrationsEnabled: navigation.account.integrationsEnabled,
+      gitEnabled: navigation.account.gitEnabled === true,
       delegationEnabled: navigation.account.delegationEnabled === true,
       providerApiKeys: navigation.account.providerApiKeys === true,
       freeAccess: navigation.account.freeAccess === true,

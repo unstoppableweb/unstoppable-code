@@ -45,6 +45,36 @@ export function parseGitVersion(
 }
 
 /**
+ * `--attr-source` / `GIT_ATTR_SOURCE` first shipped in Git 2.41.0. Archives of
+ * a checkout with a transforming in-tree attribute need it to stay lossless.
+ */
+export const GIT_ATTRIBUTE_SOURCE_MIN_VERSION: readonly [
+  number,
+  number,
+  number,
+] = [2, 41, 0];
+
+/** `[major, minor, patch]` from `git --version`, including vendor suffixes. */
+export function parseGitVersionNumbers(
+  banner: string,
+): [number, number, number] | null {
+  const match = /\bgit version (\d+)\.(\d+)(?:\.(\d+))?/i.exec(banner);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3] ?? '0')];
+}
+
+/** Whether `banner`'s Git can read attributes from `GIT_ATTR_SOURCE`. */
+export function gitVersionSupportsAttributeSource(banner: string): boolean {
+  const version = parseGitVersionNumbers(banner);
+  if (!version) return false;
+  for (let index = 0; index < version.length; index++) {
+    const required = GIT_ATTRIBUTE_SOURCE_MIN_VERSION[index] ?? 0;
+    if (version[index] !== required) return version[index] > required;
+  }
+  return true;
+}
+
+/**
  * Absolute `git` locations for each directory of a POSIX PATH value, in PATH
  * order. Relative and empty entries resolve against the process directory, so
  * they are never candidates; duplicates are dropped.
@@ -151,7 +181,11 @@ export function parseWhereExeOutput(stdout: string): string[] {
  *   when it is broken; the revalidated earlier discovery; the refreshed login
  *   PATH in order; then the system location. Only an explicit choice is saved.
  * - `probe` (macOS and Windows): the saved preference, a published override,
- *   then discovered candidates; the first valid one is saved.
+ *   then discovered candidates; the first valid one is saved. A saved or
+ *   published Git older than {@link GIT_ATTRIBUTE_SOURCE_MIN_VERSION} yields to
+ *   the first discovered candidate that meets it, so a stale earlier discovery
+ *   (an unlinked Homebrew keg, say) can't hold back lossless archives
+ *   (CAN-10194); it stays selected when no candidate does.
  * - `optional` (every other platform): Git is not required; only an override
  *   is validated.
  */

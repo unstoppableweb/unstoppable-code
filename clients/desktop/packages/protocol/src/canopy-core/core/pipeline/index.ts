@@ -8,4 +8,5 @@ export * from './schedules';
 export * from './shared';
 export * from './cloud-run-start';
 export * from './definition-revisions';
+export * from './projects';
 export * from './packages';

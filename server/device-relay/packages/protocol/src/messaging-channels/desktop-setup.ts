@@ -133,12 +133,6 @@ export const MESSAGING_DESKTOP_SETUP_REFUSALS = [
 export type MessagingDesktopSetupRefusal =
   (typeof MESSAGING_DESKTOP_SETUP_REFUSALS)[number];
 
-export const messagingDesktopSetupRefusalResponseSchema = z.strictObject({
-  error: z.enum(MESSAGING_DESKTOP_SETUP_REFUSALS),
-  /** The same code, where the desktop cloud client reads it (`serverCode`). */
-  code: z.enum(MESSAGING_DESKTOP_SETUP_REFUSALS),
-});
-
 /**
  * Why setting this computer up for a channel did not finish, as desktop
  * main reports it to the settings section (the desktop's own reasons and

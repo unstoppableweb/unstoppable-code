@@ -506,20 +506,50 @@ describe('delegation host ports (CAN-9184)', () => {
       .sort();
   }
 
-  async function sourceFiles(directory: string): Promise<string[]> {
+  // The scan covers about 9,000 files; one-at-a-time reads exceeded Jest's
+  // 5 s timeout on CI runners (CAN-10245), so reads run in a bounded pool.
+  const IO_CONCURRENCY = 32;
+
+  async function mapConcurrently<T, R>(
+    items: readonly T[],
+    map: (item: T) => Promise<R>,
+  ): Promise<R[]> {
+    const results: R[] = [];
+    let next = 0;
+    async function worker(): Promise<void> {
+      while (next < items.length) {
+        const index = next++;
+        results[index] = await map(items[index]);
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(IO_CONCURRENCY, items.length) }, worker),
+    );
+    return results;
+  }
+
+  async function sourceFiles(roots: readonly string[]): Promise<string[]> {
     const { readdir } = await import('node:fs/promises');
     const nodePath = await import('node:path');
     const files: string[] = [];
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const path = nodePath.join(directory, entry.name);
-      if (entry.isDirectory()) {
-        if (!SKIPPED_DIRECTORIES.has(entry.name))
-          files.push(...(await sourceFiles(path)));
-      } else if (
-        /\.tsx?$/.test(entry.name) &&
-        !/\.(d|test)\.tsx?$/.test(entry.name)
-      )
-        files.push(path);
+    let directories = [...roots];
+    while (directories.length > 0) {
+      const listings = await mapConcurrently(directories, async (directory) =>
+        (await readdir(directory, { withFileTypes: true })).map((entry) => ({
+          entry,
+          path: nodePath.join(directory, entry.name),
+        })),
+      );
+      directories = [];
+      for (const { entry, path } of listings.flat()) {
+        if (entry.isDirectory()) {
+          if (!SKIPPED_DIRECTORIES.has(entry.name)) directories.push(path);
+        } else if (
+          /\.tsx?$/.test(entry.name) &&
+          !/\.(d|test)\.tsx?$/.test(entry.name)
+        )
+          files.push(path);
+      }
     }
     return files;
   }
@@ -717,24 +747,29 @@ describe('delegation host ports (CAN-9184)', () => {
     // The daemon's installer, which installs the ports at startup and
     // releases them on stop (CAN-9199 S0a).
     allowed.add(nodePath.join(repo, 'apps/core-daemon/src/chat-host-ports.ts'));
-    const offenders: string[] = [];
-    for (const directory of roots)
-      for (const file of await sourceFiles(directory)) {
-        if (allowed.has(file)) continue;
+    const candidates = (await sourceFiles(roots)).filter(
+      (file) => !allowed.has(file),
+    );
+    const offenders = (
+      await mapConcurrently(candidates, async (file) => {
         const text = await readFile(file, 'utf8');
-        for (const match of text.matchAll(
-          /['"]@canopy\/core-runtime\/node\/chat\/delegation\/([\w-]+)['"]/g,
-        ))
-          if (
-            moved.has(match[1]) &&
-            !DESKTOP_ORIGINS[match[1]]?.consumers.includes(
-              nodePath.relative(repo, file).split(nodePath.sep).join('/'),
-            )
+        const relative = nodePath
+          .relative(repo, file)
+          .split(nodePath.sep)
+          .join('/');
+        return [
+          ...text.matchAll(
+            /['"]@canopy\/core-runtime\/node\/chat\/delegation\/([\w-]+)['"]/g,
+          ),
+        ]
+          .filter(
+            (match) =>
+              moved.has(match[1]) &&
+              !DESKTOP_ORIGINS[match[1]]?.consumers.includes(relative),
           )
-            offenders.push(
-              `${nodePath.relative(repo, file).split(nodePath.sep).join('/')}: ${match[1]}`,
-            );
-      }
+          .map((match) => `${relative}: ${match[1]}`);
+      })
+    ).flat();
     expect(offenders).toEqual([]);
   });
 

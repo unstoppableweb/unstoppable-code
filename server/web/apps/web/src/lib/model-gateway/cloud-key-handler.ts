@@ -13,6 +13,7 @@ import { resolvePersonalGatewayScope } from './service';
 const saveSchema = z.object({
   apiKey: z.string().trim().min(1).max(4096),
   expectedBaseUrl: z.string().max(MODEL_GATEWAY_MAX_BASE_URL_LENGTH).optional(),
+  expectedGatewayId: z.uuid().optional(),
 });
 
 /** GET/PUT/DELETE the caller's cloud key. Responses carry status only; the body is never logged. */
@@ -38,6 +39,7 @@ export async function handleCloudKey(
         organizationId,
         input.data.apiKey,
         input.data.expectedBaseUrl,
+        input.data.expectedGatewayId,
       );
     } else if (request.method === 'DELETE') {
       status = await removeCloudGatewayKey(auth.user, organizationId);

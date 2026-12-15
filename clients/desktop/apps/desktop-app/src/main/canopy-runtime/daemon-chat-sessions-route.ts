@@ -184,7 +184,7 @@ export async function readDaemonChatSessionContextUsage(
   );
 }
 
-/** `chat:destroy-session` under the daemon route; false in process. */
+/** Returns false when session destruction is routed in process. */
 export async function destroyDaemonChatSession(
   target: Target,
   options: ChatSessionsRouteOptions = {},

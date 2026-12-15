@@ -22,12 +22,19 @@ import type {
 
 /**
  * The originating caller of a plugin write (CAN-9911), resolved by the
- * handlers from the validated wire `origin`: one of main's windows or a paired
- * Remote Control device, never main's own session. It carries no grants; a
+ * handlers from the validated wire origin. An external import can run
+ * in main without a window or paired device. It carries no grants. A
  * host maps `kind` to its own policy (a window acts as this computer's user, a
  * remote device under its pairing) and never widens authority from it.
  */
 export type PluginWriteOriginatingCaller =
+  | {
+      readonly kind: 'main';
+      readonly strict: boolean;
+      readonly principalId: string;
+      readonly clientInstanceId: string;
+      readonly authorityId: string;
+    }
   | {
       readonly kind: 'window';
       readonly principalId: string;

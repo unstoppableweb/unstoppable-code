@@ -5,6 +5,7 @@ import {
   type InstalledItemRef,
 } from '@canopy/protocol/installed-items';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
+import type { MarketplaceInfo } from '@canopy/execution-engine/types/plugins';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { loadMarketplacesCacheOnly } from '../plugins/plugin-service';
 import { readClaudeDisabledInstalledPlugins } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
@@ -61,46 +62,11 @@ export async function readInstalledItemPolicy(
   const marketplaces = catalogAvailable
     ? (catalog.data?.marketplaces ?? [])
     : [];
-  const codexMarketplaces = marketplaces.filter((marketplace) =>
-    marketplace.plugins.some((plugin) => plugin.facets?.codex),
-  );
-  const codex =
-    codexMarketplaces.length > 0
-      ? await withOptionalCodex(listCodexPlugins)
-      : null;
+  const codex = await readCodexDisabledPluginRefs(marketplaces);
   if (codex) {
-    if (
-      hasTrackedCodexLoadError(
-        codex.marketplaceLoadErrors,
-        trackedCodexMarketplaces(codexMarketplaces, codex.marketplaces),
-      )
-    )
-      throw new Error('Codex installed plugin state is unavailable.');
-    for (const marketplace of codexMarketplaces) {
-      const provider = marketplace.providerStatus.codex;
-      const matches = codex.marketplaces.filter((entry) =>
-        provider.marketplacePath
-          ? entry.path === provider.marketplacePath
-          : entry.name === (provider.marketplaceName ?? marketplace.name),
-      );
-      if (matches.length > 1)
-        throw new Error('Codex marketplace identity is ambiguous.');
-      for (const plugin of marketplace.plugins) {
-        if (
-          matches[0]?.plugins.some(
-            (native) =>
-              native.installed &&
-              !native.enabled &&
-              native.name.toLowerCase() === plugin.name.toLowerCase(),
-          )
-        )
-          refs.push({
-            kind: 'plugin',
-            marketplaceId: marketplace.id,
-            pluginName: plugin.name.toLowerCase(),
-          });
-      }
-    }
+    refs.push(
+      ...codex.map((ref): InstalledItemRef => ({ kind: 'plugin', ...ref })),
+    );
     const latest = await loadMarketplacesCacheOnly();
     catalogAvailable = latest.success && latest.data !== undefined;
   }
@@ -123,4 +89,53 @@ export async function readInstalledItemPolicy(
       (ref.kind === 'plugin' && !catalogAvailable) ||
       disabled.has(installedItemKey(canonical(ref))),
   };
+}
+
+/**
+ * Plugins Codex itself reports installed but disabled, for the catalog
+ * marketplaces Codex serves; null when no marketplace is Codex's or Codex
+ * isn't available. Throws when Codex's plugin state can't be read.
+ */
+export async function readCodexDisabledPluginRefs(
+  marketplaces: readonly MarketplaceInfo[],
+): Promise<Array<{ marketplaceId: string; pluginName: string }> | null> {
+  const codexMarketplaces = marketplaces.filter((marketplace) =>
+    marketplace.plugins.some((plugin) => plugin.facets?.codex),
+  );
+  if (codexMarketplaces.length === 0) return null;
+  const codex = await withOptionalCodex(listCodexPlugins);
+  if (!codex) return null;
+  if (
+    hasTrackedCodexLoadError(
+      codex.marketplaceLoadErrors,
+      trackedCodexMarketplaces(codexMarketplaces, codex.marketplaces),
+    )
+  )
+    throw new Error('Codex installed plugin state is unavailable.');
+  const refs: Array<{ marketplaceId: string; pluginName: string }> = [];
+  for (const marketplace of codexMarketplaces) {
+    const provider = marketplace.providerStatus.codex;
+    const matches = codex.marketplaces.filter((entry) =>
+      provider.marketplacePath
+        ? entry.path === provider.marketplacePath
+        : entry.name === (provider.marketplaceName ?? marketplace.name),
+    );
+    if (matches.length > 1)
+      throw new Error('Codex marketplace identity is ambiguous.');
+    for (const plugin of marketplace.plugins) {
+      if (
+        matches[0]?.plugins.some(
+          (native) =>
+            native.installed &&
+            !native.enabled &&
+            native.name.toLowerCase() === plugin.name.toLowerCase(),
+        )
+      )
+        refs.push({
+          marketplaceId: marketplace.id,
+          pluginName: plugin.name.toLowerCase(),
+        });
+    }
+  }
+  return refs;
 }

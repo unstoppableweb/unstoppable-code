@@ -15,6 +15,7 @@ import {
   type CanopyErrorPayload,
 } from '../errors';
 import type { CanopyOperationCode } from '../names';
+import { WorkerGitRemoteDeviceOriginSchema } from './git-checkout-writes';
 
 const ID = z.string().min(1).max(512);
 const VERSION = z.string().min(1).max(512);
@@ -26,6 +27,28 @@ const KeyedMetaSchema = CanopyRequestMetadataSchema.extend({
 
 /** Wakes a sleeping cloud sandbox (CAN-6114); a local root is always awake. */
 const WAKE = z.boolean().optional();
+
+/**
+ * `worker.filesystem.file.write` revision 3 and `directory.create` revision 2
+ * (CAN-9912): the request may name the paired Remote Control device it was
+ * sent for. A host advertises them only when its guard admits that origin.
+ * File write revision 3 also keeps revision 2's shared replace lock.
+ */
+export const WORKER_FILESYSTEM_FILE_WRITE_BRIDGE_ORIGIN_REVISION = 3;
+export const WORKER_FILESYSTEM_DIRECTORY_CREATE_BRIDGE_ORIGIN_REVISION = 2;
+
+/**
+ * The paired controller a routed save or create was sent for (CAN-9912), the
+ * same shape a routed file revert names. Main fills it from the IPC sender it
+ * resolved to that device's bridge, never from renderer input. The daemon
+ * admits it only from a session holding `worker.filesystem.bridgeOrigin`. It
+ * names a caller and carries no grants.
+ */
+export const WorkerFilesystemRemoteDeviceOriginSchema =
+  WorkerGitRemoteDeviceOriginSchema;
+export type WorkerFilesystemRemoteDeviceOrigin = z.output<
+  typeof WorkerFilesystemRemoteDeviceOriginSchema
+>;
 
 /** The scope `directory.create` and `entry.copy` take: no execution ids. */
 const CreateScopeSchema = CanopyWorkspaceScopeSchema.pick({
@@ -43,6 +66,8 @@ const FileWriteBase = {
   content: z.string().max(16_777_216).nullable().optional(),
   sourceArtifactId: z.string().nullable().optional(),
   executable: z.boolean().optional(),
+  /** Revision 3: the paired controller this write was sent for. */
+  origin: WorkerFilesystemRemoteDeviceOriginSchema.optional(),
   _meta: KeyedMetaSchema,
 };
 
@@ -82,6 +107,8 @@ export const WorkerFilesystemDirectoryCreateParamsSchema = z.strictObject({
   createParents: z.boolean(),
   expectedAbsent: z.literal(true),
   wake: WAKE,
+  /** Revision 2: the paired controller this create was sent for. */
+  origin: WorkerFilesystemRemoteDeviceOriginSchema.optional(),
   _meta: KeyedMetaSchema,
 });
 
@@ -253,7 +280,8 @@ export type WorkerFilesystemEntryCopyErrorCode =
 /**
  * The `worker.filesystem.file.write` codes: the catalog's three, then the
  * path and root codes `directory.create` declares, plus `root.excluded`
- * (CAN-4100). A host emits only those it checks.
+ * (CAN-4100) and the daemon's paired-origin refusal (CAN-9912). A host emits
+ * only those it checks.
  */
 export const WORKER_FILESYSTEM_FILE_WRITE_ERROR_CODES = [
   'worker.filesystem.file.invalidState',
@@ -264,6 +292,7 @@ export const WORKER_FILESYSTEM_FILE_WRITE_ERROR_CODES = [
   'worker.filesystem.path.escape',
   'worker.filesystem.split.locked',
   'worker.filesystem.root.excluded',
+  'worker.filesystem.write.callerRefused',
 ] as const;
 
 export type WorkerFilesystemFileWriteErrorCode =
@@ -271,7 +300,8 @@ export type WorkerFilesystemFileWriteErrorCode =
 
 /**
  * The `worker.filesystem.directory.create` codes: the catalog's six, then
- * `root.excluded` for the desktop host's other-root guard (CAN-4100).
+ * `root.excluded` for the desktop host's other-root guard (CAN-4100), then
+ * the daemon's paired-origin refusal (CAN-9912).
  */
 export const WORKER_FILESYSTEM_DIRECTORY_CREATE_ERROR_CODES = [
   'worker.filesystem.root.notFound',
@@ -281,6 +311,7 @@ export const WORKER_FILESYSTEM_DIRECTORY_CREATE_ERROR_CODES = [
   'worker.filesystem.symlink.rejected',
   'worker.filesystem.split.locked',
   'worker.filesystem.root.excluded',
+  'worker.filesystem.write.callerRefused',
 ] as const;
 
 export type WorkerFilesystemDirectoryCreateErrorCode =

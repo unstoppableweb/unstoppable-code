@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import {
@@ -25,11 +26,14 @@ export type PluginCacheRootDigests = Partial<
   Record<WorkerCatalogCacheRoot, string>
 >;
 
-/** A path-named value outside every admitted root: the document is not published. */
+/**
+ * A path-named value outside every admitted root: the document is not
+ * published. `field` names the value for logs; the message never does.
+ */
 export class PluginCachePathOutsideRootsError extends Error {
   public constructor(public readonly field: string) {
     super(
-      `Couldn't save the plugin catalog because ${field} is outside the folders the background service can write for. The existing file hasn't changed.`,
+      "Couldn't save the plugin catalog because one of its folders is outside the folders the background service can write for. The existing file hasn't changed.",
     );
     this.name = 'PluginCachePathOutsideRootsError';
   }
@@ -47,6 +51,29 @@ export interface PluginCacheProjectionOptions {
   readonly roots: PluginCacheRootPaths;
   /** Defaults to the running host's path flavor. */
   readonly pathApi?: path.PlatformPath;
+}
+
+/**
+ * Where `value` really is: the real location of its longest existing
+ * prefix, with the rest of the path after it. Null when no prefix resolves.
+ */
+function realLocation(
+  value: string,
+  realpath: (value: string) => string,
+  pathApi: path.PlatformPath,
+): string | null {
+  let prefix = value;
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      return pathApi.join(realpath(prefix), ...rest);
+    } catch {
+      const parent = pathApi.dirname(prefix);
+      if (parent === prefix) return null;
+      rest.unshift(pathApi.basename(prefix));
+      prefix = parent;
+    }
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -159,10 +186,24 @@ function isAbsoluteAnywhere(value: string): boolean {
   );
 }
 
-/** Canonical comparison spelling of a root; win32 compares case-insensitively. */
+/** This host's file system, only for its own path flavor. */
+function hostRealpath(
+  pathApi: path.PlatformPath,
+): ((value: string) => string) | null {
+  return pathApi === path ? realpathSync.native : null;
+}
+
+/**
+ * Canonical comparison spelling of a root: where it really is, so a caller
+ * and the daemon that spell one folder differently (`/var` and
+ * `/private/var`) attest the same root. win32 compares case-insensitively.
+ */
 function rootSpelling(root: string, pathApi: path.PlatformPath): string {
   const resolved = pathApi.resolve(root);
-  return pathApi === path.win32 ? resolved.toLowerCase() : resolved;
+  const realpath = hostRealpath(pathApi);
+  const located =
+    (realpath && realLocation(resolved, realpath, pathApi)) ?? resolved;
+  return pathApi === path.win32 ? located.toLowerCase() : located;
 }
 
 /** The digest a caller attests for one of its own roots. */
@@ -202,11 +243,25 @@ export function projectPluginCacheHostPaths(
   options: PluginCacheProjectionOptions,
 ): { readonly document: unknown; readonly used: PluginCacheRootDigests } {
   const pathApi = options.pathApi ?? path;
+  const realpath = hostRealpath(pathApi);
+  const real = (value: string): string | null =>
+    realpath === null ? null : realLocation(value, realpath, pathApi);
+  // A root is matched as this host spells it and where it really is: a
+  // provider may report a path under either (on macOS `/var` and `/tmp` are
+  // symlinks into `/private`). Both name the same folder, so neither widens
+  // what the background service may write.
   const roots = WORKER_CATALOG_CACHE_ROOTS.flatMap((root) => {
-    const spelling = options.roots[root];
-    return spelling === undefined || spelling === ''
-      ? []
-      : [{ root, spelling: pathApi.resolve(spelling) }];
+    const configured = options.roots[root];
+    if (configured === undefined || configured === '') return [];
+    const spelling = pathApi.resolve(configured);
+    const digest = pluginCacheRootDigest(spelling, pathApi);
+    const located = real(spelling);
+    return [
+      { root, spelling, digest, alias: false },
+      ...(located !== null && located !== spelling
+        ? [{ root, spelling: located, digest, alias: true }]
+        : []),
+    ];
   }).sort((left, right) => right.spelling.length - left.spelling.length);
   const used: PluginCacheRootDigests = {};
   const visit = (node: unknown, key: string | null, at: string): unknown => {
@@ -223,35 +278,57 @@ export function projectPluginCacheHostPaths(
       if (!pathApi.isAbsolute(hostPath))
         throw new PluginCachePathOutsideRootsError(at);
       const candidate = pathApi.resolve(hostPath);
-      for (const { root, spelling } of roots) {
-        const relative = relativeInside(spelling, candidate, pathApi);
-        if (
-          relative === null ||
-          (source !== null && !decodedInside(spelling, hostPath, pathApi))
-        )
-          continue;
-        used[root] = pluginCacheRootDigest(spelling, pathApi);
-        // The literal text after the root, when the value spells the root
-        // as this host does; otherwise the normalized form is all there is.
-        const tail =
-          source === null
-            ? literalTail(node, spelling, pathApi)
-            : literalTail(
-                node.slice(`file://${source.authority}`.length),
-                rootSourceText(spelling, pathApi),
-                pathApi,
-              );
-        return {
-          $hostPath: {
-            root,
-            path: relative,
-            ...(source !== null && { url: true }),
-            ...(tail !== null && {
-              spelling: { authority: source?.authority ?? '', tail },
-            }),
-          },
-        };
-      }
+      const reference = (
+        target: string,
+        text: string,
+      ): Record<string, unknown> | null => {
+        for (const { root, spelling, digest, alias } of roots) {
+          const relative = relativeInside(spelling, target, pathApi);
+          if (
+            relative === null ||
+            (source !== null && !decodedInside(spelling, hostPath, pathApi))
+          )
+            continue;
+          used[root] = digest;
+          // The literal text after the root, as this host spells it or where
+          // it really is (`located`), so the host restores the same spelling:
+          // install status matches a facet to its listing by exact path.
+          const tail =
+            source === null
+              ? literalTail(text, spelling, pathApi)
+              : literalTail(
+                  text.slice(`file://${source.authority}`.length),
+                  rootSourceText(spelling, pathApi),
+                  pathApi,
+                );
+          return {
+            $hostPath: {
+              root,
+              path: relative,
+              ...(source !== null && { url: true }),
+              ...(tail !== null && {
+                spelling: {
+                  authority: source?.authority ?? '',
+                  tail,
+                  ...(alias && { located: true }),
+                },
+              }),
+            },
+          };
+        }
+        return null;
+      };
+      const projected = reference(candidate, node);
+      if (projected !== null) return projected;
+      // A plain path spelled through a symlink outside every root is matched,
+      // and restored, where it really is. A `file:` source keeps the
+      // spelling it was given.
+      const located = source === null ? real(candidate) : null;
+      const relocated =
+        located !== null && located !== candidate
+          ? reference(located, located)
+          : null;
+      if (relocated !== null) return relocated;
       throw new PluginCachePathOutsideRootsError(at);
     }
     if (Array.isArray(node))
@@ -271,7 +348,7 @@ function readReference(value: Record<string, unknown>): {
   root: WorkerCatalogCacheRoot;
   path: string;
   url: boolean;
-  spelling: { authority: string; tail: string } | null;
+  spelling: { authority: string; tail: string; located: boolean } | null;
 } | null {
   const reference = value.$hostPath;
   if (!isRecord(reference)) return null;
@@ -288,7 +365,11 @@ function readReference(value: Record<string, unknown>): {
           spelling !== null &&
           typeof spelling.authority === 'string' &&
           typeof spelling.tail === 'string'
-            ? { authority: spelling.authority, tail: spelling.tail }
+            ? {
+                authority: spelling.authority,
+                tail: spelling.tail,
+                located: spelling.located === true,
+              }
             : null,
       }
     : null;
@@ -335,12 +416,20 @@ export function resolvePluginCacheHostPaths(
       if (relativeInside(base, resolved, pathApi) === null)
         throw new PluginCachePathReferenceError(`${at} escapes its folder.`);
       const { spelling } = reference;
+      // A `located` spelling follows where this root really is: the same
+      // folder, so it reaches nothing the root doesn't.
+      const realpath = hostRealpath(pathApi);
+      const spelled =
+        spelling?.located === true && realpath !== null
+          ? (realLocation(base, realpath, pathApi) ?? base)
+          : base;
       // A literal spelling must name this same confined path, and a `file:`
       // source must stay confined however Git reads it.
-      const literal = spelling === null ? resolved : `${base}${spelling.tail}`;
+      const literal =
+        spelling === null ? resolved : `${spelled}${spelling.tail}`;
       if (
-        pathApi.resolve(literal) !== resolved ||
-        (reference.url && !decodedInside(base, literal, pathApi)) ||
+        pathApi.resolve(literal) !== pathApi.join(spelled, ...segments) ||
+        (reference.url && !decodedInside(spelled, literal, pathApi)) ||
         (spelling !== null &&
           (spelling.tail.includes('\0') ||
             (!reference.url && spelling.authority !== '')))
@@ -351,7 +440,7 @@ export function resolvePluginCacheHostPaths(
       if (!reference.url) return literal;
       return spelling === null
         ? fileSourceText(resolved, pathApi)
-        : `file://${spelling.authority}${rootSourceText(base, pathApi)}${spelling.tail}`;
+        : `file://${spelling.authority}${rootSourceText(spelled, pathApi)}${spelling.tail}`;
     }
     const next: Record<string, unknown> = {};
     for (const [child, entry] of Object.entries(node))

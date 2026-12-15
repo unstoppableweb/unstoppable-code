@@ -29,6 +29,7 @@ import {
 import { backfillMemoryScope } from '@canopy/memory-store/backfill';
 import { runWithMemoryDataDir } from '@canopy/memory-store/bot-memory-paths';
 import { parseMemoryDocument } from '@canopy/memory-store/document-parser';
+import { backfillMemoryScopeBeforeRead } from '@canopy/memory-store/edit-coordination';
 import { updateLocalMemoryFile } from '@canopy/memory-store/explorer';
 import {
   LocalMemoryWriteAdmissionError,
@@ -1059,7 +1060,6 @@ async function seedSnapshotFixture(
   );
 }
 
-// Covers core.memory.snapshot.restore invoked via the local-memory:restore-snapshot IPC path.
 posix('the daemon memory snapshot restore (CAN-9910 M2a)', () => {
   let dataRoot: string;
   let runtime: ReturnType<typeof createRuntimeProfileGraph>;
@@ -1568,6 +1568,32 @@ jest.mock('../main/canopy-runtime/electron-daemon-access', () => ({
     };
   },
 }));
+/**
+ * CAN-9913: Jest keeps every `jest.doMock` factory and every test function,
+ * and with them the describe scope they were written in, until this file
+ * ends. A describe that loads an isolated module registry assigns this to the
+ * variables holding that registry's modules once its tests are done, so the
+ * registry can be collected. Nothing reads them after that.
+ */
+const RELEASED: never = undefined as never;
+/**
+ * CAN-9913: called first in a describe that loads isolated module registries.
+ * Once its tests are done it drops what would keep those registries alive
+ * until this file ends: the calls its mocks recorded (their arguments include
+ * the isolated modules' callbacks; implementations stay), and the connection
+ * disposal listeners its isolated routes added to the shared access mock,
+ * which an isolated registry reuses from the file's own registry.
+ */
+function releaseIsolatedRegistriesAfterAll(): void {
+  let listenersBefore = 0;
+  beforeAll(() => {
+    listenersBefore = mockDisposeListeners.length;
+  });
+  afterAll(() => {
+    mockDisposeListeners.splice(listenersBefore);
+    jest.clearAllMocks();
+  });
+}
 // CAN-9913 PR 7.11y: the fail-closed cases latch the daemon and watch the
 // fallback telemetry; every other case keeps an unlatched daemon.
 let mockLatched = false;
@@ -1919,6 +1945,7 @@ import type * as DesktopSharedTypes from '@canopy/desktop-shared/types';
 import type * as CoreMemoryMaintenanceAdapter from '../main/canopy-runtime/core-memory-maintenance-adapter';
 
 describe('memory Explorer fails closed on a daemon outage for local windows (CAN-9913 PR 7.11y)', () => {
+  releaseIsolatedRegistriesAfterAll();
   const target = { scope: 'user' } as const;
   const mockQuery = jest.fn();
   type Fallback = () => Promise<never>;
@@ -2386,6 +2413,7 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
   );
 
   describe('local-memory IPC handlers pass failClosed by sender', () => {
+    releaseIsolatedRegistriesAfterAll();
     type Handler = (event: unknown, value: unknown) => Promise<unknown>;
     const handlers = new Map<string, Handler>();
     let routing: Promise<void> = Promise.resolve();
@@ -2396,9 +2424,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       readDocument: jest.fn(() => Promise.resolve({})),
       mutateItem: jest.fn(() => Promise.resolve({})),
       deleteDocument: jest.fn(() => Promise.resolve()),
-      restoreSnapshot: jest.fn(() =>
-        Promise.resolve({ status: 'restored', previousSnapshotId: null }),
-      ),
       consolidateNow: jest.fn(() => Promise.resolve({ recorded: false })),
       rebuild: jest.fn(() => Promise.resolve({ status: 'completed' })),
     };
@@ -2410,9 +2435,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
         Promise.resolve({ reason: null, consolidation: {} }),
       ),
     };
-    const listSnapshotsInDaemon = jest.fn(() =>
-      Promise.resolve({ revision: 'b'.repeat(64), snapshots: [] }),
-    );
     let replica = false;
     const routeSpies = {
       listMemoryDocumentsInDaemon: jest.fn(() =>
@@ -2424,9 +2446,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       updateMemoryItemInDaemon: jest.fn(() => Promise.resolve({})),
       deleteMemoryItemInDaemon: jest.fn(() => Promise.resolve({})),
       readMemoryConsolidationStatusInDaemon: jest.fn(() => Promise.resolve({})),
-      restoreMemorySnapshotInDaemon: jest.fn(() =>
-        Promise.resolve({ status: 'restored', previousSnapshotId: null }),
-      ),
     };
     const mockBridgeSender = jest.fn<string | null, [unknown]>(() => null);
     let register: typeof LocalMemoryIpc.registerLocalMemoryHandlers;
@@ -2437,12 +2456,10 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       '../main/memory/local/memory-store',
       '../main/memory/local/replica-hooks',
       '../main/memory/local/change-events',
-      '../main/memory/local/edit-coordination',
       '../main/remote-control/host/bridge-window',
       '../main/services/labs-experiments-runtime',
       '../main/bots/gate',
       '../main/lib/daemon-memory-explorer-route',
-      '../main/lib/daemon-memory-maintenance-read-route',
       '../main/lib/daemon-memory-consolidation-run-route',
       '../main/memory/local/usage',
       '@canopy/memory-store/memory-replacement-files',
@@ -2488,9 +2505,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
           watchBotLocalMemoryScope: jest.fn(),
           watchLocalMemoryScope: jest.fn(),
         }));
-        jest.doMock('../main/memory/local/edit-coordination', () => ({
-          backfillMemoryScopeBeforeRead: (): Promise<void> => Promise.resolve(),
-        }));
         jest.doMock('../main/remote-control/host/bridge-window', () => ({
           resolveRemoteBridgeSender: (sender: unknown): string | null =>
             mockBridgeSender(sender),
@@ -2507,9 +2521,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
           '../main/lib/daemon-memory-explorer-route',
           () => routeSpies,
         );
-        jest.doMock('../main/lib/daemon-memory-maintenance-read-route', () => ({
-          listMemorySnapshotsInDaemon: listSnapshotsInDaemon,
-        }));
         jest.doMock('../main/memory/local/usage', () => ({
           readUsage: readUsageSpy,
           usageEntryFor: (): undefined => undefined,
@@ -2528,6 +2539,9 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
     });
     afterAll(() => {
       for (const path of MOCKED) jest.dontMock(path);
+      handlers.clear();
+      register = RELEASED;
+      channels = RELEASED;
     });
 
     const request = {
@@ -2537,7 +2551,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       revision: 'a'.repeat(64),
       text: 't',
       body: 'b',
-      snapshotId: 's-1',
     };
 
     // CAN-9910 PR2: an account replica's manual consolidation and rebuild
@@ -2638,7 +2651,7 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
     });
 
     // CAN-9910 PR1: an account replica is core-daemon's for every sender.
-    // Main sends each Explorer call and restore there and never reruns one in
+    // Main sends each Explorer call there and never reruns one in
     // process, so it writes no replica document itself.
     it.each([
       ['localMemoryList', 'listMemoryDocumentsInDaemon'],
@@ -2647,7 +2660,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       ['localMemoryDeleteItem', 'deleteMemoryItemInDaemon'],
       ['localMemoryUpdateFile', 'writeMemoryDocumentInDaemon'],
       ['localMemoryDeleteFile', 'deleteMemoryDocumentInDaemon'],
-      ['localMemoryRestoreSnapshot', 'restoreMemorySnapshotInDaemon'],
       // CAN-9910 PR2: a replica's status too.
       [
         'localMemoryConsolidationStatus',
@@ -2678,10 +2690,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
           for (const fn of Object.values(storeSpies))
             expect(fn).not.toHaveBeenCalled();
           expect(writeReplica).not.toHaveBeenCalled();
-          if (channel === 'localMemoryRestoreSnapshot')
-            expect(calls[0]?.[1]).toMatchObject({
-              expectedRevision: 'b'.repeat(64),
-            });
         } finally {
           replica = false;
           mockBridgeSender.mockReturnValue(null);
@@ -2722,20 +2730,12 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
         'localMemoryConsolidationStatus',
         'readMemoryConsolidationStatusInDaemon',
       ],
-      ['localMemoryRestoreSnapshot', 'restoreMemorySnapshotInDaemon'],
     ];
 
     it.each(
       cases.flatMap(([channel, spy]) => [
         [channel, 'this computer’s window', null, true, spy] as const,
-        // CAN-9910 M-1: a restore is the daemon's for a bridge too.
-        [
-          channel,
-          'a Remote Control bridge',
-          'device-1',
-          channel === 'localMemoryRestoreSnapshot',
-          spy,
-        ] as const,
+        [channel, 'a Remote Control bridge', 'device-1', false, spy] as const,
       ]),
     )(
       '%s from %s (bridge %s): failClosed=%s',
@@ -2757,8 +2757,8 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       },
     );
 
-    // CAN-9910 M-1 (Ruling 06:42 OQ-2): a device-local consolidate, rebuild
-    // or restore from a Remote Control bridge goes to the daemon fail closed,
+    // CAN-9910 M-1 (Ruling 06:42 OQ-2): a device-local consolidate or rebuild
+    // from a Remote Control bridge goes to the daemon fail closed,
     // and the route's in-process fallback refuses as unavailable, never
     // retried: main has no in-process run left for these.
     it.each([
@@ -2768,11 +2768,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
         consolidationSpies,
       ],
       ['localMemoryRebuild', 'rebuildMemoryInDaemon', consolidationSpies],
-      [
-        'localMemoryRestoreSnapshot',
-        'restoreMemorySnapshotInDaemon',
-        routeSpies,
-      ],
     ] as const)(
       'M-1: %s from a Remote Control bridge is fail closed with no in-process fallback',
       async (channel, spy, spies) => {
@@ -2811,6 +2806,7 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
   // preload's decoding; only electron's ipcMain and the in-process store are
   // stand-ins, so nothing below can resolve a refusal by itself.
   describe('local-memory IPC refusal through registerIpcHandler and the real route', () => {
+    releaseIsolatedRegistriesAfterAll();
     type Invoke = (event: unknown, value: unknown) => Promise<unknown>;
     const ipcHandlers = new Map<string, Invoke>();
     const local = { servedInProcess: true };
@@ -2828,9 +2824,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       writeDocument: jest.fn(() => Promise.resolve(local)),
       mutateItem: jest.fn(() => Promise.resolve(local)),
       deleteDocument: jest.fn(() => Promise.resolve()),
-      restoreSnapshot: jest.fn(() =>
-        Promise.resolve({ status: 'restored', previousSnapshotId: null }),
-      ),
       consolidationStatusInProcess: jest.fn(() => Promise.resolve(local)),
     };
     const mockIpcBridgeSender = jest.fn<string | null, [unknown]>(() => null);
@@ -2850,7 +2843,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       '../main/pipelines/daemon-pipeline-owner',
       '../main/memory/local/memory-store',
       '../main/memory/local/change-events',
-      '../main/memory/local/edit-coordination',
       '../main/remote-control/host/bridge-window',
       '../main/services/labs-experiments-runtime',
       '../main/bots/gate',
@@ -2919,9 +2911,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
           watchBotLocalMemoryScope: jest.fn(),
           watchLocalMemoryScope: jest.fn(),
         }));
-        jest.doMock('../main/memory/local/edit-coordination', () => ({
-          backfillMemoryScopeBeforeRead: (): Promise<void> => Promise.resolve(),
-        }));
         jest.doMock('../main/remote-control/host/bridge-window', () => ({
           resolveRemoteBridgeSender: (sender: unknown): string | null =>
             mockIpcBridgeSender(sender),
@@ -2965,6 +2954,12 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
     });
     afterAll(() => {
       for (const path of MOCKED) jest.dontMock(path);
+      ipcHandlers.clear();
+      register = RELEASED;
+      channels = RELEASED;
+      isolated = RELEASED;
+      ownerSession = RELEASED;
+      close = RELEASED;
     });
 
     let close: () => void = () => undefined;
@@ -2988,7 +2983,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       revision: 'a'.repeat(64),
       text: 't',
       body: 'b',
-      snapshotId: 's-1',
     };
     const consolidation = [
       ['localMemoryConsolidate', 'instruction', 'consolidateNow'],
@@ -3013,7 +3007,6 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       ['localMemoryDeleteFile', 'instruction', 'deleteDocument'],
       ['localMemoryUpdateItem', 'instruction', 'mutateItem'],
       ['localMemoryDeleteItem', 'instruction', 'mutateItem'],
-      ['localMemoryRestoreSnapshot', 'instruction', 'restoreSnapshot'],
     ];
 
     function invoke(
@@ -3156,12 +3149,11 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       },
     );
 
-    // CAN-9910 M-1: consolidate, rebuild and restore have no bridge
+    // CAN-9910 M-1: consolidate and rebuild have no bridge
     // fallback left; every other channel keeps it (Ruling 19:10).
     const m1Channels: ReadonlyArray<string> = [
       'localMemoryConsolidate',
       'localMemoryRebuild',
-      'localMemoryRestoreSnapshot',
     ];
     it.each(channelCases.filter(([channel]) => m1Channels.includes(channel)))(
       'M-1 outage: %s from a Remote Control bridge with a latched daemon decodes as unavailable / never; no dial, nothing in process',
@@ -4387,6 +4379,7 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
 });
 
 describe('CAN-9910 M1b daemon memory tools & scope events route', () => {
+  releaseIsolatedRegistriesAfterAll();
   beforeEach(() => {
     mockOs = 'linux';
     mockGet.mockReset();
@@ -4774,6 +4767,7 @@ describe('CAN-9910 M1b daemon memory tools & scope events route', () => {
 });
 
 describe('chat transcript learning host callback cancellation fences (CAN-9910 M2c)', () => {
+  releaseIsolatedRegistriesAfterAll();
   afterEach(() => {
     for (const moduleId of [
       '@canopy/core-runtime/node/agent/session',
@@ -4790,7 +4784,6 @@ describe('chat transcript learning host callback cancellation fences (CAN-9910 M
       '../main/canopy-runtime/electron-daemon-owner',
       '../main/canopy-runtime/electron-daemon-health',
       '../main/canopy-runtime/electron-daemon-access',
-      '../main/memory/local/consolidation-scheduler',
       '../main/memory/local/transcript-learning',
     ]) {
       jest.dontMock(moduleId);
@@ -5017,9 +5010,6 @@ describe('chat transcript learning host callback cancellation fences (CAN-9910 M
           accountId: null,
           signedInAccountId: currentAccountId,
         }),
-      }));
-      jest.doMock('../main/memory/local/consolidation-scheduler', () => ({
-        requestLocalMemoryConsolidation: jest.fn(() => Promise.resolve()),
       }));
       jest.doMock('../main/memory/local/transcript-learning', () => ({
         isScopeBindingCurrent: (): boolean => true,
@@ -5255,9 +5245,6 @@ describe('chat transcript learning host callback cancellation fences (CAN-9910 M
           signedInAccountId: 'acct-a',
         }),
       }));
-      jest.doMock('../main/memory/local/consolidation-scheduler', () => ({
-        requestLocalMemoryConsolidation: jest.fn(() => Promise.resolve()),
-      }));
       jest.doMock('../main/memory/local/transcript-learning', () => ({
         isScopeBindingCurrent: (): boolean => true,
         readChatLearningHostState: (): object => ({
@@ -5399,9 +5386,6 @@ describe('chat transcript learning host callback cancellation fences (CAN-9910 M
       jest.doMock('../main/canopy-runtime/electron-daemon-access', () => ({
         onElectronDaemonConnectionsDisposed: jest.fn(),
       }));
-      jest.doMock('../main/memory/local/consolidation-scheduler', () => ({
-        requestLocalMemoryConsolidation: jest.fn(() => Promise.resolve()),
-      }));
 
       const { createCoreMemoryAdapter } =
         await import('../main/canopy-runtime/core-memory-adapter');
@@ -5520,9 +5504,6 @@ describe('chat transcript learning host callback cancellation fences (CAN-9910 M
       }));
       jest.doMock('../main/memory/local/scope-resolver', () => ({
         resolveLocalMemoryScope: (): typeof resolvedScope => resolvedScope,
-      }));
-      jest.doMock('../main/memory/local/consolidation-scheduler', () => ({
-        requestLocalMemoryConsolidation: jest.fn(() => Promise.resolve()),
       }));
       jest.doMock('../main/memory/local/transcript-learning', () => ({
         isScopeBindingCurrent: (
@@ -5685,12 +5666,20 @@ describe('chat transcript learning host callback cancellation fences (CAN-9910 M
 });
 
 describe('memory file transient rename retries and conditional-write revalidation (CAN-9910)', () => {
+  releaseIsolatedRegistriesAfterAll();
   let dataRoot: string;
   let scopeDir: string;
   let runtime: ReturnType<typeof createRuntimeProfileGraph>;
 
   const errno = (code: string): NodeJS.ErrnoException =>
     Object.assign(new Error(`Simulated ${code}`), { code });
+
+  beforeAll(async () => {
+    // Memory-store containment needs main's data-root registration, which an
+    // earlier jest.resetModules() clears (main's consolidation task, removed
+    // by CAN-9910 O6, used to load it here).
+    await import('../main/lib/paths');
+  });
 
   beforeEach(async () => {
     dataRoot = await realpath(await mkdtemp(join(tmpdir(), 'can9910-retry-')));
@@ -6623,166 +6612,6 @@ describe('memory file transient rename retries and conditional-write revalidatio
     ).toContain('From another device.');
   });
 
-  it('guards consolidation archival retries against source edits, destination races, and recreated-source rollback', async () => {
-    const { runLocalMemoryConsolidation } =
-      await import('../main/memory/local/consolidation-task');
-    const fsPromises =
-      jest.requireActual<typeof NodeFsPromises>('node:fs/promises');
-    const realRename = fsPromises.rename;
-    const now = new Date(Date.UTC(2026, 4, 2, 12, 0, 0));
-
-    // 1. Source edited during archive rename backoff -> fails with ECHANGED,
-    //    preserves external edit, leaves `.consolidated/` empty, rolls back MEMORY.md.
-    const scope1 = join(scopeDir, 'consolidation-changed');
-    await mkdir(join(scope1, 'inbox'), { recursive: true });
-    await writeFile(join(scope1, 'MEMORY.md'), '# Initial Index\n', 'utf8');
-    const note1 = join(scope1, 'inbox', '2026-05-02-note-a.md');
-    const note1Original = '# Note A\n\nOriginal pending fact.\n';
-    const note1External = '# Note A\n\nUpdated during archive backoff.\n';
-    await writeFile(note1, note1Original, 'utf8');
-
-    let archiveAttempts1 = 0;
-    const spy1 = jest
-      .spyOn(fsPromises, 'rename')
-      .mockImplementation(async (oldPath, newPath): Promise<void> => {
-        if (String(oldPath) !== note1) return realRename(oldPath, newPath);
-        archiveAttempts1 += 1;
-        await writeFile(note1, note1External, 'utf8');
-        throw errno('EPERM');
-      });
-    try {
-      await expect(
-        runLocalMemoryConsolidation({
-          scopeDir: scope1,
-          model: 'claude-sonnet-4-6',
-          thinkingLevel: 'off',
-          snapshotBeforeWrite: false,
-          now,
-          generate: () =>
-            Promise.resolve({
-              memoryMd: '# Updated Index\n\n- Consolidated Note A\n',
-            }),
-        }),
-      ).rejects.toMatchObject({ code: 'ECHANGED' });
-    } finally {
-      spy1.mockRestore();
-    }
-    expect(archiveAttempts1).toBe(1);
-    expect(await readFile(note1, 'utf8')).toBe(note1External);
-    expect(await readFile(join(scope1, 'MEMORY.md'), 'utf8')).toBe(
-      '# Initial Index\n',
-    );
-    expect(await readdir(join(scope1, 'inbox', '.consolidated'))).toEqual([]);
-
-    // 2. Destination appears during archive rename backoff -> retry sees EEXIST
-    //    and selects the `-2.md` suffix without overwriting the existing archive.
-    const scope2 = join(scopeDir, 'consolidation-dest-race');
-    await mkdir(join(scope2, 'inbox'), { recursive: true });
-    await writeFile(join(scope2, 'MEMORY.md'), '# Initial Index\n', 'utf8');
-    const note2 = join(scope2, 'inbox', '2026-05-02-note-b.md');
-    await writeFile(note2, '# Note B\n\nPending fact.\n', 'utf8');
-    const existingArchive = '# Existing archived copy\n';
-
-    let archiveAttempts2 = 0;
-    let racedDestination = '';
-    const spy2 = jest
-      .spyOn(fsPromises, 'rename')
-      .mockImplementation(async (oldPath, newPath): Promise<void> => {
-        if (String(oldPath) !== note2) return realRename(oldPath, newPath);
-        archiveAttempts2 += 1;
-        if (archiveAttempts2 === 1) {
-          racedDestination = String(newPath);
-          await writeFile(racedDestination, existingArchive, 'utf8');
-          throw errno('EBUSY');
-        }
-        return realRename(oldPath, newPath);
-      });
-    try {
-      const res2 = await runLocalMemoryConsolidation({
-        scopeDir: scope2,
-        model: 'claude-sonnet-4-6',
-        thinkingLevel: 'off',
-        snapshotBeforeWrite: false,
-        now,
-        generate: () =>
-          Promise.resolve({
-            memoryMd: '# Updated Index\n\n- Consolidated Note B\n',
-          }),
-      });
-      expect(res2.status).toBe('success');
-    } finally {
-      spy2.mockRestore();
-    }
-    expect(archiveAttempts2).toBe(2);
-    expect(await readFile(racedDestination, 'utf8')).toBe(existingArchive);
-    const archivedNames2 = (
-      await readdir(join(scope2, 'inbox', '.consolidated'))
-    ).sort();
-    expect(archivedNames2).toHaveLength(2);
-    const suffixedArchive = archivedNames2.find((name) =>
-      name.endsWith('-2.md'),
-    );
-    expect(suffixedArchive).toBeDefined();
-    expect(
-      await readFile(
-        join(scope2, 'inbox', '.consolidated', suffixedArchive ?? ''),
-        'utf8',
-      ),
-    ).toContain('# Note B\n\nPending fact.\n');
-
-    // 3. Partial rollback when the first archived source path was recreated by
-    //    an editor preserves BOTH the recreated inbox note and the archived copy.
-    const scope3 = join(scopeDir, 'consolidation-rollback-recreated');
-    await mkdir(join(scope3, 'inbox'), { recursive: true });
-    await writeFile(join(scope3, 'MEMORY.md'), '# Initial Index\n', 'utf8');
-    const note3a = join(scope3, 'inbox', '2026-05-02-a-first.md');
-    const note3b = join(scope3, 'inbox', '2026-05-02-b-second.md');
-    await writeFile(note3a, '# First note\n', 'utf8');
-    await writeFile(note3b, '# Second note\n', 'utf8');
-    const recreatedFirst = '# Newly created at first path\n';
-
-    const spy3 = jest
-      .spyOn(fsPromises, 'rename')
-      .mockImplementation(async (oldPath, newPath): Promise<void> => {
-        if (String(oldPath) === note3b) {
-          // After note3a was archived, simulate an editor recreating note3a's
-          // path and modifying note3b so the second archive fails and triggers
-          // rollback.
-          await writeFile(note3a, recreatedFirst, 'utf8');
-          await writeFile(note3b, '# Second note edited\n', 'utf8');
-          throw errno('EPERM');
-        }
-        return realRename(oldPath, newPath);
-      });
-    try {
-      await expect(
-        runLocalMemoryConsolidation({
-          scopeDir: scope3,
-          model: 'claude-sonnet-4-6',
-          thinkingLevel: 'off',
-          snapshotBeforeWrite: false,
-          now,
-          generate: () =>
-            Promise.resolve({
-              memoryMd: '# Updated Index\n\n- Consolidated both\n',
-            }),
-        }),
-      ).rejects.toMatchObject({ code: 'ECHANGED' });
-    } finally {
-      spy3.mockRestore();
-    }
-    expect(await readFile(note3a, 'utf8')).toBe(recreatedFirst);
-    expect(await readFile(note3b, 'utf8')).toBe('# Second note edited\n');
-    const archived3 = await readdir(join(scope3, 'inbox', '.consolidated'));
-    expect(archived3).toHaveLength(1);
-    expect(
-      await readFile(
-        join(scope3, 'inbox', '.consolidated', archived3[0] ?? ''),
-        'utf8',
-      ),
-    ).toContain('# First note\n');
-  });
-
   it('preserves a visible copy when unlinking a retired source fails with EPERM during moveWithoutReplacing', async () => {
     const inboxDir = join(scopeDir, 'inbox');
     const consolidatedDir = join(inboxDir, '.consolidated');
@@ -7226,11 +7055,10 @@ import {
   LocalMemoryScopeLockLostError,
   LocalMemoryScopeLockTimeoutError,
 } from '@canopy/memory-store/scope-lock';
-import type * as ManualConsolidationTrigger from '../main/memory/local/manual-consolidation-trigger';
-import type * as ScopeResolver from '../main/memory/local/scope-resolver';
 import type * as RunTracker from '../main/memory/local/consolidation-run-tracker';
 
 describe('one snapshot restore implementation (CAN-9910 M2a)', () => {
+  releaseIsolatedRegistriesAfterAll();
   it('the consolidation run and snapshot restore share the same snapshot and verified-write code', () => {
     // Two copies would give two LocalMemoryScopeChangedError classes, and an
     // instanceof in one would miss the other's error.
@@ -7253,6 +7081,7 @@ describe('one snapshot restore implementation (CAN-9910 M2a)', () => {
 });
 
 describe('snapshot restore error mapping is typed (CAN-9910 M2a)', () => {
+  releaseIsolatedRegistriesAfterAll();
   it('maps restore error codes, not messages', () => {
     expect(
       wrapRestoreError(
@@ -7310,82 +7139,6 @@ describe('snapshot restore error mapping is typed (CAN-9910 M2a)', () => {
     expect(wrapRestoreError(lookalike).payload.kind).toBe('internal');
   });
 });
-
-posix(
-  'the restore fallback keeps the caller-held reservation (CAN-9910 M2a)',
-  () => {
-    const scope = { scope: 'user' } as const;
-    let scopeDir: string;
-    // Loaded after this file's daemon mocks exist: main's restore module
-    // registers daemon listeners when it loads.
-    let restoreManualLocalMemorySnapshot: typeof ManualConsolidationTrigger.restoreManualLocalMemorySnapshot;
-    let localMemoryScopeDir: typeof ScopeResolver.localMemoryScopeDir;
-    let beginLocalMemoryConsolidationRun: typeof RunTracker.beginLocalMemoryConsolidationRun;
-    let endLocalMemoryConsolidationRun: typeof RunTracker.endLocalMemoryConsolidationRun;
-
-    beforeAll(async () => {
-      ({ restoreManualLocalMemorySnapshot } =
-        await import('../main/memory/local/manual-consolidation-trigger'));
-      ({ localMemoryScopeDir } =
-        await import('../main/memory/local/scope-resolver'));
-      ({ beginLocalMemoryConsolidationRun, endLocalMemoryConsolidationRun } =
-        await import('../main/memory/local/consolidation-run-tracker'));
-    });
-
-    beforeEach(async () => {
-      scopeDir = localMemoryScopeDir(scope);
-      await rm(scopeDir, { recursive: true, force: true });
-      await mkdir(join(scopeDir, 'topics'), { recursive: true });
-      await writeFile(join(scopeDir, 'MEMORY.md'), '# Current Memory\n');
-      await seedSnapshotFixture(scopeDir, VALID_SNAPSHOT_ID);
-    });
-
-    afterEach(async () => {
-      endLocalMemoryConsolidationRun(scopeDir);
-      await rm(scopeDir, { recursive: true, force: true });
-    });
-
-    it('restores under the held reservation and leaves it held, so no run starts in between', async () => {
-      // The IPC handler reserves the scope before the daemon call and keeps
-      // the reservation through the in-process fallback.
-      expect(beginLocalMemoryConsolidationRun(scopeDir, 'restore')).toBe(true);
-      const result = await restoreManualLocalMemorySnapshot(
-        scope,
-        VALID_SNAPSHOT_ID,
-        undefined,
-        { reservationHeld: true },
-      );
-      expect(result).toMatchObject({ status: 'restored' });
-      expect(await readFile(join(scopeDir, 'MEMORY.md'), 'utf8')).toBe(
-        '# Snapshot Memory\n',
-      );
-      // Still reserved: a consolidation cannot start until the caller ends it.
-      expect(beginLocalMemoryConsolidationRun(scopeDir, 'consolidation')).toBe(
-        false,
-      );
-      endLocalMemoryConsolidationRun(scopeDir);
-      expect(beginLocalMemoryConsolidationRun(scopeDir, 'consolidation')).toBe(
-        true,
-      );
-    });
-
-    it('without the held reservation, a reserved scope is skipped and left alone', async () => {
-      expect(beginLocalMemoryConsolidationRun(scopeDir, 'consolidation')).toBe(
-        true,
-      );
-      await expect(
-        restoreManualLocalMemorySnapshot(scope, VALID_SNAPSHOT_ID),
-      ).resolves.toEqual({
-        status: 'skipped',
-        reason: 'already-running',
-        previousSnapshotId: null,
-      });
-      expect(await readFile(join(scopeDir, 'MEMORY.md'), 'utf8')).toBe(
-        '# Current Memory\n',
-      );
-    });
-  },
-);
 
 // ---------------------------------------------------------------------------
 // CAN-9910 M-Bot: device-local Bot Explorer writes require the live Labs
@@ -7559,10 +7312,15 @@ async function settledWithin(
 posix(
   'device-local Bot memory admission on the daemon Explorer (CAN-9910 M-Bot)',
   () => {
+    releaseIsolatedRegistriesAfterAll();
     let dataRoot: string;
     let botsOn: boolean;
     let liveGate: () => boolean | Promise<boolean>;
     let runtime: ReturnType<typeof createRuntimeProfileGraph>;
+    afterAll(() => {
+      liveGate = RELEASED;
+      runtime = RELEASED;
+    });
 
     beforeEach(async () => {
       dataRoot = await realpath(await mkdtemp(join(tmpdir(), 'can9910-mbot-')));
@@ -7794,6 +7552,7 @@ posix(
 posix(
   'Bot memory admission through the local-memory IPC and the proven peer (CAN-9910 M-Bot)',
   () => {
+    releaseIsolatedRegistriesAfterAll();
     type IpcHandler = (event: unknown, value: unknown) => Promise<unknown>;
     const handlers = new Map<string, IpcHandler>();
     const mainList = jest.fn();
@@ -8039,6 +7798,12 @@ posix(
     afterAll(() => {
       for (const path of MOCKED) jest.dontMock(path);
       jest.resetModules();
+      realSyncGate = RELEASED;
+      isCurrent = RELEASED;
+      listInMain = RELEASED;
+      registerLocalMemoryHandlers = RELEASED;
+      runtime = RELEASED;
+      close = RELEASED;
     });
 
     beforeEach(async () => {
@@ -8943,6 +8708,7 @@ posix(
 // scope picker; agents are refused, remote windows never ask). A daemon outage
 // now refuses with `unavailable` and never reads the Bot list in process.
 describe('CAN-9913 PR 7.11j core.memory.scopes.list fails closed for this computer’s windows', () => {
+  releaseIsolatedRegistriesAfterAll();
   const LEASE =
     'This operation requires a live client lease on this connection.';
   const windowContext = (): CanopyHandlerContext => ({
@@ -9099,14 +8865,12 @@ describe('CAN-9913 PR 7.11j core.memory.scopes.list fails closed for this comput
 
 import { createDaemonMemoryMaintenanceReadModule } from '../../../core-daemon/src/memory-maintenance-reads';
 
-// CAN-9910 local-memory: a device-local Bot's consolidation status, snapshot
-// list and snapshot restore go to the daemon behind the Explorer Bot policy
-// (gate sync and admission before the send; a sent refusal is final). Bot
-// consolidate and rebuild stay in main: the daemon's owner channel refuses
-// Bot helpers until main proves an on-device route there.
+// The snapshot list and consolidation status use IPC. Exercise restore
+// through the daemon route directly now that its IPC channel is retired.
 posix(
-  'Bot snapshots and status through the local-memory IPC on the daemon (CAN-9910)',
+  'Bot snapshot restore on the daemon and snapshot and status reads over IPC (CAN-9910)',
   () => {
+    releaseIsolatedRegistriesAfterAll();
     type IpcHandler = (event: unknown, value: unknown) => Promise<unknown>;
     const handlers = new Map<string, IpcHandler>();
     const mainConsolidate = jest.fn(() => Promise.resolve({ recorded: false }));
@@ -9123,10 +8887,7 @@ posix(
     let manifestOperations: readonly string[] | null = null;
     let registerLocalMemoryHandlers: typeof LocalMemoryIpcModule.registerLocalMemoryHandlers;
     let isCurrentGeneration: (generation: string) => boolean;
-    let runTracker: {
-      begin: (dir: string, kind: 'restore') => boolean;
-      end: (dir: string) => void;
-    };
+    let restoreOnDaemon: typeof failClosedRestore;
     // The desktop owner's live answer, before main's own generation check.
     const ownerConfirms = jest.fn<Promise<boolean>, [string]>();
     let dataRoot: string;
@@ -9264,18 +9025,19 @@ posix(
           await import('../main/ipc/local-memory'));
         ({ isCurrentBotsGateGeneration: isCurrentGeneration } =
           await import('../main/lib/daemon-bots-route'));
-        const tracker =
-          await import('../main/memory/local/consolidation-run-tracker');
-        runTracker = {
-          begin: tracker.beginLocalMemoryConsolidationRun,
-          end: tracker.endLocalMemoryConsolidationRun,
-        };
+        ({ restoreMemorySnapshotInDaemon: restoreOnDaemon } =
+          await import('../main/lib/daemon-memory-explorer-route'));
       });
     });
 
     afterAll(() => {
       for (const path of MOCKED) jest.dontMock(path);
       jest.resetModules();
+      registerLocalMemoryHandlers = RELEASED;
+      isCurrentGeneration = RELEASED;
+      restoreOnDaemon = RELEASED;
+      runtime = RELEASED;
+      close = RELEASED;
     });
 
     beforeEach(async () => {
@@ -9297,6 +9059,10 @@ posix(
         await mkdtemp(join(tmpdir(), 'can9910-localmem-bot-')),
       );
       botDir = await seedBotMemory(dataRoot);
+      // Prepare the legacy inbox note before taking the restore revision.
+      await runWithMemoryDataDir(dataRoot, () =>
+        backfillMemoryScopeBeforeRead(botDir),
+      );
       await seedSnapshotFixture(botDir, VALID_SNAPSHOT_ID);
       await writeBotsRegistry(dataRoot, null);
       const isBotsEnabled = (): boolean => botsOn;
@@ -9390,7 +9156,23 @@ posix(
       });
     }
 
-    const botTarget = { scope: 'bot', botId: M_BOT_ID };
+    const botTarget = { scope: 'bot', botId: M_BOT_ID } as const;
+
+    async function restoreBotSnapshot(): Promise<unknown> {
+      const expectedRevision = memoryReplacementRevision(
+        await listMemoryReplacementFiles(botDir, dataRoot),
+      );
+      return restoreOnDaemon(
+        botTarget,
+        {
+          expectedRevision,
+          snapshotId: VALID_SNAPSHOT_ID,
+          idempotencyKey: 'restore-bot-snapshot',
+        },
+        () => Promise.reject(new Error('Daemon restore unavailable')),
+        true,
+      );
+    }
 
     // CAN-9910 PR2: a Bot run is the daemon's; a refusal it delivered (this
     // daemon serves no run module) is final, never rerun in main.
@@ -9429,12 +9211,10 @@ posix(
       expect(mainStatus).not.toHaveBeenCalled();
     });
 
-    it('restores a Bot snapshot on the daemon at the revision main read', async () => {
-      await expect(
-        call(IPC_CHANNELS.localMemoryRestoreSnapshot, {
-          snapshotId: VALID_SNAPSHOT_ID,
-        }),
-      ).resolves.toMatchObject({ status: 'restored' });
+    it('restores a Bot snapshot on the daemon at the supplied revision', async () => {
+      await expect(restoreBotSnapshot()).resolves.toMatchObject({
+        status: 'restored',
+      });
       expect(peerInstruction).toHaveBeenCalledWith(
         'core.memory.snapshot.restore',
         expect.objectContaining({
@@ -9446,10 +9226,6 @@ posix(
       expect(await readFile(join(botDir, 'MEMORY.md'), 'utf8')).toBe(
         '# Snapshot Memory\n',
       );
-      expect(mockBroadcast).toHaveBeenCalledWith({
-        scope: 'bot',
-        botId: M_BOT_ID,
-      });
     });
 
     const DAEMON_ROUTES = [
@@ -9465,19 +9241,16 @@ posix(
         {},
         'core.memory.consolidation.status.get',
       ],
-      [
-        'restore-snapshot',
-        IPC_CHANNELS.localMemoryRestoreSnapshot,
-        { snapshotId: VALID_SNAPSHOT_ID },
-        'core.memory.snapshot.restore',
-      ],
     ] as const;
 
-    function peerFor(operation: string): typeof peerQuery {
-      return operation === 'core.memory.snapshot.restore'
-        ? peerInstruction
-        : peerQuery;
-    }
+    it('refuses a Bot restore without sending when the daemon lacks the operation', async () => {
+      manifestOperations = [];
+      await expect(restoreBotSnapshot()).rejects.toThrow(
+        'Daemon restore unavailable',
+      );
+      expect(peerInstruction).not.toHaveBeenCalled();
+      expect(mainRestore).not.toHaveBeenCalled();
+    });
 
     // The refusal the daemon gives a Bot it does not admit now.
     const DAEMON_BOT_REFUSAL = {
@@ -9486,6 +9259,18 @@ posix(
       retry: { kind: 'never' },
     };
 
+    it('keeps a daemon refusal of a Bot restore final', async () => {
+      botsOn = false;
+      await expect(restoreBotSnapshot()).rejects.toMatchObject({
+        payload: DAEMON_BOT_REFUSAL,
+      });
+      expect(peerInstruction).toHaveBeenCalledTimes(1);
+      expect(mainRestore).not.toHaveBeenCalled();
+      expect(await readFile(join(botDir, 'MEMORY.md'), 'utf8')).toBe(
+        '# Memory\n',
+      );
+    });
+
     it.each(DAEMON_ROUTES)(
       'keeps a daemon refusal of a Bot %s final: nothing runs in Electron main',
       async (_name, channel, value, operation) => {
@@ -9493,7 +9278,7 @@ posix(
         const refused = call(channel, value);
         await expect(refused).rejects.toBeInstanceOf(Error);
         // The refusal came from the daemon peer, typed, not from main.
-        const peer = peerFor(operation);
+        const peer = peerQuery;
         expect(peer).toHaveBeenCalledTimes(1);
         expect(peer.mock.calls[0]?.[0]).toBe(operation);
         await expect(peer.mock.results[0]?.value).rejects.toMatchObject({
@@ -9514,11 +9299,9 @@ posix(
 
     it('sends nothing for a Bot main no longer admits', async () => {
       mainPolicyAdmits = false;
-      await expect(
-        call(IPC_CHANNELS.localMemoryRestoreSnapshot, {
-          snapshotId: VALID_SNAPSHOT_ID,
-        }),
-      ).rejects.toThrow('Choose a memory workspace.');
+      await expect(restoreBotSnapshot()).rejects.toThrow(
+        'Choose a memory workspace.',
+      );
       expect(peerInstruction).not.toHaveBeenCalled();
       expect(mainRestore).not.toHaveBeenCalled();
     });
@@ -9527,8 +9310,7 @@ posix(
       return (await readdir(join(botDir, '.snapshots'))).sort();
     }
 
-    // What a restore replaces: the index and topics. Main's admitted legacy
-    // backfill may stamp inbox notes before the send; that is not a restore.
+    // A restore replaces the index and topics.
     async function restoreTargets(): Promise<Record<string, unknown>> {
       const tree = await botTreeSnapshot(botDir);
       return {
@@ -9539,11 +9321,9 @@ posix(
     }
 
     it('binds a Bot restore to the generation the owner confirms', async () => {
-      await expect(
-        call(IPC_CHANNELS.localMemoryRestoreSnapshot, {
-          snapshotId: VALID_SNAPSHOT_ID,
-        }),
-      ).resolves.toMatchObject({ status: 'restored' });
+      await expect(restoreBotSnapshot()).resolves.toMatchObject({
+        status: 'restored',
+      });
       const sent = peerInstruction.mock.calls[0]?.[1];
       expect(sent?.botGateGeneration).toEqual(expect.any(String));
       expect(ownerConfirms).toHaveBeenCalledWith(sent?.botGateGeneration);
@@ -9559,9 +9339,7 @@ posix(
         .mockResolvedValue(false);
       const before = await restoreTargets();
       const snapshotsBefore = await snapshotIds();
-      const refused = call(IPC_CHANNELS.localMemoryRestoreSnapshot, {
-        snapshotId: VALID_SNAPSHOT_ID,
-      });
+      const refused = restoreBotSnapshot();
       await expect(refused).rejects.toMatchObject({
         payload: DAEMON_BOT_REFUSAL,
       });
@@ -9590,9 +9368,7 @@ posix(
         .mockImplementation(
           async () => !(revokeOnceRestored && (await restored())),
         );
-      const refused = call(IPC_CHANNELS.localMemoryRestoreSnapshot, {
-        snapshotId: VALID_SNAPSHOT_ID,
-      });
+      const refused = restoreBotSnapshot();
       await expect(refused).rejects.toMatchObject({
         payload: DAEMON_BOT_REFUSAL,
       });
@@ -9623,16 +9399,10 @@ posix(
       expect(mainRestore).not.toHaveBeenCalled();
     });
 
-    // Main's admission checks that pass before the revocation: the restore
-    // passes the revision read's check and fails the one before the send.
-    it.each([
-      [DAEMON_ROUTES[0], 0],
-      [DAEMON_ROUTES[1], 0],
-      [DAEMON_ROUTES[2], 1],
-    ] as const)(
-      'sends nothing when main revokes the Bot before the send (%j)',
-      async ([, channel, value], passingChecks) => {
-        mainAdmitChecksLeft = passingChecks;
+    it.each(DAEMON_ROUTES)(
+      'sends nothing when main revokes the Bot before the %s request',
+      async (_name, channel, value) => {
+        mainAdmitChecksLeft = 0;
         const before = await restoreTargets();
         await expect(call(channel, value)).rejects.toThrow(
           'Choose a memory workspace.',
@@ -9643,16 +9413,13 @@ posix(
         expect(mainStatus).not.toHaveBeenCalled();
         expect(mainRestore).not.toHaveBeenCalled();
         expect(await restoreTargets()).toEqual(before);
-        // The restore reservation is released.
-        expect(runTracker.begin(botDir, 'restore')).toBe(true);
-        runTracker.end(botDir);
       },
     );
 
     it.each(DAEMON_ROUTES)(
       'withholds a Bot %s reply when main revokes the Bot during the call',
       async (_name, channel, value, operation) => {
-        const peer = peerFor(operation);
+        const peer = peerQuery;
         const send = peer.getMockImplementation();
         if (!send) throw new Error('Missing peer');
         peer.mockImplementationOnce(async (...args) => {
@@ -9677,43 +9444,21 @@ posix(
         manifestOperations = DAEMON_ROUTES.map(([, , , op]) => op).filter(
           (op) => op !== operation,
         );
-        let reservationHeld: boolean | undefined;
-        mainRestore.mockImplementation(() => {
-          // The handler's reservation spans the in-process restore.
-          reservationHeld = !runTracker.begin(botDir, 'restore');
-          if (!reservationHeld) runTracker.end(botDir);
-          return Promise.resolve({
-            status: 'restored',
-            previousSnapshotId: null,
-          });
-        });
-        // CAN-9910 M-1: a restore has no in-process path left; an older
-        // daemon refuses it. The reads keep their admitted fallback.
-        if (operation === 'core.memory.snapshot.restore')
-          await expect(call(channel, value)).rejects.toThrow();
-        else await expect(call(channel, value)).resolves.toBeDefined();
+        await expect(call(channel, value)).resolves.toBeDefined();
         expect(peerQuery).not.toHaveBeenCalled();
         expect(peerInstruction).not.toHaveBeenCalled();
         if (operation === 'core.memory.snapshot.list')
           expect(mainListSnapshots).toHaveBeenCalledTimes(1);
         if (operation === 'core.memory.consolidation.status.get')
           expect(mainStatus).toHaveBeenCalledTimes(1);
-        if (operation === 'core.memory.snapshot.restore') {
-          expect(mainRestore).not.toHaveBeenCalled();
-          expect(reservationHeld).toBeUndefined();
-        }
-        expect(runTracker.begin(botDir, 'restore')).toBe(true);
-        runTracker.end(botDir);
       },
     );
 
     it.each(DAEMON_ROUTES)(
       'refuses the in-process Bot %s for a Bot main revokes before it runs',
-      async (_name, channel, value, operation) => {
+      async (_name, channel, value) => {
         manifestOperations = [];
-        // The restore's revision read admits once before the fallback does.
-        mainAdmitChecksLeft =
-          operation === 'core.memory.snapshot.restore' ? 1 : 0;
+        mainAdmitChecksLeft = 0;
         await expect(call(channel, value)).rejects.toThrow(
           'Choose a memory workspace.',
         );
@@ -9728,6 +9473,7 @@ posix(
 );
 
 describe('inbox saves waiting for replica routing (CAN-9910 M3)', () => {
+  releaseIsolatedRegistriesAfterAll();
   it.each([
     ['another account', 'account-a', 'account-b'],
     ['sign-out', 'account-a', null],
@@ -9803,6 +9549,7 @@ describe('inbox saves waiting for replica routing (CAN-9910 M3)', () => {
 // memory while that routing is unknown, and the desktop scheduler's own run
 // admission still ends a synced consolidation the daemon commits.
 describe('memory sync replica routing over core-daemon (CAN-9910 M3)', () => {
+  releaseIsolatedRegistriesAfterAll();
   const account = '2f4d932f-3786-41b8-8ee8-c7aa241d1926';
   type Locator = {
     signedInAccountId(): string | null;
@@ -9988,6 +9735,7 @@ describe('memory sync replica routing over core-daemon (CAN-9910 M3)', () => {
       '@canopy/memory-store/memory-files',
     ])
       jest.dontMock(path);
+    route = RELEASED;
   });
 
   beforeEach(() => {
@@ -10163,6 +9911,7 @@ describe('memory sync replica routing over core-daemon (CAN-9910 M3)', () => {
 });
 
 describe('snapshot list for an account replica goes to core-daemon (CAN-9910 PR1)', () => {
+  releaseIsolatedRegistriesAfterAll();
   const listInDaemon = jest.fn(() =>
     Promise.resolve({ revision: 'c'.repeat(64), snapshots: [] }),
   );
@@ -10185,6 +9934,7 @@ describe('snapshot list for an account replica goes to core-daemon (CAN-9910 PR1
   afterAll(() => {
     jest.dontMock('../main/lib/daemon-memory-maintenance-read-route');
     jest.dontMock('../main/canopy-runtime/daemon-routable-caller');
+    create = RELEASED;
   });
 
   it('asks the daemon for a replica scope and never lists it in process', async () => {
@@ -10218,6 +9968,7 @@ describe('snapshot list for an account replica goes to core-daemon (CAN-9910 PR1
 // Remote Control bridge's replica snapshot list goes to core-daemon too,
 // fail closed; its device-local list stays in process.
 describe('Remote Control snapshot list for an account replica goes to core-daemon (CAN-9910 PR1)', () => {
+  releaseIsolatedRegistriesAfterAll();
   const listInDaemon = jest.fn(() =>
     Promise.resolve({ revision: 'd'.repeat(64), snapshots: [] }),
   );
@@ -10237,6 +9988,7 @@ describe('Remote Control snapshot list for an account replica goes to core-daemo
   });
   afterAll(() => {
     jest.dontMock('../main/lib/daemon-memory-maintenance-read-route');
+    create = RELEASED;
   });
   const bridge = {
     principalId: 'remote-device:controller-1',
@@ -10284,6 +10036,7 @@ import type * as ElectronDaemonConnectionModule from '../main/canopy-runtime/ele
 import type * as MemoryToolsRoute from '../main/lib/daemon-memory-tools-route';
 
 describe('memory sync rides memory tools’ one daemon session (CAN-10106)', () => {
+  releaseIsolatedRegistriesAfterAll();
   const account = '2f4d932f-3786-41b8-8ee8-c7aa241d1926';
   type Session = {
     abort: AbortController;
@@ -10484,6 +10237,9 @@ describe('memory sync rides memory tools’ one daemon session (CAN-10106)', () 
       '../main/canopy-runtime/electron-daemon-access',
     ])
       jest.dontMock(path);
+    sync = RELEASED;
+    tools = RELEASED;
+    dispose = RELEASED;
   });
 
   function search(): Promise<unknown> {
@@ -10550,5 +10306,39 @@ describe('memory sync rides memory tools’ one daemon session (CAN-10106)', () 
       results: [{ fileKey: 'daemon' }],
     });
     expect(state.attaches).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CAN-9910 O6: background consolidation runs on core-daemon only. Electron
+// main keeps no scheduler and no in-process consolidation engine, so with the
+// daemon down nothing in main consolidates memory (fails closed).
+// ---------------------------------------------------------------------------
+describe('main runs no background memory consolidation (CAN-9910 O6)', () => {
+  it('G9: main has no consolidation scheduler and never runs the consolidation engine itself', async () => {
+    const fsPromises =
+      jest.requireActual<typeof NodeFsPromises>('node:fs/promises');
+    const localDir = join(__dirname, '..', 'main', 'memory', 'local');
+    const files = (await fsPromises.readdir(localDir)).filter((name) =>
+      name.endsWith('.ts'),
+    );
+    expect(files).not.toContain('consolidation-scheduler.ts');
+    expect(files).not.toContain('rebuild.ts');
+    for (const name of files) {
+      const source = await fsPromises.readFile(join(localDir, name), 'utf8');
+      expect([name, /\brunMemoryConsolidation\b/.test(source)]).toEqual([
+        name,
+        false,
+      ]);
+      expect([name, /runDeviceLocalConsolidation\b/.test(source)]).toEqual([
+        name,
+        false,
+      ]);
+    }
+    const index = await fsPromises.readFile(
+      join(__dirname, '..', 'main', 'index.ts'),
+      'utf8',
+    );
+    expect(index).not.toMatch(/ConsolidationScheduler/);
   });
 });

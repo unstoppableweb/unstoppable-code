@@ -21,6 +21,12 @@ export interface ChatTurnRecord {
   /** Ordered message ids from the start binding and subsequent additions. */
   inputIds?: string[];
   spawnedBy?: SpawnedBy;
+  /**
+   * For a turn with no input of its own (a wake-up): the turn whose inputs
+   * decide it, which started the task that woke it (CAN-10162). Unset when
+   * that can't be placed.
+   */
+  startedByTurnId?: string;
   startedAtMs: number;
   /** Host-owned approval and question pause intervals. */
   pauses: ChatTurnPause[];
@@ -51,9 +57,18 @@ export interface ChatTurnState {
   background: ChatTurnBackground;
   /** Provider scope sequences plus the independent host pause counter in `host`. */
   cursors: Record<string, number>;
+  /**
+   * In memory only: the turn whose inputs decide each recently seen
+   * background task, kept after the task ends so the wake-up it causes can
+   * be placed (CAN-10162). Undefined for a task that couldn't be placed.
+   */
+  taskStarters?: ReadonlyArray<readonly [string, string | undefined]>;
 }
 
-export type PersistedChatTurnState = Omit<ChatTurnState, 'cursors'>;
+export type PersistedChatTurnState = Omit<
+  ChatTurnState,
+  'cursors' | 'taskStarters'
+>;
 
 export interface ChatTurnHostPauseEvent {
   type: 'PauseOpened' | 'PauseClosed';
@@ -108,8 +123,44 @@ type ChatTurnReduction = {
 
 const MAX_ENDED_TURN_IDS = 32;
 const MAX_INPUT_IDS = 64;
+const MAX_TASK_STARTERS = 64;
 // Reducer and persistence share this bound so reachable collections always hydrate.
 const MAX_TURN_COLLECTION_ITEMS = 4_096;
+
+/**
+ * The turn whose inputs decide `record` (CAN-10162): itself when it has
+ * inputs, else the turn that started the task that woke it.
+ */
+function decidingTurnId(
+  record: ChatTurnRecord | undefined,
+): string | undefined {
+  if (record === undefined) return undefined;
+  return record.userMessageId !== undefined ||
+    (record.inputIds?.length ?? 0) > 0
+    ? record.id
+    : record.startedByTurnId;
+}
+
+function taskStarterMap(state: ChatTurnState): Map<string, string | undefined> {
+  const starters = new Map(state.taskStarters ?? []);
+  for (const task of state.background.native)
+    if (!starters.has(task.id)) starters.set(task.id, task.spawnedByTurnId);
+  return starters;
+}
+
+/** A wake-up is decided by the turn that started the task that woke it. */
+function withStarter(
+  record: ChatTurnRecord,
+  state: ChatTurnState,
+): ChatTurnRecord {
+  const taskId = record.spawnedBy?.taskId;
+  if (record.startedByTurnId !== undefined || taskId === undefined)
+    return record;
+  const startedByTurnId = taskStarterMap(state).get(taskId);
+  return startedByTurnId === undefined
+    ? record
+    : { ...record, startedByTurnId };
+}
 
 function hasBackgroundWork(background: ChatTurnBackground): boolean {
   return (
@@ -370,7 +421,10 @@ export function reduceChatTurn(
         return {
           state: {
             ...stateWithCursor,
-            current: mergeCurrentTurn(current, event),
+            current: withStarter(
+              mergeCurrentTurn(current, event),
+              stateWithCursor,
+            ),
           },
           effects: [],
         };
@@ -380,7 +434,10 @@ export function reduceChatTurn(
         return {
           state: {
             ...stateWithCursor,
-            current: mergeCurrentTurn(current, event),
+            current: withStarter(
+              mergeCurrentTurn(current, event),
+              stateWithCursor,
+            ),
           },
           effects: [],
         };
@@ -401,7 +458,7 @@ export function reduceChatTurn(
         );
       }
 
-      const newCurrent = turnFromStart(event);
+      const newCurrent = withStarter(turnFromStart(event), stateWithCursor);
       return {
         state: {
           ...nextState,
@@ -454,10 +511,30 @@ export function reduceChatTurn(
     }
 
     case 'BackgroundSet': {
+      // The turn whose inputs decide each task, decided here for every
+      // producer (CAN-10162): the one it was first seen in, kept while it
+      // lives and after. A producer's own claim isn't read, since the turn it
+      // names may be a wake-up with no inputs. A task first seen with no
+      // placeable turn running stays unnamed, and the Bot mode origins reader
+      // floors it.
+      const starters = taskStarterMap(stateWithCursor);
+      const running = decidingTurnId(stateWithCursor.current);
       const background: ChatTurnBackground = {
-        native: event.native
-          .slice(0, MAX_TURN_COLLECTION_ITEMS)
-          .map((task) => ({ ...task })),
+        native: event.native.slice(0, MAX_TURN_COLLECTION_ITEMS).map((task) => {
+          const spawnedByTurnId = starters.has(task.id)
+            ? starters.get(task.id)
+            : running;
+          starters.delete(task.id);
+          starters.set(task.id, spawnedByTurnId);
+          return {
+            id: task.id,
+            ...(task.taskType === undefined ? {} : { taskType: task.taskType }),
+            ...(task.toolUseId === undefined
+              ? {}
+              : { toolUseId: task.toolUseId }),
+            ...(spawnedByTurnId === undefined ? {} : { spawnedByTurnId }),
+          };
+        }),
         managed: { ...event.managed },
       };
       const hasBackground = hasBackgroundWork(background);
@@ -472,7 +549,12 @@ export function reduceChatTurn(
         stateWithCursor.phase === 'background' &&
         !hasBackground;
       return {
-        state: { ...stateWithCursor, background, phase },
+        state: {
+          ...stateWithCursor,
+          background,
+          phase,
+          taskStarters: [...starters].slice(-MAX_TASK_STARTERS),
+        },
         effects: becameIdle ? [{ type: 'chat.idle' }] : [],
       };
     }
@@ -679,6 +761,9 @@ function copyTurnRecord(record: ChatTurnRecord): ChatTurnRecord {
     ...(record.spawnedBy === undefined
       ? {}
       : { spawnedBy: copySpawnedBy(record.spawnedBy) }),
+    ...(record.startedByTurnId === undefined
+      ? {}
+      : { startedByTurnId: record.startedByTurnId }),
     startedAtMs: record.startedAtMs,
     pauses: record.pauses.map(copyPause),
     ...(record.endedAtMs === undefined ? {} : { endedAtMs: record.endedAtMs }),
@@ -785,6 +870,7 @@ function parseChatTurnRecord(value: unknown): ChatTurnRecord | undefined {
   const userMessageId = value.userMessageId;
   const inputIdsValue = value.inputIds;
   const spawnedByValue = value.spawnedBy;
+  const startedByTurnId = value.startedByTurnId;
   const endedAtMs = value.endedAtMs;
   const outcome = value.outcome;
   const durationMs = value.durationMs;
@@ -795,6 +881,7 @@ function parseChatTurnRecord(value: unknown): ChatTurnRecord | undefined {
       (!isUnknownArray(inputIdsValue) ||
         inputIdsValue.length > MAX_INPUT_IDS)) ||
     (spawnedByValue !== undefined && !isRecord(spawnedByValue)) ||
+    (startedByTurnId !== undefined && !isString(startedByTurnId)) ||
     (endedAtMs !== undefined && !isFiniteNumber(endedAtMs)) ||
     (outcome !== undefined && !isChatTurnOutcome(outcome)) ||
     (durationMs !== undefined && !isFiniteNumber(durationMs)) ||
@@ -846,6 +933,7 @@ function parseChatTurnRecord(value: unknown): ChatTurnRecord | undefined {
     ...(userMessageId === undefined ? {} : { userMessageId }),
     ...(inputIds === undefined ? {} : { inputIds }),
     ...(spawnedBy === undefined ? {} : { spawnedBy }),
+    ...(startedByTurnId === undefined ? {} : { startedByTurnId }),
     startedAtMs: value.startedAtMs,
     pauses,
     ...(endedAtMs === undefined ? {} : { endedAtMs }),

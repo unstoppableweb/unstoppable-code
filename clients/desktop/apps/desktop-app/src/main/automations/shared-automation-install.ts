@@ -65,7 +65,11 @@ import {
   trackInstallSchedule,
   type ScheduleInstallTransaction,
 } from './schedule-provenance';
-import { getAutomationsService, type AutomationsService } from './service';
+import {
+  getAutomationsService,
+  UnconfirmedAutomationCommit,
+  type AutomationsService,
+} from './service';
 
 const AUTOMATION_CATALOG_CAPABILITY = 'automation-catalog-v1';
 
@@ -348,7 +352,7 @@ const productionPinDeps: AutomationPluginPinDeps = {
 };
 
 const SHARE_CHANGED =
-  'The shared automation changed. Refresh and review it before installing.';
+  'The shared workflow changed. Refresh and review it before installing.';
 const WORKFLOW_UNREADABLE = 'The shared workflow could not be read.';
 
 /** A workflow plugin default as a portable ref, and whether it's required. */
@@ -1021,6 +1025,9 @@ export async function installSharedAutomation(
     try {
       return await runInstall(request, existing, installer, service, progress);
     } catch (error) {
+      // The schedule may have saved: rolling back would leave it naming a
+      // removed workflow. The caller reloads before editing again.
+      if (error instanceof UnconfirmedAutomationCommit) throw error;
       const failures = await rollBack(
         request,
         existing,

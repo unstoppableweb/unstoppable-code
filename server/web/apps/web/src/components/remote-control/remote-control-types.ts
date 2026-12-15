@@ -15,6 +15,7 @@ import {
   type W5RecoveryStatus,
 } from '@canopy/protocol/remote-control/shell';
 import {
+  isQueuedMessageSteerRefusal,
   parseRemoteControlWatcher,
   type RemoteControlChatSettingApplication,
   type RemoteControlChatTurnSettings,
@@ -81,7 +82,10 @@ import {
 } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import type { CapabilityUnavailable } from '@canopy/protocol/capability-bundle';
 import type { AgentExecutionHarness } from '@canopy/protocol/models';
-import { isThinkingLevel, type ThinkingLevel } from '@canopy/protocol/thinking';
+import {
+  isChatThinkingLevel,
+  type ThinkingLevel,
+} from '@canopy/protocol/thinking';
 import { isCodexSpeed, type CodexSpeed } from '@canopy/protocol/automations';
 import { readModelCatalogPayload } from '@canopy/protocol/models';
 import { parseMcpHttpAuthPreferences } from '@/lib/capabilities/cloud-chat-capabilities';
@@ -1032,6 +1036,12 @@ export interface RemoteControlChatSummaryEntity {
    * defaults.
    */
   inheritedPluginSelectionsDetail?: RemoteControlChatTabPluginSelections;
+  /**
+   * The stamp of the project defaults {@link pluginSelectionsDetail} was
+   * worked out from, which the picker names on its save (CAN-9977). Cloud
+   * web adapter only.
+   */
+  pluginDefaultsRevision?: string;
   /**
    * Hosted-cloud capability bundle state (REG-2782), projected by the cloud
    * web adapter only; desktop projections omit it. A `pendingDigest` differing
@@ -2029,6 +2039,12 @@ function pickQueuedMessages(
       value.heldRemoteSenderLabel.trim()
         ? { heldRemoteSenderLabel: value.heldRemoteSenderLabel.slice(0, 64) }
         : {}),
+      // Why a typed steer went back to the queue: a code from the closed
+      // set only (CAN-9857).
+      ...(waitingReason === 'steer_unavailable' &&
+      isQueuedMessageSteerRefusal(value.steerRefusal)
+        ? { steerRefusal: value.steerRefusal }
+        : {}),
       ...(pickBoolean(value, 'retryable') === true ? { retryable: true } : {}),
       ...(value.retryBlockedReason === 'insufficient_credits'
         ? { retryBlockedReason: 'insufficient_credits' as const }
@@ -2128,7 +2144,7 @@ function pickThinkingLevel(
   key: string,
 ): RemoteControlChatThinkingLevel | undefined {
   const raw = pickString(obj, key);
-  return isThinkingLevel(raw) ? raw : undefined;
+  return isChatThinkingLevel(raw) ? raw : undefined;
 }
 
 /** The session's setter declaration; anything but the two known words is unknown. */

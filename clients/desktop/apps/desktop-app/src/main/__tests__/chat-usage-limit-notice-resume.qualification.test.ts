@@ -133,6 +133,8 @@ import {
   findPendingUsageLimitResume,
   isUsageLimitResumeCheck,
 } from '../../renderer/src/lib/scheduledUsageLimitResume';
+import type * as AutomationDaemon from './helpers/automation-daemon';
+import type * as StoreRoute from '../lib/daemon-automation-store-route';
 
 const emptyModule = (): object => ({});
 
@@ -152,6 +154,13 @@ function forgetDoMock(path: string): void {
 // The Labs switch and the saved Bot records, read by the Bot admission.
 const mockBots: { experimentOn: boolean; records: Record<string, unknown>[] } =
   { experimentOn: true, records: [] };
+jest.mock('../lib/daemon-automation-store-route', () =>
+  jest.requireActual<typeof AutomationDaemon>('./helpers/automation-daemon'),
+);
+jest.mock('../lib/daemon-automation-run-route', () =>
+  jest.requireActual<typeof AutomationDaemon>('./helpers/automation-daemon'),
+);
+
 jest.mock('../bots/gate', () => ({
   isBotsExperimentEnabled: (): boolean => mockBots.experimentOn,
 }));
@@ -505,6 +514,122 @@ const RESETS_AT = Date.UTC(2026, 10, 30, 15, 0, 0);
 
 let root: string;
 const previousDataDir = process.env.CANOPY_DATA_DIR;
+// CAN-8505: each test's schedulers, stopped before its scratch root goes.
+const servicesToStop: Array<{ stop(): void }> = [];
+// CAN-8505: the in-process daemon's store calls still running, shared by every
+// module registry (see ./helpers/automation-daemon).
+const AUTOMATION_DAEMON_CALLS = Symbol.for(
+  'canopy.test.automation-daemon.calls',
+);
+/**
+ * CAN-8505: how long a teardown waits for the store to go quiet, well under
+ * the 60 s hook timeout, so a teardown never outlives its own hook.
+ */
+const QUIET_BUDGET_MS = 15_000;
+/** CAN-8505: how long the store must stay quiet, checked at both ends. */
+const QUIET_WINDOW_MS = 100;
+// CAN-8505: the real clock, kept from before any test fakes timers, so the
+// teardown's budget always runs out.
+const realSetTimeout = globalThis.setTimeout;
+const realNow = Date.now.bind(Date);
+
+/**
+ * CAN-8505: the scheduler's owed settlements, queued and running (by key; the
+ * running ones are a Map of attempts since CAN-10208).
+ */
+function settlementsOf(service: object): {
+  queued: Map<unknown, unknown>;
+  running: Iterable<unknown>;
+} {
+  const queued: unknown = Reflect.get(service, 'settlementRetries');
+  const running: unknown = Reflect.get(service, 'settlementRetrying');
+  if (!(queued instanceof Map) || !(running instanceof Map))
+    throw new Error(
+      'CAN-8505: AutomationsService no longer keeps its owed settlements in ' +
+        'settlementRetries/settlementRetrying Maps; update this teardown.',
+    );
+  return { queued, running: running.keys() };
+}
+
+/**
+ * CAN-8505: the scheduler work still going: each store call in flight (by its
+ * operation) and each owed settlement, queued or retrying. Empty when quiet.
+ */
+function automationWorkPending(services: object[]): string[] {
+  const calls = Reflect.get(globalThis, AUTOMATION_DAEMON_CALLS) as
+    | { running: Map<Promise<unknown>, string> }
+    | undefined;
+  const pending = [...(calls?.running.values() ?? [])].map(
+    (operation) => `store call ${operation}`,
+  );
+  for (const service of services) {
+    const { queued, running } = settlementsOf(service);
+    for (const key of queued.keys())
+      pending.push(`owed settlement ${String(key)}`);
+    for (const key of running)
+      pending.push(`retrying settlement ${String(key)}`);
+  }
+  return pending;
+}
+
+/**
+ * CAN-8505: stops each scheduler and drops its queued settlement retries, so
+ * no new retry starts once state reads again (a settlement already retrying
+ * runs to its end, and one it re-queues on failure is dropped here next time).
+ */
+function disposeSchedulers(services: Array<{ stop(): void }>): void {
+  for (const service of services) {
+    service.stop();
+    settlementsOf(service).queued.clear();
+  }
+}
+
+/**
+ * CAN-8505: waits until no store call runs, none starts, and no scheduler owes
+ * or retries a settlement, seen at both ends of a quiet window. A due run's
+ * settlement, an owed retry and a due pass run detached from the test, and
+ * their writes (the run archive under `automation-runs`, the state file in
+ * the root itself) raced the scratch root's removal into ENOTEMPTY on a
+ * loaded runner. Returns the work still pending when the budget runs out
+ * (empty once quiet); it never returns early with work in flight.
+ */
+async function automationStoreQuiet(
+  services: Array<{ stop(): void }>,
+): Promise<string[]> {
+  const calls = Reflect.get(globalThis, AUTOMATION_DAEMON_CALLS) as
+    | { running: Map<Promise<unknown>, string>; started: number }
+    | undefined;
+  const deadline = realNow() + QUIET_BUDGET_MS;
+  const sleep = (ms: number): Promise<void> =>
+    new Promise((resolve) => realSetTimeout(resolve, Math.max(0, ms)));
+  for (;;) {
+    disposeSchedulers(services);
+    let pending = automationWorkPending(services);
+    if (pending.length === 0) {
+      const started = calls?.started ?? 0;
+      await sleep(QUIET_WINDOW_MS);
+      disposeSchedulers(services);
+      pending = automationWorkPending(services);
+      const startedMeanwhile = (calls?.started ?? 0) - started;
+      if (pending.length === 0 && startedMeanwhile === 0) return [];
+      if (pending.length === 0)
+        pending = [
+          `${startedMeanwhile} store call(s) started within the quiet window`,
+        ];
+    } else {
+      // Wake when the store calls in flight end, or after a window at most;
+      // a retry with no store call in flight waits on the timer alone, so it
+      // keeps its timers and I/O.
+      const inFlight = calls ? [...calls.running.keys()] : [];
+      const windowEnd = sleep(Math.min(QUIET_WINDOW_MS, deadline - realNow()));
+      await (inFlight.length > 0
+        ? Promise.race([Promise.all(inFlight), windowEnd])
+        : windowEnd);
+    }
+    // No quiet window yet by the deadline: report what last kept it busy.
+    if (realNow() >= deadline) return pending;
+  }
+}
 
 /** CAN-10174: the Bot's settings file; `null` removes it (the switch on). */
 async function writeBotSettings(text: string | null): Promise<void> {
@@ -549,10 +674,31 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
-  else process.env.CANOPY_DATA_DIR = previousDataDir;
-  resetResolvedCanopyDataDirForTests();
-  await rm(root, { recursive: true, force: true });
+  // CAN-8505: everything this teardown acts on is captured before its first
+  // await, so a teardown can never remove or reset a later test's scratch
+  // root. Scheduler work settling after its test still writes under the
+  // root, which raced the removal below into ENOTEMPTY.
+  const scratch = root;
+  const services = servicesToStop.splice(0);
+  const pending = await automationStoreQuiet(services);
+  // CAN-10210: then what this file's own registry made outside a simulated
+  // process, such as the queue harness, writes its diagnostics, so nothing
+  // records after the scheduler work above went quiet.
+  await endDiagnostics();
+  if (process.env.CANOPY_DATA_DIR === scratch) {
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    resetResolvedCanopyDataDirForTests();
+  }
+  if (pending.length > 0) {
+    // Removing the root under a write in flight is the flake itself: keep it
+    // for inspection and fail this test instead.
+    throw new Error(
+      `CAN-8505: the automation store did not go quiet within ${QUIET_BUDGET_MS} ms; ` +
+        `left ${scratch} in place. Still pending: ${pending.join(', ')}`,
+    );
+  }
+  await rm(scratch, { recursive: true, force: true });
 });
 
 interface App {
@@ -578,21 +724,69 @@ async function writeWorkEntries(paths: typeof PathsModule): Promise<void> {
   }
 }
 
+/**
+ * CAN-10210: a simulated process ends with what it started. Its end waits
+ * for each scheduler it made (runs, saves, the startup prune), then writes
+ * its diagnostics, so nothing lands while teardown removes the data folder.
+ */
+interface SimulatedProcess {
+  readonly schedulers: Set<{ dispose(): Promise<void> }>;
+  /** It quit during a run that never ends, so its schedulers never settle. */
+  quit: boolean;
+}
+
+let runningProcess: SimulatedProcess | null = null;
+
+/** The app quits during this read: the read, and its run, never end. */
+function quitDuringRead(): Promise<never> {
+  if (runningProcess) runningProcess.quit = true;
+  return new Promise<never>(() => undefined);
+}
+
+async function endProcess(simulated: SimulatedProcess): Promise<void> {
+  if (!simulated.quit)
+    for (const scheduler of simulated.schedulers) await scheduler.dispose();
+  await endDiagnostics();
+}
+
+/**
+ * Writes the diagnostics this module registry recorded; its service writes
+ * nothing after (CAN-10210).
+ */
+async function endDiagnostics(): Promise<void> {
+  const diagnostics = await import('../observability/chat-wait-diagnostics');
+  await diagnostics.settleLocalSessionDiagnostics();
+  const { peekObservabilityService } = await import('../observability');
+  await peekObservabilityService()?.dispose();
+}
+
 async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
   let outcome: { value: T } | undefined;
   await jest.isolateModulesAsync(async () => {
     const paths = await import('../lib/paths');
     const uninstallRowSource = paths.installDesktopWorktreeRowSource();
+    const simulated: SimulatedProcess = { schedulers: new Set(), quit: false };
+    runningProcess = simulated;
     try {
       await writeWorkEntries(paths);
-      outcome = {
-        value: await run({
-          resume: await import('../ipc/usage-limited-chats'),
-          registry: await import('../lib/usage-limited-chats-registry'),
-          automations: await import('../automations/service'),
-        }),
-      };
+      const automations = await import('../automations/service');
+      class ProcessScheduler extends automations.AutomationsService {
+        constructor() {
+          super();
+          simulated.schedulers.add(this);
+        }
+      }
+      const value = await run({
+        resume: await import('../ipc/usage-limited-chats'),
+        registry: await import('../lib/usage-limited-chats-registry'),
+        automations: { ...automations, AutomationsService: ProcessScheduler },
+      });
+      // Only after a pass: a failed case reports its own failure, not a
+      // wait on work its failure left unfinished.
+      await endProcess(simulated);
+      outcome = { value };
     } finally {
+      runningProcess = null;
       uninstallRowSource();
     }
   });
@@ -842,7 +1036,7 @@ describe.each([
         ).toEqual({
           ok: false,
           error:
-            'A pending usage check cannot change its chat or become another kind of automation.',
+            'A pending usage check cannot change its chat or become another kind of schedule.',
         });
       const stored = await service.allActivities();
       expect(stored).toHaveLength(1);
@@ -1149,6 +1343,8 @@ describe.each([
         Promise.reject(new Error('No App Advisor window.')),
       sendAppAdvisorWindowCommand: () => undefined,
     });
+    // CAN-8505: no scheduler outlives its test's scratch root.
+    servicesToStop.push(service);
     return service;
   };
 
@@ -1799,6 +1995,358 @@ describe.each([
     });
   });
 
+  // A usage check whose run the daemon may have saved, or whose skip it
+  // refused, is never consumed without a send: once state reads again its
+  // run ends as skipped and the check waits again, as a busy check does.
+  const usageCheckFixture = async ({
+    resume,
+    registry,
+    automations,
+  }: App): Promise<{
+    service: ReturnType<typeof scheduler>;
+    activityId: string;
+    port: typeof StoreRoute;
+    tick: () => Promise<void>;
+    rowOf: (row: unknown, status: string) => boolean;
+  }> => {
+    await registry.recordUsageLimitedChat(limitedEntry(target));
+    const interruption = await shownInterruption(resume);
+    const service = scheduler(automations);
+    const created = await service.create({
+      name: 'Resume chat after Claude usage reset',
+      schedule: {
+        kind: 'one_time',
+        runAt: new Date(Date.now() + 100).toISOString(),
+        timezone: 'local',
+      },
+      action: {
+        type: 'worktree_session_prompt',
+        workspaceId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.chatId,
+        prompt: 'Continue',
+        inputMode: 'typed',
+        purpose: 'usage_limit_resume',
+        resumeWhen: 'provider_usage_clear',
+        usageResumeInterruption: interruption,
+      },
+    });
+    if (!created.ok || !created.activity)
+      throw new Error('The usage check was not created.');
+    const activityId = created.activity.id;
+    return {
+      service,
+      activityId,
+      port: await import('../lib/daemon-automation-store-route'),
+      tick: async (): Promise<void> => {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
+        if (typeof runDueCheck !== 'function')
+          throw new Error('No scheduler tick.');
+        await runDueCheck.call(service);
+      },
+      rowOf: (row, status) =>
+        typeof row === 'object' &&
+        row !== null &&
+        'activityId' in row &&
+        row.activityId === activityId &&
+        'status' in row &&
+        row.status === status,
+    };
+  };
+  const waitsAgain = async (
+    service: ReturnType<typeof scheduler>,
+    activityId: string,
+  ): Promise<ScheduledActivity | undefined> => {
+    let activity: ScheduledActivity | undefined;
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      activity = (await service.allActivities()).find(
+        ({ id }) => id === activityId,
+      );
+      if (activity?.enabled) return activity;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    return activity;
+  };
+
+  it('CAN-8505 a usage check whose start could not be confirmed sends nothing and waits again', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async (app) => {
+      const { service, activityId, port, tick, rowOf } =
+        await usageCheckFixture(app);
+      const commit = port.commitAutomationState;
+      const read = port.readAutomationState;
+      // The start saves, but its reply and readback are lost.
+      let lost = false;
+      let loseReadback = false;
+      const send = jest
+        .spyOn(port, 'commitAutomationState')
+        .mockImplementation(async (input, edit) => {
+          const result = await commit(input, edit);
+          if (!lost && input.recentRuns.some((row) => rowOf(row, 'running'))) {
+            lost = true;
+            loseReadback = true;
+            throw new Error('Connection closed after rename');
+          }
+          return result;
+        });
+      const readback = jest
+        .spyOn(port, 'readAutomationState')
+        .mockImplementation(async () => {
+          if (loseReadback) {
+            loseReadback = false;
+            throw new Error('Connection closed');
+          }
+          return read();
+        });
+      try {
+        await tick();
+        expect(lost).toBe(true);
+      } finally {
+        send.mockRestore();
+        readback.mockRestore();
+      }
+      expect(await waitsAgain(service, activityId)).toMatchObject({
+        enabled: true,
+      });
+      expect((await service.listRuns({ activityId })).runs).toEqual([
+        expect.objectContaining({
+          status: 'skipped',
+          error:
+            'The resume did not start because saving it could not be confirmed. It will try again.',
+        }),
+      ]);
+      expect(mockChat.composerSends).toEqual([]);
+      expect(queue().dispatches).toEqual([]);
+    });
+  });
+
+  it('CAN-8505 a busy usage check whose skip the daemon refused still waits again once state reads', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async (app) => {
+      const { CanopyOperationError } = await import('@canopy/core-runtime');
+      const { service, activityId, port, tick, rowOf } =
+        await usageCheckFixture(app);
+      queue().setProviderTurnActive(target, true);
+      const commit = port.commitAutomationState;
+      // The run's skip is archived, then the daemon refuses its save once.
+      let refused = false;
+      const send = jest
+        .spyOn(port, 'commitAutomationState')
+        .mockImplementation(async (input, edit) => {
+          if (
+            !refused &&
+            input.recentRuns.some((row) => rowOf(row, 'skipped'))
+          ) {
+            refused = true;
+            throw new CanopyOperationError({
+              kind: 'unavailable',
+              message: 'The daemon is restarting.',
+              retry: { kind: 'never' },
+            });
+          }
+          return commit(input, edit);
+        });
+      try {
+        await tick();
+        for (let attempt = 0; attempt < 300 && !refused; attempt += 1)
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(refused).toBe(true);
+      } finally {
+        send.mockRestore();
+      }
+      // The reload keeps the owed skip's whole outcome: the check waits
+      // again, as it does when the skip saves the first time.
+      expect(await waitsAgain(service, activityId)).toMatchObject({
+        enabled: true,
+      });
+      expect((await service.listRuns({ activityId })).runs).toEqual([
+        expect.objectContaining({ status: 'skipped' }),
+      ]);
+      expect(queue().dispatches).toEqual([]);
+      queue().setProviderTurnActive(target, false);
+    });
+  });
+
+  it('CAN-8505 a usage check whose success the daemon refused keeps that success over the run’s failure fallback', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async (app) => {
+      const { CanopyOperationError } = await import('@canopy/core-runtime');
+      const { service, activityId, port, tick, rowOf } =
+        await usageCheckFixture(app);
+      const commit = port.commitAutomationState;
+      // The run's success is archived, then the daemon refuses its save
+      // once: the run's own fallback would record a failure instead.
+      let refused = false;
+      const send = jest
+        .spyOn(port, 'commitAutomationState')
+        .mockImplementation(async (input, edit) => {
+          if (
+            !refused &&
+            input.recentRuns.some((row) => rowOf(row, 'success'))
+          ) {
+            refused = true;
+            throw new CanopyOperationError({
+              kind: 'unavailable',
+              message: 'The daemon is restarting.',
+              retry: { kind: 'never' },
+            });
+          }
+          return commit(input, edit);
+        });
+      try {
+        await tick();
+        for (let attempt = 0; attempt < 300 && !refused; attempt += 1)
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(refused).toBe(true);
+      } finally {
+        send.mockRestore();
+      }
+      // The owed success goes through once state reads again.
+      let runs: Array<{ status?: string }> = [];
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        runs = (await service.listRuns({ activityId })).runs;
+        if (runs.every((run) => run.status !== 'running')) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      // Settled for good: no later completion replaces it.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      runs = (await service.listRuns({ activityId })).runs;
+      expect(runs).toEqual([expect.objectContaining({ status: 'success' })]);
+    });
+  });
+
+  it('CAN-8505 Run now on a usage check whose success the daemon refused answers with that run, never “Run was not found”', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async (app) => {
+      const { CanopyOperationError } = await import('@canopy/core-runtime');
+      const { service, activityId, port, rowOf } = await usageCheckFixture(app);
+      const commit = port.commitAutomationState;
+      // The run's success is archived, then the daemon refuses its save
+      // once, which drops the cache before the run's failure fallback.
+      let refused = false;
+      const send = jest
+        .spyOn(port, 'commitAutomationState')
+        .mockImplementation(async (input, edit) => {
+          if (
+            !refused &&
+            input.recentRuns.some((row) => rowOf(row, 'success'))
+          ) {
+            refused = true;
+            throw new CanopyOperationError({
+              kind: 'unavailable',
+              message: 'The daemon is restarting.',
+              retry: { kind: 'never' },
+            });
+          }
+          return commit(input, edit);
+        });
+      let response: Awaited<ReturnType<typeof service.runNow>>;
+      try {
+        response = await service.runNow({ id: activityId });
+        expect(refused).toBe(true);
+      } finally {
+        send.mockRestore();
+      }
+      // The action ran: Run now answers with the run it started.
+      expect(response).toMatchObject({
+        ok: true,
+        run: { activityId, status: 'success' },
+      });
+      // The owed success commits once state reads again.
+      let committed: Array<{ status?: string }> = [];
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        committed = (await service.list()).recentRuns.filter(
+          (run) => run.activityId === activityId,
+        );
+        if (committed.every((run) => run.status !== 'running')) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(committed).toEqual([
+        expect.objectContaining({ status: 'success' }),
+      ]);
+      expect((await service.listRuns({ activityId })).runs).toEqual([
+        expect.objectContaining({ status: 'success' }),
+      ]);
+    });
+  });
+
+  it('CAN-8505 Run now on a usage check whose success the daemon refused, while its history is refused too, answers with that run, never “Run was not found”', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async (app) => {
+      const { CanopyOperationError } = await import('@canopy/core-runtime');
+      const { service, activityId, port, rowOf } = await usageCheckFixture(app);
+      const commit = port.commitAutomationState;
+      const findRun = port.automationArchive.findRun.bind(
+        port.automationArchive,
+      );
+      const unavailable = (): Error =>
+        new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'The daemon is restarting.',
+          retry: { kind: 'never' },
+        });
+      // The run's success is archived, then the daemon refuses its save
+      // once, which drops the cache before the run's failure fallback; the
+      // daemon stays unavailable to the history lookup until Run now
+      // answers.
+      let refused = false;
+      let historyRefused = false;
+      let answered = false;
+      const send = jest
+        .spyOn(port, 'commitAutomationState')
+        .mockImplementation(async (input, edit) => {
+          if (
+            !refused &&
+            input.recentRuns.some((row) => rowOf(row, 'success'))
+          ) {
+            refused = true;
+            throw unavailable();
+          }
+          return commit(input, edit);
+        });
+      const history = jest
+        .spyOn(port.automationArchive, 'findRun')
+        .mockImplementation(async (...args) => {
+          if (refused && !answered) {
+            historyRefused = true;
+            throw unavailable();
+          }
+          return findRun(...args);
+        });
+      let response: Awaited<ReturnType<typeof service.runNow>>;
+      try {
+        response = await service.runNow({ id: activityId });
+        answered = true;
+        expect(refused).toBe(true);
+        expect(historyRefused).toBe(true);
+      } finally {
+        send.mockRestore();
+        history.mockRestore();
+      }
+      // The action ran: Run now answers with the run it started.
+      expect(response).toMatchObject({
+        ok: true,
+        run: { activityId, status: 'success' },
+      });
+      // The owed success commits once state reads again.
+      let committed: Array<{ status?: string }> = [];
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        committed = (await service.list()).recentRuns.filter(
+          (run) => run.activityId === activityId,
+        );
+        if (committed.every((run) => run.status !== 'running')) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(committed).toEqual([
+        expect.objectContaining({ status: 'success' }),
+      ]);
+      expect((await service.listRuns({ activityId })).runs).toEqual([
+        expect.objectContaining({ status: 'success' }),
+      ]);
+    });
+  });
+
   it('CAN-8505 a busy usage check with an unchanged run time looks again in five minutes; turned off during its run, it stays off', async () => {
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async ({ resume, registry, automations }) => {
@@ -1909,7 +2457,7 @@ describe.each([
             mockChat.duringUsageRead = undefined;
             await duringRun?.();
             resolve();
-            await new Promise<never>(() => undefined);
+            await quitDuringRead();
           };
         });
         const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
@@ -1978,7 +2526,7 @@ describe.each([
                   mockChat.duringUsageRead = async (): Promise<void> => {
                     mockChat.duringUsageRead = undefined;
                     resolve();
-                    await new Promise<never>(() => undefined);
+                    await quitDuringRead();
                   };
                 })
               : undefined;
@@ -2065,6 +2613,287 @@ describe.each([
       expect(mockChat.composerSends).toEqual([]);
     },
   );
+
+  it('CAN-8505 a restart whose recovery history saved but whose state save was refused still turns the interrupted usage check back on, once, on the retry', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    const activityId = await inProcess(
+      async ({ resume, registry, automations }) => {
+        await registry.recordUsageLimitedChat(limitedEntry(target));
+        const interruption = await shownInterruption(resume);
+        const service = scheduler(automations);
+        const created = await service.create({
+          name: 'Resume chat when Claude is back',
+          schedule: {
+            kind: 'one_time',
+            runAt: new Date(Date.now() + 100).toISOString(),
+            timezone: 'local',
+          },
+          action: {
+            type: 'worktree_session_prompt',
+            workspaceId: target.projectId,
+            worktreeId: target.worktreeId,
+            chatId: target.chatId,
+            prompt: 'Continue',
+            inputMode: 'typed',
+            purpose: 'usage_limit_resume',
+            resumeWhen: 'provider_usage_clear',
+            usageResumeInterruption: interruption,
+          },
+        });
+        if (!created.ok || !created.activity)
+          throw new Error('The usage check was not created.');
+        const id = created.activity.id;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        // The app quits while the run reads usage.
+        const reading = new Promise<void>((resolve) => {
+          mockChat.duringUsageRead = async (): Promise<void> => {
+            mockChat.duringUsageRead = undefined;
+            resolve();
+            await quitDuringRead();
+          };
+        });
+        const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
+        if (typeof runDueCheck !== 'function')
+          throw new Error('No scheduler tick.');
+        await runDueCheck.call(service);
+        await reading;
+        expect((await service.listRuns({ activityId: id })).runs).toEqual([
+          expect.objectContaining({ status: 'running', manual: false }),
+        ]);
+        return id;
+      },
+    );
+    expect(mockChat.composerSends).toEqual([]);
+
+    const { activity, runs, refused } = await inProcess(
+      async ({ registry, automations }) => {
+        mockQueue.harness = createQueueHarness();
+        const { CanopyOperationError } = await import('@canopy/core-runtime');
+        const port = await import('../lib/daemon-automation-store-route');
+        const service = scheduler(automations);
+        const commit = port.commitAutomationState;
+        // The recovery's history append lands; the daemon refuses its state
+        // save once, so the start fails and retries.
+        let refusedCommit = false;
+        const send = jest
+          .spyOn(port, 'commitAutomationState')
+          .mockImplementation(async (input, edit) => {
+            if (!refusedCommit) {
+              refusedCommit = true;
+              throw new CanopyOperationError({
+                kind: 'unavailable',
+                message: 'The daemon is restarting.',
+                retry: { kind: 'never' },
+              });
+            }
+            return commit(input, edit);
+          });
+        try {
+          try {
+            await expect(service.start()).rejects.toMatchObject({
+              payload: { kind: 'unavailable' },
+            });
+          } finally {
+            send.mockRestore();
+          }
+          await service.start();
+          // CAN-9910 A1: core-daemon's next clock pass asks for the due pass.
+          await (
+            service as unknown as { runDueCheck(): Promise<unknown> }
+          ).runDueCheck();
+          const listed = async (): Promise<ScheduledActivityRun[]> =>
+            (await service.listRuns({ activityId })).runs;
+          for (let attempt = 0; attempt < 300; attempt += 1) {
+            if ((await listed()).some(({ status }) => status === 'success'))
+              break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          await queue().flush();
+          expect(await registry.readUsageLimitedChats(true)).toEqual([]);
+          return {
+            activity: (await service.allActivities()).find(
+              ({ id }) => id === activityId,
+            ),
+            runs: await listed(),
+            refused: refusedCommit,
+          };
+        } finally {
+          service.stop();
+        }
+      },
+    );
+    expect(refused).toBe(true);
+    const interrupted = runs.find(({ status }) => status === 'failure');
+    expect(interrupted).toEqual(
+      expect.objectContaining({ status: 'failure', recovered: true }),
+    );
+    expect(runs).toHaveLength(2);
+    expect(runs.find(({ status }) => status === 'success')).toMatchObject({
+      manual: false,
+    });
+    // Turned back on once, then used by the run that resumed the chat.
+    expect(activity).toMatchObject({
+      enabled: false,
+      usageResumeRestartRearmedRunId: interrupted?.id,
+    });
+    expect(
+      new Set(
+        mockChat.composerSends.map(({ request }) => request.userMessageId),
+      ).size,
+    ).toBe(1);
+  });
+
+  it('CAN-8505 a restart whose recovery save landed with its reply and readback lost still turns the interrupted usage check back on, once, on the retry', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    const activityId = await inProcess(
+      async ({ resume, registry, automations }) => {
+        await registry.recordUsageLimitedChat(limitedEntry(target));
+        const interruption = await shownInterruption(resume);
+        const service = scheduler(automations);
+        const created = await service.create({
+          name: 'Resume chat when Claude is back',
+          schedule: {
+            kind: 'one_time',
+            runAt: new Date(Date.now() + 100).toISOString(),
+            timezone: 'local',
+          },
+          action: {
+            type: 'worktree_session_prompt',
+            workspaceId: target.projectId,
+            worktreeId: target.worktreeId,
+            chatId: target.chatId,
+            prompt: 'Continue',
+            inputMode: 'typed',
+            purpose: 'usage_limit_resume',
+            resumeWhen: 'provider_usage_clear',
+            usageResumeInterruption: interruption,
+          },
+        });
+        if (!created.ok || !created.activity)
+          throw new Error('The usage check was not created.');
+        const id = created.activity.id;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        // The app quits while the run reads usage.
+        const reading = new Promise<void>((resolve) => {
+          mockChat.duringUsageRead = async (): Promise<void> => {
+            mockChat.duringUsageRead = undefined;
+            resolve();
+            await quitDuringRead();
+          };
+        });
+        const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
+        if (typeof runDueCheck !== 'function')
+          throw new Error('No scheduler tick.');
+        await runDueCheck.call(service);
+        await reading;
+        expect((await service.listRuns({ activityId: id })).runs).toEqual([
+          expect.objectContaining({ status: 'running', manual: false }),
+        ]);
+        return id;
+      },
+    );
+    expect(mockChat.composerSends).toEqual([]);
+
+    const { activity, runs, landed, refusedReadback } = await inProcess(
+      async ({ registry, automations }) => {
+        mockQueue.harness = createQueueHarness();
+        const { CanopyOperationError } = await import('@canopy/core-runtime');
+        const port = await import('../lib/daemon-automation-store-route');
+        const service = scheduler(automations);
+        const commit = port.commitAutomationState;
+        const read = port.readAutomationState;
+        // The recovery's state save lands, but its reply is lost. Main never
+        // reads it back (CAN-9910 A1): the start fails as unconfirmed and
+        // retries against the recovered state; a read that would have been
+        // the readback is refused if it comes.
+        let committed = false;
+        let refuseReadback = false;
+        let readbackRefused = false;
+        const unavailable = (): Error =>
+          new CanopyOperationError({
+            kind: 'unavailable',
+            message: 'The daemon is restarting.',
+            retry: { kind: 'never' },
+          });
+        const send = jest
+          .spyOn(port, 'commitAutomationState')
+          .mockImplementation(async (input, edit) => {
+            const saved = await commit(input, edit);
+            if (!committed) {
+              committed = true;
+              refuseReadback = true;
+              throw unavailable();
+            }
+            return saved;
+          });
+        const readback = jest
+          .spyOn(port, 'readAutomationState')
+          .mockImplementation(async () => {
+            if (refuseReadback) {
+              refuseReadback = false;
+              readbackRefused = true;
+              throw unavailable();
+            }
+            return read();
+          });
+        try {
+          try {
+            await expect(service.start()).rejects.toMatchObject({
+              payload: { kind: 'unavailable' },
+            });
+          } finally {
+            send.mockRestore();
+            readback.mockRestore();
+          }
+          await service.start();
+          // CAN-9910 A1: core-daemon's next clock pass asks for the due pass.
+          await (
+            service as unknown as { runDueCheck(): Promise<unknown> }
+          ).runDueCheck();
+          const listed = async (): Promise<ScheduledActivityRun[]> =>
+            (await service.listRuns({ activityId })).runs;
+          for (let attempt = 0; attempt < 300; attempt += 1) {
+            if ((await listed()).some(({ status }) => status === 'success'))
+              break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          await queue().flush();
+          expect(await registry.readUsageLimitedChats(true)).toEqual([]);
+          return {
+            activity: (await service.allActivities()).find(
+              ({ id }) => id === activityId,
+            ),
+            runs: await listed(),
+            landed: committed,
+            refusedReadback: readbackRefused,
+          };
+        } finally {
+          service.stop();
+        }
+      },
+    );
+    expect(landed).toBe(true);
+    // No readback was attempted before the retry (CAN-9910 A1).
+    expect(refusedReadback).toBe(false);
+    const interrupted = runs.find(({ status }) => status === 'failure');
+    expect(interrupted).toEqual(
+      expect.objectContaining({ status: 'failure', recovered: true }),
+    );
+    expect(runs).toHaveLength(2);
+    expect(runs.find(({ status }) => status === 'success')).toMatchObject({
+      manual: false,
+    });
+    // Turned back on once, then used by the run that resumed the chat.
+    expect(activity).toMatchObject({
+      enabled: false,
+      usageResumeRestartRearmedRunId: interrupted?.id,
+    });
+    expect(
+      new Set(
+        mockChat.composerSends.map(({ request }) => request.userMessageId),
+      ).size,
+    ).toBe(1);
+  });
 
   // Sergii's option (a), 2026-12-03: a Resume is never the person's message,
   // even when clicked in this computer's own window. A resumed Bot turn runs
@@ -5883,6 +6712,8 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
             (await service.allActivities()).find((a) => a.id === id);
           await service.start();
           try {
+            // CAN-9910 A1: core-daemon's clock asks for the first due pass.
+            await dueCheck();
             const held = await find('bot-claude');
             expect(held?.nextRunAt).toBe(heldAt);
             expect(held?.usageLimitWait).toMatchObject({
@@ -5929,6 +6760,7 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
             // A later pass doesn't run the held occurrence again.
             await dueCheck();
             expect(await heldRuns()).toHaveLength(1);
+            await endProcess({ schedulers: new Set([service]), quit: false });
           } finally {
             service.stop();
             disposeLock();
@@ -7206,6 +8038,8 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
         Promise.reject(new Error('No App Advisor window.')),
       sendAppAdvisorWindowCommand: () => undefined,
     });
+    // CAN-8505: no scheduler outlives its test's scratch root.
+    servicesToStop.push(service);
     return service;
   };
   const checksOf = async (service: Service): Promise<ScheduledActivity[]> =>
@@ -7288,10 +8122,11 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
             await sleep(10);
             checks = await checksOf(service);
           }
-          // The notice's own check, marked as the setting's, and nothing read.
+          // The notice's own check, marked as the setting's. Not `enabled`: a
+          // one-time check turns off once it runs, and rule C may already have
+          // run it by the time it is first read.
           expect(checks).toHaveLength(1);
           expect(checks[0]).toMatchObject({
-            enabled: true,
             action: {
               workspaceId: target.projectId,
               worktreeId: target.worktreeId,
@@ -7302,13 +8137,20 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
               usageResumeArmedBy: 'bot_setting',
             },
           });
-          expect(mockChat.usageReads).toBe(0);
           const id = checks[0]?.id ?? '';
-          await tick(service, [id]);
+          // Rule C: the provider reads clear, so arming wakes the check and
+          // its own due pass runs it now; no tick of the test's, which raced
+          // that pass (CAN-9910 runs the woken check at once).
           expect(await endedRun(service, id)).toMatchObject({
             status: 'success',
             manual: false,
           });
+          // It ran once, and arming read no usage: the one read is the run's
+          // own pre-send check, which may come before the check is first seen.
+          expect(
+            (await service.listRuns({ activityId: id })).runs,
+          ).toHaveLength(1);
+          expect(mockChat.usageReads).toBe(1);
           await mockQueue.harness?.flush();
           // Rule A: the transcript has only the prompt, yet nobody asked to
           // send it again: only the Continue goes, with nothing attached.

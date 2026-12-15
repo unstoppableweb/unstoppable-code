@@ -199,6 +199,27 @@ export function canopyJsonValueSchemaWithin(
 }
 
 /**
+ * A JSON-safe object of at most `maxBytes`, typed as `T`: a shape another
+ * protocol module defines and its reader checks (CAN-9910 Bot sharing's
+ * documents and cloud rows). The catalog shows it as JSON.
+ */
+export function canopyJsonObjectSchemaWithin<T extends object>(
+  maxBytes: number,
+): z.ZodCustom<T, T> {
+  const json = canopyJsonValueSchemaWithin(maxBytes);
+  return markJsonValueSchema(
+    z.custom<T>(
+      (value) =>
+        typeof value === 'object' &&
+        value !== null &&
+        !Array.isArray(value) &&
+        json.safeParse(value).success,
+      'Expected a bounded JSON object',
+    ),
+  );
+}
+
+/**
  * The reference a daemon gives a failure it reports (CAN-8606): `ERR-` and
  * eight Crockford base32 characters, as app errors use. Never a request id,
  * idempotency key or receipt.
@@ -224,6 +245,34 @@ export const CanopyErrorPayloadSchema = z.strictObject({
 });
 
 export type CanopyErrorPayload = z.output<typeof CanopyErrorPayloadSchema>;
+
+/**
+ * The runtime refused the call before admitting it (closed or draining, or
+ * the connection holds no live lease the operation needs): nothing ran.
+ * Sent only for operations whose error schema declares it; every other
+ * operation keeps the code-free refusal its schema expects.
+ */
+export const CANOPY_NOT_ADMITTED_CODE = 'core.runtime.notAdmitted';
+
+const UNDECLARED_CODE_PROBE = 'core.runtime.undeclaredCodeProbe';
+
+/**
+ * Whether an operation's error schema names `code` itself, rather than
+ * admitting any operation code as the base payload schema does.
+ */
+export function canopyErrorSchemaDeclaresCode(
+  schema: z.ZodType,
+  code: string,
+): boolean {
+  const probe = (candidate: string): boolean =>
+    schema.safeParse({
+      kind: 'unavailable',
+      message: 'probe',
+      code: candidate,
+      retry: { kind: 'never' },
+    }).success;
+  return probe(code) && !probe(UNDECLARED_CODE_PROBE);
+}
 
 export const CANOPY_ERROR_DIAGNOSTIC_MAX_FRAMES = 12;
 export const CANOPY_ERROR_DIAGNOSTIC_MAX_FRAME_LENGTH = 300;

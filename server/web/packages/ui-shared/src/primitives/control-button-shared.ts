@@ -81,8 +81,9 @@ export const CUSTOMIZE_CRUMB_CLASS =
 
 const TONE_CLASS_NAMES: Record<CancelActionButtonTone, string> = {
   accent: 'fg-accent hover:bg-accent-subtle hover:fg-accent-strong',
-  warning: 'fg-warning hover:bg-warning-subtle',
-  destructive: 'fg-destructive hover:bg-destructive-subtle',
+  warning: 'fg-warning hover:bg-warning-subtle hover:fg-warning-strong',
+  destructive:
+    'fg-destructive hover:bg-destructive-subtle hover:fg-destructive-strong',
   merged: 'fg-special-strong hover:bg-special-subtle',
 };
 
@@ -134,7 +135,7 @@ export const COARSE_HIT_AREA_CLASS =
 export const CHIP_SHAPE_CLASS =
   'inline-block max-w-full rounded-sm canopy-inline-chip-geometry no-underline';
 
-export const INLINE_CHIP_CLASS = `${CHIP_SHAPE_CLASS} focus-ring cursor-pointer bg-accent-subtle fg-accent-strong transition-colors hover:bg-accent-subtle/80`;
+export const INLINE_CHIP_CLASS = `${CHIP_SHAPE_CLASS} focus-ring bg-accent-subtle fg-accent-strong transition-colors hover:bg-accent-subtle/80`;
 
 export const STORE_BADGE_CONTROL_CLASS =
   'inline-flex shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-line-accent';
@@ -183,12 +184,12 @@ const TONE_CLASS: Record<
   { idle: string; open: string }
 > = {
   pending: {
-    idle: 'fg-warning hover:bg-warning-subtle',
-    open: 'bg-warning-subtle',
+    idle: 'fg-warning hover:bg-warning-subtle hover:fg-warning-strong',
+    open: 'bg-warning-subtle fg-warning-strong',
   },
   merging: {
     idle: `${OPERATIONAL_STATUS_COLORS.merged.foreground} hover:bg-special-subtle`,
-    open: 'bg-special-subtle',
+    open: `bg-special-subtle ${OPERATIONAL_STATUS_COLORS.merged.foreground}`,
   },
 };
 
@@ -196,7 +197,7 @@ export const FIELD_SURFACE_CLASS = `w-full bg-transparent text-s pointer-coarse:
 
 export const FIELD_CLASS = `min-h-9 rounded-lg px-3 py-2 pointer-coarse:min-h-11 ${FIELD_SURFACE_CLASS}`;
 
-const PICKER_FIELD_CLASS = `${FIELD_CLASS.replace('transition-shadow', 'transition-[box-shadow,transform,scale]')} ${DROPDOWN_TRIGGER_INTERACTION_CLASS} ${SELECT_OPEN_EDGE_CLASS} flex cursor-pointer items-center pr-9 text-left disabled:pointer-events-none disabled:cursor-not-allowed`;
+const PICKER_FIELD_CLASS = `${FIELD_CLASS.replace('transition-shadow', 'transition-[box-shadow,transform,scale]')} ${DROPDOWN_TRIGGER_INTERACTION_CLASS} ${SELECT_OPEN_EDGE_CLASS} flex items-center pr-9 text-left disabled:pointer-events-none disabled:cursor-not-allowed`;
 
 // A 28px icon control grows to 44px on a coarse pointer.
 const COARSE_ICON_HIT_CLASS =
@@ -207,7 +208,7 @@ const COMPOSER_TOOLBAR_ACTIVE_TONES: Record<
   string
 > = {
   default: 'hover:bg-subtle',
-  warning: 'bg-warning-subtle fg-warning hover:bg-warning-subtle',
+  warning: 'bg-warning-subtle fg-warning-strong hover:bg-warning-subtle',
   accent: 'bg-accent-subtle fg-accent-strong hover:bg-accent-subtle',
   // Something running on the chat's behalf (its watchers).
   'status-active': 'bg-info-subtle fg-info hover:bg-info-subtle',
@@ -218,18 +219,28 @@ const COMPOSER_ICON_REST_TONES: Record<ComposerIconButtonTone, string> = {
     'fg-secondary hover:bg-subtle hover:fg-primary disabled:hover:bg-transparent disabled:hover:fg-secondary',
   strong: 'fg-primary hover:bg-subtle disabled:hover:bg-transparent',
   pending: 'fg-secondary',
-  warning: 'fg-warning hover:bg-warning-subtle disabled:hover:bg-transparent',
+  warning:
+    'fg-warning hover:bg-warning-subtle hover:fg-warning-strong disabled:hover:bg-transparent disabled:hover:fg-warning',
   destructive:
-    'fg-destructive/70 hover:bg-destructive-subtle hover:fg-destructive disabled:hover:bg-transparent disabled:hover:fg-destructive/70',
+    'fg-destructive/70 hover:bg-destructive-subtle hover:fg-destructive-strong disabled:hover:bg-transparent disabled:hover:fg-destructive/70',
+};
+
+/** Voice mode's dock controls: at rest, a toggle that is on, and End. */
+export type VoiceModeDockTone = 'default' | 'pressed' | 'end';
+
+const VOICE_MODE_DOCK_TONES: Record<VoiceModeDockTone, string> = {
+  default: 'bg-muted fg-primary hover:bg-subtle',
+  pressed: 'bg-fg-primary [color:var(--bg-base)]',
+  end: 'bg-destructive fg-emphasis hover:bg-destructive-hover',
 };
 
 const COMPOSER_ICON_ACTIVE_TONES: Record<ComposerIconButtonTone, string> = {
   default: 'bg-subtle fg-primary',
   strong: 'bg-subtle fg-primary',
   pending: 'fg-secondary',
-  warning: 'bg-warning-subtle fg-warning hover:bg-warning-subtle',
+  warning: 'bg-warning-subtle fg-warning-strong hover:bg-warning-subtle',
   destructive:
-    'bg-destructive-subtle fg-destructive hover:bg-destructive-subtle/80 disabled:hover:bg-destructive-subtle',
+    'bg-destructive-subtle fg-destructive-strong hover:bg-destructive-subtle/80 disabled:hover:bg-destructive-subtle',
 };
 
 const FOREGROUND_CLASS_NAMES: Record<TitlebarIconButtonForeground, string> = {
@@ -251,7 +262,7 @@ const USAGE_QUIET_ACTION_CLASS =
 
 /**
  * The one size and ink for every minor informational line in a chat
- * transcript ("Message from", "Worked for", turn footers, queued labels, app
+ * transcript ("Message from", turn footers, queued labels, app
  * notes, event rows), in project and cowork chats alike.
  */
 export const CHAT_META_TEXT_CLASS = 'text-xs fg-tertiary';
@@ -266,7 +277,7 @@ const MESSAGE_TILE_CLASS =
 
 /** The media viewer's 48px strip tile, on the message tile's corner. */
 const VIEWER_THUMBNAIL_CLASS =
-  'relative block size-12 shrink-0 overflow-hidden rounded-md bg-secondary transition-opacity';
+  'relative block size-12 shrink-0 overflow-hidden rounded-md bg-secondary';
 
 /**
  * The box of every attachment tile, whether it is pressable or a named
@@ -408,9 +419,11 @@ const SPLIT_BUTTON_SHELL_CLASS_NAMES: Record<SplitButtonVariant, string> = {
   secondary: `${SECONDARY_SURFACE_SHELL_CLASS} fg-primary`,
 };
 
+// On a coarse pointer the capsule grows to 44px tall and the chevron to 44px
+// wide: the shell clips its overflow, so a ::before hit area can't do it.
 const SPLIT_BUTTON_HEIGHT_CLASS_NAMES: Record<SplitButtonSize, string> = {
-  sm: 'h-7',
-  md: 'h-8',
+  sm: 'h-7 pointer-coarse:h-11',
+  md: 'h-8 pointer-coarse:h-11',
 };
 
 /** The joined capsule both halves sit in. */
@@ -436,8 +449,9 @@ export function splitButtonDividerClassName(
 // Each half lights up on its own, so the hover sits on the halves, not the shell.
 const SPLIT_BUTTON_HALF_HOVER_CLASS_NAMES: Record<SplitButtonVariant, string> =
   {
+    // The inset focus ring sits on the accent fill, so it takes the fill's ink.
     primary:
-      'enabled:hover:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)] aria-expanded:bg-[color-mix(in_oklab,var(--bg-accent),#000_12%)]',
+      'focus-ring-on-accent enabled:hover:bg-accent-hover aria-expanded:bg-accent-hover',
     secondary: `${SECONDARY_SURFACE_HOVER_CLASS} ${SECONDARY_SURFACE_OPEN_CLASS}`,
   };
 
@@ -452,8 +466,8 @@ const SPLIT_BUTTON_ACTION_PADDING_CLASS_NAMES: Record<SplitButtonSize, string> =
     md: 'px-3',
   };
 const SPLIT_BUTTON_MENU_WIDTH_CLASS_NAMES: Record<SplitButtonSize, string> = {
-  sm: 'w-7',
-  md: 'w-8',
+  sm: 'w-7 pointer-coarse:w-11',
+  md: 'w-8 pointer-coarse:w-11',
 };
 
 export const SHARED_CONTROL_RECIPES = {
@@ -487,7 +501,7 @@ export const SHARED_CONTROL_RECIPES = {
   // 6px above and below, so a dot's target is 16px tall. Hover zooms the
   // mark inside, never the button, so the hit areas stay put.
   'dag-job-dot':
-    "focus-ring relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full *:transition-transform hover:*:scale-125 before:absolute before:-inset-x-0.75 before:-inset-y-1.5 before:content-['']",
+    "focus-ring relative inline-flex shrink-0 items-center justify-center rounded-full *:transition-transform hover:*:scale-125 before:absolute before:-inset-x-0.75 before:-inset-y-1.5 before:content-['']",
   'floating-chat-menu':
     'focus-ring -ml-1.5 flex h-7 min-w-0 items-center gap-1 rounded-md pl-2 pr-1.5 fg-tertiary transition-colors hover:bg-subtle hover:fg-primary aria-expanded:bg-subtle aria-expanded:fg-primary',
   'model-picker-experimental':
@@ -509,19 +523,15 @@ export const SHARED_CONTROL_RECIPES = {
   // The press of an activatable project catalog row: its `::before` covers
   // the row, so the row presses while its actions stay separate controls.
   'project-catalog-row-press':
-    "focus-ring focus-ring-stretched focus-ring-inset flex min-w-0 max-w-full cursor-pointer text-left before:absolute before:inset-0 before:rounded-sm before:content-[''] aria-disabled:cursor-not-allowed",
+    "focus-ring focus-ring-stretched focus-ring-inset flex min-w-0 max-w-full text-left before:absolute before:inset-0 before:rounded-sm before:content-[''] aria-disabled:cursor-not-allowed",
   'attachment-open':
     'focus-ring inline-flex min-w-0 items-center gap-1 rounded-sm hover:fg-primary',
   'attachment-download':
     "focus-ring relative ml-0.5 inline-flex shrink-0 items-center rounded-sm hover:fg-primary before:absolute before:inset-0 before:content-[''] pointer-coarse:before:-inset-y-3.5",
   'file-deliverable-open':
-    'focus-ring flex min-w-0 flex-1 items-center gap-3 rounded-md px-3 py-3 text-left hover:bg-secondary',
+    'focus-ring flex min-w-0 flex-1 items-center gap-3 rounded-xl px-3 py-3 text-left hover:bg-secondary',
   'approval-path':
     'flex min-w-0 max-w-full items-center gap-1 rounded bg-fg-primary/[0.06] px-1.5 py-0.5 text-left font-mono text-2xs fg-primary/80 transition-colors hover:bg-fg-primary/[0.1]',
-  'approval-allow-menu':
-    'rounded-r border-l border-line-accent/20 bg-accent-subtle px-1.5 py-1.5 fg-accent-strong transition-colors hover:bg-accent-subtle/80 pointer-coarse:min-h-11 pointer-coarse:min-w-11',
-  'approval-deny-menu':
-    'rounded-r px-1.5 py-1.5 fg-secondary transition-colors hover:bg-fg-primary/[0.06] hover:fg-primary/80 pointer-coarse:min-h-11 pointer-coarse:min-w-11',
   'subagent-lineage': 'min-w-0 truncate hover:fg-primary hover:underline',
   'subagent-chat-row':
     'min-w-0 flex-1 truncate text-left fg-primary focus-ring',
@@ -584,10 +594,6 @@ export const SHARED_CONTROL_RECIPES = {
   },
   'dag-scroll': ({ isLeft }: { isLeft: boolean }) =>
     `focus-ring absolute inset-y-0 ${isLeft ? 'left-0' : 'right-0'} z-10 flex w-5 pointer-coarse:w-8 items-center ${isLeft ? 'justify-start bg-gradient-to-r' : 'justify-end bg-gradient-to-l'} from-base to-transparent`,
-  'approval-allow': ({ ruleScopes }: { ruleScopes: boolean }) =>
-    `${ruleScopes ? 'rounded-l' : 'rounded'} bg-accent-subtle px-3 py-1.5 text-xs font-medium fg-accent-strong transition-colors hover:bg-accent-subtle/80 pointer-coarse:min-h-11`,
-  'approval-deny': ({ split }: { split: boolean }) =>
-    `${split ? 'rounded-l' : 'rounded'} px-3 py-1.5 text-xs fg-secondary transition-colors hover:bg-fg-primary/[0.06] hover:fg-primary/80 pointer-coarse:min-h-11`,
   // `passThrough`: for the keyboard only, so touches reach the visual under it.
   'agent-frame-activate': ({
     needsClick,
@@ -600,18 +606,19 @@ export const SHARED_CONTROL_RECIPES = {
       passThrough
         ? 'pointer-events-none'
         : needsClick
-          ? 'cursor-pointer'
-          : 'cursor-default'
+          ? ''
+          : // Nobody clicks this one: the visual under it takes the pointer.
+            'cursor-default'
     }`,
   'project-choice': ({ selected }: { selected: boolean }) =>
     `focus-ring flex min-w-0 flex-col justify-start gap-1 rounded-xl border px-4 py-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
       selected
         ? 'border-line-accent bg-accent-subtle fg-primary'
-        : 'bg-secondary/10 fg-secondary hover:bg-secondary/20'
+        : 'fg-secondary hover:bg-subtle'
     }`,
   // A workflow designer step card (CAN-4224): the card is the button.
   'workflow-stack-card': ({ selected }: { selected: boolean }) =>
-    `focus-ring flex w-full min-w-0 items-start gap-3 rounded-xl border bg-card px-3 py-2.5 text-left transition-[border-color,box-shadow] ${
+    `focus-ring flex w-full min-w-0 items-start gap-3 rounded-xl border bg-card px-3 py-2.5 text-left transition-shadow ${
       selected
         ? 'border-line-accent ring-1 ring-line-accent'
         : 'hover:border-line-secondary'
@@ -638,7 +645,7 @@ export const SHARED_CONTROL_RECIPES = {
   }) =>
     `focus-ring inline-flex ${tapTarget === 'touch' ? 'h-11 w-11 lg:h-8 lg:w-8' : 'h-8 w-8'} shrink-0 items-center justify-center rounded-full transition-transform enabled:active:scale-97 disabled:cursor-not-allowed disabled:fg-tertiary disabled:opacity-100 ${
       active
-        ? 'bg-warning-subtle fg-warning enabled:hover:bg-warning-subtle'
+        ? 'bg-warning-subtle fg-warning-strong enabled:hover:bg-warning-subtle'
         : // A one-device-pixel inset rim in the quiet line role
           // keeps the + defined against the composer's surface.
           'bg-subtle fg-primary ring-[length:var(--border-hairline)] ring-inset ring-line-tertiary enabled:hover:bg-muted'
@@ -667,8 +674,8 @@ export const SHARED_CONTROL_RECIPES = {
     `${CUSTOMIZE_CRUMB_CLASS} ${shrink ? 'max-w-full' : ''}`,
   'customize-related-item': ({ list }: { list: boolean }) =>
     list
-      ? 'focus-ring -ml-4 flex w-full min-w-0 cursor-pointer items-center gap-3 rounded-xl px-4 py-2.5 text-left transition-colors hover:bg-subtle pointer-coarse:min-h-11'
-      : 'w-full flex items-start gap-3 p-3 rounded-lg border cursor-pointer hover:bg-subtle text-left',
+      ? 'focus-ring -ml-4 flex w-full min-w-0 items-center gap-3 rounded-xl px-4 py-2.5 text-left transition-colors hover:bg-subtle pointer-coarse:min-h-11'
+      : 'w-full flex items-start gap-3 p-3 rounded-lg border hover:bg-subtle text-left',
   'sidebar-more-compact': sidebarNavIconItemClassName(false),
   'thinking-level-cycle': ({
     capsule,
@@ -695,15 +702,15 @@ export const SHARED_CONTROL_RECIPES = {
       ? `focus-ring relative mr-1 shrink-0 rounded-md border p-1.5 fg-secondary ${COARSE_ICON_HIT_CLASS}`
       : `focus-ring relative shrink-0 rounded-md border p-1.5 transition-colors ${COARSE_ICON_HIT_CLASS} ${open ? 'bg-secondary fg-primary' : 'border-transparent fg-secondary hover:fg-primary hover:bg-muted'}`,
   'github-repository-option': ({ unavailable }: { unavailable: boolean }) =>
-    `focus-ring flex w-full flex-col items-start gap-0.5 px-3 py-2 text-left transition-colors ${unavailable ? 'fg-tertiary cursor-not-allowed' : 'hover:bg-secondary/30 fg-primary'}`,
+    `focus-ring flex w-full flex-col items-start gap-0.5 px-3 py-2 text-left transition-colors ${unavailable ? 'fg-tertiary cursor-not-allowed' : 'hover:bg-subtle fg-primary'}`,
   'plan-approval-start': COMPOSER_PROMPT_ROW_CLASS,
   'turn-outcome-step':
-    'focus-ring text-left transition-colors hover:bg-subtle flex w-full items-start gap-1.5 rounded-sm px-1 py-0.5',
+    'focus-ring text-left transition-colors hover:bg-subtle flex w-full items-start rounded-sm px-1.5 py-1',
   'collapsed-turn-outcomes':
-    'focus-ring rounded-sm whitespace-nowrap transition-colors hover:fg-secondary',
-  'ask-user-choice': `group/option flex min-h-9 w-full cursor-pointer items-start gap-2.5 rounded-lg px-2 py-2 pointer-coarse:py-3 text-left text-s fg-primary outline-none hover:bg-subtle focus-visible:bg-subtle has-[:focus-visible]:bg-subtle disabled:cursor-not-allowed disabled:fg-disabled has-[:disabled]:cursor-not-allowed has-[:disabled]:fg-disabled pointer-coarse:min-h-11`,
+    'focus-ring rounded-sm whitespace-nowrap transition-colors hover:fg-primary',
+  'ask-user-choice': `group/option flex min-h-9 w-full items-start gap-2.5 rounded-lg px-2 py-2 pointer-coarse:py-3 text-left text-s fg-primary outline-none hover:bg-subtle focus-visible:bg-subtle has-[:focus-visible]:bg-subtle disabled:cursor-not-allowed disabled:fg-disabled has-[:disabled]:cursor-not-allowed has-[:disabled]:fg-disabled pointer-coarse:min-h-11`,
   'diff-file-choice': ({ selected }: { selected: boolean }) =>
-    `focus-ring focus-ring-inset flex w-full items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-11 text-xs transition-colors ${selected ? 'border-l-2 border-line-accent bg-accent/[0.08] fg-primary pl-1.5' : 'fg-primary/80 hover:bg-fg-primary/[0.06]'}`,
+    `focus-ring focus-ring-inset flex w-full items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-11 text-xs transition-colors ${selected ? 'border-l-2 border-line-accent bg-accent-subtle fg-primary pl-1.5' : 'fg-primary/80 hover:bg-fg-primary/[0.06]'}`,
   'archived-container-item': ({
     rowSized,
     size,
@@ -737,6 +744,11 @@ export const SHARED_CONTROL_RECIPES = {
     `${BASE} ${
       showArmed ? CAPSULE_SIZE[tapTarget] : ROUND_SIZE[tapTarget]
     } bg-accent enabled:hover:bg-accent/90 disabled:opacity-40`,
+  // Voice mode's dock (CAN-8468): a 56px round control under its own label,
+  // sized for a thumb. `pressed` is a toggle that is on (Mute); `end` is the
+  // destructive way out of the call.
+  'voice-mode-dock': ({ tone }: { tone: VoiceModeDockTone }) =>
+    `focus-ring inline-flex h-14 w-14 shrink-0 items-center justify-center rounded-full transition-transform enabled:active:scale-97 disabled:cursor-not-allowed disabled:opacity-40 ${VOICE_MODE_DOCK_TONES[tone]}`,
   'creatable-picker-field': PICKER_FIELD_CLASS,
   'picker-field': PICKER_FIELD_CLASS,
   // One of the two chevrons at the end of a number field (`TextInput`
@@ -752,7 +764,7 @@ export const SHARED_CONTROL_RECIPES = {
     tone: 'pending' | 'merging';
     open: boolean;
   }) =>
-    `${TRIGGER_BASE} ${TONE_CLASS[tone].idle} ${open ? TONE_CLASS[tone].open : ''}`,
+    `${TRIGGER_BASE} ${open ? TONE_CLASS[tone].open : TONE_CLASS[tone].idle}`,
   'search-field-endcap': ({
     nest,
     tone,
@@ -785,12 +797,16 @@ export const SHARED_CONTROL_RECIPES = {
         : 'fg-secondary hover:bg-subtle hover:fg-primary'
     }`;
   },
+  // The containment fallback sizes the content box. Subtract py-1 to keep
+  // skipped rows at the same 2rem outer height.
   'composer-action-option': ({
+    deferOffscreenContents = false,
     highlight,
   }: {
+    deferOffscreenContents?: boolean;
     highlight: 'selected' | 'quiet' | 'hover';
   }) =>
-    `focus-ring flex min-h-8 w-full items-center gap-2 rounded-xl px-2 py-1 text-left text-xs fg-primary disabled:opacity-50 ${highlight === 'selected' ? 'bg-subtle' : highlight === 'hover' ? 'hover:bg-subtle' : ''}`,
+    `focus-ring flex min-h-8 w-full items-center gap-2 rounded-xl px-2 py-1 text-left text-xs fg-primary disabled:opacity-50 ${highlight === 'selected' ? 'bg-subtle' : highlight === 'hover' ? 'hover:bg-subtle' : ''}${deferOffscreenContents && highlight !== 'selected' ? ' content-auto focus-within:content-visible [contain-intrinsic-block-size:auto_calc(2rem-2*var(--spacing))]' : ''}`,
   'composer-action-all': ({
     highlight,
   }: {
@@ -911,7 +927,7 @@ export const SHARED_CONTROL_RECIPES = {
     }`,
   'usage-indicator-text-action': `focus-ring relative shrink-0 rounded-sm ${USAGE_QUIET_ACTION_CLASS} ${USAGE_TOUCH_FLOOR_CLASS}`,
   'agent-sent-title': ({ inline }: { inline: boolean }) =>
-    `${inline ? AGENT_SENT_INLINE_TITLE_CLASS : AGENT_SENT_TITLE_CLASS} w-fit max-w-full cursor-pointer rounded-sm text-left hover:fg-primary hover:underline focus-ring`,
+    `${inline ? AGENT_SENT_INLINE_TITLE_CLASS : AGENT_SENT_TITLE_CLASS} w-fit max-w-full rounded-sm text-left hover:fg-primary hover:underline focus-ring`,
   'composer-icon': ({
     tone,
     active,
@@ -939,7 +955,13 @@ export const SHARED_CONTROL_RECIPES = {
               : 'w-8'
         }`
       : `h-7 rounded-lg ${wide ? 'w-9 gap-0.5' : 'w-7'}`;
-    return `focus-ring flex items-center justify-center transition-colors disabled:cursor-not-allowed disabled:opacity-40 aria-disabled:cursor-not-allowed aria-disabled:opacity-40 ${toneClassName} ${geometryClassName} ${CAPSULE_TOUCH_FLOOR_CLASS} ${constrainLabel ? 'max-w-48' : ''}`;
+    // On a touch screen the control grows to 44px (the touch floor) and a
+    // lone icon to 20px, the regular Lucide size, so the glyph doesn't sit
+    // small in the larger target. Labeled and disclosure controls keep their
+    // icons, which line up with text.
+    const touchIconClassName =
+      autoWidth || wide ? '' : 'pointer-coarse:[&>svg]:size-5';
+    return `focus-ring flex items-center justify-center transition-colors disabled:cursor-not-allowed disabled:opacity-40 aria-disabled:cursor-not-allowed aria-disabled:opacity-40 ${toneClassName} ${geometryClassName} ${CAPSULE_TOUCH_FLOOR_CLASS} ${touchIconClassName} ${constrainLabel ? 'max-w-48' : ''}`;
   },
   'message-attachment-tile': ({
     kind,
@@ -975,14 +997,15 @@ export const SHARED_CONTROL_RECIPES = {
     inset: keyof typeof RAIL_INSET_CLASSES;
   }) => {
     const floorClassName = `${coarsePointerTarget ? 'pointer-coarse:min-h-11 pointer-coarse:min-w-11' : ''} ${touchTarget ? 'min-h-11' : ''}`;
-    return `focus-ring inline-flex shrink-0 items-center justify-center border-0 bg-transparent transition-[color,background-color,opacity] disabled:cursor-not-allowed disabled:opacity-30 ${NATIVE_SIZE_CLASS_NAMES[size]} ${
+    return `focus-ring inline-flex shrink-0 items-center justify-center border-0 bg-transparent transition-opacity disabled:cursor-not-allowed disabled:opacity-30 ${NATIVE_SIZE_CLASS_NAMES[size]} ${
       hoverSurface
         ? NATIVE_TONE_CLASS_NAMES[tone]
         : QUIET_NATIVE_TONE_CLASS_NAMES[tone]
     } ${floorClassName} ${RAIL_VISIBILITY_CLASSES[visibility]} ${RAIL_INSET_CLASSES[inset]}`;
   },
+  // Not `clickable`: a drag handle, which keeps the arrow.
   'workspace-header-badge': ({ clickable }: { clickable: boolean }) =>
-    `focus-ring relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${clickable ? 'cursor-pointer' : 'cursor-default'}`,
+    `focus-ring relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${clickable ? '' : 'cursor-default'}`,
   'workspace-header-primary': ({
     primaryButtonIsDragActivator,
     defersPointerHoverActions,
@@ -1056,10 +1079,10 @@ export const SHARED_CONTROL_RECIPES = {
     activeTone?: 'accent' | 'special';
     placement?: 'panel-corner';
   }) =>
-    `focus-ring relative ${placement === 'panel-corner' ? '-my-1 -mr-1 ' : ''}flex h-7 ${labelled ? 'gap-1 px-2 text-xs' : 'w-7 justify-center pointer-coarse:before:-inset-x-2'} shrink-0 items-center rounded-md transition-[color,background-color,scale] duration-150 active:scale-97 before:absolute before:inset-0 before:content-[''] pointer-coarse:before:-inset-y-2 disabled:scale-100 disabled:cursor-not-allowed disabled:opacity-40 ${
+    `focus-ring relative ${placement === 'panel-corner' ? '-my-1 -mr-1 ' : ''}flex h-7 ${labelled ? 'gap-1 px-2 text-xs' : 'w-7 justify-center pointer-coarse:before:-inset-x-2'} shrink-0 items-center rounded-md transition-[scale] duration-150 active:scale-97 before:absolute before:inset-0 before:content-[''] pointer-coarse:before:-inset-y-2 disabled:scale-100 disabled:cursor-not-allowed disabled:opacity-40 ${
       pressed
         ? activeTone === 'special'
-          ? 'bg-special-subtle fg-special'
+          ? 'bg-special-subtle fg-special-strong'
           : 'bg-accent-subtle fg-accent-strong'
         : offTone === 'accent'
           ? 'fg-accent enabled:hover:bg-subtle'

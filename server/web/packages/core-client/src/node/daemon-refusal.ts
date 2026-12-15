@@ -70,6 +70,17 @@ const LAUNCH_SIGNALS = [
   'SIGXCPU',
   'SIGXFSZ',
 ] as const;
+/**
+ * Windows launch errors CreateProcessW returns for the daemon's image: not
+ * found (2, 3), access denied (5), not an executable (193), Defender (225,
+ * 226), an invalid image hash (577), AppLocker or Software Restriction
+ * Policies (1260) and App Control for Business (4551). Additive.
+ */
+export const CANOPY_LAUNCH_WIN32_ERRORS = [
+  2, 3, 5, 193, 225, 226, 577, 1260, 4551,
+] as const;
+export type CanopyLaunchWin32Error =
+  (typeof CANOPY_LAUNCH_WIN32_ERRORS)[number];
 const LAUNCH_NATIVE_STAGES = ['load_failed', 'native_unknown'] as const;
 /** Why a startup claim was ambiguous, carried beside `details.claim`. */
 const CLAIM_CAUSES = ['stale_guard', 'guard_io', 'record_io'] as const;
@@ -87,8 +98,26 @@ const LAUNCH_OPERATIONS = [
   'read_token',
   'prepare_runtime',
   'verify_private_file',
+  /** Starting the daemon's process itself (CAN-10181). */
+  'spawn',
+  /** The host's own step before the spawn, such as stale-endpoint recovery (CAN-10181). */
+  'pre_spawn',
 ] as const;
 export type CanopyLaunchOperation = (typeof LAUNCH_OPERATIONS)[number];
+/**
+ * Which check of the host's stale-endpoint recovery refused before the spawn:
+ * core-runtime's closed `CanopyEndpointRecoveryRefusal` (CAN-10181). Additive.
+ */
+const RECOVERY_REFUSALS = [
+  'data_root_not_canonical',
+  'foreign_runtime_directory',
+  'foreign_claim',
+  'runtime_not_private',
+  'endpoint_live',
+  'endpoint_ambiguous',
+  'endpoint_unverified',
+  'endpoint_changed',
+] as const;
 /**
  * Why a path the host needs is not private: core-runtime's closed
  * `PlatformPermissionCause`, never the check's reason text, which can name a
@@ -121,9 +150,13 @@ export type CanopyLaunchDetails = {
   readonly exitCode?: number;
   readonly signal?: (typeof LAUNCH_SIGNALS)[number];
   readonly nativeStage?: (typeof LAUNCH_NATIVE_STAGES)[number];
+  /** win32: CreateProcessW's refusal of the daemon's image. */
+  readonly win32Error?: CanopyLaunchWin32Error;
   readonly cause?: CanopyClaimCause;
   readonly guardHolder?: CanopyGuardHolder;
   readonly operation?: CanopyLaunchOperation;
+  /** Set only by the pre-spawn stale-endpoint recovery. */
+  readonly recovery?: (typeof RECOVERY_REFUSALS)[number];
   /** Set only by a private-path check; its own step then wins over a wrapper's. */
   readonly privacy?: CanopyPrivacyCause;
   /** The typed kind a port failure carried before discovery replaced it. */
@@ -153,10 +186,14 @@ export function canopyLaunchDetails(value: unknown): CanopyLaunchDetails {
   const exitCode = own(source, 'exitCode');
   const signal = allowed(LAUNCH_SIGNALS, own(source, 'signal'));
   const nativeStage = allowed(LAUNCH_NATIVE_STAGES, own(source, 'nativeStage'));
+  const win32Error = CANOPY_LAUNCH_WIN32_ERRORS.find(
+    (code) => code === own(source, 'win32Error'),
+  );
   const cause = allowed(CLAIM_CAUSES, own(source, 'cause'));
   const guardHolder = allowed(GUARD_HOLDERS, own(source, 'guardHolder'));
   const operation = allowed(LAUNCH_OPERATIONS, own(source, 'operation'));
   const privacy = allowed(PRIVACY_CAUSES, own(source, 'privacy'));
+  const recovery = allowed(RECOVERY_REFUSALS, own(source, 'recovery'));
   const portKind = allowed(CANOPY_ERROR_KINDS, own(source, 'portKind'));
   return {
     ...(errno ? { errno } : {}),
@@ -168,10 +205,12 @@ export function canopyLaunchDetails(value: unknown): CanopyLaunchDetails {
       : {}),
     ...(signal ? { signal } : {}),
     ...(nativeStage ? { nativeStage } : {}),
+    ...(win32Error !== undefined ? { win32Error } : {}),
     ...(cause ? { cause } : {}),
     ...(guardHolder ? { guardHolder } : {}),
     ...(operation ? { operation } : {}),
     ...(privacy ? { privacy } : {}),
+    ...(recovery ? { recovery } : {}),
     ...(portKind ? { portKind } : {}),
   };
 }

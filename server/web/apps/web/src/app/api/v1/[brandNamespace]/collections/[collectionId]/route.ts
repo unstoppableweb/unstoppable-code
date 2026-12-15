@@ -68,7 +68,11 @@ export const PUT = v1Route(
           collectionId,
           await request.text(),
           'standard',
-          { clientPackageVersion: readPipelinePackageClientVersion(request) },
+          {
+            clientPackageVersion: readPipelinePackageClientVersion(request),
+            // CAN-10044 rule C3: the desktop's reviewed plugin pins.
+            keepPluginPins: true,
+          },
         ),
       );
     } catch (error) {

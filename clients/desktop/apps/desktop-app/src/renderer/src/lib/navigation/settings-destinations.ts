@@ -201,7 +201,7 @@ export function openAccountOrganizationPage(
  * settings in this window it opens the signed-in web list instead.
  */
 export function openSettingsDeepLink(
-  section: DesktopSettingsDeepLinkSection | 'approvals',
+  section: DesktopSettingsDeepLinkSection,
 ): void {
   if (section !== 'organizations') {
     useNavigationStore.getState().openSettings(section);

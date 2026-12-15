@@ -4,6 +4,7 @@ import type {
   WorkerPipelineSurvivalAssessment,
 } from '@canopy/protocol/canopy-core';
 import type { AutomationFailureReason } from '@canopy/protocol/agent-artifacts';
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import type { PublicShareVersion } from '@canopy/protocol/sharing';
 // Definition types and semantic helpers have one environment-neutral implementation.
 import type {
@@ -1309,6 +1310,12 @@ export type PipelineExecutionInitiator =
 export interface PipelineAgentAuthor {
   chat: PipelineAgentChatAddress;
   recordedAt: string;
+  /**
+   * The Bot mode origins of the write (CAN-10162): the writing turn's set
+   * plus the Bot writing. Runs of what it wrote carry them. Validated when
+   * read (`parseBotModeOrigins`); absent on markers written before it.
+   */
+  botModeOrigins?: StoredBotModeOrigins;
 }
 
 /** Run-time asset context; local paths only, never shared. */
@@ -1395,6 +1402,13 @@ export interface ExecutionState {
    * agent or App Advisor chat, else the stored pipeline's agent author.
    */
   agent_origin?: PipelineAgentChatAddress;
+  /**
+   * The Bots that started the run (CAN-10162): the starting turn's set plus
+   * its Bot, else its workflow or schedule author's. Replays union, children
+   * inherit. Validated when read (`parseBotModeOrigins`); absent on runs no
+   * Bot started and runs stored before it.
+   */
+  bot_mode_origins?: StoredBotModeOrigins;
   child_pipeline_authorizations?: readonly ChildPipelineAuthorization[];
   authentication_pause?: { attempt_id: string; reason_ids: string[] };
   /** Ephemeral automatic recovery countdown, attached by the desktop scheduler. */

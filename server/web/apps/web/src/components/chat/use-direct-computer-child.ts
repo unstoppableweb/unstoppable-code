@@ -180,6 +180,11 @@ export function useDirectComputerChild({
           .getState()
           ?.computers.find((listed) => listed.deviceId === deviceId)
           ?.botsArchive ?? 'unknown',
+      suggestedBotsSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.suggestedBots === true,
       archiveScheduleImpactSupported: () =>
         client
           .getState()
@@ -205,6 +210,12 @@ export function useDirectComputerChild({
           .getState()
           ?.computers.find((listed) => listed.deviceId === deviceId)
           ?.planApprovalRevision === true,
+      // ...whether it reads a file by root and path alone (CAN-8398)...
+      rootRelativeFilesSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.rootRelativeFiles === true,
       // ...and whether it takes voice calls from this browser (CAN-8620).
       voiceCallsSupported: () =>
         client

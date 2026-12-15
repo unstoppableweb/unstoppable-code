@@ -1,3 +1,17 @@
+import { codexPersistentPromptText } from '@canopy/protocol/remote-control';
+import { isCodexPersistentSendRoute } from '../lib/codex-persistent-route';
+import {
+  admitCodexPersistentPrompt,
+  assertPersistentPromptDispatch,
+  isPersistentComposerPrompt,
+  persistentPromptProof,
+} from '../model-routing/codex-persistent-prompt';
+import { PersistentSettingsRefusal } from '../model-routing/codex-persistent-settings';
+import {
+  hasPersistentEffort,
+  LegacyEffortRefusal,
+  LEGACY_PERSISTENT_EFFORT_REFUSAL,
+} from '../remote-control/host/persistent-effort-compatibility';
 import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { assertNotLegacyPipelineEditorScope } from '../lib/legacy-pipeline-editor-scope';
@@ -37,6 +51,7 @@ import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-in
 import {
   beginChatTurnRun,
   deferredReloadEventNamespace,
+  findWorkerRoot,
   TurnWorkerUnavailableError,
   type ChatTurnRunHandle,
 } from '../agent-runs/turn-runs';
@@ -58,6 +73,7 @@ import { noteChatDriver } from '../remote-control/host/chat-drivers';
 import {
   isRemoteBridgeSender,
   remoteBridgeCommitGuard,
+  remoteBridgeHasLegacyEffort,
   remoteBridgeHoldOwner,
   remoteBridgeIsFullControl,
   remoteBridgeIsOneWindow,
@@ -180,8 +196,6 @@ import type {
   PreparePlanFileSystemInstructionResponse,
   ThinkingLevelToggleRequest,
   ModelChangeRequest,
-  DeferredToolsReloadBeginRequest,
-  DeferredToolsReloadFinishRequest,
   DeferredToolsReloadCancelRequest,
   DeferredToolsReloadAck,
 } from '@canopy/desktop-shared/types';
@@ -198,7 +212,8 @@ import {
 import { describeTurnAuthRefusal } from '../lib/auth-preflight';
 import { isModelGatewayRefusal } from '../lib/model-gateway-refusal';
 import {
-  BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+  backgroundServiceRefusalMessage,
+  currentSecurityPolicy,
   assertBackgroundServiceReachable,
   isRefusedBeforeSave,
 } from '../agent-runs/background-service-refusal';
@@ -285,6 +300,12 @@ import {
   isModelChangeSuperseded,
 } from '../services/chat-settings-host';
 import { chatTurnApprovalRevision } from '../agent-runs/turn-approval-revision';
+import {
+  routeChatSendToDaemon,
+  stopDaemonLaunchedTurn,
+} from '../canopy-runtime/daemon-chat-send-launch';
+import { resolveChatTurnCancelRoute } from '../canopy-runtime/core-chat-turn-adapter';
+import { resolveChatMessagingRoute } from '../canopy-runtime/daemon-chat-messaging-route';
 import { approvalModeHandle } from '../agent-runs/turn-control-worker';
 import type { ChatSettingsLiveEffects } from '../services/chat-settings-host';
 import {
@@ -292,7 +313,10 @@ import {
   CoreChatUpdateParamsSchema,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  CanopyOperationError,
+  canopyCapabilityUnavailableError,
+} from '@canopy/core-runtime/runtime/errors';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type { DesktopCanopyRuntimeAccessors } from './index';
 import type {
@@ -308,7 +332,6 @@ import { setApprovalModeSetter } from './approvals';
 import {
   beginApprovalModeTransition,
   clampToLiveApprovalMode,
-  clearLiveApprovalMode,
   endApprovalModeTransition,
   getLiveApprovalMode,
   getPendingApprovalMode,
@@ -350,7 +373,6 @@ import {
   resumeDaemonStoppedChatTurn,
 } from '../canopy-runtime/daemon-chat-live-turns-route';
 import {
-  destroyDaemonChatSession,
   readDaemonChatActiveSessions,
   readDaemonChatSessionContextUsage,
   updateDaemonChatPlugins,
@@ -385,6 +407,7 @@ import {
 import type { ChatTurnStopContext } from '../lib/chat-turn-cancel';
 import {
   cancelTransientRetryForChat,
+  holdTransientRetryForPairedSend,
   getTransientRetryStateSnapshot,
 } from '../lib/transient-error-retry-service';
 import { readPersistedChatDispatchMetadata } from '../lib/chat-tabs-reader';
@@ -436,6 +459,10 @@ import {
 } from '../resource-monitor';
 import { getClaudeTerminalSessionService } from '../integration/claude-terminal-session-service';
 import { assertUntrustedChatInput } from '../agent-messaging/untrusted-input';
+import {
+  assertLiveShareQuoteAvailable,
+  carriesLiveShareQuote,
+} from '../live-share/quote-attachment';
 import { getDesktopIntegrationServer } from '../integration/desktop-integration-server';
 import {
   WatcherDeliveryHeldError,
@@ -450,7 +477,10 @@ import {
   scheduleChatSummary,
   prepareOrgMemory,
 } from '../lib/worktree-chat-turn';
-import { readChatTabsFile } from '../lib/chat-tabs-reader';
+import {
+  readChatTabsFile,
+  readLegacyIncompatibleEffort,
+} from '../lib/chat-tabs-reader';
 import { resolveChatTurnApprovalAuthority } from '../lib/chat-turn-approval-authority';
 import { latchFirstTaskSubmitted } from '../notifications/campaigns/activation-signals';
 import { routeDesktopAutoTurn } from '../model-routing/route-turn';
@@ -477,6 +507,8 @@ import {
 } from './chat-queue-projections';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { isOwnAppWindowMainFrame } from '../bots/local-person-sender';
+import { keptRoutedBotModeOrigins } from '../bots/bot-mode-origins';
+import type { BotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import {
   resolveRootRelativeFileReferences,
@@ -568,6 +600,7 @@ async function standaloneChatOwner(
 export function dispatchCanonicalChatCommand(
   request: ChatCommandRequest,
   executionOptions?: ChatCommandExecutionOptions,
+  throughSettingsHost = false,
 ): Promise<ChatCommandResult> {
   if (!chatCommandRuntime) {
     const state = getChatStateService();
@@ -585,6 +618,7 @@ export function dispatchCanonicalChatCommand(
       grants: ['core.chat.write'],
     }),
     ...(executionOptions ? { executionOptions } : {}),
+    ...(throughSettingsHost ? { throughSettingsHost: true } : {}),
   });
 }
 const codexCapabilityTransitionLocks = new Map<string, Promise<void>>();
@@ -943,11 +977,29 @@ async function commitCanonicalTabSettings(
 async function updateChatSettingsThroughCore(
   target: CoreChatSettingsTarget,
   patch: ChatTabSettingsPatch,
+  canCommitSettings?: ChatPairingCheck,
+  legacyCodexEffort = false,
 ): Promise<ChatCommandResult> {
   const { projectId, worktreeId, chatId } = target;
   const commandId = `settings-${randomUUID()}`;
   let result: ChatCommandResult;
-  if (chatCommandRuntime) {
+  if (canCommitSettings) {
+    result = await dispatchCanonicalChatCommand(
+      {
+        schemaVersion: 1,
+        projectId,
+        worktreeId,
+        commandId,
+        command: { type: 'chat.patch_tab_settings', tabId: chatId, patch },
+      },
+      {
+        ...(legacyCodexEffort ? { legacyCodexEffort: true } : {}),
+        remoteController: true,
+        canCommitSettings,
+      },
+      true,
+    );
+  } else if (chatCommandRuntime) {
     try {
       result = CoreChatLifecycleResultSchema.parse(
         await chatCommandRuntime.dispatcher.instruction(
@@ -1625,6 +1677,7 @@ async function commitCanonicalModelChange(
   expectedProviderType?: AgentProviderType,
   /** A remote caller's change that wasn't confirmed as a provider switch. */
   requireProviderSwitchConfirmation = false,
+  legacyCodexEffort = false,
 ): Promise<ChatCommandResult> {
   const request: ChatCommandRequest = {
     schemaVersion: 1,
@@ -1658,6 +1711,7 @@ async function commitCanonicalModelChange(
     return result;
   }
   const remoteGuards: ChatCommandExecutionOptions = {
+    ...(legacyCodexEffort ? { legacyCodexEffort: true } : {}),
     ...(canCommitSettings ? { canCommitSettings } : {}),
     ...(expectedProviderType ? { expectedProviderType } : {}),
     ...(requireProviderSwitchConfirmation
@@ -1779,22 +1833,23 @@ function remoteSendRefusalResult(
  * composer takes the draft back, or a failed call for another device that
  * can't read it and would take it for an accepted send.
  */
-function backgroundServiceRefusalResult(
+async function backgroundServiceRefusalResult(
   event: IpcMainInvokeEvent | undefined,
-): ChatSendMessageResult {
+): Promise<ChatSendMessageResult> {
+  // currentSecurityPolicy never throws, so the refusal always answers.
+  const message = backgroundServiceRefusalMessage(
+    await currentSecurityPolicy(),
+  );
   if (
     event &&
     resolveRemoteBridgeSender(event.sender) !== null &&
     !remoteBridgeReadsSendRefusal(event.sender)
   )
-    throw classifyError(
-      new Error(BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE),
-      'external.service_unavailable',
-    );
+    throw classifyError(new Error(message), 'external.service_unavailable');
   return {
     refusedSend: {
       code: 'background_service_unavailable',
-      message: BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+      message,
     },
   };
 }
@@ -1999,6 +2054,58 @@ async function prepareSendModel(
   });
 }
 
+function resolveComposerModel(
+  req: ChatSendMessageRequest,
+  tab: PersistedChatTab | undefined,
+): Promise<ChatModel | undefined> {
+  return resolveSendModelPin(req.projectId, tab?.model, req.model, {
+    worktreeId: req.worktreeId,
+    chatId: req.chatId,
+    executionHarness:
+      req.executionHarness ??
+      (req.model && req.model !== tab?.model
+        ? getExecutionHarnessForModel(req.model)
+        : tab?.executionHarness),
+  });
+}
+
+function composerSelection(
+  req: ChatSendMessageRequest,
+  tab: PersistedChatTab | undefined,
+  model: ChatModel | undefined,
+): Parameters<typeof admitCodexPersistentPrompt>[2] {
+  const selected = model ?? req.model ?? tab?.model;
+  const sameModel = selected === tab?.model;
+  return {
+    model: selected,
+    providerType:
+      (sameModel ? tab?.providerType : undefined) ??
+      (selected ? getProviderForModel(selected) : undefined) ??
+      req.providerType,
+    executionHarness:
+      (sameModel ? tab?.executionHarness : undefined) ??
+      (selected ? getExecutionHarnessForModel(selected) : undefined),
+    modelSelectionMode: req.modelSelectionMode ?? tab?.modelSelectionMode,
+    aiCreditsRouting: tab?.aiCreditsRouting ?? req.aiCreditsRouting,
+    subscriptionBillingOverride:
+      tab?.subscriptionBillingOverride ?? req.subscriptionBillingOverride,
+  };
+}
+
+type ComposerPrompt = Awaited<ReturnType<typeof admitCodexPersistentPrompt>>;
+
+function withComposerPrompt(
+  req: ChatSendMessageRequest,
+  prompt: ComposerPrompt,
+): ChatSendMessageRequest {
+  if (!prompt) return req;
+  return {
+    ...req,
+    ...prompt,
+    modelConfig: { ...req.modelConfig, ...prompt.turnOverride.modelConfig },
+  };
+}
+
 /**
  * A send's model pin on the chat read under the model-change lock. A remote
  * send's pin commits only while its pairing holds (`canCommit`).
@@ -2009,20 +2116,9 @@ async function pinSendModelLocked(
   tab: PersistedChatTab | undefined,
   remote?: RemoteSendPin,
 ): Promise<ChatSendMessageRequest> {
-  const model = await resolveSendModelPin(
-    req.projectId,
-    tab?.model,
-    req.model,
-    {
-      worktreeId: req.worktreeId,
-      chatId: req.chatId,
-      executionHarness:
-        req.executionHarness ??
-        (req.model && req.model !== tab?.model
-          ? getExecutionHarnessForModel(req.model)
-          : tab?.executionHarness),
-    },
-  );
+  const model = await resolveComposerModel(req, tab);
+  const verifyPrompt = persistentPromptProof(req);
+  if (verifyPrompt) verifyPrompt(composerSelection(req, tab, model));
   if (model === undefined) return req;
   // A chat with no tab yet (a browser-minted Portal chat) is created on
   // this route when its turn dispatches.
@@ -2047,6 +2143,7 @@ async function pinSendModelLocked(
       remote
         ? {
             remote: true,
+            legacyCodexEffort: req.legacyCodexEffort,
             ...(remote.canCommit ? { canCommit: remote.canCommit } : {}),
           }
         : {},
@@ -2063,6 +2160,11 @@ async function pinSendModelLocked(
     req.worktreeId,
     req.chatId,
   );
+  if (verifyPrompt) {
+    if (!pinned || pinned.model !== model)
+      throw new PersistentSettingsRefusal();
+    verifyPrompt(pinned);
+  }
   return {
     ...req,
     model,
@@ -2092,6 +2194,7 @@ export async function changeChatModel(
     remote?: boolean;
     /** That controller is a one-window session (CAN-7854). */
     oneWindow?: boolean;
+    legacyCodexEffort?: boolean;
     /**
      * A remote caller's pairing, checked right before the change commits:
      * one unpaired while the change waited changes nothing (CAN-7868).
@@ -2168,6 +2271,7 @@ async function changeChatModelLocked(
     core?: CoreModelChangeCommit;
     remote?: boolean;
     oneWindow?: boolean;
+    legacyCodexEffort?: boolean;
     canCommit?: () => boolean;
   },
 ): Promise<boolean> {
@@ -2364,6 +2468,7 @@ async function changeChatModelLocked(
     options.canCommit,
     options.remote ? previousProvider : undefined,
     options.remote && req.providerSwitchConfirmed !== true,
+    options.legacyCodexEffort,
   );
   // A remote caller's change refused as it published (its pairing went, or
   // the chat moved or started meanwhile) answers false, as any refusal does.
@@ -2458,6 +2563,13 @@ type ChatSendMessageHandler = (
   remoteSend?: boolean,
   /** Host-only: called as a Bot, Cowork or editor prompt is handed off (CAN-9964). */
   onTurnAccepted?: () => void,
+  prompt?: ComposerPrompt,
+  /**
+   * Host-only (CAN-10162 C1c): the set `chat:send-message` kept for a Bot
+   * tool call's send from this computer's own app window. It is added as the
+   * main-owned `botModeOrigins` after the untrusted-input check.
+   */
+  keptBotModeOrigins?: BotModeOrigins,
 ) => Promise<ChatSendMessageResult>;
 
 const autoRoutingNotices = new Map<string, string>();
@@ -2593,12 +2705,19 @@ async function withStoredProviderSession(
 function remoteQuestionOptions(event: IpcMainInvokeEvent): {
   remoteController?: true;
   remoteInput?: true;
+  legacyCodexEffort?: true;
   canCommitSend?: ChatPairingCheck;
 } {
   const canCommitSend = captureRemotePairingGuard(event);
   return {
     ...(isRemoteBridgeSender(event.sender)
-      ? { remoteController: true as const, remoteInput: true as const }
+      ? {
+          remoteController: true as const,
+          remoteInput: true as const,
+          ...(remoteBridgeHasLegacyEffort(event.sender)
+            ? { legacyCodexEffort: true as const }
+            : {}),
+        }
       : {}),
     ...(canCommitSend ? { canCommitSend } : {}),
   };
@@ -2648,6 +2767,8 @@ function withChatScopeActivity(
     canCommit,
     remoteSend,
     onTurnAccepted,
+    prompt,
+    keptBotModeOrigins,
   ): Promise<ChatSendMessageResult> => {
     const resolvedCanCommit = captureRemotePairingGuard(
       event,
@@ -2684,6 +2805,8 @@ function withChatScopeActivity(
           resolvedCanCommit,
           remoteSend,
           onTurnAccepted,
+          prompt,
+          keptBotModeOrigins,
         ),
     );
   };
@@ -2890,6 +3013,14 @@ export function registerChatHandlers(
           req.chatId,
           true,
         );
+        if (
+          (req.modelConfig?.thinkingLevel ??
+            req.thinkingLevel ??
+            tab?.modelConfig?.thinkingLevel ??
+            tab?.thinkingLevel) === 'persistent'
+        ) {
+          throw new Error('Choose a specific Codex model to use Persistent.');
+        }
         const preferences = await readPreferencesFile().catch(() => null);
         // A known Ultra fast request still rejects when preferences or tab
         // state cannot be read. Auto cannot honor it or commit its prompt.
@@ -3022,12 +3153,17 @@ export function registerChatHandlers(
     explicitCanCommit?: ChatPairingCheck,
     remoteSend?: boolean,
     onTurnAccepted?: () => void,
+    prompt?: ComposerPrompt,
+    keptBotModeOrigins?: BotModeOrigins,
   ): Promise<ChatSendMessageResult> => {
     const canCommit = captureRemotePairingGuard(
       event,
       explicitCanCommit ?? authorization?.canDispatch,
     );
     if (!allowMainOwnedAgentInput) assertUntrustedChatInput(req);
+    // CAN-10162 C1c: added once the request passed the untrusted-input check.
+    if (keptBotModeOrigins !== undefined)
+      req = { ...req, botModeOrigins: keptBotModeOrigins };
     // Another computer's send (CAN-8335): marked once it passed the untrusted
     // input check, it rides the queued request and the committed message. A
     // queued row dispatches main-owned and keeps the mark it was saved with.
@@ -3039,6 +3175,9 @@ export function registerChatHandlers(
       req = {
         ...req,
         remoteInput: true,
+        ...(remoteBridgeHasLegacyEffort(event.sender)
+          ? { legacyCodexEffort: true }
+          : {}),
         ...remoteSenderLabelOption(event.sender),
       };
     }
@@ -3481,6 +3620,7 @@ export function registerChatHandlers(
             worktreeId,
             chatId,
             data: buildTrustedUserPromptEvent(req),
+            beforePublish: persistentPromptProof(req),
             mutationId: `${chatId}:${userMessageId}:user-prompt`,
             providerType: effectiveProviderType,
             turnUserMessageId: userMessageId,
@@ -3627,6 +3767,12 @@ export function registerChatHandlers(
           },
           preferences?.providerModelConfigDefaults,
         );
+        if (chatModelConfig.thinkingLevel === 'persistent') {
+          if (req.legacyCodexEffort)
+            throw new Error(LEGACY_PERSISTENT_EFFORT_REFUSAL);
+          if (req.modelSelectionMode === 'auto' || !model)
+            throw new Error('Choose a specific Codex model to use Persistent.');
+        }
         // A quick turn (voice mode's lookups) caps this turn only: the
         // session is created with the chat's own settings.
         const effectiveModelConfig =
@@ -4341,6 +4487,9 @@ export function registerChatHandlers(
               );
               turnRun.executeSync(() => {
                 resumedSession.sendMessage(request.continuationText, {
+                  ...(effectiveExecutionHarness === 'codex'
+                    ? { codexThinkingLevel: effectiveModelConfig.thinkingLevel }
+                    : {}),
                   userMessageId: request.userMessageId,
                 });
                 if (request.userMessageId === userMessageId) {
@@ -4468,6 +4617,12 @@ export function registerChatHandlers(
         const dispatchStartedAt = Date.now();
         try {
           assertChatPairingAuthorized(canCommit);
+          assertPersistentPromptDispatch(
+            req,
+            runtimeModel,
+            effectiveExecutionHarness,
+            effectiveModelConfig.thinkingLevel,
+          );
           turnRun.signal.throwIfAborted();
           reservePromptBindingSlot(
             { projectId, worktreeId, chatId },
@@ -4516,6 +4671,9 @@ export function registerChatHandlers(
           });
           turnRun.executeSync(() => {
             session.sendMessage(submittedText, {
+              ...(effectiveExecutionHarness === 'codex'
+                ? { codexThinkingLevel: effectiveModelConfig.thinkingLevel }
+                : {}),
               userInitiatedTurn: isDirectChatTurn(
                 req,
                 validatedInitiationSource,
@@ -4715,6 +4873,7 @@ export function registerChatHandlers(
     const dispatchStartedAt = Date.now();
     try {
       assertChatPairingAuthorized(canCommit);
+      req = withComposerPrompt(req, prompt);
       await (canCommit || remoteSend
         ? dispatchLocalWorktreeChatMessage(req, canCommit, remoteSend)
         : dispatchLocalWorktreeChatMessage(req));
@@ -4754,7 +4913,16 @@ export function registerChatHandlers(
     };
   };
   const dispatchChatMessageNow = withChatScopeActivity(
-    (event, req, authorization, canCommit, remoteSend) =>
+    (
+      event,
+      req,
+      authorization,
+      canCommit,
+      remoteSend,
+      _accepted,
+      prompt,
+      keptBotModeOrigins,
+    ) =>
       dispatchChatMessageNowBody(
         event,
         req,
@@ -4762,6 +4930,9 @@ export function registerChatHandlers(
         false,
         canCommit,
         remoteSend,
+        undefined,
+        prompt,
+        keptBotModeOrigins,
       ),
   );
   // Only the main-owned special-native dispatcher reaches this entry. The
@@ -4813,15 +4984,21 @@ export function registerChatHandlers(
       ensureAppAdvisorWindow: accessors.ensureAppAdvisorWindow,
     },
   );
-  // INTERIM (CAN-9199 B2-A, Ruling 17:58 Q2): this body stays in process
-  // until the S31b wire revision (CAN-9909 8-C `core.chat.turn.launch`
-  // attachment) carries the composer's model and settings fields; remove it
-  // then. Until that lands the L3 chat-row flip stays gated (Q3).
+  // INTERIM (CAN-9199 B2-A, Ruling 17:58 Q2): under `in_process` this body
+  // still runs the send; under `daemon` the send and its turn launch run on
+  // core-daemon (CQ-2b-1a). Remove the in-process body with the flip.
   registerIpcHandler<[ChatSendMessageRequest], ChatSendMessageResult>(
     IPC_CHANNELS.chatSendMessage,
     withChatScopeActivity(async (event, req, _authorization, canCommit) => {
       // The request as received: a mention send's caps measure this one.
       const received = req;
+      // CAN-10162 C1c: the one place a renderer-routed Bot send's set enters.
+      // It comes off every request here, before the untrusted-input check;
+      // only this computer's own app window keeps it, below, on an
+      // `app_advisor` send, and dispatch adds it as the main-owned
+      // `botModeOrigins` after its own untrusted-input check.
+      const { routedBotModeOrigins: routedOrigins, ...ingressReq } = req;
+      req = ingressReq;
       assertUntrustedChatInput(req);
       if (
         req.watcherFired?.kind === DELEGATION_NOTICE_KIND &&
@@ -4833,6 +5010,8 @@ export function registerChatHandlers(
       }
       if (req.watcherDeliveryId !== undefined)
         validateId(req.watcherDeliveryId, 'watcherDeliveryId');
+      let releaseRetryHold: (() => void) | undefined;
+      let releaseEffortAdmission: (() => void) | undefined;
       // Dispatch rechecks authority at later awaits; every recheck can hold.
       try {
         if (req.watcherFired && req.watcherDeliveryId)
@@ -4858,12 +5037,81 @@ export function registerChatHandlers(
         void _admitted;
         void _consolidatedWatcherIds;
         void _watcherPartSnapshots;
+        // CAN-10162 C1c: the Bots a send made for a Bot's tool call carries
+        // come only from this computer's own app window, where main put them
+        // on the call; a controller's or any other caller's are dropped.
+        const botModeOrigins = keptRoutedBotModeOrigins(
+          {
+            initiationSource: req.initiationSource,
+            routedBotModeOrigins: routedOrigins,
+          },
+          event !== undefined &&
+            canCommit === undefined &&
+            !isRemoteBridgeSender(event.sender) &&
+            isOwnAppWindowMainFrame(event, [
+              accessors.getMainWindow(),
+              accessors.getAppAdvisorWindow(),
+            ]),
+        );
         req = {
           ...composerReq,
           initiationSource: isUsageInitiationSource(req.initiationSource)
             ? req.initiationSource
             : 'user',
         };
+        // CAN-9199 CQ-2b-1a: under the daemon route nothing below runs. The
+        // route check is synchronous, so an in-process send waits on nothing.
+        const daemonRoute = resolveChatMessagingRoute()() === 'daemon';
+        if (
+          daemonRoute &&
+          (hasPersistentEffort(req) ||
+            (isPersistentComposerPrompt(req) &&
+              isCodexPersistentSendRoute(req)))
+        )
+          throw canopyCapabilityUnavailableError();
+        const chatState = getChatStateService();
+        // CAN-10119: a live share message the owner attached must still be
+        // in this chat's store; the turn resolves it from core by id. A retry
+        // of a send already accepted is answered as accepted below, even if
+        // the message was deleted since. Under the daemon route core-daemon's
+        // send checks the store and its launch resolves the quote
+        // (CAN-10172); main refuses only a send that isn't a person's own.
+        if (carriesLiveShareQuote(req.text)) {
+          validateId(req.projectId, 'projectId');
+          validateId(req.worktreeId, 'worktreeId');
+          validateId(req.chatId, 'chatId');
+          validateId(req.userMessageId, 'userMessageId');
+          await assertLiveShareQuoteAvailable(req, {
+            daemonRoute,
+            alreadyAccepted:
+              !daemonRoute &&
+              (await chatState.hasMutation(
+                req,
+                `${req.chatId}:${req.userMessageId}:accepted`,
+              )),
+          });
+        }
+        const routed = daemonRoute
+          ? await routeChatSendToDaemon(req, {
+              caller: () =>
+                event && chatCommandRuntime
+                  ? chatCommandRuntime.resolveCaller(event)
+                  : undefined,
+              send: (params, options) => {
+                if (!chatCommandRuntime)
+                  throw canopyCapabilityUnavailableError();
+                return chatCommandRuntime.dispatcher.instruction(
+                  'core.chat.message.send',
+                  params,
+                  options,
+                );
+              },
+              findWorkerRoot,
+              resolveCwd: resolveWorktreeCwd,
+              approvalRevision: chatTurnApprovalRevision,
+            })
+          : undefined;
+        if (routed) return routed;
         const remoteSender = event
           ? resolveRemoteBridgeSender(event.sender)
           : null;
@@ -4892,10 +5140,69 @@ export function registerChatHandlers(
           validateId(req.chatId, 'chatId');
           validateId(req.userMessageId, 'userMessageId');
         }
-        // A remote worktree send cancels the earlier turn's retry before any
-        // wait, with or without a model, as the send body does, so the retry
-        // can't overtake it during the decision or the stored read. A pairing
-        // revoked during those waits still drops that retry (CAN-9255).
+        if (
+          remoteSender !== null &&
+          event &&
+          remoteBridgeHasLegacyEffort(event.sender)
+        ) {
+          assertChatScopeAcceptsTurns(req.projectId, req.worktreeId);
+          // A refused effort check must leave the previous retry available.
+          // Hold its handoff until this send cancels it or exits.
+          releaseRetryHold = holdTransientRetryForPairedSend(req);
+          try {
+            releaseEffortAdmission =
+              await chatState.acquireLegacyEffortAdmission(req, {
+                request: req,
+              });
+          } catch (error) {
+            // A retry of a durable send still runs mention validation and
+            // prompt repair below, even after the chat changed effort.
+            if (
+              !(error instanceof LegacyEffortRefusal) ||
+              !(await chatState.hasMutation(
+                req,
+                `${req.chatId}:${req.userMessageId}:accepted`,
+              ))
+            )
+              throw error;
+          }
+          assertChatPairingAuthorized(canCommit);
+        }
+        let prompt: ComposerPrompt;
+        if (isPersistentComposerPrompt(req)) {
+          validateId(req.chatId, 'chatId');
+          validateId(req.userMessageId, 'userMessageId');
+          if (remoteSender !== null)
+            releaseRetryHold ??= holdTransientRetryForPairedSend(req);
+          if (
+            !(await chatState.hasMutation(
+              req,
+              `${req.chatId}:${req.userMessageId}:accepted`,
+            ))
+          ) {
+            const tab = await readCanonicalChatTab(
+              req.projectId,
+              req.worktreeId,
+              req.chatId,
+              false,
+              true,
+            );
+            const model =
+              req.modelSelectionMode === 'auto'
+                ? undefined
+                : await resolveComposerModel(req, tab);
+            prompt = await admitCodexPersistentPrompt(
+              req,
+              req.chatId,
+              composerSelection(req, tab, model),
+              codexPersistentPromptText(req.text) ?? '',
+              event && remoteBridgeHasLegacyEffort(event.sender),
+            );
+          }
+          assertChatPairingAuthorized(canCommit);
+        }
+        // Once admitted, keep the worktree's existing cancellation point
+        // before model decisions and stored reads (CAN-9255).
         if (
           remoteSender !== null &&
           !isBotProjectId(req.projectId) &&
@@ -4935,7 +5242,6 @@ export function registerChatHandlers(
           req = await withStoredProviderSession(req);
           assertChatPairingAuthorized(canCommit);
         }
-        const chatState = getChatStateService();
         // A browser may mention a file by its root and a path inside it
         // (CAN-8398 R-a2), resolved against this send's own roots.
         const mentionRuntime =
@@ -5023,7 +5329,8 @@ export function registerChatHandlers(
           }
           assertChatPairingAuthorized(canCommit);
           const localSendReq = {
-            ...req,
+            ...withComposerPrompt(req, prompt),
+            ...(botModeOrigins === undefined ? {} : { botModeOrigins }),
             ...(req.projectId === PIPELINE_EDITOR_PROJECT_ID
               ? { assistantMode: 'pipeline-editor' as const }
               : {}),
@@ -5032,6 +5339,9 @@ export function registerChatHandlers(
               ? {}
               : {
                   remoteInput: true as const,
+                  ...(event && remoteBridgeHasLegacyEffort(event.sender)
+                    ? { legacyCodexEffort: true as const }
+                    : {}),
                   ...(event ? remoteSenderLabelOption(event.sender) : {}),
                 }),
           };
@@ -5057,6 +5367,9 @@ export function registerChatHandlers(
           undefined,
           canCommit,
           remoteSend,
+          undefined,
+          prompt,
+          botModeOrigins,
         );
       } catch (error) {
         if (error instanceof WatcherDeliveryHeldError)
@@ -5074,10 +5387,13 @@ export function registerChatHandlers(
             refusedSend: { code: error.code, message: error.message },
           };
         if (isRefusedBeforeSave(error))
-          return backgroundServiceRefusalResult(event);
+          return await backgroundServiceRefusalResult(event);
         if (turnCouldNotStart(error))
           throw classifyError(error, 'external.service_unavailable');
         throw error;
+      } finally {
+        releaseRetryHold?.();
+        releaseEffortAdmission?.();
       }
     }),
     {
@@ -5107,11 +5423,19 @@ export function registerChatHandlers(
   });
 
   // INTERIM (CAN-9199 B2-A, Ruling 17:58 Q2): Stop stays in process, as
-  // chat:send-message, until the S31b wire revision carries the composer's
-  // fields and the daemon runs the turn it stops; remove it then.
+  // chat:send-message, except that under `daemon` a turn this computer
+  // launched there is stopped exactly by its attempt (CQ-2b-1a Stop).
   registerIpcHandler<[ChatCancelIpcRequest], ChatCancelResult>(
     IPC_CHANNELS.chatCancel,
     async (event, req) => {
+      const stoppedOnDaemon =
+        resolveChatTurnCancelRoute()() === 'daemon'
+          ? await stopDaemonLaunchedTurn(req, {
+              caller: () => chatCommandRuntime?.resolveCaller(event),
+              oneWindow: remoteBridgeIsOneWindow(event.sender),
+            })
+          : undefined;
+      if (stoppedOnDaemon) return stoppedOnDaemon;
       if (req.expectedUserMessageId !== undefined) {
         // A one-window session's Stop ends only the running turn; it never
         // withdraws a queued message, which would drain the queue (CAN-7854).
@@ -5156,7 +5480,7 @@ export function registerChatHandlers(
   registerIpcHandler<
     [ChatResumeStoppedTurnRequest],
     ChatResumeStoppedTurnResult
-  >(IPC_CHANNELS.chatResumeStoppedTurn, async (_event, req) => {
+  >(IPC_CHANNELS.chatResumeStoppedTurn, async (event, req) => {
     assertWritableScope(req.projectId);
     validateId(req.projectId, 'projectId');
     validateId(req.worktreeId, 'worktreeId');
@@ -5164,6 +5488,17 @@ export function registerChatHandlers(
     validateId(req.userMessageId, 'userMessageId');
     validateOptionalRepoId(req.selectedRepoId, 'selectedRepoId');
     assertChatScopeAcceptsTurns(req.projectId, req.worktreeId);
+    const legacyEffort =
+      event?.sender !== undefined && remoteBridgeHasLegacyEffort(event.sender);
+    if (
+      legacyEffort &&
+      (await readLegacyIncompatibleEffort(
+        req.projectId,
+        req.worktreeId,
+        req.chatId,
+      ))
+    )
+      throw new Error(LEGACY_PERSISTENT_EFFORT_REFUSAL);
     // CAN-9199 B2-A: under the daemon agent host route the daemon made the
     // offer at its own Stop and resumes it; no in-process fallback.
     const routed = await resumeDaemonStoppedChatTurn(req);
@@ -5181,6 +5516,8 @@ export function registerChatHandlers(
             req.worktreeId,
             req.chatId,
           );
+          if (legacyEffort && hasPersistentEffort(canonicalDispatch))
+            throw new Error(LEGACY_PERSISTENT_EFFORT_REFUSAL);
           // Resume is an ordinary admission: its D precedes every prompt and
           // start effect. A blocked admission fails retryably below.
           const admission = await getChatQueueService().admitDirectDispatch(
@@ -5210,6 +5547,7 @@ export function registerChatHandlers(
                 chatId: req.chatId,
                 userMessageId: req.userMessageId,
                 ...canonicalDispatch,
+                ...(legacyEffort ? { legacyCodexEffort: true } : {}),
               },
               attemptId,
               {
@@ -5231,31 +5569,6 @@ export function registerChatHandlers(
     );
   });
 
-  registerIpcHandler<[ChatCancelRequest], void>(
-    IPC_CHANNELS.chatDestroySession,
-    async (_event, req) => {
-      assertWritableScope(req.projectId);
-      validateId(req.projectId, 'projectId');
-      validateId(req.worktreeId, 'worktreeId');
-      validateId(req.chatId, 'chatId');
-      // Main's deferred-tools reloads stay here until L3 #13225 moves them.
-      deferredToolsReloadCoordinator.cancelActiveReload(
-        req,
-        'Deferred-tools reload was cancelled because the chat was closed.',
-      );
-      deferredToolsReloadCoordinator.unregisterResumeHandler(req);
-      // Main owns every transient retry (Ruling 17:38 OQ2), so it is
-      // cancelled before the daemon route closes the session (CAN-9199).
-      cancelTransientRetryForChat(req, 'destroy-session');
-      if (await destroyDaemonChatSession(req)) return;
-      clearLiveApprovalMode(req.projectId, req.worktreeId, req.chatId);
-      await destroySession(req.projectId, req.worktreeId, req.chatId);
-      // A destroyed session emits no terminal event; release the host
-      // queue's turn gate so queued rows drain into a fresh session.
-      getChatQueueService().onTurnTerminal(req, 'cancelled');
-    },
-  );
-
   const queueCommandDispatchFor = (
     event: IpcMainInvokeEvent | undefined,
     refuseUnapplied = true,
@@ -5265,6 +5578,9 @@ export function registerChatHandlers(
     return async (command) => {
       const result = await dispatchCanonicalChatCommand(command, {
         canCommitSend: canCommit,
+        ...(event && remoteBridgeHasLegacyEffort(event.sender)
+          ? { legacyCodexEffort: true }
+          : {}),
         // A queued message another computer edits is that computer's input
         // (CAN-8335), named from this computer's pairing record (CAN-7947).
         remoteInput: true,
@@ -5279,6 +5595,12 @@ export function registerChatHandlers(
       });
       if (result.outcome === 'rejected' && !canCommit())
         throw new ChatSendAuthorizationRevokedError();
+      if (
+        refuseUnapplied &&
+        result.outcome === 'rejected' &&
+        result.reason === LEGACY_PERSISTENT_EFFORT_REFUSAL
+      )
+        throw classifyError(new Error(result.reason), 'input.not_accepted');
       // Another computer acts on a row it saw: one that's gone, changed or
       // refused is a refusal it can show, never a silent success (CAN-8532).
       if (
@@ -6150,11 +6472,16 @@ export function registerChatHandlers(
 
   registerIpcHandler<[ThinkingLevelToggleRequest], void>(
     IPC_CHANNELS.thinkingLevelToggle,
-    async (_event, req) => {
+    async (event, req) => {
       assertWritableScope(req.projectId);
-      await updateChatSettingsThroughCore(req, {
-        modelConfig: { thinkingLevel: req.level },
-      });
+      await updateChatSettingsThroughCore(
+        req,
+        {
+          modelConfig: { thinkingLevel: req.level },
+        },
+        event && remoteBridgeCommitGuard(event.sender),
+        event && remoteBridgeHasLegacyEffort(event.sender),
+      );
     },
   );
 
@@ -6165,6 +6492,7 @@ export function registerChatHandlers(
       return changeChatModel(req, getWindow, {
         remote: resolveRemoteBridgeSender(event.sender) !== null,
         oneWindow: remoteBridgeIsOneWindow(event.sender),
+        legacyCodexEffort: remoteBridgeHasLegacyEffort(event.sender),
         ...(canCommit === undefined ? {} : { canCommit }),
       });
     },
@@ -6185,28 +6513,6 @@ export function registerChatHandlers(
       (await updateDaemonChatPlugins(req)) ??
       applyChatPluginSelectionsUpdate(req)
     );
-  });
-
-  registerIpcHandler<
-    [DeferredToolsReloadBeginRequest],
-    Promise<DeferredToolsReloadAck>
-  >(IPC_CHANNELS.chatDeferredToolsReloadBegin, (_event, req) => {
-    assertWritableScope(req.scope.projectId);
-    validateId(req.scope.projectId, 'projectId');
-    validateId(req.scope.worktreeId, 'worktreeId');
-    validateId(req.scope.chatId, 'chatId');
-    return deferredToolsReloadCoordinator.begin(req);
-  });
-
-  registerIpcHandler<
-    [DeferredToolsReloadFinishRequest],
-    DeferredToolsReloadAck
-  >(IPC_CHANNELS.chatDeferredToolsReloadFinish, (_event, req) => {
-    assertWritableScope(req.scope.projectId);
-    validateId(req.scope.projectId, 'projectId');
-    validateId(req.scope.worktreeId, 'worktreeId');
-    validateId(req.scope.chatId, 'chatId');
-    return deferredToolsReloadCoordinator.finish(req);
   });
 
   registerIpcHandler<

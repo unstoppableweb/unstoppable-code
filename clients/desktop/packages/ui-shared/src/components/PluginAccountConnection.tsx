@@ -1,6 +1,7 @@
 import type { JSX, ReactNode } from 'react';
 import { CheckIcon } from '../icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
+import { useInAccountRow } from './AccountRowDetails';
 import { DetailFact, DetailFactList } from './DetailFact';
 import { Disclosure } from '../primitives/Disclosure';
 import { Notice } from '../primitives/Notice';
@@ -29,6 +30,8 @@ export function PluginAccountConnection({
   children,
   availability,
 }: PluginAccountConnectionProps): JSX.Element {
+  // Inside an account's row, the row already says it is connected.
+  const inAccountRow = useInAccountRow();
   return (
     <Stack gap="block" className="min-w-0">
       <section
@@ -36,33 +39,35 @@ export function PluginAccountConnection({
         aria-label="Connection"
         className="flex min-w-0 flex-col gap-1"
       >
-        <DetailFactList>
-          <DetailFact label="Connection">
-            <span
-              className="inline-flex items-center gap-1.5"
-              aria-live="polite"
-            >
-              {connected && (
-                <CheckIcon
-                  size={14}
-                  className="fg-success"
-                  aria-hidden="true"
-                />
+        {inAccountRow && actions === undefined ? null : (
+          <DetailFactList>
+            <DetailFact label="Connection">
+              <span
+                className="inline-flex items-center gap-1.5"
+                aria-live="polite"
+              >
+                {connected && (
+                  <CheckIcon
+                    size={14}
+                    className="fg-success"
+                    aria-hidden="true"
+                  />
+                )}
+                {status}
+              </span>
+              {description && (
+                <span className="text-pretty text-xs fg-tertiary">
+                  {description}
+                </span>
               )}
-              {status}
-            </span>
-            {description && (
-              <span className="text-pretty text-xs fg-tertiary">
-                {description}
-              </span>
-            )}
-            {actions && (
-              <span className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
-                {actions}
-              </span>
-            )}
-          </DetailFact>
-        </DetailFactList>
+              {actions && (
+                <span className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+                  {actions}
+                </span>
+              )}
+            </DetailFact>
+          </DetailFactList>
+        )}
         {children && (
           <div className="flex min-w-0 flex-col gap-2 empty:hidden">
             {children}

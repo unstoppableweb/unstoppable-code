@@ -1,8 +1,13 @@
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import { botIdForProjectId, type BotId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
 import {
   REMOTE_CHAT_BOT_IDENTITY_FIELD,
   RemoteChatBotIdentitySchema,
+  type HelloResult,
   type RemoteChatBotIdentity,
 } from '@canopy/protocol/remote-control';
 
@@ -24,15 +29,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The identity to send, or undefined for no field. */
-function identityFor(
-  request: unknown,
+/** A Bot's identity as the wire bounds it, or undefined for none. */
+function readIdentity(
+  botId: BotId,
   read: ControllerBotIdentityRead,
 ): RemoteChatBotIdentity | undefined {
-  if (!isRecord(request) || typeof request.projectId !== 'string')
-    return undefined;
-  const botId = botIdForProjectId(request.projectId);
-  if (botId === null) return undefined;
   let identity: RemoteChatBotIdentity | undefined;
   try {
     identity = read(botId);
@@ -43,6 +44,32 @@ function identityFor(
   // Bounded as the wire declares; a record that doesn't fit sends nothing.
   const parsed = RemoteChatBotIdentitySchema.safeParse(identity);
   return parsed.success ? parsed.data : undefined;
+}
+
+/** The identity to send, or undefined for no field. */
+function identityFor(
+  request: unknown,
+  read: ControllerBotIdentityRead,
+): RemoteChatBotIdentity | undefined {
+  if (!isRecord(request) || typeof request.projectId !== 'string')
+    return undefined;
+  const botId = botIdForProjectId(request.projectId);
+  if (botId === null) return undefined;
+  return readIdentity(botId, read);
+}
+
+/**
+ * The Orchestrator's picked avatar for a phone's hello (CAN-10020), from
+ * the same read as its chats' identity, so the Bots experiment gate and the
+ * image rule apply alike; undefined for the default mark or a failed read,
+ * never a failed hello.
+ */
+export function orchestratorHelloGlyph(
+  read: ControllerBotIdentityRead | undefined,
+): HelloResult['orchestratorGlyph'] {
+  if (read === undefined) return undefined;
+  const glyph = readIdentity(APP_ADVISOR_BOT_ID, read)?.glyph;
+  return glyph?.kind === 'default' ? undefined : glyph;
 }
 
 /**

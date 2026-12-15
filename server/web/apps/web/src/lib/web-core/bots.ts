@@ -1,6 +1,10 @@
 import 'server-only';
 import {
+  BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
+  BOT_APPROVAL_QUERY_DEFINITIONS,
   BOT_INSTRUCTION_DEFINITIONS,
+  BOT_LEGACY_MIGRATION_INSTRUCTION_DEFINITIONS,
+  BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS,
   BOT_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { defineWebCoreOperation, refuse } from '@/lib/web-core/operations';
@@ -92,6 +96,117 @@ export const WEB_CORE_BOT_OPERATIONS = {
   'core.bots.monitors.stop': defineWebCoreOperation(
     'core.bots.monitors.stop',
     BOT_INSTRUCTION_DEFINITIONS['core.bots.monitors.stop'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ), // CAN-9529: a shared Bot's copy lives on desktop.
+  'core.bots.sharedUpdates.check': defineWebCoreOperation(
+    'core.bots.sharedUpdates.check',
+    BOT_QUERY_DEFINITIONS['core.bots.sharedUpdates.check'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.sharedUpdates.review': defineWebCoreOperation(
+    'core.bots.sharedUpdates.review',
+    BOT_QUERY_DEFINITIONS['core.bots.sharedUpdates.review'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.sharedUpdates.dismiss': defineWebCoreOperation(
+    'core.bots.sharedUpdates.dismiss',
+    BOT_INSTRUCTION_DEFINITIONS['core.bots.sharedUpdates.dismiss'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.settings.get': defineWebCoreOperation(
+    'core.bots.settings.get',
+    BOT_QUERY_DEFINITIONS['core.bots.settings.get'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.settings.save': defineWebCoreOperation(
+    'core.bots.settings.save',
+    BOT_INSTRUCTION_DEFINITIONS['core.bots.settings.save'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.sharedUpdates.apply': defineWebCoreOperation(
+    'core.bots.sharedUpdates.apply',
+    BOT_INSTRUCTION_DEFINITIONS['core.bots.sharedUpdates.apply'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.monitors.start': defineWebCoreOperation(
+    'core.bots.monitors.start',
+    BOT_INSTRUCTION_DEFINITIONS['core.bots.monitors.start'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.monitors.notify': defineWebCoreOperation(
+    'core.bots.monitors.notify',
+    BOT_INSTRUCTION_DEFINITIONS['core.bots.monitors.notify'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.proposals.create': defineWebCoreOperation(
+    'core.bots.proposals.create',
+    BOT_INSTRUCTION_DEFINITIONS['core.bots.proposals.create'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.proposals.get': defineWebCoreOperation(
+    'core.bots.proposals.get',
+    BOT_QUERY_DEFINITIONS['core.bots.proposals.get'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.proposals.answer': defineWebCoreOperation(
+    'core.bots.proposals.answer',
+    BOT_INSTRUCTION_DEFINITIONS['core.bots.proposals.answer'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.legacyMigration.get': defineWebCoreOperation(
+    'core.bots.legacyMigration.get',
+    BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS['core.bots.legacyMigration.get'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.legacyMigration.list': defineWebCoreOperation(
+    'core.bots.legacyMigration.list',
+    BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS['core.bots.legacyMigration.list'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.legacyMigration.run': defineWebCoreOperation(
+    'core.bots.legacyMigration.run',
+    BOT_LEGACY_MIGRATION_INSTRUCTION_DEFINITIONS[
+      'core.bots.legacyMigration.run'
+    ],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  // CAN-10157: Bot-mode approvals hold desktop Bot calls; none run here.
+  'core.bots.approvals.list': defineWebCoreOperation(
+    'core.bots.approvals.list',
+    BOT_APPROVAL_QUERY_DEFINITIONS['core.bots.approvals.list'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.approvals.resolve': defineWebCoreOperation(
+    'core.bots.approvals.resolve',
+    BOT_APPROVAL_INSTRUCTION_DEFINITIONS['core.bots.approvals.resolve'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.approvals.claim': defineWebCoreOperation(
+    'core.bots.approvals.claim',
+    BOT_APPROVAL_INSTRUCTION_DEFINITIONS['core.bots.approvals.claim'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
+  'core.bots.approvals.answer': defineWebCoreOperation(
+    'core.bots.approvals.answer',
+    BOT_APPROVAL_INSTRUCTION_DEFINITIONS['core.bots.approvals.answer'],
     async () => unavailable(),
     permanentlyUnavailable,
   ),

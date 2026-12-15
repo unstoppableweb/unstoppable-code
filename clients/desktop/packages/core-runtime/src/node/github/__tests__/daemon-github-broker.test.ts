@@ -67,6 +67,7 @@ beforeEach(() => {
       'core.pullRequest.get': [QUERY],
       'core.pullRequest.list': [QUERY, LIST_QUERY],
       'core.pullRequest.mergeQueue.get': [QUERY],
+      'core.pullRequest.referencePreview.read': [QUERY],
       'core.pullRequest.create': [],
       'core.pullRequest.update': [],
       'core.pullRequest.merge': [QUERY],

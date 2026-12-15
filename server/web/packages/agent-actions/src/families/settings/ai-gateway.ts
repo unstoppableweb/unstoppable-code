@@ -46,22 +46,39 @@ const patchSchema = z
     useInCloudChats: z.boolean().optional(),
     useOnThisComputer: z.boolean().optional(),
     addDiscovered: z.literal(true).optional(),
+    makeDefault: z.literal(true).optional(),
   })
   .refine(
     (patch) => patch.models === undefined || patch.addDiscovered === undefined,
     'Use explicit models or discovery, not both.',
   );
+/** Owner-level switches: they apply to every gateway, so never take a gatewayId. */
+const OWNER_LEVEL_FIELDS = [
+  'onlyThisGateway',
+  'promptCachePassthrough',
+  'useInCloudChats',
+  'useOnThisComputer',
+] as const;
 export const aiGatewayActionSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('settings.ai_gateway.get'),
     scope: readScope,
   }),
-  z.strictObject({
-    type: z.literal('settings.ai_gateway.connect'),
-    scope: gatewayScopeSchema,
-    baseUrl: gatewayBaseUrlSchema,
-    gatewayKind: gatewayKindSchema.optional(),
-  }),
+  z
+    .strictObject({
+      type: z.literal('settings.ai_gateway.connect'),
+      scope: gatewayScopeSchema,
+      baseUrl: gatewayBaseUrlSchema,
+      gatewayKind: gatewayKindSchema.optional(),
+      /** One of the owner's gateways from get; omitted means the default. */
+      gatewayId: z.uuid().optional(),
+      /** Connect a gateway to add beside the existing ones. */
+      newGateway: z.literal(true).optional(),
+    })
+    .refine(
+      (action) => action.gatewayId === undefined || action.newGateway !== true,
+      'Name an existing gateway or a new one, not both.',
+    ),
   z
     .strictObject({
       type: z.literal('settings.ai_gateway.update'),
@@ -69,7 +86,32 @@ export const aiGatewayActionSchema = z.discriminatedUnion('type', [
       expectedRevision: z.string().min(1).max(128),
       patch: patchSchema,
       discoveryId: z.uuid().optional(),
+      /** One of the owner's gateways from get; omitted means the default. */
+      gatewayId: z.uuid().optional(),
+      /** Add a gateway from a newGateway connect's discovery. */
+      newGateway: z.literal(true).optional(),
     })
+    .refine(
+      (action) => action.gatewayId === undefined || action.newGateway !== true,
+      'Name an existing gateway or a new one, not both.',
+    )
+    .refine(
+      (action) =>
+        (action.gatewayId === undefined && action.newGateway !== true) ||
+        OWNER_LEVEL_FIELDS.every((field) => action.patch[field] === undefined),
+      'Where gateways are used and "Use only my AI gateways" apply to every gateway: update them without gatewayId.',
+    )
+    .refine(
+      (action) =>
+        action.patch.makeDefault === undefined ||
+        action.gatewayId !== undefined,
+      'Making a gateway the default needs its gatewayId.',
+    )
+    .refine(
+      (action) =>
+        action.newGateway !== true || action.discoveryId !== undefined,
+      'A new gateway needs the discoveryId of a newGateway connect.',
+    )
     .refine(
       (action) =>
         action.patch.addDiscovered !== true || action.discoveryId !== undefined,
@@ -93,7 +135,7 @@ export const aiGatewayActionCatalog: readonly AgentActionCatalogEntry[] =
         ? 'Read AI gateway configuration without credentials.'
         : type === 'settings.ai_gateway.connect'
           ? 'Connect an AI gateway with a secure API key approval and discover its models.'
-          : 'Update an AI gateway after a separate approval of the actual configuration patch.',
+          : 'Add, update, remove or make default an AI gateway after a separate approval of the actual configuration patch.',
     fields: [
       {
         name: 'scope',
@@ -118,6 +160,25 @@ export const aiGatewayActionCatalog: readonly AgentActionCatalogEntry[] =
             },
           ]
         : []),
+      ...(type.endsWith('.get')
+        ? []
+        : [
+            {
+              name: 'gatewayId',
+              type: 'string',
+              required: false,
+              description:
+                "One of the owner's gateways, from get's gateways list. Omitted means the default gateway. Two gateways can share a URL, so name the one you mean.",
+            },
+            {
+              name: 'newGateway',
+              type: 'boolean',
+              required: false,
+              description: type.endsWith('.connect')
+                ? 'true to connect a gateway to add beside the existing ones; its key is kept once update adds it.'
+                : 'true to add the gateway a newGateway connect discovered; expectedRevision is the list revision from get.',
+            },
+          ]),
       ...(type.endsWith('.update')
         ? [
             {
@@ -125,14 +186,14 @@ export const aiGatewayActionCatalog: readonly AgentActionCatalogEntry[] =
               type: 'string',
               required: true,
               description:
-                'Revision from get, or absent for a new configuration.',
+                "Revision from get: the gateway's own revision with gatewayId, the list revision with newGateway or makeDefault, otherwise the default's, or absent for a new configuration.",
             },
             {
               name: 'patch',
               type: 'object',
               required: true,
               description:
-                'Gateway fields only. Use models or addDiscovered:true with discoveryId. Save baseUrl with the gatewayKind connect used; a new baseUrl without one clears it. Personal only: useInCloudChats (saved on the account) and useOnThisComputer (saved on this desktop only) choose where the gateway is used; both default to true, and onlyThisGateway keeps both on.',
+                'Gateway fields only. Use models or addDiscovered:true with discoveryId. Save baseUrl with the gatewayKind connect used; a new baseUrl without one clears it. With gatewayId, baseUrl:null removes that gateway and makeDefault:true makes it the default. Owner-level, without gatewayId: onlyThisGateway and promptCachePassthrough, and Personal only useInCloudChats (saved on the account) and useOnThisComputer (saved on this desktop only), which choose where the gateways are used; both default to true, and onlyThisGateway keeps both on.',
             },
             {
               name: 'discoveryId',
@@ -170,6 +231,7 @@ export const aiGatewayActionCatalog: readonly AgentActionCatalogEntry[] =
       'Cloud chats read gateways but cannot connect or update one: a change needs a confirmation in the Settings UI, so it is refused with missing_capability. Give the user the settings.open link to the AI gateway page instead.',
       'A Personal get returns useInCloudChats beside gateway, and on desktop also useOnThisComputer for that computer.',
       'A get returns gatewayKind beside gateway when the gateway is a known kind at a custom URL, such as a self-hosted IBM Bob.',
+      'Where the server lists several gateways per owner, get also returns gateways (the default first, each with gatewayId and revision) and listRevision; gateway stays the default.',
     ],
   }));
 export const aiGatewayDispatchJsonSchema: AgentActionFamilyJsonSchema = {
@@ -188,6 +250,8 @@ export const aiGatewayDispatchJsonSchema: AgentActionFamilyJsonSchema = {
     gatewayKind: { enum: [...AI_GATEWAY_KINDS] },
     expectedRevision: { type: 'string' },
     discoveryId: { type: 'string' },
+    gatewayId: { type: 'string' },
+    newGateway: { const: true },
     patch: {
       type: 'object',
       properties: {
@@ -249,6 +313,7 @@ export const aiGatewayDispatchJsonSchema: AgentActionFamilyJsonSchema = {
         useInCloudChats: { type: 'boolean' },
         useOnThisComputer: { type: 'boolean' },
         addDiscovered: { const: true },
+        makeDefault: { const: true },
       },
       additionalProperties: false,
     },

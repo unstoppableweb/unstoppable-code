@@ -5,6 +5,7 @@ import {
   type AgentActionLimitsPort,
 } from '../../limits';
 import { createLimitCommitFailures } from '../limit-failures';
+import { runAgentActionLimitsConformance } from '../limits';
 
 const request = (
   idempotencyKey: string,
@@ -70,4 +71,10 @@ describe('createLimitCommitFailures', () => {
       limit: 1,
     });
   });
+});
+
+describe('in-memory limits port', () => {
+  runAgentActionLimitsConformance({ describe, it }, (limits) =>
+    createInMemoryAgentActionLimits({ limits }),
+  );
 });

@@ -159,7 +159,8 @@ function withCurrent(
  * anyone with the link. An audience the person can't use keeps one row,
  * greyed out with its reason, so they can see what exists and why it's
  * out of reach. The current access is always listed, even when the list no
- * longer holds its team or organization.
+ * longer holds its team or organization. `useShareAccessOptions` leaves team
+ * and organization out of `offered` for someone without an organization.
  */
 export function buildShareAccessOptions(input: {
   readonly offered: readonly ShareAccessKind[];
@@ -239,6 +240,7 @@ export const SHARE_PANEL_COPY = {
   you: (name: string): string => `${name} (you)`,
   youAlone: 'You',
   owner: 'Owner',
+  morePeople: (count: number): string => `+${String(count)} more`,
   members: (count: number): string => plural(count, 'member', 'members'),
   teamRole: 'Team',
   organizationRole: 'Organization',
@@ -286,6 +288,9 @@ export const SHARE_PANEL_COPY = {
   stopSharingBody: (noun: string): string =>
     `The link stops working and people lose access. Your ${noun} stays as it is.`,
   stopSharingToast: 'Sharing stopped',
+  // Staged access (CAN-10035): a pick waits for Share.
+  stagedHint: 'Press Share to apply.',
+  sharing: 'Sharing…',
   publicConfirmTitle: 'Share with anyone who has the link?',
   publicConfirmBody: (noun: string): string =>
     `Anyone with the link can view this ${noun}, even without logging in. Check that it doesn't contain private data, such as keys, customer details or internal notes.`,
@@ -304,3 +309,37 @@ export const SHARE_PANEL_COPY = {
   tryAgain: 'Try again',
   close: 'Close',
 } as const;
+
+/**
+ * The staged panel's one primary button (CAN-10035 rule S1): what a pending
+ * access change, or its absence, offers. The only place its label and
+ * enabled state are decided.
+ */
+export type SharePanelPrimaryAction =
+  | { readonly kind: 'share'; readonly enabled: boolean }
+  | { readonly kind: 'stop'; readonly enabled: boolean }
+  | null;
+
+export function sharePanelPrimaryAction({
+  access,
+  staged,
+  canApply,
+  canStop,
+  busy,
+}: {
+  /** The committed access. */
+  readonly access: ShareAccess;
+  /** The pick waiting for Share, already validated for this review. */
+  readonly staged: ShareAccessChoice | null;
+  /** Share may send now: not busy, the picker usable, nothing blocking. */
+  readonly canApply: boolean;
+  /** The host can stop: it passes Stop sharing only with something to stop. */
+  readonly canStop: boolean;
+  readonly busy: boolean;
+}): SharePanelPrimaryAction {
+  if (staged !== null && !sameShareAccess(staged, access))
+    return { kind: 'share', enabled: canApply };
+  if (canStop) return { kind: 'stop', enabled: !busy };
+  if (access.kind === 'none') return { kind: 'share', enabled: false };
+  return null;
+}

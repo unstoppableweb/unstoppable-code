@@ -12,6 +12,7 @@ import {
   getLinuxGitCandidates,
   getMacGitCandidates,
   getWindowsGitCandidates,
+  gitVersionSupportsAttributeSource,
   isMacGitShim,
   parseGitVersion,
   parseWhereExeOutput,
@@ -37,6 +38,7 @@ import {
   runSerializedWithPreferencesWrites,
   updatePreferencesFile,
 } from './preferences-store';
+import { logMainProcessInfo } from './main-process-logging';
 import { readSavedGitExecutablePath } from './saved-git-executable-path';
 import { isErrnoException } from './type-guards';
 
@@ -54,6 +56,10 @@ let linuxDiscoveredPath: string | null = null;
 // detection must not publish, cache or invalidate anything.
 let linuxDetectionGeneration = 0;
 let xcodeInstallPromise: Promise<void> | null = null;
+// A saved Git older than 2.41 that a detection kept because discovery found
+// nothing newer (CAN-10194). Later detections keep it without probing every
+// candidate again; a forced recheck probes afresh.
+let keptOutdatedGit: string | null = null;
 
 /** One detection's status and, when it is not ready, why. */
 export interface GitExecutableDetection {
@@ -264,6 +270,8 @@ interface DetectionState {
   acceptLinux(path: string, discovered: boolean): void;
   forgetLinuxDiscovery(): void;
   rememberMacValidation(path: string): void;
+  /** Records the saved Git kept for want of a newer one, or forgets it. */
+  rememberOutdatedKept(path: string | null): void;
 }
 
 function logGitCacheWriteFailure(error: unknown): void {
@@ -325,6 +333,9 @@ function liveDetectionState(): DetectionState {
     rememberMacValidation: (path) => {
       if (current()) validatedMacPath = path;
     },
+    rememberOutdatedKept: (path) => {
+      if (current()) keptOutdatedGit = path;
+    },
   };
 }
 
@@ -380,23 +391,8 @@ function previewDetectionState(): DetectionState {
     },
     forgetLinuxDiscovery,
     rememberMacValidation: () => undefined,
+    rememberOutdatedKept: () => undefined,
   };
-}
-
-async function validateAndCache(
-  candidate: string,
-  source: GitExecutableSource,
-  wingetAvailable: boolean,
-  state: DetectionState,
-): Promise<GitExecutableStatus> {
-  const validated = await validateCandidate(candidate, state);
-  await state.save(validated.path);
-  return readyStatus({
-    path: validated.path,
-    version: validated.version,
-    source,
-    wingetAvailable,
-  });
 }
 
 async function getWhereExeResults(command: string): Promise<string[]> {
@@ -619,19 +615,60 @@ async function detectGitExecutableInternal(
     if (!isMissingCandidateError(error)) foundUnusable = true;
   };
 
+  // The first valid Git, in this order, that can ignore in-tree attributes
+  // wins; without one, the first valid Git does. A saved Git a removed or
+  // unlinked install left behind must not keep archives on files-only
+  // recovery while a newer Git is installed (CAN-10194). A saved choice is
+  // replaced the same way whether discovery or Browse made it: the
+  // preference doesn't record which, and lossless archives need Git 2.41.
+  let fallback:
+    | {
+        validated: { path: string; version: string };
+        source: 'cache' | 'auto-detected';
+      }
+    | undefined;
+  const accept = async (
+    validated: { path: string; version: string },
+    source: 'cache' | 'auto-detected',
+  ): Promise<GitExecutableDetection> => {
+    // Only a discovery is saved; the cache is already the saved choice.
+    if (source === 'cache') state.publish(validated.path);
+    else await state.save(validated.path);
+    state.rememberOutdatedKept(
+      source === 'cache' &&
+        !gitVersionSupportsAttributeSource(validated.version)
+        ? validated.path
+        : null,
+    );
+    if (fallback?.source === 'cache' && fallback.validated !== validated)
+      logMainProcessInfo(
+        'Replaced the saved Git with a newer one that can archive losslessly',
+        {
+          saved: fallback.validated.version,
+          selected: validated.version,
+          path: validated.path,
+        },
+      );
+    return ready(
+      readyStatus({
+        path: validated.path,
+        version: validated.version,
+        source,
+        wingetAvailable: winget.available,
+      }),
+    );
+  };
+
   const cached = await state.readSavedPath();
   if (cached) {
     try {
       const validated = await validateCandidate(cached, state);
-      state.publish(validated.path);
-      return ready(
-        readyStatus({
-          path: validated.path,
-          version: validated.version,
-          source: 'cache',
-          wingetAvailable: winget.available,
-        }),
-      );
+      if (
+        gitVersionSupportsAttributeSource(validated.version) ||
+        (!force && keptOutdatedGit === validated.path)
+      )
+        return await accept(validated, 'cache');
+      fallback = { validated, source: 'cache' };
     } catch (error) {
       noteFailure(error);
       await state.clearSaved(cached);
@@ -642,16 +679,12 @@ async function detectGitExecutableInternal(
   // Validate it as well: clearing only the cached preference leaves background
   // Git operations spawning the stale executable indefinitely.
   const published = state.readPublishedPath()?.trim();
-  if (published) {
+  if (published && !fallback) {
     try {
-      return ready(
-        await validateAndCache(
-          published,
-          'auto-detected',
-          winget.available,
-          state,
-        ),
-      );
+      const validated = await validateCandidate(published, state);
+      if (gitVersionSupportsAttributeSource(validated.version))
+        return await accept(validated, 'auto-detected');
+      fallback = { validated, source: 'auto-detected' };
     } catch (error) {
       noteFailure(error);
       state.unpublish(published);
@@ -666,19 +699,30 @@ async function detectGitExecutableInternal(
   // The legacy message is the last discovery failure, missing or not.
   let lastError: string | undefined;
   for (const candidate of getGitExecutableProbeOrder(platform, candidates)) {
+    // The saved Git again, under a PATH name: already validated above.
+    if (
+      fallback &&
+      platform === 'darwin' &&
+      (await realpath(candidate).catch(() => candidate)) ===
+        fallback.validated.path
+    )
+      continue;
     try {
-      return ready(
-        await validateAndCache(
-          candidate,
-          'auto-detected',
-          winget.available,
-          state,
-        ),
-      );
+      const validated = await validateCandidate(candidate, state);
+      if (gitVersionSupportsAttributeSource(validated.version))
+        return await accept(validated, 'auto-detected');
+      fallback ??= { validated, source: 'auto-detected' };
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
       noteFailure(error);
     }
+  }
+
+  if (fallback) {
+    // Each probe above recorded its own validation; the selection's is current.
+    if (platform === 'darwin')
+      state.rememberMacValidation(fallback.validated.path);
+    return accept(fallback.validated, fallback.source);
   }
 
   return {

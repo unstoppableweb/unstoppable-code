@@ -895,6 +895,8 @@ export async function postOwnedConversationTurn(
      * secret tools for this turn (agent secret requests).
      */
     readonly secretRequests?: boolean;
+    /** A scheduled run's turn runs on the state it reconciled (CAN-10104). */
+    readonly holdCapabilityState?: boolean;
   },
 ): Promise<ConversationAcceptedTurn> {
   await assertV2(chat);
@@ -1039,7 +1041,8 @@ export async function postOwnedConversationTurn(
       options?.onEffect === undefined &&
       options?.signal === undefined &&
       options?.keepChatSettings !== true &&
-      options?.secretRequests !== true
+      options?.secretRequests !== true &&
+      options?.holdCapabilityState !== true
       ? undefined
       : {
           ...(acceptedRetry === null
@@ -1054,6 +1057,9 @@ export async function postOwnedConversationTurn(
             ? { keepChatSettings: true }
             : {}),
           ...(options?.secretRequests === true ? { secretRequests: true } : {}),
+          ...(options?.holdCapabilityState === true
+            ? { holdCapabilityState: true }
+            : {}),
         },
   );
   assertResponseBinding(chat, result);

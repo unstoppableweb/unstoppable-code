@@ -787,7 +787,7 @@ export function AutomationsPage({
               onClick={beginCreate}
               data-testid="automations-new-activity"
             >
-              New automation
+              New workflow
             </Button>
           }
         />
@@ -796,7 +796,7 @@ export function AutomationsPage({
             <div className="flex flex-col gap-3 pt-3">
               {error && (
                 <Notice errorSource="automations-page" intent="destructive">
-                  Couldn&apos;t load automations.
+                  Couldn&apos;t load workflows.
                 </Notice>
               )}
               {mutationError && (
@@ -811,7 +811,7 @@ export function AutomationsPage({
                     />
                   }
                 >
-                  Couldn&apos;t update automations.
+                  Couldn&apos;t update workflows.
                 </Notice>
               )}
             </div>
@@ -981,7 +981,7 @@ function TriggeredActivitiesTab({
     return (
       <div className={`flex flex-col gap-6 ${notice ? 'pt-4' : 'pt-6'}`}>
         {notice}
-        <div className="text-s fg-secondary">Loading automations…</div>
+        <div className="text-s fg-secondary">Loading workflows…</div>
       </div>
     );
   }
@@ -1009,7 +1009,7 @@ function TriggeredActivitiesTab({
             onClick={onBeginCreate}
             data-testid="automations-empty-new"
           >
-            New automation
+            New workflow
           </Button>
         </div>
       </div>
@@ -1169,7 +1169,7 @@ function TriggeredActivitiesTable({
   const activeColumn = sort?.column ?? null;
   const direction = sort?.direction ?? null;
   return (
-    <DataTableFrame caption="Triggered automations">
+    <DataTableFrame caption="Triggered workflows">
       <DataTableHead>
         <DataTableHeaderCell
           sort={{
@@ -1460,7 +1460,7 @@ function StatusBadgeDropdown({
         placement="bottom-left"
         interaction="listbox"
         role="listbox"
-        aria-label="Automation status"
+        aria-label="Workflow status"
         // The menu is portaled; keep its clicks off the row underneath.
         onClick={(event): void => event.stopPropagation()}
       >

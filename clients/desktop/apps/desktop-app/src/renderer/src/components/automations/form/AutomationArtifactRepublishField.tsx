@@ -22,7 +22,7 @@ function artifactRepublishUnavailableReason(
 ): string | undefined | null {
   if (isArtifactRepublishEligibleForm(state)) return undefined;
   if (state.actionType === 'app_advisor_prompt')
-    return `${ORCHESTRATOR_LABEL} automations can’t keep an artifact updated.`;
+    return `${ORCHESTRATOR_LABEL} workflows can’t keep an artifact updated.`;
   if (state.actionType === 'worktree_pipeline')
     return SHARED_ARTIFACT_COPY.autoUpdateWorkflowSource;
   return null;

@@ -82,7 +82,8 @@ export function linuxUpdateCopy(
   const apt =
     brand.id === 'unstoppable-code' && flavor === 'stable' && brand.cliName
       ? {
-          command: `sudo apt update && sudo apt install --only-upgrade ${brand.cliName}-desktop`,
+          // CAN-8474: clear this terminal's sudo record and keep each call from saving one; paired computers can type here.
+          command: `sudo -k && sudo -k apt update && sudo -k apt install --only-upgrade ${brand.cliName}-desktop`,
           introduction: `Update ${brand.displayName} with APT. Run in your terminal:`,
           alternativesIntroduction: `Update ${brand.displayName} in one of these ways:`,
           softwareUpdaterTitle: 'Software Updater',

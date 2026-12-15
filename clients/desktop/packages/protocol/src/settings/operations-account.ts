@@ -15,6 +15,17 @@ import {
   type AccountDiscordLinkStartResult,
 } from './account-discord-link';
 import {
+  ACCOUNT_LINEAR_LINK_START_PATH,
+  ACCOUNT_LINEAR_LINKS_PATH,
+  accountLinearLinkInputSchema,
+  accountLinearLinkPath,
+  accountLinearLinksSchema,
+  accountLinearLinkStartInputSchema,
+  accountLinearLinkStartResultSchema,
+  type AccountLinearLinks,
+  type AccountLinearLinkStartResult,
+} from './account-linear-link';
+import {
   personalAiGatewayConfigSchema,
   personalAiGatewayUseInCloudChatsSchema,
   personalAiGatewayKindSchema,
@@ -1166,6 +1177,43 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       method: 'PATCH',
       path: accountDiscordLinkPath(input.linkId),
       body: { remoteId: input.remoteId },
+    }),
+  }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Bot triggers: Linear account link (CAN-10227)                            */
+  /* ------------------------------------------------------------------------ */
+
+  'account.linear.link.read': defineSettingsRead({
+    transport: 'backend',
+    input: settingsEmptyInputSchema,
+    result: settingsDtoSchema<AccountLinearLinks>(accountLinearLinksSchema),
+    request: () => ({ method: 'GET', path: ACCOUNT_LINEAR_LINKS_PATH }),
+  }),
+  /**
+   * Connect: Linear's authorize URL (`read`, identity only) for one computer.
+   * The callback links the Linear user only for the account that started it.
+   */
+  'account.linear.link.start': defineSettingsWrite({
+    transport: 'backend',
+    input: accountLinearLinkStartInputSchema,
+    result: settingsDtoSchema<AccountLinearLinkStartResult>(
+      accountLinearLinkStartResultSchema,
+    ),
+    request: (input) => ({
+      method: 'POST',
+      path: ACCOUNT_LINEAR_LINK_START_PATH,
+      body: { remoteId: input.remoteId },
+    }),
+  }),
+  /** Disconnect: unlinks and revokes the Linear connection together. */
+  'account.linear.link.remove': defineSettingsWrite({
+    transport: 'backend',
+    input: accountLinearLinkInputSchema,
+    result: settingsAcknowledgementSchema,
+    request: (input) => ({
+      method: 'DELETE',
+      path: accountLinearLinkPath(input.linkId),
     }),
   }),
 

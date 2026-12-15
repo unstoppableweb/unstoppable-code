@@ -18,6 +18,7 @@ import {
   type CloudAgentTask,
 } from './core-wire';
 import { optionalBackgroundWorkSchema } from './background-work-wire';
+import { maskCoreTaskUserMessage } from './core-row-masking';
 import { keptSettingsWarningsSchema } from './kept-settings-warnings-wire';
 
 const decimalString = z.string().regex(/^\d+$/);
@@ -110,7 +111,14 @@ const messageSchema = z
     message: 'content is required',
     path: ['content'],
   })
-  .transform((message) => ({ ...message, content: message.content }));
+  // A subagent's USER text (its spawn prompt and the parent agent's later
+  // messages) is masked as the spawn call's input is (CAN-9901).
+  .transform((message) =>
+    maskCoreTaskUserMessage(
+      { ...message, content: message.content },
+      { inTask: false },
+    ),
+  );
 
 /**
  * What started a wake turn (agentic-core REG-3078): the background tasks
@@ -321,6 +329,8 @@ const acceptedTurnSchema = z
     capabilityBundleStateVersion: z.number().finite().optional(),
     capabilitySelections: capabilitySelectionsSchema.optional(),
     inheritedCapabilitySelections: capabilitySelectionsSchema.optional(),
+    /** The stamp of the defaults the selections used (CAN-9977). */
+    capabilityDefaultsRevision: z.string().min(1).max(64).optional(),
     warnings: z.array(z.string()).optional(),
     /**
      * The turn route continued the chat on a new session at this turn

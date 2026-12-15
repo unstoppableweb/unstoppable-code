@@ -1,6 +1,6 @@
 import { createContext, useContext, type JSX, type ReactNode } from 'react';
 
-/** What a step or file chip says while its call waits for the person's approval. */
+/** What a step says while its call waits for the person's approval. */
 export const TOOL_APPROVAL_WAITING_LABEL = 'Waiting for approval';
 
 /** The identity of one transcript tool call, as a host can describe it. */
@@ -18,13 +18,10 @@ export interface ToolApprovalCall {
  */
 export interface ToolApprovalWait {
   readonly isCallWaiting: (call: ToolApprovalCall) => boolean;
-  /** Whether a pending file contribution at `path` awaits approval. */
-  readonly isFileWaiting: (path: string) => boolean;
 }
 
 export const NO_TOOL_APPROVAL_WAIT: ToolApprovalWait = {
   isCallWaiting: () => false,
-  isFileWaiting: () => false,
 };
 
 const ToolApprovalWaitContext = createContext<ToolApprovalWait>(

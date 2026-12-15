@@ -1,7 +1,5 @@
 import {
   HookFiring,
-  type HookChatClaims,
-  type HookQueue,
   type HookFiringHost,
   type HookProjectOwner,
   type InitiatedWorkEngine,
@@ -12,6 +10,10 @@ import {
   getActiveDesktopRuntimeIfAccepting,
 } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import type {
+  DesktopHookChatClaims,
+  DesktopHookQueue,
+} from '../canopy-runtime/daemon-hook-queue-route';
 import { assertNotSplitLocked } from '../services/split-lock-service';
 import { resolveProjectSavedOwner } from './project-owner';
 import { readWorkspaceWorktreesDetailed } from './workspace-persistence';
@@ -105,11 +107,11 @@ export function getHookInitiatedWork(): InitiatedWorkEngine {
   return getActiveDesktopRuntime().initiatedWork;
 }
 
-export function getHookChatClaims(): HookChatClaims {
+export function getHookChatClaims(): DesktopHookChatClaims {
   return getActiveDesktopRuntime().hookChatClaims;
 }
 
-export function getHookQueue(): HookQueue {
+export function getHookQueue(): DesktopHookQueue {
   return getActiveDesktopRuntime().hookQueue;
 }
 

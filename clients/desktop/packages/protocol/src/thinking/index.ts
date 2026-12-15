@@ -17,8 +17,9 @@ export const THINKING_LEVELS = [
 
 // Defaults, workflows, delegation and gateways use the ordinary effort ladder.
 export type StandardThinkingLevel = (typeof THINKING_LEVELS)[number];
-export type ThinkingLevel = StandardThinkingLevel;
-export type ThinkingUiLevel = Exclude<ThinkingLevel, 'low'>;
+export const CHAT_THINKING_LEVELS = [...THINKING_LEVELS, 'persistent'] as const;
+export type ThinkingLevel = (typeof CHAT_THINKING_LEVELS)[number];
+export type ThinkingUiLevel = Exclude<StandardThinkingLevel, 'low'>;
 /** UI state for a concrete override or the model/provider default. */
 export type ThinkingSetting = 'default' | ThinkingLevel;
 export type ThinkingUiSetting = 'default' | ThinkingUiLevel;
@@ -44,7 +45,13 @@ export const THINKING_LEVEL_LABELS: Readonly<Record<ThinkingUiLevel, string>> =
     ultra: 'Ultra',
   };
 
-export function isThinkingLevel(value: unknown): value is ThinkingLevel {
+export function isChatThinkingLevel(value: unknown): value is ThinkingLevel {
+  return value === 'persistent' || isThinkingLevel(value);
+}
+
+export function isThinkingLevel(
+  value: unknown,
+): value is StandardThinkingLevel {
   return THINKING_LEVELS.some((level) => level === value);
 }
 
@@ -75,17 +82,27 @@ export function encodeThinkingSetting(
   return setting === 'default' ? null : setting;
 }
 
-export function normalizePersistedThinkingLevel(
+export function normalizePersistedThinkingLevel<T extends ThinkingLevel>(
   value: unknown,
-  fallback: ThinkingLevel,
-): ThinkingLevel {
+  fallback: T,
+): T | StandardThinkingLevel {
   if (typeof value !== 'string') return fallback;
   if (value === 'auto') return 'high';
   return isThinkingLevel(value) ? value : fallback;
 }
 
+export function normalizePersistedChatThinkingLevel(
+  value: unknown,
+  fallback: ThinkingLevel,
+): ThinkingLevel {
+  return value === 'persistent'
+    ? value
+    : normalizePersistedThinkingLevel(value, fallback);
+}
+
 export function normalizeThinkingForUi(level: ThinkingLevel): ThinkingUiLevel {
   if (level === 'low') return 'medium';
+  if (level === 'persistent') return 'high';
   return level;
 }
 
@@ -108,7 +125,7 @@ export function providerFallbackThinkingLevels(
 export function clampThinkingLevel(
   level: ThinkingLevel,
   supported: readonly ThinkingLevel[],
-): ThinkingLevel {
+): StandardThinkingLevel {
   if (supported.length === 0) return 'off';
   const ui = normalizeThinkingForUi(level);
   if (supported.includes(ui)) return ui;
@@ -122,7 +139,9 @@ export function clampThinkingLevel(
       return candidate;
     }
   }
-  const first = supported.find((entry) => entry !== 'low');
+  const first = supported.find(
+    (entry) => entry !== 'low' && entry !== 'persistent',
+  );
   return first ?? 'off';
 }
 
@@ -144,10 +163,10 @@ export function clampThinkingLevel(
  * Pinned to fixtures/thinking-effort-clamp-cases.json, a copy of Agentic
  * Core's table for its own clamp (CAN-6855).
  */
-export function clampThinkingLevelToDeclared(
-  level: ThinkingLevel,
+export function clampThinkingLevelToDeclared<T extends ThinkingLevel>(
+  level: T,
   declared: readonly ThinkingLevel[],
-): ThinkingLevel {
+): T | StandardThinkingLevel {
   if (declared.includes(level)) return level;
   const ordered = THINKING_LEVELS.filter((candidate) =>
     declared.includes(candidate),
@@ -168,7 +187,8 @@ export function advanceThinkingLevel(
   supported: readonly ThinkingLevel[],
 ): ThinkingLevel {
   const cycle = supported.filter(
-    (entry): entry is ThinkingUiLevel => entry !== 'low',
+    (entry): entry is ThinkingUiLevel =>
+      entry !== 'low' && entry !== 'persistent',
   );
   if (cycle.length === 0) return 'off';
   const current = clampThinkingLevel(level, cycle);
@@ -205,16 +225,16 @@ export function thinkingDotCount(
  * including Low. An unsupported Low retains the legacy Medium fallback.
  * Legacy UI-only clamps above intentionally keep their existing semantics.
  */
-export function clampModelThinkingLevel(
-  level: ThinkingLevel,
+export function clampModelThinkingLevel<T extends ThinkingLevel>(
+  level: T,
   supported: readonly ThinkingLevel[],
-): ThinkingLevel {
+): T | StandardThinkingLevel {
   if (supported.includes(level)) {
     return level;
   }
   // When a model omits Low, preserve the legacy Medium alias before finding
   // a supported fallback instead of falling straight through to Off.
-  const requested = level === 'low' ? 'medium' : level;
+  const requested = normalizeThinkingForUi(level);
   if (supported.includes(requested)) {
     return requested;
   }

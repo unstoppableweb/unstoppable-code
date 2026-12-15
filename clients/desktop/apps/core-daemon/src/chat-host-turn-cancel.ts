@@ -1,6 +1,7 @@
 import {
   CanopyOperationError,
   defineRuntimeModule,
+  type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import type { CoreChatTurnRuns } from '@canopy/core-runtime/node/agent/turns';
@@ -15,6 +16,7 @@ import { chatDisplayLabel } from '@canopy/protocol';
 import {
   CORE_INSTRUCTION_DEFINITIONS,
   type CanopyInstructionResult,
+  type CoreChatTurnCancelAttempt,
 } from '@canopy/protocol/canopy-core';
 import {
   isLegacyWorkflowArchiveScopeId,
@@ -29,6 +31,11 @@ import {
   translateChatReadError,
 } from './chat-host-reads';
 import type { DaemonChatSearchEngine } from './chat-host-search';
+import {
+  attemptStopPeerRequired,
+  readChatTurnLaunchReceipt,
+  type DaemonChatTurnAttempts,
+} from './chat-turn-launch';
 
 /**
  * `core.chat.turn.cancel` on the daemon chat host (CAN-9199 S32a): the
@@ -83,6 +90,13 @@ import type { DaemonChatSearchEngine } from './chat-host-search';
  *   reads that all failed `unavailable` answer `unavailable`, any other
  *   failed reads `internal`. Messages are fixed, so no host path or storage
  *   message reaches the wire.
+ *
+ * - `attempt` (CAN-9909 8-C D4-Stop): the exact Stop of one launch attempt,
+ *   from the launching desktop's proven peer only, adjudicated by the chat
+ *   host's turn attempts before any scope lookup or live fence. The chat must
+ *   be open in the attempt's scope; an attempt the chat's message does not
+ *   hold answers `attemptStop: 'not_found'`. Without composed attempts it
+ *   refuses `execution_uncomposed`.
  *
  * Electron main keeps the secret command and waiting secret request stops
  * (CAN-9055), the stopped-turn resume offer and the provider sessions: every
@@ -162,6 +176,8 @@ export interface DaemonChatTurnCancelModuleOptions {
    * deletion fences, scope-load recovery), as the queue module takes it.
    */
   readonly admit?: (module: RuntimeModule) => RuntimeModule;
+  /** CAN-9909 8-C D4-Stop: the chat host's turn attempts, when composed. */
+  readonly turnAttempts?: DaemonChatTurnAttempts;
 }
 
 function unserved(field: string, reason: string): CanopyOperationError {
@@ -350,6 +366,8 @@ export function createDaemonChatTurnCancelModule(
   const readCandidate = async (
     repository: ChatStateV2Repository,
     scope: ScopeKey,
+    /** D4-Stop writes its attempt anyway, so it may load a cold scope. */
+    load = false,
   ): Promise<ChatState> => {
     try {
       validateChatScopeIds(scope.projectId, scope.worktreeId);
@@ -377,8 +395,9 @@ export function createDaemonChatTurnCancelModule(
     } catch (error) {
       translateChatReadError(error, 'list');
     }
-    // A cold load may migrate, recover or promote storage: never from here.
-    if (lifecycle !== 'ready') throw new ColdScopeError();
+    // A cold load may migrate, recover or promote storage: never from here,
+    // except for D4-Stop, which writes the attempt anyway.
+    if (lifecycle !== 'ready' && !load) throw new ColdScopeError();
     try {
       return await repository.getState(scope, { chatIds: [] });
     } catch (error) {
@@ -479,6 +498,65 @@ export function createDaemonChatTurnCancelModule(
       throw actionUnserved('provider_stop', 'durable');
   };
 
+  /** The chat's summary in `scope`, read as a candidate; hand-backs typed. */
+  const summaryIn = async (
+    repository: ChatStateV2Repository,
+    scope: ScopeKey,
+    chatId: string,
+  ): Promise<TurnCancelResult> => {
+    let state: ChatState;
+    try {
+      state = await readCandidate(repository, scope, true);
+    } catch (error) {
+      const handback = handbackFor(error);
+      if (handback) throw actionUnserved(handback);
+      throw error;
+    }
+    const summary = daemonTurnCancelSummary(state, scope, chatId);
+    if (!summary) throw notFound();
+    return summary;
+  };
+
+  /** D4-Stop: before any scope lookup or live fence (step0-d2d5 §4). */
+  const stopAttempt = async (
+    chatId: string,
+    attempt: CoreChatTurnCancelAttempt,
+    context: CanopyHandlerContext,
+  ): Promise<TurnCancelResult> => {
+    requireDaemonOwner();
+    const repository = options.getRepository();
+    if (!repository) throw notReady();
+    const attempts = options.turnAttempts;
+    if (!attempts)
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        message:
+          'An attempt-bound Stop requires live turn execution, which is not composed on this daemon.',
+        details: { reason: 'execution_uncomposed' },
+        retry: { kind: 'never' },
+      });
+    const scope = {
+      projectId: attempt.scope.workspaceId,
+      worktreeId: attempt.scope.worktreeId,
+    };
+    const run = async (): Promise<TurnCancelResult> => {
+      await summaryIn(repository, scope, chatId);
+      const receipt = await readChatTurnLaunchReceipt(
+        repository,
+        scope,
+        chatId,
+        attempt.messageId,
+      );
+      const attemptStop =
+        receipt?.attemptRef === attempt.attemptRef
+          ? await attempts.stop(attempt, context)
+          : 'not_found';
+      // Read again after the Stop, so the reply carries its end.
+      return { ...(await summaryIn(repository, scope, chatId)), attemptStop };
+    };
+    return options.admitScope ? options.admitScope(scope, run) : run();
+  };
+
   const built = defineRuntimeModule({
     name: DAEMON_CHAT_TURN_CANCEL_MODULE,
     plane: 'core',
@@ -493,10 +571,27 @@ export function createDaemonChatTurnCancelModule(
     handlers: {
       queries: {},
       instructions: {
-        'core.chat.turn.cancel': async (params): Promise<TurnCancelResult> => {
+        'core.chat.turn.cancel': async (
+          params,
+          context,
+        ): Promise<TurnCancelResult> => {
           // As the desktop core: only the user's Stop of one named turn.
           if (params.reason !== 'user')
             throw unserved('reason', `cancel_${params.reason}_unsupported`);
+          if (params.attempt !== undefined) {
+            if (!context.caller.grants.includes('core.chat.write'))
+              throw attemptStopPeerRequired();
+            try {
+              validateId(params.chatId, 'chatId');
+            } catch {
+              throw new CanopyOperationError({
+                kind: 'invalid_argument',
+                message: 'Invalid chat identifier.',
+                retry: { kind: 'never' },
+              });
+            }
+            return stopAttempt(params.chatId, params.attempt, context);
+          }
           if (params.firstMessage !== undefined || params.turnId === undefined)
             throw unserved('firstMessage', 'first_message_unsupported');
           const { chatId, turnId } = params;

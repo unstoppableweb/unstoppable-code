@@ -87,13 +87,16 @@ import {
   directPluginAddGeneration,
   endCompanionInstall,
   noteCompanionClaim,
-  noteDirectPluginAdd,
   releasePluginCompanionLinks,
   snapshotCompanionOwnership,
   servedPluginHarnessInstalls,
   uninstallItemCompanions,
 } from './harness-install-runtime';
 import * as service from './plugin-service';
+import {
+  installImportedPlugin,
+  installImportedBuiltIn,
+} from './plugin-import-install';
 import type { CodexPinnableRow } from './plugin-service';
 import {
   isPluginCatalogObservationCurrent,
@@ -167,7 +170,6 @@ import {
 import { daemonPluginWriteRoute } from '../lib/daemon-plugin-write-route';
 import {
   parseRoutedBuiltInInstallResult,
-  parseRoutedPluginInstallResult,
   parseRoutedPluginIpcResult,
   parseRoutedSharedPluginDetail,
   parseRoutedSharedPluginList,
@@ -339,6 +341,22 @@ export async function installBuiltInPluginForCaller(
   return result;
 }
 
+export function installBuiltInPluginForImport(
+  request: InstallBuiltInPluginRequest,
+): ReturnType<typeof installBuiltInPluginForCaller> {
+  return installImportedBuiltIn(
+    request,
+    () => installBuiltInPluginForCaller(request),
+    () => {
+      refreshInvocableInventoryAfterMutation('plugins:install-built-in-plugin');
+      reportCuratedPluginInstallBestEffort(
+        request.marketplaceId,
+        request.pluginName,
+      );
+    },
+  );
+}
+
 /** A plugin's source as this computer's marketplace cache records it. */
 async function cachedPluginSource(
   marketplaceId: string,
@@ -408,30 +426,21 @@ async function installExternalForCaller(
   },
   origin: PluginWriteOrigin,
 ): Promise<Awaited<ReturnType<typeof installPluginForCaller>>> {
-  const { marketplaceId, pluginName } = request;
-  // CAN-9911 I1: fenced before the daemon's effect, so no Add in flight
-  // links it; main keeps the links and harness installs (Q2).
-  const item = { kind: 'plugin' as const, marketplaceId, pluginName };
-  noteDirectPluginAdd(harnessInstallItemKey(item));
-  const outcome = await daemonPluginWriteRoute.installExternal(
-    { ...request, origin },
-    // CAN-10046: the person's own Install or Update moves a copy a share
-    // pinned to the listing's version.
-    async () =>
-      withServedPluginHarnessInstalls(
-        await installPluginForCaller({ ...request, movesToListing: true }),
-      ),
+  return withServedPluginHarnessInstalls(
+    await installImportedPlugin(
+      request,
+      () => installPluginForCaller({ ...request, movesToListing: true }),
+      origin,
+    ),
   );
-  if (!outcome.routed) return outcome.result;
-  const routed = parseRoutedPluginInstallResult(outcome.result);
-  if (routed.success) {
-    refreshInvocableInventoryAfterMutation('plugins:install-plugin');
-    await releasePluginCompanionLinks(item);
-    await resyncHarnessInstallsAfterUpdate({
-      plugins: { marketplaceId, name: pluginName },
-    });
-  }
-  return withServedPluginHarnessInstalls(routed);
+}
+
+/** Shared Bot, organization and shared-plugin imports keep their caller's
+ * source gate on a hand-back, including a reviewed revision. */
+export function installPluginForImport(
+  request: Parameters<typeof installPluginForCaller>[0],
+): ReturnType<typeof installPluginForCaller> {
+  return installImportedPlugin(request, () => installPluginForCaller(request));
 }
 
 /** Why a plugin a share named wasn't installed. Never names its address. */
@@ -530,10 +539,8 @@ export async function installSharedPluginForCaller(
   // A usable copy of their own: as a shared Bot leaves it (CAN-9968).
   if (!pluginNeedsInstall(plugin) && (await hasOwnPluginCopy(plugin)))
     return withServedPluginHarnessInstalls({ success: true, data: plugin });
-  // In process, as a shared Bot's: core-daemon's install has no plugin host
-  // yet, and its pre-check reads the address sent, not the stored one.
   const result = await withServedPluginHarnessInstalls(
-    await installPluginForCaller({
+    await installPluginForImport({
       ...target,
       remote: true,
       ...(revision === undefined ? {} : { revision }),
@@ -1597,6 +1604,7 @@ export function registerPluginHandlers(
               refreshMarketplacesForCaller(providerUpdates, progress, {
                 includeCodexOfficialStatus: true,
               }),
+            progress,
           ),
       );
       if (outcome.routed && outcome.result.success) {
@@ -1622,8 +1630,10 @@ export function registerPluginHandlers(
         'add',
         progress,
         (route, idempotencyKey) =>
-          route.addMarketplace({ repo, idempotencyKey }, () =>
-            addMarketplaceForCaller(repo, progress),
+          route.addMarketplace(
+            { repo, idempotencyKey },
+            () => addMarketplaceForCaller(repo, progress),
+            progress,
           ),
       );
       if (outcome.routed && outcome.result.success) {

@@ -570,7 +570,7 @@ const OUT_ONLY_GIT_URL_FIELDS: Readonly<Record<string, readonly string[]>> = {
     IPC_CHANNELS.workspaceSetPrivateMemory,
   ],
   // `url` here is a canopy.json repository entry's clone URL.
-  url: [IPC_CHANNELS.canopyJsonRead, IPC_CHANNELS.workspaceInitGit],
+  url: [IPC_CHANNELS.workspaceInitGit],
   // A plugin marketplace's source, or the source a plugin copy was cloned from
   // (its provenance), either of which can be a Git URL with a token.
   sourceUrl: [
@@ -748,7 +748,6 @@ const START_PAGE_CHANNELS: readonly string[] = [
   IPC_CHANNELS.chatProjectTemplateBuild,
   IPC_CHANNELS.projectsLoad,
   IPC_CHANNELS.projectsSave,
-  IPC_CHANNELS.standaloneChatImportProject,
   IPC_CHANNELS.startPageResolve,
   IPC_CHANNELS.workspaceAddFromFolder,
   IPC_CHANNELS.workspaceAddFromRemote,

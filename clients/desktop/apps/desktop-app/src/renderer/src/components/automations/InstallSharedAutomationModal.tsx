@@ -2284,7 +2284,7 @@ function InstallSharedAutomationForm({
               className="text-xs fg-secondary"
               data-testid="install-automation-run-condition-turns-off"
             >
-              The automation turns off after this update so you can check it
+              The workflow turns off after this update so you can check it
               first.
             </p>
           )}

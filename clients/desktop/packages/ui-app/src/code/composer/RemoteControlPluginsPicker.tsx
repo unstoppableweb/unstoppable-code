@@ -1450,7 +1450,6 @@ const RemoteControlPluginsPickerContent = memo(
           <DialogModal
             onClose={handleClose}
             ownerDocument={ownerDocument}
-            trapFocus={hideTrigger}
             restoreFocusRef={returnFocusRef}
             restoreFocusWhen={canRestoreFocus}
             title={selectionCopy?.title ?? 'Plugins'}

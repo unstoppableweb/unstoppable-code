@@ -72,6 +72,36 @@ export interface DaemonAgentHostTurnRunRequest {
   /** The run's params; they always carry the launch. */
   readonly params: WorkerAgentTurnRunParams;
   readonly session: DaemonAgentTurnSession;
+  /** The launch attempt the run serves, carried for the binding (AQ-5b1). */
+  readonly attempt?: DaemonAgentTurnAttempt;
+}
+
+/** A chat turn launch attempt and its admission generation (R4). */
+export interface DaemonAgentTurnAttempt {
+  readonly attemptRef: string;
+  readonly generation: number;
+}
+
+/**
+ * The R4 worker binding (CAN-9909 AQ-5b1). A served turn is prepared, then
+ * the host posts `turn.ready` and waits: it hands the prompt to a provider
+ * only on `turn.consume`, the run's single enqueue permission, whose
+ * `generation` must match the run's attempt (0 without one). `turn.revoke`
+ * before consumption starts nothing; after it, it cancels the turn. The
+ * host answers `turn.revoked` with whether the permission was spent, and a
+ * consume whose generation does not match with `turn.consume.refused`.
+ */
+export interface DaemonAgentHostTurnConsumeRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'turn.consume';
+  readonly turnRunId: string;
+  readonly generation: number;
+}
+
+export interface DaemonAgentHostTurnRevokeRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'turn.revoke';
+  readonly turnRunId: string;
 }
 
 /**
@@ -256,6 +286,8 @@ export interface DaemonAgentHostRefusal {
 export type DaemonAgentHostServingMessage =
   | DaemonAgentHostTurnRunRequest
   | DaemonAgentHostTurnCancelRequest
+  | DaemonAgentHostTurnConsumeRequest
+  | DaemonAgentHostTurnRevokeRequest
   | DaemonAgentHostSubagentRunRequest
   | DaemonAgentHostSubagentCancelRequest
   | DaemonAgentHostHelperRunRequest
@@ -281,6 +313,22 @@ export type DaemonAgentHostReply =
 /** What a serving host sends: each one answers a turn the daemon sent. */
 export type DaemonAgentHostServingReply =
   | { readonly kind: 'serving' }
+  | { readonly kind: 'turn.ready'; readonly turnRunId: string }
+  | {
+      readonly kind: 'turn.revoked';
+      readonly turnRunId: string;
+      /** Whether the run's enqueue permission had been spent. */
+      readonly consumed: boolean;
+    }
+  | {
+      /**
+       * A consume the host did not spend, because its generation is not the
+       * run's attempt. Nothing started; the run stays unspent until revoked.
+       */
+      readonly kind: 'turn.consume.refused';
+      readonly turnRunId: string;
+      readonly reason: 'generation_mismatch';
+    }
   | {
       readonly kind: 'turn.event';
       readonly turnRunId: string;
@@ -535,13 +583,29 @@ export function parseDaemonAgentHostServingMessage(
 ): DaemonAgentHostServingMessage | null {
   if (!isRecord(value) || value.protocol !== DAEMON_AGENT_HOST_PROTOCOL)
     return null;
-  if (value.kind === 'turn.cancel')
+  if (value.kind === 'turn.cancel' || value.kind === 'turn.revoke')
     return hasOnlyKeys(value, ['protocol', 'kind', 'turnRunId']) &&
       isId(value.turnRunId)
       ? {
           protocol: DAEMON_AGENT_HOST_PROTOCOL,
-          kind: 'turn.cancel',
+          kind: value.kind,
           turnRunId: value.turnRunId,
+        }
+      : null;
+  if (value.kind === 'turn.consume')
+    return hasOnlyKeys(value, [
+      'protocol',
+      'kind',
+      'turnRunId',
+      'generation',
+    ]) &&
+      isId(value.turnRunId) &&
+      isCount(value.generation)
+      ? {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.consume',
+          turnRunId: value.turnRunId,
+          generation: value.generation,
         }
       : null;
   if (value.kind === 'refused')
@@ -606,12 +670,27 @@ export function parseDaemonAgentHostServingMessage(
   }
   if (
     value.kind !== 'turn.run' ||
-    !hasOnlyKeys(value, ['protocol', 'kind', 'turnRunId', 'params', 'session'])
+    !hasOnlyKeys(value, [
+      'protocol',
+      'kind',
+      'turnRunId',
+      'params',
+      'session',
+      'attempt',
+    ])
   )
     return null;
   const params = WorkerAgentTurnRunParamsSchema.safeParse(value.params);
   const session = value.session;
+  const attempt = isRecord(value.attempt) ? value.attempt : undefined;
   if (
+    !(
+      value.attempt === undefined ||
+      (attempt &&
+        hasOnlyKeys(attempt, ['attemptRef', 'generation']) &&
+        isId(attempt.attemptRef) &&
+        isCount(attempt.generation))
+    ) ||
     !params.success ||
     !params.data.launch ||
     params.data.turnRunId !== value.turnRunId ||
@@ -626,6 +705,12 @@ export function parseDaemonAgentHostServingMessage(
     turnRunId: params.data.turnRunId,
     params: params.data,
     session: { providerSessionId: session.providerSessionId },
+    ...(attempt && {
+      attempt: {
+        attemptRef: String(attempt.attemptRef),
+        generation: Number(attempt.generation),
+      },
+    }),
   };
 }
 
@@ -683,11 +768,29 @@ export function parseDaemonAgentHostServingReply(
       : null;
   }
   if (
-    (value.kind !== 'turn.event' && value.kind !== 'turn.result') ||
+    (value.kind !== 'turn.event' &&
+      value.kind !== 'turn.result' &&
+      value.kind !== 'turn.ready' &&
+      value.kind !== 'turn.revoked' &&
+      value.kind !== 'turn.consume.refused') ||
     !isId(value.turnRunId)
   )
     return null;
   const turnRunId = value.turnRunId;
+  if (value.kind === 'turn.ready')
+    return hasOnlyKeys(value, ['kind', 'turnRunId'])
+      ? { kind: 'turn.ready', turnRunId }
+      : null;
+  if (value.kind === 'turn.consume.refused')
+    return hasOnlyKeys(value, ['kind', 'turnRunId', 'reason']) &&
+      value.reason === 'generation_mismatch'
+      ? { kind: 'turn.consume.refused', turnRunId, reason: value.reason }
+      : null;
+  if (value.kind === 'turn.revoked')
+    return hasOnlyKeys(value, ['kind', 'turnRunId', 'consumed']) &&
+      typeof value.consumed === 'boolean'
+      ? { kind: 'turn.revoked', turnRunId, consumed: value.consumed }
+      : null;
   if (value.kind === 'turn.event') {
     if (!hasOnlyKeys(value, ['kind', 'turnRunId', 'event'])) return null;
     const event = WorkerAgentTurnEventSchema.safeParse(asJson(value.event));
@@ -703,3 +806,7 @@ export function parseDaemonAgentHostServingReply(
 }
 
 export { isPluginFreeClaudeTurn } from './claude-worker-turn';
+export {
+  hostedCodexTurnRefusal,
+  type HostedCodexRefusal,
+} from './codex-worker-turn';

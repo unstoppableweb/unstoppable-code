@@ -6,6 +6,10 @@ import {
   siteCanonicalUrl,
   type CanonicalScope,
 } from '@/lib/seo/site-origin';
+import {
+  composeBrandTitle,
+  withoutBrandTitleSuffixes,
+} from '@/lib/brand-title';
 import { socialImageForBrand, socialVideoForBrand } from '@/lib/social-image';
 
 /** A share video, for the `og:video` tags. */
@@ -90,32 +94,7 @@ export interface BuildBrandMetadataOptions {
   segmentImageFile?: boolean;
 }
 
-function withoutBrandTitleSuffixes(
-  title: string,
-  brand: WebBrandRuntime,
-): string {
-  let normalized = title.trim();
-  const suffixes = [' · ', ' | ', ' - ', ' — '].map(
-    (separator) => `${separator}${brand.web.title}`,
-  );
-  let suffix = suffixes.find((candidate) => normalized.endsWith(candidate));
-  while (suffix) {
-    normalized = normalized.slice(0, -suffix.length).trimEnd();
-    suffix = suffixes.find((candidate) => normalized.endsWith(candidate));
-  }
-  return normalized;
-}
-
-/** Page title followed by the brand site name, as used in shared titles. */
-export function composeBrandTitle(
-  title: string,
-  brand: WebBrandRuntime,
-): string {
-  const normalized = withoutBrandTitleSuffixes(title, brand);
-  return normalized === brand.web.title
-    ? normalized
-    : `${normalized} · ${brand.web.title}`;
-}
+export { composeBrandTitle };
 
 /** Bypass the root template when a marketing title already names the brand. */
 export function buildAbsoluteBrandTitle(

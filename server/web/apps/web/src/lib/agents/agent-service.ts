@@ -31,7 +31,11 @@ import {
   toSharedAgentSummary,
   type CustomAgentRecord,
 } from './agent-api';
-import { AgentParseError, parseSharedAgent } from './agent-parser';
+import {
+  AgentParseError,
+  parseSharedAgent,
+  servedAgentDocument,
+} from './agent-parser';
 import { buildAgentRevisionCreateData } from './agent-revisions';
 import { LIVE_OWNER_ORGANIZATION_FILTER } from '@/lib/shared-resources/owner-organization-visibility';
 import type { Prisma } from '../../../generated/client';
@@ -665,7 +669,10 @@ export async function getSharedAgent(
   user: CurrentCanopyApiUser,
   agentId: string,
   accessMode: ResourceAccessMode = 'standard',
-  options: { clientPackageVersion?: number | null } = {},
+  options: {
+    clientPackageVersion?: number | null;
+    readerVersion?: number;
+  } = {},
 ) {
   const agent = await loadAgent(agentId);
   if (!agent || !canReadSharedResource(user, agent, accessMode)) {
@@ -748,7 +755,9 @@ export async function updateSharedAgent(
 
       const written = await tx.customAgent.updateMany({
         where: { id: agent.id, contentHash: agent.contentHash },
-        data: { contentHash: agent.contentHash },
+        // CAN-10044 rule V3: the hash leaves plugin pins out, so the same
+        // hash can still carry new pins; they are written under the lock.
+        data: { rawAgent: requirePrismaInputJsonValue(parsedAgent.agent) },
       });
       if (written.count === 0) {
         throw new AgentServiceError(
@@ -796,7 +805,8 @@ export async function updateSharedAgent(
               rawAgent: parsedAgent.agent as unknown as Prisma.InputJsonValue,
               contentHash: parsedAgent.contentHash,
             }
-          : {}),
+          : // CAN-10044 rule V3: pins alone may have changed.
+            { rawAgent: requirePrismaInputJsonValue(parsedAgent.agent) }),
         ...(ownerData ?? {}),
         ...sharedByUserIdUpdate(agent, ownerData, user.id),
       },
@@ -1086,7 +1096,11 @@ export async function revokeAgentPublicShare(
 
 export async function getPublicAgentDetail(
   externalId: string,
-  options: { clientPackageVersion?: number | null } = {},
+  options: {
+    clientPackageVersion?: number | null;
+    /** CAN-10044 P3: what the request said it reads; 1 when it didn't. */
+    readerVersion?: number;
+  } = {},
 ): Promise<{ itemId: string; snapshot: PublicAgentShareSnapshot } | null> {
   if (!isUuid(externalId)) return null;
   const id = externalId.toLowerCase();
@@ -1129,6 +1143,8 @@ export async function getPublicAgentDetail(
   if (!share) return null;
   let parsed;
   try {
+    // CAN-10044 P3: plugin pins only to a reader of them (the desktop's
+    // public import); the hash leaves them out either way.
     parsed = parseSharedAgent(share.pinnedAgent);
   } catch {
     return null;
@@ -1146,7 +1162,7 @@ export async function getPublicAgentDetail(
   const snapshot: PublicAgentShareSnapshot = {
     entity: 'agent',
     externalId: share.externalId,
-    agent: parsed.agent,
+    agent: servedAgentDocument(parsed.agent, options.readerVersion ?? 1),
     contentHash: share.pinnedContentHash,
     distributionMode: packageReadable ? 'package' : 'definition_only',
     ...(packageReadable ? { package: packageSummary } : {}),
@@ -1177,7 +1193,11 @@ export function serializeAgentError(error: unknown): Response | null {
 /** Snapshot API keeps the public-share row ID and package negotiation unchanged. */
 export async function getPublicAgentShare(
   externalId: string,
-  options: { clientPackageVersion?: number | null } = {},
+  options: {
+    clientPackageVersion?: number | null;
+    /** CAN-10044 P3: what the request said it reads; 1 when it didn't. */
+    readerVersion?: number;
+  } = {},
 ): Promise<PublicAgentShareSnapshot | null> {
   return (await getPublicAgentDetail(externalId, options))?.snapshot ?? null;
 }

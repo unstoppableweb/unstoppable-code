@@ -14,7 +14,6 @@ import {
   type ConfigUpdateParams,
 } from '@canopy/protocol/canopy-core';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
-import { isDaemonRoutableWindowCaller } from './daemon-routable-caller';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
@@ -31,9 +30,9 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
  * daemon owns preferences, Electron main's desktop
  * dispatcher sends eligible preference-namespace updates on main's own proven
  * peer session. An unselected host or an attached desktop without the
- * operation stays in process. On an outage or a write latch refusal, only
- * local agent actions retain that fallback (CAN-9905). Window IPC callers
- * receive a keyed refusal (CAN-9913). Never replay a possibly sent write.
+ * operation stays in process. An outage or a write latch refusal is a keyed
+ * refusal for every caller, with no in-process write (CAN-9913 L7 S5). Never
+ * replay a possibly sent write.
  */
 
 /** Which hosts send `core.config.update` to the daemon. */
@@ -99,7 +98,6 @@ export function createDaemonConfigUpdateRoute(
   return {
     async update(params, context, inProcess) {
       if (!selected) return inProcess();
-      const windowCaller = isDaemonRoutableWindowCaller(context.caller);
       let client: DaemonConfigUpdateClient | undefined;
       if (options.reachable?.() !== false) {
         try {
@@ -110,13 +108,10 @@ export function createDaemonConfigUpdateRoute(
           options.onFallback?.(reason);
         }
       }
-      if (!client) {
-        if (windowCaller)
-          throw canopyUnavailableError(undefined, {
-            kind: 'same_idempotency_key',
-          });
-        return inProcess();
-      }
+      if (!client)
+        throw canopyUnavailableError(undefined, {
+          kind: 'same_idempotency_key',
+        });
       if (!client.manifest.has('operations', 'core.config.update'))
         return inProcess();
       try {
@@ -125,14 +120,15 @@ export function createDaemonConfigUpdateRoute(
           metadata: { idempotencyKey: params._meta.idempotencyKey },
         });
       } catch (error) {
-        // The write latch refused before the handler ran. Preserve its
-        // typed reason and retry directive for the window.
+        // A write latch refusal (the handler never ran) keeps its typed
+        // reason and retry directive for the caller.
         if (
-          error instanceof CanopyClientError &&
-          isConfigDocumentWritesHeld(error.payload)
-        ) {
-          if (!windowCaller) return inProcess();
-        } else if (client.signal.aborted)
+          !(
+            error instanceof CanopyClientError &&
+            isConfigDocumentWritesHeld(error.payload)
+          ) &&
+          client.signal.aborted
+        )
           options.onFallback?.('connection_lost');
         throw toOperationError(error);
       }

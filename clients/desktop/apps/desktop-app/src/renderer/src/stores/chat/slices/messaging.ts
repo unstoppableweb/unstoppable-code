@@ -2580,6 +2580,9 @@ export const createMessagingSlice: StateCreator<
         ...(options?.initiationSource
           ? { initiationSource: options.initiationSource }
           : {}),
+        ...(options?.routedBotModeOrigins
+          ? { routedBotModeOrigins: options.routedBotModeOrigins }
+          : {}),
         ...(options?.automationName
           ? { automationName: options.automationName }
           : {}),
@@ -3483,6 +3486,9 @@ export const createMessagingSlice: StateCreator<
           : {}),
         ...(options?.initiationSource
           ? { initiationSource: options.initiationSource }
+          : {}),
+        ...(options?.routedBotModeOrigins
+          ? { routedBotModeOrigins: options.routedBotModeOrigins }
           : {}),
         ...(options?.automationName
           ? { automationName: options.automationName }

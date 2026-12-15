@@ -9,8 +9,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { validateId } from '../lib/validation';
 import { sendToAllWindows } from '../lib/window-send';
-import { logMainProcessWarn } from '../lib/main-process-logging';
-import { getSpaceNotificationPolicyService } from '../services/space-notification-policy-service';
+import { getSpaceNotificationMirror } from '../canopy-runtime/daemon-space-notifications-route';
 import { registerIpcHandler } from './register';
 
 function requestObject(value: unknown): object {
@@ -44,11 +43,12 @@ function validSetRequest(value: unknown): SpaceNotificationSetRequest {
 }
 
 /**
- * Per-space notification choices (CAN-3615). Main owns the policy replica;
- * windows receive whole read-only snapshots and request refreshes or saves.
+ * Per-space notification choices (CAN-3615). Core-daemon owns the policy
+ * replica (CAN-9905); main mirrors it, and windows receive whole read-only
+ * snapshots and request refreshes or saves.
  */
 export function registerSpaceNotificationHandlers(): void {
-  const service = getSpaceNotificationPolicyService();
+  const service = getSpaceNotificationMirror();
   service.subscribe((snapshot) => {
     sendToAllWindows(IPC_CHANNELS.spaceNotificationsChanged, snapshot);
   });
@@ -67,7 +67,5 @@ export function registerSpaceNotificationHandlers(): void {
   app.on('browser-window-focus', () => {
     service.onFocus();
   });
-  void service.start().catch((error: unknown) => {
-    logMainProcessWarn('[space-notifications] start failed', error);
-  });
+  service.start();
 }

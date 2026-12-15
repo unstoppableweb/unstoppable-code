@@ -22,6 +22,7 @@ import {
   labsExperimentsSnapshotSchema,
   type LabsExperimentsSnapshot,
 } from '@canopy/desktop-shared/lib/labs-experiments';
+import type { BotApprovalsChangedEvent } from '@canopy/desktop-shared/lib/bot-approvals';
 import type { OpenCodeConnectionStatus } from '@canopy/desktop-shared/types/opencode-connection';
 import type { AntigravityRuntimeStatus } from '@canopy/desktop-shared/types/antigravity-runtime';
 import type { AccountProxyStatus } from '@canopy/desktop-shared/types/account-proxy';
@@ -32,10 +33,7 @@ import { createSkillSuggestionsAPI } from './api/skill-suggestions-api';
 import { createCanopyCoreRelayApi } from './api/canopy-core-relay-api';
 import type { CopilotConnectionStatus } from '@canopy/desktop-shared/types/copilot-connection';
 import type { ListCuratedAutomationsRequest } from '@canopy/desktop-shared/types/curated-automations';
-import type {
-  ForeignActivityProjection,
-  ForeignActivityStopRequest,
-} from '@canopy/protocol/foreign-activity';
+import type { ForeignActivityProjection } from '@canopy/protocol/foreign-activity';
 import type { PostHogSessionState } from '@canopy/execution-engine/types/observability';
 import { isCloudProjectSetupProgress } from '@canopy/desktop-shared/lib/cloud-project-setup';
 import { isWebCoreTarget } from '../shared/web-core-scope';
@@ -206,8 +204,6 @@ import {
   type DeferredToolsReloadRequestBase,
   type DeferredToolsReloadAdditions,
   type DeferredToolsReloadLifecycle,
-  type DeferredToolsReloadBeginRequest,
-  type DeferredToolsReloadFinishRequest,
   type DeferredToolsReloadCancelRequest,
   type DeferredToolsReloadAck,
   type DeferredToolsReloadEvent,
@@ -332,7 +328,6 @@ import type {
   ReplacePrLabelsRequest,
   RequestPrReviewersRequest,
 } from '@canopy/desktop-shared/types/github';
-import { createBundlesAPI } from './api/bundles-api';
 import { createCollectionsAPI } from './api/collections-api';
 import { createPipelinesAPI } from './api/pipelines-api';
 import { createPluginsAPI } from './api/plugins-api';
@@ -809,31 +804,6 @@ function isDeferredToolsReloadAdditions(
     Array.isArray(value.skillRefs) &&
     Array.isArray(value.pluginRefs) &&
     Array.isArray(value.mcpServerRefs)
-  );
-}
-
-function isDeferredToolsReloadBeginRequest(
-  value: unknown,
-): value is DeferredToolsReloadBeginRequest {
-  if (!isDeferredToolsReloadRequestBase(value)) {
-    return false;
-  }
-  return (
-    isDeferredToolsReloadAdditions(value.additions) &&
-    Array.isArray(value.enabledResources)
-  );
-}
-
-function isDeferredToolsReloadFinishRequest(
-  value: unknown,
-): value is DeferredToolsReloadFinishRequest {
-  if (!isDeferredToolsReloadRequestBase(value)) {
-    return false;
-  }
-  return (
-    typeof value.userMessageId === 'string' &&
-    typeof value.continuationText === 'string' &&
-    isRecord(value.resume)
   );
 }
 
@@ -2453,8 +2423,6 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.preferencesCreatePrimaryDataDir),
   openMemoryDir: (workspaceId) =>
     ipcRenderer.invoke(IPC_CHANNELS.preferencesOpenMemoryDir, workspaceId),
-  importClaudeMemory: (request) =>
-    ipcRenderer.invoke(IPC_CHANNELS.preferencesImportClaudeMemory, request),
   ...(__CANOPY_E2E__ &&
   e2eReportFirstProjectsLoad &&
   e2eIsFirstProjectsLoadActive
@@ -2626,8 +2594,6 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.repoGetRemoteUrl, request),
   linkRemote: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.repoLinkRemote, request),
-  readCanopyJson: (request) =>
-    ipcRenderer.invoke(IPC_CHANNELS.canopyJsonRead, request),
   browseForCloneDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.repoBrowseDir),
   createWorktree: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.worktreeCreate, request),
@@ -2926,11 +2892,6 @@ const canopyApi: CanopyApi = {
       );
     };
   },
-  resolveWorkspaceReferenceRepoWarning: (request) =>
-    ipcRenderer.invoke(
-      IPC_CHANNELS.workspaceResolveReferenceRepoWarning,
-      request,
-    ),
   requestWorkspaceReferenceRepoRefresh: (request) =>
     ipcRenderer.invoke(
       IPC_CHANNELS.workspaceRequestReferenceRepoRefresh,
@@ -3547,8 +3508,6 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.localMemoryRebuild, request),
   listLocalMemorySnapshots: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.localMemoryListSnapshots, request),
-  restoreLocalMemorySnapshot: (request) =>
-    ipcRenderer.invoke(IPC_CHANNELS.localMemoryRestoreSnapshot, request),
   getMemorySyncState: () => ipcRenderer.invoke(IPC_CHANNELS.memorySyncGetState),
   onMemorySyncChanged: (callback) => {
     const handler = (
@@ -3788,8 +3747,6 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.codeReviewGenerate, request),
     saveComments: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.codeReviewSaveComments, request),
-    registerTarget: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.codeReviewRegister, request),
     setModalOpen: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.codeReviewModalOpen, request),
     onUpdated: (callback) => {
@@ -3862,8 +3819,6 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.chatGetContextUsage, req),
     resumeStoppedTurn: (req) =>
       ipcRenderer.invoke(IPC_CHANNELS.chatResumeStoppedTurn, req),
-    destroySession: (req) =>
-      ipcRenderer.invoke(IPC_CHANNELS.chatDestroySession, req),
     cancelTransientRetry: (req) =>
       ipcRenderer.invoke(IPC_CHANNELS.chatTransientRetryCancel, req),
     getTransientRetrySnapshot: () =>
@@ -4089,25 +4044,6 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.chatForceQueuedHookChat, req),
     setQueuedHookChatInterfaceMode: (req) =>
       ipcRenderer.invoke(IPC_CHANNELS.chatSetQueuedHookChatInterfaceMode, req),
-    beginDeferredToolsReload: (req) => {
-      if (!isDeferredToolsReloadBeginRequest(req)) {
-        return Promise.resolve(
-          invalidDeferredToolsReloadAck(deferredToolsReloadRequestId(req)),
-        );
-      }
-      return ipcRenderer.invoke(IPC_CHANNELS.chatDeferredToolsReloadBegin, req);
-    },
-    finishDeferredToolsReload: (req) => {
-      if (!isDeferredToolsReloadFinishRequest(req)) {
-        return Promise.resolve(
-          invalidDeferredToolsReloadAck(deferredToolsReloadRequestId(req)),
-        );
-      }
-      return ipcRenderer.invoke(
-        IPC_CHANNELS.chatDeferredToolsReloadFinish,
-        req,
-      );
-    },
     cancelDeferredToolsReload: (req) => {
       if (!isDeferredToolsReloadCancelRequest(req)) {
         return Promise.resolve(
@@ -4138,7 +4074,6 @@ const canopyApi: CanopyApi = {
     },
   },
   copilotConnection: {
-    usage: () => ipcRenderer.invoke(IPC_CHANNELS.copilotConnectionUsage),
     listModels: () => ipcRenderer.invoke(IPC_CHANNELS.copilotConnectionModels),
     status: () => ipcRenderer.invoke(IPC_CHANNELS.copilotConnectionStatus),
     connect: () => ipcRenderer.invoke(IPC_CHANNELS.copilotConnectionConnect),
@@ -4418,18 +4353,10 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.standaloneChatInit, projectId),
     list: (projectId) =>
       ipcRenderer.invoke(IPC_CHANNELS.standaloneChatList, projectId),
-    readSummary: (req) =>
-      ipcRenderer.invoke(IPC_CHANNELS.standaloneChatReadSummary, req),
     readArchive: (req) =>
       ipcRenderer.invoke(IPC_CHANNELS.standaloneChatReadArchive, req),
     resumeArchive: (req) =>
       ipcRenderer.invoke(IPC_CHANNELS.standaloneChatResumeArchive, req),
-    loadWorkspace: (req) =>
-      ipcRenderer.invoke(IPC_CHANNELS.standaloneChatLoadWorkspace, req),
-    exportProject: (req) =>
-      ipcRenderer.invoke(IPC_CHANNELS.standaloneChatExportProject, req),
-    importProject: (req) =>
-      ipcRenderer.invoke(IPC_CHANNELS.standaloneChatImportProject, req),
     onMetaUpdated: (callback) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
@@ -4844,6 +4771,8 @@ const canopyApi: CanopyApi = {
   // request.
   liveShare: {
     owner: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.liveShareOwner, request),
+    ownerComments: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.liveShareOwner, request),
     viewer: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.liveShareViewer, request),
@@ -5508,8 +5437,6 @@ const canopyApi: CanopyApi = {
     },
     openWindow: (request?: AppAdvisorWindowOpenRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.appAdvisorWindowOpen, request),
-    openApprovalsSettings: () =>
-      ipcRenderer.invoke(IPC_CHANNELS.appAdvisorOpenApprovalsSettings),
     openWorkflowDraft: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.appAdvisorOpenWorkflowDraft, {
         botId: request.botId,
@@ -5778,8 +5705,6 @@ const canopyApi: CanopyApi = {
   foreignActivity: {
     get: (): Promise<ForeignActivityProjection> =>
       ipcRenderer.invoke(IPC_CHANNELS.foreignActivityGet),
-    stop: (request: ForeignActivityStopRequest): Promise<void> =>
-      ipcRenderer.invoke(IPC_CHANNELS.foreignActivityStop, request),
     onChanged: (
       listener: (projection: ForeignActivityProjection) => void,
     ): (() => void) => {
@@ -6150,10 +6075,6 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.orgProjectsSetupCancel, request),
     moveWorkspace: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.orgProjectsMoveWorkspace, request),
-    convertWorkspace: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.orgProjectsConvertWorkspace, request),
-    moveBackToPersonal: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.orgProjectsMoveBackToPersonal, request),
     onOwnershipChanged: (callback) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
@@ -6354,6 +6275,22 @@ const canopyApi: CanopyApi = {
     // CAN-10156: main admits only this computer's own app windows.
     overrideDecision: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botDecisionOverride, request),
+  },
+  // CAN-10159: main admits only this computer's own app windows.
+  botApprovals: {
+    list: (chat) => ipcRenderer.invoke(IPC_CHANNELS.botApprovalsList, chat),
+    answer: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botApprovalsAnswer, request),
+    onChanged: (listener): (() => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        chat: BotApprovalsChangedEvent,
+      ): void => listener(chat);
+      ipcRenderer.on(IPC_CHANNELS.botApprovalsChanged, handler);
+      return (): void => {
+        ipcRenderer.removeListener(IPC_CHANNELS.botApprovalsChanged, handler);
+      };
+    },
   },
   experiments: {
     getSnapshot: async (): Promise<LabsExperimentsSnapshot> =>
@@ -6728,7 +6665,6 @@ if (process.contextIsolated) {
       'canopyCore',
       createCanopyCoreRelayApi(ipcRenderer),
     );
-    contextBridge.exposeInMainWorld('bundles', createBundlesAPI());
     contextBridge.exposeInMainWorld('collections', createCollectionsAPI());
     contextBridge.exposeInMainWorld('pipelines', createPipelinesAPI());
     contextBridge.exposeInMainWorld('plugins', createPluginsAPI());
@@ -6772,7 +6708,6 @@ if (process.contextIsolated) {
   window.api = canopyApi;
   window.canopyClientTransport = canopyClientTransport;
   window.canopyCore = createCanopyCoreRelayApi(ipcRenderer);
-  window.bundles = createBundlesAPI();
   window.collections = createCollectionsAPI();
   window.pipelines = createPipelinesAPI();
   window.plugins = createPluginsAPI();

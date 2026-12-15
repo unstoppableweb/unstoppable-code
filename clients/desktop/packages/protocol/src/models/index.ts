@@ -154,6 +154,8 @@ export interface ModelCatalogOption {
   harness?: AgentExecutionHarness;
   /** Omitted on older peers; never infer additional runtimes from a model name. */
   harnessChoices?: readonly ModelCatalogHarnessChoice[];
+  /** The paired host confirmed Persistent for this chat's native Codex route. */
+  codexPersistentAvailable?: boolean;
   /** Capabilities after resolving a per-chat choice. */
   supportsImages?: boolean;
   /** `provider-key`: a web cloud chat row on the person's own API key. */

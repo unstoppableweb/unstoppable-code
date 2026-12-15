@@ -1080,6 +1080,23 @@ export class McpServerDiskRepository {
     return normalizePersistedMcpServerFile(parsed, id);
   }
 
+  /**
+   * Strict current server state, read under the disk lock: `undefined` only
+   * when the file is absent; a malformed file, another server's identity or
+   * duplicate configuration ids throw `McpConfigStateError`.
+   */
+  readServerForMutation(
+    id: string,
+  ): Promise<McpServerFileDocument | undefined> {
+    return this.withDiskMutation(
+      async () =>
+        requireMutableState(
+          'server',
+          classifyServerDocument(await this.readDoc(this.serverPath(id)), id),
+        )?.file,
+    );
+  }
+
   async loadServerView(id: string): Promise<CatalogMcpServerFileView> {
     return projectMcpServerFileView(await this.readServerRaw(id));
   }

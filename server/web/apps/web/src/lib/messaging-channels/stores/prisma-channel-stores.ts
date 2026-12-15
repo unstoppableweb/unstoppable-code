@@ -746,6 +746,8 @@ export const PRISMA_CHANNEL_REPLY_STORE: ChannelReplyStore<
       finalReservedAt: row.finalReservedAt,
       finalPostedAt: row.finalPostedAt,
       finalMessageRef: row.finalMessageRef,
+      // Only Slack edits a card (CAN-10212); these channels keep no base.
+      finalCardBase: null,
       approvalReservedAt: row.approvalReservedAt,
       pendingMarkedAt: row.pendingMarkedAt,
       resultExpectedAt: row.resultExpectedAt,

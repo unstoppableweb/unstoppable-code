@@ -1,3 +1,4 @@
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type { SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import { query as claudeQuery } from '@anthropic-ai/claude-agent-sdk';
 import { parseAgentTranscriptLines } from '@canopy/agent-transcript';
@@ -7,7 +8,6 @@ import {
   normalizeThinkingForProvider,
   stripOllamaModelPrefix,
   type AgentProviderType,
-  type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import {
   setOutput,
@@ -132,7 +132,7 @@ async function runClaudePath(
   actionMode: AgentActionMode,
   provider: 'claude' | 'ollama',
   streamEvents = true,
-  thinkingLevel?: ThinkingLevel,
+  thinkingLevel?: StandardThinkingLevel,
   settingSources?: SettingSource[],
 ): Promise<CompletedAgentRun> {
   const permissionPreset = parsePermissionPreset(env.INPUT_PERMISSION_PRESET);
@@ -268,10 +268,10 @@ async function runClaudePath(
 }
 
 function normalizeRequestedThinkingLevel(
-  thinkingLevel: ThinkingLevel | undefined,
+  thinkingLevel: StandardThinkingLevel | undefined,
   provider: AgentProviderType,
   actionMode: AgentActionMode,
-): ThinkingLevel | undefined {
+): StandardThinkingLevel | undefined {
   if (!thinkingLevel) {
     return undefined;
   }

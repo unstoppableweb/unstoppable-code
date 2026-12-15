@@ -1,0 +1,451 @@
+import {
+  normalizeGitHubRepoRef,
+  parseGitHubSource,
+} from '@canopy/execution-engine/plugin-refs';
+import { readSkillLockSnapshot } from '../skills/skill-lock-snapshot';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
+import type {
+  InstalledSkillInfo,
+  SkillContentResponse,
+} from '@canopy/protocol/skills';
+import { BRAND } from '@canopy/brand/current';
+import { CanopyClientError } from '@canopy/core-client';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import {
+  CanopyOperationError,
+  type CanopyDispatcherHandlerMap,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
+import {
+  CATALOG_GRANTS,
+  type CORE_CATALOG_SKILL_QUERY_DEFINITIONS,
+  type CanopyCallerDescriptor,
+  type CatalogSkillRow,
+  type CatalogSkillRef,
+} from '@canopy/protocol/canopy-core';
+import {
+  daemonUnreachableReason,
+  markUnreachable,
+} from '../canopy-runtime/electron-daemon-connection';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from '../canopy-runtime/electron-daemon-access';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
+import { skillLockMigrationSettled } from '../skills/lock-file';
+import { skillLinkGeneration } from '../skills/skill-link-log';
+import { skillMutationPending } from '../skills/skill-mutations';
+import { logMainProcessWarn } from './main-process-logging';
+import { getDataDir } from './paths';
+
+/**
+ * Electron main's `core.catalog.skill.list` on the daemon (CAN-4483). On a
+ * selected host main's own windows read the skill list from the daemon, which
+ * reads the same skill stores under the same data root, and the bundled
+ * skills staged beside it at build time, without writing. The route decision stays
+ * here. It reads in process while the workspace-context gate is on (that
+ * check needs the cloud account and install receipts only main holds), while
+ * a skill change is pending or a lock migration has not settled, and when a
+ * rename or uninstall lands under the read. So do a host that isn't selected,
+ * a daemon latched or found unreachable, a data root main spells differently,
+ * a session that closes under the read, a lapsed lease, an older daemon
+ * without the operation, a connection the daemon does not take for the
+ * launching desktop's peer, and the daemon's own refusal, which it gives
+ * rather than migrate, recover or follow a link. Any other refusal is the
+ * answer. Each in-process read is logged with its code and reason only.
+ */
+
+type SkillListHandler = CanopyDispatcherHandlerMap<
+  typeof CORE_CATALOG_SKILL_QUERY_DEFINITIONS
+>['core.catalog.skill.list'];
+type SkillListParams = Parameters<SkillListHandler>[0];
+type SkillListResult = Awaited<ReturnType<SkillListHandler>>;
+
+/** Which hosts read the skill list from the daemon: all three. */
+export const DAEMON_SKILL_CATALOG_LIST_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  win32: true,
+};
+
+/**
+ * The health consumer the skill list reports under: the catalog source
+ * list's, another catalog read for main's own callers, so the shared
+ * consumer list stays as it is.
+ */
+const SKILL_LIST_CONSUMER = 'catalog_source_list';
+
+function hostPlatform(): PlatformOperatingSystem | null {
+  try {
+    return hostPlatformOperatingSystem();
+  } catch {
+    return null;
+  }
+}
+
+/** Reads only local state: a selected host and the daemon not latched unreachable. */
+export function selectDaemonSkillCatalogList(): boolean {
+  const platform = hostPlatform();
+  return (
+    platform !== null &&
+    DAEMON_SKILL_CATALOG_LIST_PLATFORMS[platform] === true &&
+    !getElectronDaemonHealth().isLatched()
+  );
+}
+
+/** Why a selected read ran in process; logged with nothing else. */
+export type SkillListFallbackCode =
+  | 'context_gate_on'
+  | 'skill_change_pending'
+  | 'skills_changed'
+  | 'data_root_mismatch'
+  | 'daemon_unreachable'
+  | 'daemon_declined';
+
+function noteFallback(code: SkillListFallbackCode, reason: string): void {
+  logMainProcessWarn('Skill list read in process', { code, reason });
+}
+
+/** Electron main's labels for built-in and custom skills, which only main's brand names. */
+function labelled(row: CatalogSkillRow): CatalogSkillRow {
+  if (row.origin === 'builtin')
+    return { ...row, source: `${BRAND.displayName} (built-in)`.slice(0, 1024) };
+  if (row.origin === 'custom')
+    return { ...row, source: `${BRAND.displayName} (custom)`.slice(0, 1024) };
+  return row;
+}
+
+async function contextGateOn(): Promise<boolean> {
+  return (
+    await import('../skills/resource-lanes')
+  ).skillResourceContextEnabled();
+}
+
+const owner = new AbortController();
+const IN_PROCESS = Symbol('in process');
+
+type Ask<T> = (session: ElectronDaemonClient) => Promise<T>;
+async function askDaemon<T>(query: Ask<T>): Promise<T | typeof IN_PROCESS> {
+  getElectronDaemonHealth().setConsumerEnabled(SKILL_LIST_CONSUMER, true);
+  let context: { authorityId: string; canonicalDataRoot: string };
+  try {
+    context = await getElectronDaemonFilesContext();
+  } catch (error) {
+    throw markUnreachable(error, 'host_unavailable');
+  }
+  if (context.canonicalDataRoot !== getDataDir()) {
+    noteFallback('data_root_mismatch', 'another data root spelling');
+    return IN_PROCESS;
+  }
+  const caller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:skill-catalog-list',
+    authorityId: context.authorityId,
+    interfaceKind: 'desktop',
+    grants: [CATALOG_GRANTS.read],
+  };
+  const session = (
+    await getElectronDaemonConnections().get(caller, owner.signal)
+  ).client;
+  try {
+    return await query(session);
+  } catch (error) {
+    throw session.signal.aborted && !owner.signal.aborted
+      ? markUnreachable(error, 'connection_lost')
+      : error;
+  }
+}
+
+/**
+ * The daemon declined rather than answered: its own refusal (it will not
+ * migrate, recover or follow a link), a connection it does not take for the
+ * launching peer, a lapsed lease, or an older daemon without the operation.
+ * A skill's own `not_found` code would be an answer, never a decline.
+ */
+function declinedReason(error: unknown): string | null {
+  const payload =
+    error instanceof CanopyClientError || error instanceof CanopyOperationError
+      ? error.payload
+      : undefined;
+  if (payload === undefined) return null;
+  if (payload.code === 'core.catalog.skillsUnavailable') {
+    const reason: unknown = Reflect.get(Object(payload.details), 'reason');
+    return typeof reason === 'string' ? reason : 'skills_unavailable';
+  }
+  if (payload.code !== undefined) return null;
+  return payload.kind === 'not_found' ||
+    payload.kind === 'capability_unavailable' ||
+    payload.kind === 'permission_denied'
+    ? payload.kind
+    : null;
+}
+
+/** The skill list: the daemon's answer where selected, else `inProcess`. */
+export async function listSkillsInDaemon(
+  params: SkillListParams,
+  inProcess: () => Promise<SkillListResult>,
+): Promise<SkillListResult> {
+  if (!selectDaemonSkillCatalogList()) return inProcess();
+  return guardedRead(async (session) => {
+    const answer = await session.query('core.catalog.skill.list', params);
+    return { skills: answer.skills.map(labelled) };
+  }, inProcess);
+}
+
+async function guardedRead<T>(
+  query: Ask<T>,
+  inProcess: (down?: boolean) => T | Promise<T>,
+): Promise<T> {
+  if (getElectronDaemonHealth().isLatched()) return inProcess(true);
+  if (await contextGateOn()) {
+    noteFallback('context_gate_on', 'the workspace-context gate is on');
+    return inProcess();
+  }
+  if (skillMutationPending()) {
+    noteFallback('skill_change_pending', 'a skill change is pending');
+    return inProcess();
+  }
+  await skillLockMigrationSettled();
+  const generation = skillLinkGeneration();
+  let answer: T | typeof IN_PROCESS;
+  try {
+    answer = await askDaemon(query);
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback(SKILL_LIST_CONSUMER, reason);
+      noteFallback('daemon_unreachable', reason);
+      return inProcess(true);
+    }
+    const declined = declinedReason(error);
+    if (declined !== null) {
+      noteFallback('daemon_declined', declined);
+      return inProcess();
+    }
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
+  }
+  if (answer === IN_PROCESS) return inProcess();
+  if (
+    skillLinkGeneration() !== generation ||
+    skillMutationPending() ||
+    (await contextGateOn())
+  ) {
+    noteFallback('skills_changed', 'skills changed under the read');
+    return inProcess();
+  }
+  return answer;
+}
+
+/** The skill list with main's own windows routed to the daemon where selected. */
+export function withDaemonSkillCatalogList(
+  inProcess: SkillListHandler,
+): SkillListHandler {
+  return (params, context) =>
+    isDaemonRoutableCaller(context?.caller)
+      ? listSkillsInDaemon(params, async () => inProcess(params, context))
+      : inProcess(params, context);
+}
+
+export const DAEMON_SKILL_READ_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  win32: true,
+};
+function selected(): boolean {
+  const platform = hostPlatform();
+  return platform !== null && DAEMON_SKILL_READ_PLATFORMS[platform] === true;
+}
+
+type SkillReads = Omit<
+  CanopyDispatcherHandlerMap<typeof CORE_CATALOG_SKILL_QUERY_DEFINITIONS>,
+  'core.catalog.skill.list'
+>;
+
+export function withDaemonSkillReads(local: SkillReads): SkillReads {
+  function route<T>(
+    caller: CanopyCallerDescriptor,
+    query: Ask<T>,
+    fallback: () => T | Promise<T>,
+  ): Promise<T> | T {
+    // skill-catalog-dispatch.ts mints this caller for the three skill page
+    // queries. The Portal has a separate principal shape and stays local.
+    const page =
+      caller.interfaceKind === 'desktop' &&
+      caller.clientInstanceId === 'electron-main-skill-catalog' &&
+      caller.principalId === 'local-desktop-user' &&
+      caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID;
+    return selected() && (isDaemonRoutableCaller(caller) || page)
+      ? guardedRead(query, async (down) => {
+          if (down)
+            throw new CanopyOperationError({
+              kind: 'unavailable',
+              message: SKILLS_DOWN,
+              retry: { kind: 'same_request' },
+            });
+          return fallback();
+        })
+      : fallback();
+  }
+  return {
+    'core.catalog.skill.read': (params, ctx) =>
+      route(
+        ctx.caller,
+        (session) => session.query('core.catalog.skill.read', params),
+        () => local['core.catalog.skill.read'](params, ctx),
+      ),
+    'core.catalog.skill.files.list': (params, ctx) =>
+      route(
+        ctx.caller,
+        (session) => session.query('core.catalog.skill.files.list', params),
+        () => local['core.catalog.skill.files.list'](params, ctx),
+      ),
+    'core.catalog.skill.file.read': (params, ctx) =>
+      route(
+        ctx.caller,
+        (session) => session.query('core.catalog.skill.file.read', params),
+        () => local['core.catalog.skill.file.read'](params, ctx),
+      ),
+    'core.catalog.skill.discover': (params, ctx) => {
+      const fallback = (): ReturnType<
+        SkillReads['core.catalog.skill.discover']
+      > => local['core.catalog.skill.discover'](params, ctx);
+      if (process.env.INSTALL_INTERNAL_SKILLS) return fallback();
+      return route(
+        ctx.caller,
+        async (session) => {
+          const reply = await session.query(
+            'core.catalog.skill.discover',
+            params,
+          );
+          const { fetchRiskAssessment } = await import('../skills/risk');
+          return {
+            ...reply,
+            riskInfo: await fetchRiskAssessment(
+              reply.source,
+              Object.keys(reply.riskInfo),
+            ),
+          };
+        },
+        fallback,
+      );
+    },
+  };
+}
+
+const SKILLS_DOWN = 'Skills cannot be read right now.';
+type LoadResult = IPCResult<InstalledSkillInfo[]>;
+
+// The wire omits sourceUrl. Use main's existing read-only lock snapshot
+// solely to restore the IPC shareableSource for installed GitHub entries.
+function shareable(
+  entry: unknown,
+): Pick<InstalledSkillInfo, 'shareableSource'> {
+  if (
+    !entry ||
+    typeof entry !== 'object' ||
+    !('sourceType' in entry) ||
+    entry.sourceType !== 'github' ||
+    !('sourceUrl' in entry) ||
+    typeof entry.sourceUrl !== 'string'
+  )
+    return {};
+  const parsed = parseGitHubSource(entry.sourceUrl);
+  if (!parsed) return {};
+  try {
+    return {
+      shareableSource: {
+        type: 'github',
+        repo: normalizeGitHubRepoRef(parsed.owner + '/' + parsed.repo),
+      },
+    };
+  } catch {
+    return {};
+  }
+}
+
+export async function loadWindowSkills(
+  inProcess: () => Promise<LoadResult>,
+): Promise<LoadResult> {
+  if (!selected()) return inProcess();
+  // loadSkills may migrate or recover. An outage alone must not trigger it.
+  const reply = await guardedRead<LoadResult | null>(
+    async (session) => {
+      const { skills } = await session.query('core.catalog.skill.list', {});
+      // A linked skill or possibly clipped strings require the legacy result.
+      if (
+        skills.length === 10000 ||
+        skills.some(
+          (row) =>
+            row.cloudShare ||
+            row.description.length === 4096 ||
+            row.source.length === 1024 ||
+            row.updatedAt.length === 64 ||
+            row.installedAt.length === 64,
+        )
+      )
+        return null;
+      const lock = skills.some((row) => row.origin === 'installed')
+        ? await readSkillLockSnapshot()
+        : undefined;
+      if (lock?.state === 'unreadable') return null;
+      return {
+        success: true,
+        data: skills.map(
+          (row): InstalledSkillInfo => ({
+            name: row.skillName,
+            sourceId: row.sourceId,
+            description: row.description,
+            source: labelled(row).source,
+            installedAt: row.installedAt,
+            updatedAt: row.updatedAt,
+            updateAvailable: row.updateAvailable,
+            ...(row.origin === 'builtin'
+              ? {
+                  builtIn: true,
+                  shareableSource: {
+                    type: 'builtin' as const,
+                    id: 'app' as const,
+                  },
+                }
+              : row.origin === 'custom'
+                ? { custom: true }
+                : shareable(
+                    lock?.entries.get(row.sourceId + '/' + row.skillName),
+                  )),
+          }),
+        ),
+      };
+    },
+    (down) => (down ? { success: false, error: SKILLS_DOWN } : null),
+  );
+  return reply ?? inProcess();
+}
+
+type ContentResult = IPCResult<SkillContentResponse>;
+export async function readWindowSkill(
+  skill: CatalogSkillRef,
+  inProcess: () => Promise<ContentResult>,
+): Promise<ContentResult> {
+  if (!selected()) return inProcess();
+  const reply = await guardedRead<
+    Awaited<ReturnType<SkillReads['core.catalog.skill.read']>> | 'down' | null
+  >(
+    (session) => session.query('core.catalog.skill.read', { skill }),
+    (down) => (down ? ('down' as const) : null),
+  );
+  if (reply === 'down') return { success: false, error: SKILLS_DOWN };
+  if (!reply || reply.truncated) return inProcess();
+  return {
+    success: true,
+    data: { frontmatter: reply.frontmatter, body: reply.body },
+  };
+}

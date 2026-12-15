@@ -197,6 +197,8 @@ export interface GatewayModelSuggestionOptions {
   readonly baseUrl?: string | null;
   /** The saved or chosen gateway kind, which outranks the URL. */
   readonly kind?: AiGatewayKind | null;
+  /** Model IDs the owner's other gateways already use. */
+  readonly reservedIds?: Iterable<string>;
 }
 
 /** Preserve a configured model's ID and overrides when rediscovered. */
@@ -212,7 +214,10 @@ export function suggestGatewayModel(
   if (configured) return configured;
   return suggestNewGatewayModel(
     discovered,
-    new Set(existing.map((model) => model.id)),
+    new Set([
+      ...existing.map((model) => model.id),
+      ...(options.reservedIds ?? []),
+    ]),
     new Set(existing.map((model) => model.label.toLowerCase())),
     ownerId,
     options,
@@ -231,7 +236,12 @@ export function suggestNewGatewayModels(
   options: GatewayModelSuggestionOptions = {},
 ): ModelGatewayModel[] {
   const configured = new Set(existing.map((model) => model.gatewayId));
-  const ids = new Set(existing.map((model) => model.id));
+  // IDs stay unique across every gateway of the owner (CAN-10010), while
+  // "already configured" and labels are this gateway's own.
+  const ids = new Set([
+    ...existing.map((model) => model.id),
+    ...(options.reservedIds ?? []),
+  ]);
   const labels = new Set(existing.map((model) => model.label.toLowerCase()));
   const suggestions: ModelGatewayModel[] = [];
   for (const model of discovered) {

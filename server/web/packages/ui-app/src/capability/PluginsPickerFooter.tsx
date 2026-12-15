@@ -4,6 +4,25 @@ import { Button } from '@canopy/ui-shared/components';
 /** The plugins picker's save failure, shown in the dialog body. */
 export const PLUGINS_PICKER_SAVE_ERROR = "Couldn't save plugins. Try again.";
 
+/**
+ * Shown when a picker moved the person's edits onto a selection that changed
+ * while they were choosing, such as the project's defaults (CAN-9977).
+ */
+export const PLUGINS_PICKER_CHANGED_NOTICE =
+  'The plugins changed while you were choosing. Check the list and save again.';
+
+/**
+ * What a picker host's save rejects with when it was refused because the
+ * defaults it was based on changed (CAN-9977). The picker keeps the person's
+ * edits and moves them onto the selection the host shows next.
+ */
+export class PluginsPickerDefaultsChangedError extends Error {
+  constructor() {
+    super(PLUGINS_PICKER_CHANGED_NOTICE);
+    this.name = 'PluginsPickerDefaultsChangedError';
+  }
+}
+
 export interface PluginsPickerFooterProps {
   /** A save is running: Save shows a spinner and "Saving…", Cancel is disabled. */
   saving: boolean;

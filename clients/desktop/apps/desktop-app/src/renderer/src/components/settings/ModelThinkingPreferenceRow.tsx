@@ -1,3 +1,4 @@
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type { JSX, ReactNode, Ref } from 'react';
 import {
   CLAUDE_MODELS,
@@ -6,7 +7,6 @@ import {
   getModelDisplayName,
   getProviderForModel,
   getThinkingUiValueForProvider,
-  type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import {
   ThinkingLevelControl,
@@ -34,14 +34,14 @@ interface ModelThinkingPreferenceRowProps {
   model: string;
   /** Currently persisted thinking level. May be `undefined` for transitional
    * states; `defaultThinkingLevel` is used as the fallback. */
-  thinkingLevel: ThinkingLevel | undefined;
+  thinkingLevel: StandardThinkingLevel | undefined;
   /** Fallback used when computing the displayed thinking-select value and the
    * value to clamp into when the model provider changes. */
-  defaultThinkingLevel: ThinkingLevel;
+  defaultThinkingLevel: StandardThinkingLevel;
   /** Saves both model and clamped thinking level in one preference update. */
-  onModelChange: (model: string, thinkingLevel: ThinkingLevel) => void;
+  onModelChange: (model: string, thinkingLevel: StandardThinkingLevel) => void;
   /** Saves the selected thinking level. */
-  onThinkingChange: (thinkingLevel: ThinkingLevel) => void;
+  onThinkingChange: (thinkingLevel: StandardThinkingLevel) => void;
   /** When true the row's selects are disabled. Used for "Worktree Summary"
    * which is gated behind a toggle. */
   disabled?: boolean;
@@ -208,7 +208,7 @@ export function ModelThinkingPreferenceRow({
                   supportedLevels={supportedThinkingLevels}
                   includeLow={!modelAvailable}
                   onChange={(next): void => {
-                    if (next !== undefined) {
+                    if (next !== undefined && next !== 'persistent') {
                       onThinkingChange(next);
                     }
                   }}

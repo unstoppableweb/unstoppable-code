@@ -30,24 +30,34 @@ import {
   sep,
 } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
-import { botApprovalClassPhrase } from '@canopy/core-runtime/node/bots/approval-notices';
+import { botApprovalClassPhrase } from '@canopy/protocol/bots/bot-approval-phrases';
 import { buildInjectedToolNamesForBrand } from '@canopy/protocol/brand';
 import {
   APP_ADVISOR_TOOL_ENTRIES,
   type AppAdvisorToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
+import {
+  CANOPY_INJECTED_TOOL_REGISTRY,
+  type CanopyInjectedToolKey,
+} from '@canopy/execution-engine/lib/canopy-injected-tools';
 import { appAdvisorActionDisposition } from '@canopy/desktop-shared/lib/app-advisor-action-dispositions';
 import {
   BOT_GIT_ACTION_CLASSES,
+  BOT_PIPELINE_HOST_STEP_CLASSES,
   BOT_PLAN_CLASSES,
   classifyBotAction,
+  classifyBotPipelineStep,
   isByPlanBotTool,
   type BotActionClassInput,
   type BotActionClassification,
   type BotActionPlan,
 } from '@canopy/desktop-shared/lib/bot-mode-action-classes';
-import type { BotMode, EffectiveBotMode } from '@canopy/protocol/bots/bot-mode';
+import {
+  isBotModeAbove,
+  type BotMode,
+  type EffectiveBotMode,
+} from '@canopy/protocol/bots/bot-mode';
 import {
   BotApprovalRequestSchema,
   isBotModeExceptable,
@@ -57,13 +67,25 @@ import {
   type BotApprovalResolveResult,
   type BotApprovalRow,
   type BotModeException,
+  type WorkerPipelineBotModeStep,
 } from '@canopy/protocol/canopy-core';
-import { isBotProjectId, type BotId } from '@canopy/protocol/chat-targets';
+import { parseBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import { projectIdForBotId, type BotId } from '@canopy/protocol/chat-targets';
 import {
   PERSONAL_WORKSPACE_CONTEXT,
   type WorkspaceContext,
 } from '@canopy/protocol/workspace-context';
 import { BOT_MODE_LABELS } from '../bots/bot-mode-instructions';
+import {
+  requestTurnBotModeOrigins,
+  stampedBotModeOrigins,
+  TURN_BOT_MODE_FLOOR,
+  turnDecides,
+  type BotModeCaller,
+  type TurnBotModeOrigins,
+  type TurnOriginsChat,
+} from '../bots/bot-mode-origins';
+import type { ChatSendMessageRequest } from '@canopy/agent-transcript/chat-state/types';
 import {
   isBotModesEnabled,
   isBotModesShellEnabled,
@@ -201,6 +223,13 @@ export interface BotModeGateDeps {
   /** The signed-in account's id, or null when signed out. */
   readonly readAccountId: () => Promise<string | null>;
   readonly approvals: BotModeApprovals;
+  /**
+   * The Bots that started the turn running in a chat (CAN-10162 R2), read
+   * from its durable state at each call; resolves the floor when unreadable.
+   */
+  readonly readTurnOrigins: (
+    chat: TurnOriginsChat,
+  ) => Promise<TurnBotModeOrigins>;
 }
 
 const DEFAULT_DEPS: BotModeGateDeps = {
@@ -240,6 +269,8 @@ const DEFAULT_DEPS: BotModeGateDeps = {
         params,
       ),
   },
+  readTurnOrigins: async (chat) =>
+    (await import('../bots/bot-mode-origins')).readTurnBotModeOrigins(chat),
 };
 
 export const DEFAULT_BOT_MODE_GATE_DEPS: BotModeGateDeps = DEFAULT_DEPS;
@@ -285,13 +316,29 @@ export interface BotModeRefusal {
 
 /**
  * One fixed sentence per reason, built only from the mode's label, the
- * closed class phrase table and a store-generated approval id.
+ * closed class phrase table and a store-generated approval id. `carried`
+ * (CAN-10162): the mode that decided is a Bot's that started this work.
  */
 function refusalMessage(
   reason: BotModeRefusalReason,
   mode: BotMode | null,
   actionClass: BotActionClassification = 'unclassified',
   approvalId = '',
+  carried = false,
+): string {
+  const text = ownRefusalMessage(reason, mode, actionClass, approvalId);
+  return carried
+    ? text
+        .replace('This Bot is on', 'This work is limited to')
+        .replace("This Bot's mode", 'The mode of a Bot that started this work')
+    : text;
+}
+
+function ownRefusalMessage(
+  reason: BotModeRefusalReason,
+  mode: BotMode | null,
+  actionClass: BotActionClassification,
+  approvalId: string,
 ): string {
   const label = mode === null ? '' : BOT_MODE_LABELS[mode];
   const phrase = botApprovalClassPhrase(actionClass);
@@ -377,8 +424,50 @@ function exceptionMayLift(
   return (
     actionKey !== null &&
     isBotModeExceptable(actionClass, actionKey) &&
-    !effective.cappedByOrg &&
-    (effective.orgMaxMode === null || effective.orgMaxMode === 'autopilot')
+    !botModeOrgLimitHoldsExceptions(effective)
+  );
+}
+
+/**
+ * R9's organization half: true while the organization caps the mode, or its
+ * maximum is set below Autopilot or could not be read. An exception then
+ * lifts nothing, and the "Waiting for you" row says so (CAN-10159 U7).
+ */
+export function botModeOrgLimitHoldsExceptions(
+  effective: EffectiveBotMode,
+): boolean {
+  return (
+    effective.cappedByOrg ||
+    (effective.orgMaxMode !== null && effective.orgMaxMode !== 'autopilot')
+  );
+}
+
+/**
+ * CAN-10159 U6: whether the gate would let a call of `actionClass` and
+ * `actionKey` run now without asking: the mode allows the class, or an
+ * exception lifts its "needs approval". The same decision as the gate's,
+ * from the same mode and exceptions.
+ */
+export async function botModeLetsCallRun(
+  actionClass: BotActionClassification,
+  actionKey: string,
+  botId: BotId,
+  context: WorkspaceContext,
+  effective: EffectiveBotMode,
+  deps: BotModeGateDeps = DEFAULT_DEPS,
+): Promise<boolean> {
+  const decision = classDecision(actionClass, effective.mode, deps);
+  if (decision === ALLOW) return true;
+  return (
+    decision === ASK &&
+    exceptionMayLift(actionClass, actionKey, effective) &&
+    (await isAlwaysAllowed(
+      deps.exceptions,
+      botId,
+      actionKey,
+      context,
+      actionClass,
+    ))
   );
 }
 
@@ -449,6 +538,7 @@ function refusal(
   actionClass: BotActionClassification,
   actionKey: string | null,
   approvalId?: string,
+  carried = false,
 ): BotModeRefusal {
   return {
     ok: false,
@@ -460,7 +550,7 @@ function refusal(
       actionKey,
       ...(approvalId === undefined ? {} : { approvalId }),
       retryable: false,
-      message: refusalMessage(reason, mode, actionClass, approvalId),
+      message: refusalMessage(reason, mode, actionClass, approvalId, carried),
     },
   };
 }
@@ -481,7 +571,7 @@ async function enabledBotModeRefusal(
     action = parsed.data.action;
   }
   return decideBotClass(
-    destination.projectId,
+    destination,
     classifyBotAction(key, action),
     botActionKey(key, action),
     deps,
@@ -502,6 +592,210 @@ async function enabledBotModeRefusal(
         }
       : undefined,
   );
+}
+
+/** The origin Bot named a Bot that is deleted, archived or unknown. */
+class BotModeOriginUnavailable extends Error {}
+
+/**
+ * The mode a call in `chat` runs under (CAN-10162 R1): the lowest of the
+ * acting Bot's own mode and the current mode of every Bot that started the
+ * chat's turn, each read now in `context`. `carried`: an origin's mode, or
+ * the floor, decided; `startedByBot`: another Bot or the floor limits the
+ * work, so no one Bot's exception lifts it. An origin Bot that no longer
+ * exists rejects with {@link BotModeOriginUnavailable}. A decision for
+ * work a turn armed earlier (a watcher's command) passes the set it stamped
+ * instead of the chat's ids (CAN-10162 C3). With no acting Bot (a worktree
+ * chat, C4) the origins alone decide, and an empty set is null: no cap.
+ */
+export async function readCarriedBotMode(
+  chat: BotModeChat,
+  botId: BotId,
+  context: WorkspaceContext,
+  deps: BotModeGateDeps,
+): Promise<CarriedBotMode>;
+export async function readCarriedBotMode(
+  chat: BotModeChat,
+  botId: BotId | null,
+  context: WorkspaceContext,
+  deps: BotModeGateDeps,
+): Promise<CarriedBotMode | null>;
+export async function readCarriedBotMode(
+  chat: BotModeChat,
+  botId: BotId | null,
+  context: WorkspaceContext,
+  deps: BotModeGateDeps,
+): Promise<CarriedBotMode | null> {
+  let lowest: CarriedBotMode | null = null;
+  if (botId !== null) {
+    const own = await deps.readMode(botId, context);
+    lowest = { ...own, carried: false, startedByBot: false };
+  }
+  let origins = chat.origins;
+  if (origins === undefined) {
+    if (chat.worktreeId === undefined || chat.chatId === undefined)
+      return lowest;
+    origins = await deps.readTurnOrigins({
+      projectId: chat.projectId,
+      worktreeId: chat.worktreeId,
+      chatId: chat.chatId,
+    });
+  }
+  if (origins.kind === 'floor')
+    return lowest === null
+      ? {
+          ...UNREAD_FLOOR_MODE,
+          carried: true,
+          startedByBot: true,
+        }
+      : {
+          ...lowest,
+          mode: 'read-only',
+          carried: lowest.mode !== 'read-only',
+          startedByBot: true,
+        };
+  for (const origin of origins.origins) {
+    if (origin === botId) continue;
+    const read = await readOriginMode(origin, context, deps);
+    if (lowest === null) {
+      lowest = { ...read, carried: true, startedByBot: true };
+      continue;
+    }
+    const cappedByOrg = lowest.cappedByOrg || read.cappedByOrg;
+    lowest = isBotModeAbove(lowest.mode, read.mode)
+      ? { ...read, cappedByOrg, carried: true, startedByBot: true }
+      : { ...lowest, cappedByOrg, startedByBot: true };
+  }
+  return lowest;
+}
+
+/** The floor for work with no acting Bot whose set can't be read. */
+const UNREAD_FLOOR_MODE: EffectiveBotMode = Object.freeze({
+  mode: 'read-only',
+  source: 'built-in',
+  cappedByOrg: false,
+  orgMaxMode: null,
+});
+
+/**
+ * One origin Bot's current mode in `context` (R1). A Bot that is deleted,
+ * archived or unknown rejects with {@link BotModeOriginUnavailable}: its
+ * stored mode would read as the default.
+ */
+async function readOriginMode(
+  origin: BotId,
+  context: WorkspaceContext,
+  deps: BotModeGateDeps,
+): Promise<EffectiveBotMode> {
+  let resolved: BotId;
+  try {
+    resolved = await deps.resolveActingBot(projectIdForBotId(origin));
+  } catch {
+    throw new BotModeOriginUnavailable();
+  }
+  if (resolved !== origin) throw new BotModeOriginUnavailable();
+  return deps.readMode(origin, context);
+}
+
+/**
+ * CAN-10162 R5: the refusal for one step of a workflow run Bots started, or
+ * null to run it. The step's class comes from the closed step table; its
+ * mode is the lowest current mode of every Bot in `origins`, read now in the
+ * selected context and in the run's owner context, so switching the window
+ * after the start never lifts an organization's cap. A garbled set, or an
+ * owner context the run stored but that can't be read, is the Read-only
+ * floor. Steps have no approval rows and no exception lifts a
+ * carried limit, so "needs approval" refuses. With the switch off, or no
+ * Bot in the set, it returns null at once.
+ */
+export async function botModeStepRefusal(
+  step: WorkerPipelineBotModeStep,
+  origins: unknown,
+  ownerContext: WorkspaceContext | 'unreadable' | null,
+  deps: BotModeGateDeps = DEFAULT_DEPS,
+): Promise<BotModeRefusal | null> {
+  if (!deps.isEnabled()) return null;
+  const parsed = parseBotModeOrigins(origins);
+  if (parsed.kind === 'none') return null;
+  if (parsed.kind === 'set' && parsed.origins.length === 0) return null;
+  const actionClass = classifyBotPipelineStep(step);
+  if (actionClass === 'read') return null;
+  const actionKey =
+    step.kind !== 'host'
+      ? `pipeline-step:${step.kind}`
+      : Object.prototype.hasOwnProperty.call(
+            BOT_PIPELINE_HOST_STEP_CLASSES,
+            step.action,
+          )
+        ? `pipeline-step:host:${step.action}`
+        : null;
+  let mode: BotMode = 'autopilot';
+  if (parsed.kind === 'garbled' || ownerContext === 'unreadable')
+    mode = 'read-only';
+  else {
+    try {
+      const contexts = [await deps.readContext()];
+      if (ownerContext !== null) contexts.push(ownerContext);
+      for (const context of contexts)
+        for (const origin of parsed.origins) {
+          const read = await readOriginMode(origin, context, deps);
+          if (isBotModeAbove(mode, read.mode)) mode = read.mode;
+        }
+    } catch {
+      return refusal(
+        'mode_unavailable',
+        null,
+        actionClass,
+        actionKey,
+        undefined,
+        true,
+      );
+    }
+  }
+  const decision = classDecision(actionClass, mode, deps);
+  if (decision === ALLOW) return null;
+  return refusal(
+    decision === ASK
+      ? 'needs_approval'
+      : actionClass === 'unclassified'
+        ? 'unclassified'
+        : 'blocked',
+    mode,
+    actionClass,
+    actionKey,
+    undefined,
+    true,
+  );
+}
+
+type CarriedBotMode = EffectiveBotMode & {
+  readonly carried: boolean;
+  readonly startedByBot: boolean;
+};
+
+/**
+ * A Bot chat a decision is for: its ids, so its turn's origins apply, or
+ * the origins a carrier stamped when a turn armed it.
+ */
+export type BotModeChat = {
+  readonly projectId: string;
+  readonly origins?: TurnBotModeOrigins;
+  /**
+   * No Bot acts in this chat (a worktree chat, CAN-10162 C4): only the
+   * Bots that started its turn cap it, and a turn with none is not decided.
+   */
+  readonly withoutActingBot?: true;
+} & Partial<TurnOriginsChat>;
+
+/** A chat's turn origins; a chat without ids has no turn to read: floor. */
+function readChatOrigins(
+  chat: BotModeChat,
+  deps: BotModeGateDeps,
+): Promise<TurnBotModeOrigins> {
+  const { worktreeId, chatId } = chat;
+  return worktreeId === undefined || chatId === undefined
+    ? Promise.resolve(TURN_BOT_MODE_FLOOR)
+    : deps.readTurnOrigins({ projectId: chat.projectId, worktreeId, chatId });
 }
 
 /**
@@ -533,7 +827,8 @@ type BotPlanReclassify = (mode: BotMode) => Promise<
  * The one decision for every Bot mode seam: the refusal for a call of
  * `actionClass`, or null to proceed. Reads never read the mode. An
  * always-allow exception lifts only "needs approval", never for `shell` or
- * `unclassified`, and never while the organization caps the mode.
+ * `unclassified`, never while the organization caps the mode, and never
+ * while a Bot that started the work limits it.
  *
  * "Needs approval" becomes an approval row (CAN-10157) only for a Canopy
  * tool call (`holdable`) of a class other than `shell`. RunApprovedAction
@@ -544,7 +839,7 @@ type BotPlanReclassify = (mode: BotMode) => Promise<
  * either: a replay would class its stored call without a plan.
  */
 async function decideBotClass(
-  projectId: string,
+  chat: BotModeChat,
   callClass: BotActionClassification,
   callKey: string | null,
   deps: BotModeGateDeps,
@@ -554,22 +849,33 @@ async function decideBotClass(
   let actionClass = callClass;
   let actionKey = callKey;
   if (actionClass === 'read') return null;
+  let carried = false;
   const refuse = (
     reason: BotModeRefusalReason,
     mode: BotMode | null,
     approvalId?: string,
   ): BotModeRefusal =>
-    refusal(reason, mode, actionClass, actionKey, approvalId);
-  let botId: BotId;
+    refusal(reason, mode, actionClass, actionKey, approvalId, carried);
+  let botId: BotId | null = null;
   let context: WorkspaceContext;
-  let effective: EffectiveBotMode;
+  let effective: CarriedBotMode | null;
   try {
-    botId = await deps.resolveActingBot(projectId);
+    let decided: BotModeChat = chat;
+    if (chat.withoutActingBot === true) {
+      // The turn is read before anything else: a person's own turn is
+      // decided by nothing and reads no mode.
+      const origins = chat.origins ?? (await readChatOrigins(chat, deps));
+      if (origins.kind === 'set' && origins.origins.length === 0) return null;
+      decided = { projectId: chat.projectId, origins };
+    } else botId = await deps.resolveActingBot(chat.projectId);
     context = await deps.readContext();
-    effective = await deps.readMode(botId, context);
-  } catch {
+    effective = await readCarriedBotMode(decided, botId, context, deps);
+  } catch (error) {
+    carried = error instanceof BotModeOriginUnavailable;
     return refuse('mode_unavailable', null);
   }
+  if (effective === null) return null;
+  carried = effective.carried;
   if (reclassify !== undefined) {
     const planned = await reclassify(effective.mode);
     if (planned === 'proceed') return null;
@@ -589,8 +895,11 @@ async function decideBotClass(
       grant.args === holdable.rawArgs
     )
       return null;
+    // With no acting Bot every limit is another Bot's: nothing lifts it.
     const excepted =
+      botId !== null &&
       exceptionMayLift(actionClass, actionKey, effective) &&
+      !effective.startedByBot &&
       (await isAlwaysAllowed(
         deps.exceptions,
         botId,
@@ -599,7 +908,7 @@ async function decideBotClass(
         actionClass,
       ));
     if (excepted) return null;
-    if (holdable === undefined || actionClass === 'shell')
+    if (holdable === undefined || botId === null || actionClass === 'shell')
       return refuse('needs_approval', effective.mode);
     const held = await resolveHeldCall(
       {
@@ -775,9 +1084,26 @@ async function resolveHeldCall(
   }
 }
 
-/** Whether shell enforcement applies to a chat or row in `projectId`. */
-function isShellEnforced(projectId: string, deps: BotModeGateDeps): boolean {
-  return isBotProjectId(projectId) && deps.isEnabled() && deps.isShellEnabled();
+/** Whether both switches put shell enforcement on. */
+function isShellEnforced(deps: BotModeGateDeps): boolean {
+  return deps.isEnabled() && deps.isShellEnabled();
+}
+
+/**
+ * How a caller {@link turnDecides} names `'bot'` or `'turn'` is decided: by
+ * its Bot, or for a declared chat turn outside a Bot's project (CAN-10162
+ * C4) by the Bots that started its turn only. A `'none'` caller never gets
+ * here.
+ */
+function decidedFields(
+  decider: 'bot' | 'turn',
+): Pick<BotModeChat, 'withoutActingBot'> {
+  return decider === 'turn' ? { withoutActingBot: true } : {};
+}
+
+/** A set with no Bot in it: the turn is a person's own, so nothing caps it. */
+function isEmptyOrigins(origins: TurnBotModeOrigins): boolean {
+  return origins.kind === 'set' && origins.origins.length === 0;
 }
 
 const NATIVE_TOOL_CLASSES: Readonly<Record<string, BotActionClassification>> =
@@ -1021,11 +1347,11 @@ export async function classifyBotNativeTool(
  * nothing. A classifier failure is `shell`. The text never echoes input.
  */
 export function botModeToolRefusal(
-  chat: {
-    readonly projectId: string;
-    readonly cwd?: string;
-    readonly terminal?: boolean;
-  },
+  chat: TurnOriginsChat &
+    BotModeCaller & {
+      readonly cwd?: string;
+      readonly terminal?: boolean;
+    },
   toolName: string,
   toolInput: unknown,
   deps: BotModeGateDeps = DEFAULT_DEPS,
@@ -1033,7 +1359,13 @@ export function botModeToolRefusal(
   if (CANOPY_CLAUDE_TOOL_NAMES.has(toolName)) return null;
   if (chat.terminal === true && CANOPY_TERMINAL_TOOL_NAMES.has(toolName))
     return null;
-  if (!isShellEnforced(chat.projectId, deps)) return null;
+  // A caller its creator didn't declare a chat turn keeps its pre-C4
+  // result outside a Bot's project: nothing decides it (CAN-10162 C4).
+  const decider = turnDecides(chat);
+  if (decider === 'none') return null;
+  if (decider === 'turn' && WORKTREE_CANOPY_CLAUDE_TOOL_NAMES.has(toolName))
+    return null;
+  if (!isShellEnforced(deps)) return null;
   return (async () => {
     let actionClass: BotActionClassification;
     try {
@@ -1041,8 +1373,15 @@ export function botModeToolRefusal(
     } catch {
       actionClass = 'shell';
     }
+    // This chat's turn's origins apply (CAN-10162); outside a Bot's
+    // project they alone do (C4).
     const refusal = await decideBotClass(
-      chat.projectId,
+      {
+        projectId: chat.projectId,
+        worktreeId: chat.worktreeId,
+        chatId: chat.chatId,
+        ...decidedFields(decider),
+      },
       actionClass,
       null,
       deps,
@@ -1054,42 +1393,241 @@ export function botModeToolRefusal(
 /**
  * A scheduled command attempt for a Bot's watch row (CAN-10155): the
  * refusal text that ends the row, or null to run. It is `shell`, decided
- * with the mode read right before the command starts.
+ * with the mode read right before the command starts, capped by the Bots
+ * that started the turn that armed the row (its stamp, CAN-10162 C3).
+ *
+ * Outside a Bot's project a row takes its arming caller's declaration
+ * through its stamp (CAN-10162 C4): only a declared chat turn stamps
+ * ({@link readBotModeOriginsStamp}), so a row without one was armed by a
+ * person or by a caller not declared a chat turn, and nothing decides it.
  */
 export function botModeWatchRefusal(
-  projectId: string,
+  watcher: { readonly projectId: string; readonly botModeOrigins: unknown },
   deps: BotModeGateDeps = DEFAULT_DEPS,
 ): Promise<string | null> | null {
-  if (!isShellEnforced(projectId, deps)) return null;
-  return decideBotClass(projectId, 'shell', 'tool:watch_command', deps).then(
-    (refusal) => refusal?.error.message ?? null,
-  );
+  if (!isShellEnforced(deps)) return null;
+  const decider = turnDecides({
+    projectId: watcher.projectId,
+    chatTurn: watcher.botModeOrigins !== undefined,
+  });
+  if (decider === 'none') return null;
+  const origins = stampedBotModeOrigins(watcher.botModeOrigins);
+  // A worktree chat's row is capped only by the Bots its stamp names (C4).
+  if (decider === 'turn' && isEmptyOrigins(origins)) return null;
+  return decideBotClass(
+    { projectId: watcher.projectId, origins, ...decidedFields(decider) },
+    'shell',
+    'tool:watch_command',
+    deps,
+  ).then((refusal) => refusal?.error.message ?? null);
 }
 
 /** Harnesses whose every tool call passes {@link botModeToolRefusal}. */
-const PER_CALL_GATED_HARNESSES: ReadonlySet<string> = new Set(['claude']);
+const PER_CALL_GATED_HARNESSES: ReadonlySet<string> = new Set([
+  'claude',
+  // CAN-10173: their native and MCP authorizers pass `withBotModeCheck`.
+  'cursor',
+  'copilot',
+  'opencode',
+]);
 
 /**
  * A Bot turn on a harness without a per-call check (CAN-10155): refused at
- * dispatch below Autopilot while shell enforcement is on. Null to proceed.
+ * dispatch below Autopilot while shell enforcement is on, by the lowest mode
+ * of the Bot and every Bot that started the turn: the request's own, or for
+ * a resume the interrupted turn's (CAN-10162 C3). Null to proceed.
+ *
+ * `harness` may be a lookup (CAN-10162 C4): it runs only after the switches,
+ * the caller and the turn's Bots say the turn is decided, so a send no Bot
+ * started reads nothing. A lookup that fails, sync or async, leaves the
+ * harness unknown, which the mode decides like one with no per-call check.
  */
 export function botModeHarnessRefusal(
-  projectId: string,
-  harness: string,
+  request: ChatSendMessageRequest,
+  harness: string | (() => Promise<string>),
+  caller: Pick<BotModeCaller, 'chatTurn'>,
   deps: BotModeGateDeps = DEFAULT_DEPS,
 ): Promise<string | null> | null {
-  if (PER_CALL_GATED_HARNESSES.has(harness)) return null;
-  if (!isShellEnforced(projectId, deps)) return null;
+  if (typeof harness === 'string' && PER_CALL_GATED_HARNESSES.has(harness))
+    return null;
+  const { projectId } = request;
+  if (!isShellEnforced(deps)) return null;
+  const decider = turnDecides({ projectId, chatTurn: caller.chatTurn });
+  if (decider === 'none') return null;
+  // A resume continues the interrupted turn, whose Bots the chat's turn
+  // reader follows; any other turn starts from this request alone.
+  const resumes =
+    request.resumesInterruptedTurn === true || request.autoResume !== undefined;
+  const origins = resumes ? undefined : requestTurnBotModeOrigins(request);
+  const bot = decider === 'bot';
+  // Outside a Bot's project only the Bots that started the turn cap it (C4).
+  if (!bot && origins !== undefined && isEmptyOrigins(origins)) return null;
   return (async () => {
-    let mode: BotMode;
-    try {
-      const botId = await deps.resolveActingBot(projectId);
-      mode = (await deps.readMode(botId, await deps.readContext())).mode;
-    } catch {
-      return refusalMessage('mode_unavailable', null);
+    if (typeof harness !== 'string') {
+      let resolved: string | null;
+      try {
+        resolved = await harness();
+      } catch {
+        resolved = null;
+      }
+      if (resolved !== null && PER_CALL_GATED_HARNESSES.has(resolved))
+        return null;
     }
+    let effective: CarriedBotMode | null;
+    try {
+      const botId = bot ? await deps.resolveActingBot(projectId) : null;
+      effective = await readCarriedBotMode(
+        origins === undefined
+          ? {
+              projectId,
+              worktreeId: request.worktreeId,
+              chatId: request.chatId,
+            }
+          : { projectId, origins },
+        botId,
+        await deps.readContext(),
+        deps,
+      );
+    } catch (error) {
+      return refusalMessage(
+        'mode_unavailable',
+        null,
+        undefined,
+        undefined,
+        error instanceof BotModeOriginUnavailable,
+      );
+    }
+    if (effective === null) return null;
+    const { mode, carried } = effective;
     return mode === 'autopilot'
       ? null
-      : `This Bot is on ${BOT_MODE_LABELS[mode]}. With this model a Bot runs only on Autopilot, so choose a Claude model or Autopilot. Nothing ran.`;
+      : `${carried ? 'This work is limited to' : 'This Bot is on'} ${BOT_MODE_LABELS[mode]}. With this model a Bot runs only on Autopilot, so choose a Claude model or Autopilot. Nothing ran.`;
   })();
+}
+
+/** A managed delegation tool: it runs in the parent's own binding. */
+const DELEGATION = 'delegation';
+
+/**
+ * Every worktree Canopy tool App Advisor doesn't have, by class (CAN-10162
+ * C4); the shared ones use `BOT_TOOL_CLASSES`. A call that only reads or
+ * shows is `read`; one that writes stored state or starts an agent is at
+ * least `local-change`; one that runs or feeds a command is `shell`.
+ */
+const WORKTREE_TOOL_CLASSES: {
+  readonly [K in Exclude<CanopyInjectedToolKey, AppAdvisorToolKey>]:
+    | BotActionClassification
+    | typeof DELEGATION;
+} = Object.freeze({
+  get_git_preferences: 'read',
+  search_chats: 'read',
+  read_chat_excerpt: 'read',
+  show_visual: 'read',
+  preview_visual: 'read',
+  delete_watchers: 'local-change',
+  set_base_branch: 'local-change',
+  start_branched_agent: 'local-change',
+  get_code_graph_context: 'read',
+  build_or_update_code_graph: 'local-change',
+  query_code_graph: 'read',
+  search_code_graph: 'read',
+  explain_code_symbol: 'read',
+  get_impact_radius: 'read',
+  detect_changed_symbols: 'read',
+  compare_change_impact: 'read',
+  get_review_context: 'read',
+  delegate_task: DELEGATION,
+  get_delegate_output: DELEGATION,
+  inspect_delegate: DELEGATION,
+  list_delegates: DELEGATION,
+  stop_delegate: DELEGATION,
+  manage_delegate_worktree: DELEGATION,
+  message_delegate: DELEGATION,
+  request_steering: DELEGATION,
+  // Stores what the person enters.
+  request_secrets: 'local-change',
+  run_with_secrets: 'shell',
+  // A file a later command may load.
+  write_secrets_file: 'shell',
+});
+const WORKTREE_TOOL_CLASSES_VIEW: Readonly<
+  Record<string, BotActionClassification | typeof DELEGATION | undefined>
+> = WORKTREE_TOOL_CLASSES;
+
+/**
+ * A worktree chat's Canopy tools on Claude, decided by
+ * {@link worktreeToolBotModeRefusal} in their route (CAN-10162 C4). Exact
+ * names; the managed delegation tools run in another binding, so they stay
+ * here (`unclassified`).
+ */
+const WORKTREE_CANOPY_CLAUDE_TOOL_NAMES: ReadonlySet<string> = new Set(
+  Object.values(CANOPY_INJECTED_TOOL_REGISTRY)
+    .filter(
+      (entry) => WORKTREE_TOOL_CLASSES_VIEW[entry.canonicalKey] !== DELEGATION,
+    )
+    .map((entry) => entry.claudeToolName),
+);
+
+function ownField(value: unknown, key: string): unknown {
+  return typeof value === 'object' && value !== null && hasOwn(value, key)
+    ? Reflect.get(value, key)
+    : undefined;
+}
+
+/** A worktree `DispatchAction` call's action, read without its schema. */
+function worktreeDispatchedAction(
+  rawArgs: unknown,
+): BotActionClassInput | undefined {
+  const action = ownField(rawArgs, 'action');
+  const type = ownField(action, 'type');
+  return typeof type === 'string'
+    ? {
+        type,
+        action: ownField(action, 'action'),
+        chatId: ownField(action, 'chatId'),
+      }
+    : undefined;
+}
+
+/**
+ * The per-call gate on a worktree chat's Canopy tools (CAN-10162 C4): a
+ * non-Bot chat whose turn a Bot started runs a call only where the lowest
+ * current mode of every Bot that started it allows. The refusal, or null to
+ * proceed. With the switch off, for a Bot's chat (its route has its own
+ * gate) and for a call with no chat it returns null at once. A person's own
+ * turn reads no mode. A `DispatchAction` call is classed by its action type;
+ * one with no type, or a type the tables don't name (a legacy desktop
+ * action), is `unclassified`.
+ */
+export function worktreeToolBotModeRefusal(
+  chat: (TurnOriginsChat & BotModeCaller) | null,
+  key: CanopyInjectedToolKey,
+  rawArgs: unknown,
+  deps: BotModeGateDeps = DEFAULT_DEPS,
+): Promise<BotModeRefusal | null> | null {
+  // Only a declared chat turn outside a Bot's project: a Bot's chat has its
+  // own route gate, and any other caller nothing decides (C4).
+  if (chat === null || turnDecides(chat) !== 'turn' || !deps.isEnabled())
+    return null;
+  const own = WORKTREE_TOOL_CLASSES_VIEW[key];
+  let actionClass: BotActionClassification;
+  let actionKey: string | null = `tool:${key}`;
+  if (own === DELEGATION) actionClass = 'unclassified';
+  else if (own !== undefined) actionClass = own;
+  else if (key === 'dispatch_action') {
+    const action = worktreeDispatchedAction(rawArgs);
+    actionClass = classifyBotAction(key, action);
+    actionKey = botActionKey(key, action);
+  } else actionClass = classifyBotAction(key);
+  return decideBotClass(
+    {
+      projectId: chat.projectId,
+      worktreeId: chat.worktreeId,
+      chatId: chat.chatId,
+      withoutActingBot: true,
+    },
+    actionClass,
+    actionKey,
+    deps,
+  );
 }

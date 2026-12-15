@@ -13,10 +13,8 @@ import {
   type ExternalProjectProviderPresence,
 } from '@canopy/desktop-shared/types';
 import { discoverExternalProjects } from '../external-projects/discovery';
-import {
-  readExternalProjectImportInvite,
-  readProviderPresenceByProvider,
-} from '../external-projects/invite';
+import { readExternalProjectImportInvite } from '../external-projects/invite';
+import { readExternalProviderPresenceInDaemon } from '../canopy-runtime/electron-daemon-external-provider-presence-access';
 import { markExternalProjectInviteShown } from '../external-projects/ledger';
 import { chooseDirectoryForEvent } from '../lib/dialog-window';
 import { isRecord } from '../lib/type-guards';
@@ -107,13 +105,8 @@ export function registerExternalProjectHandlers(): void {
 
   registerIpcHandler<[], ExternalProjectProviderPresence>(
     IPC_CHANNELS.externalProjectsProviderPresence,
-    async () => {
-      const providers = await readProviderPresenceByProvider();
-      return {
-        providerStoresPresent: Object.values(providers).some(Boolean),
-        providers,
-      };
-    },
+    // core-daemon answers (CAN-9912 L6); main reads no provider store.
+    () => readExternalProviderPresenceInDaemon(),
   );
 
   registerIpcHandler<[], void>(

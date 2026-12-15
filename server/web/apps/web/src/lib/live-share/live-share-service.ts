@@ -1,0 +1,1071 @@
+import 'server-only';
+import {
+  LIVE_SHARE_LIST_DEFAULT_LIMIT,
+  LIVE_SHARE_MAX_VIEWERS,
+  type LiveShare,
+  type LiveShareCreateParams,
+  type LiveShareKind,
+  type LiveShareSharedWithMe,
+  type LiveShareSharedWithMeResult,
+  type LiveShareViewer,
+  type LiveShareViewerListResult,
+} from '@canopy/protocol/canopy-core/core/liveShare/operations';
+import { normalizeEmailAddress } from '@/lib/email-validation';
+import { loggerFor } from '@/lib/logger';
+import { prisma } from '@/lib/prisma';
+import { findActiveUserByVerifiedEmail } from '@/lib/verified-email-user';
+import {
+  DEVICE_RELAY_REVOCATION_RETENTION_MS,
+  readDatabaseTimeMs,
+} from '@/lib/device-relay/revocations';
+import { Prisma, type SharedContainerType } from '../../../generated/client';
+import { LIVE_SHARE_CONTAINER_TYPES } from './container-types';
+import { processLiveShareBindingRechecks } from './live-share-binding-rechecks';
+import { sendLiveShareInviteEmail } from './live-share-email';
+import { lockLiveShareOwner } from './live-share-owner-lock';
+import {
+  liveShareWorkspaceStands,
+  resolveLiveShareWorkspaceOwner,
+} from './live-share-workspace-owner';
+
+export { LIVE_SHARE_CONTAINER_TYPES };
+
+/**
+ * Live share grants (CAN-10166) on the kept shared-container tables. A live
+ * container names its owner's host relay device and the entry's host-local
+ * id; its grants and pending email invites are the people who may watch it.
+ *
+ * Enumeration safety (CAN-10118, D20): whatever an email resolves to (an
+ * organization member, another account, a guest or service account, or
+ * nobody), the owner gets the same answer and sees the same row. Only a
+ * verified email on an active, registered, non-service account ever becomes
+ * a grant; anything else stays a pending invite that nothing can claim.
+ */
+
+const log = loggerFor('live-share');
+
+type LiveContainerType = (typeof LIVE_SHARE_CONTAINER_TYPES)[number];
+
+const TYPE_FOR_KIND: Record<LiveShareKind, LiveContainerType> = {
+  worktree: 'LIVE_WORKTREE',
+  coworkEntry: 'LIVE_COWORK_ENTRY',
+};
+
+function kindOf(type: SharedContainerType): LiveShareKind | null {
+  if (type === 'LIVE_WORKTREE') return 'worktree';
+  if (type === 'LIVE_COWORK_ENTRY') return 'coworkEntry';
+  return null;
+}
+
+/** New email recipients one owner may add per hour, as organization invites. */
+export const LIVE_SHARE_INVITE_RATE_LIMIT = 50;
+export const LIVE_SHARE_INVITE_RATE_WINDOW_MS = 60 * 60 * 1000;
+/**
+ * An address gets at most one invitation email per owner in this window,
+ * however often it is removed and added again.
+ */
+export const LIVE_SHARE_INVITE_EMAIL_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+export type LiveShareErrorKind =
+  | 'not_found'
+  | 'invalid'
+  | 'conflict'
+  | 'viewer_limit'
+  | 'outside_sharing_disabled'
+  | 'rate_limited'
+  | 'workspace_unverified'
+  | 'organization_changed';
+
+export class LiveShareError extends Error {
+  constructor(
+    readonly kind: LiveShareErrorKind,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'LiveShareError';
+  }
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return (
+    error instanceof Prisma.PrismaClientKnownRequestError &&
+    error.code === 'P2002'
+  );
+}
+
+/**
+ * Serializes with a change to the organization's settings: its write holds
+ * the organization row FOR UPDATE, so this waits for it and then reads the
+ * committed setting (or the settings write waits for this transaction and
+ * sweeps after it commits).
+ */
+async function lockOrganizationSettings(
+  tx: Db,
+  organizationId: number,
+): Promise<void> {
+  await tx.$executeRaw`SELECT 1 FROM organizations WHERE id = ${organizationId} FOR SHARE`;
+}
+
+const notFound = (): LiveShareError =>
+  new LiveShareError('not_found', 'Live share not found.');
+
+type Db = Prisma.TransactionClient;
+
+interface LiveContainer {
+  id: number;
+  externalId: string;
+  containerType: SharedContainerType;
+  title: string;
+  organizationId: number | null;
+  ownerUserId: number;
+  hostDeviceId: string | null;
+  hostEntryId: string | null;
+  hostWorkspaceId: string | null;
+  createdAt: Date;
+}
+
+const CONTAINER_SELECT = {
+  id: true,
+  externalId: true,
+  containerType: true,
+  title: true,
+  organizationId: true,
+  ownerUserId: true,
+  hostDeviceId: true,
+  hostEntryId: true,
+  hostWorkspaceId: true,
+  createdAt: true,
+} as const;
+
+async function organizationExternalId(
+  organizationId: number | null,
+  db: Pick<Db, 'organization'> = prisma,
+): Promise<string | null> {
+  if (organizationId === null) return null;
+  const organization = await db.organization.findUnique({
+    where: { id: organizationId },
+    select: { externalId: true },
+  });
+  return organization?.externalId ?? null;
+}
+
+async function toLiveShare(container: LiveContainer): Promise<LiveShare> {
+  const kind = kindOf(container.containerType);
+  if (
+    kind === null ||
+    container.hostDeviceId === null ||
+    container.hostEntryId === null
+  ) {
+    throw notFound();
+  }
+  return {
+    shareId: container.externalId,
+    kind,
+    title: container.title,
+    organizationId: await organizationExternalId(container.organizationId),
+    hostDeviceId: container.hostDeviceId,
+    entryId: container.hostEntryId,
+    createdAt: container.createdAt.toISOString(),
+  };
+}
+
+/** The caller's own live container, or not_found. */
+async function ownedContainer(
+  ownerUserId: number,
+  shareId: string,
+  db: Pick<Db, 'sharedContainer'> = prisma,
+): Promise<LiveContainer> {
+  const container = await db.sharedContainer.findFirst({
+    where: {
+      externalId: shareId,
+      ownerUserId,
+      containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] },
+    },
+    select: CONTAINER_SELECT,
+  });
+  if (!container) throw notFound();
+  return container;
+}
+
+const workspaceUnverified = (): LiveShareError =>
+  new LiveShareError(
+    'workspace_unverified',
+    "This work can't be shared because its project setup couldn't be confirmed.",
+  );
+
+const organizationChanged = (): LiveShareError =>
+  new LiveShareError(
+    'organization_changed',
+    'This work moved to another organization. Stop sharing it, then share it again.',
+  );
+
+/**
+ * The organization the owner's workspace belongs to, from their project
+ * binding (CAN-10118, D28), or null for a personal workspace. Never from the
+ * desktop. Unverified ownership refuses, so nothing is shared.
+ */
+async function workspaceOrganization(
+  ownerUserId: number,
+  workspaceClientLocalId: string,
+  db: Db = prisma,
+): Promise<number | null> {
+  const owner = await resolveLiveShareWorkspaceOwner(
+    ownerUserId,
+    workspaceClientLocalId,
+    db,
+  );
+  if (owner.kind === 'unverified') throw workspaceUnverified();
+  return owner.kind === 'organization' ? owner.organizationId : null;
+}
+
+/**
+ * Refuses a share whose workspace no longer belongs to the share's
+ * organization (or to none), as `share.create` would (CAN-10177). A share
+ * from before workspaces were recorded never stands.
+ */
+async function requireStandingWorkspace(
+  container: LiveContainer,
+  db: Db,
+): Promise<void> {
+  if (container.hostWorkspaceId === null) throw workspaceUnverified();
+  const organizationId = await workspaceOrganization(
+    container.ownerUserId,
+    container.hostWorkspaceId,
+    db,
+  );
+  if (organizationId !== container.organizationId) throw organizationChanged();
+}
+
+/**
+ * Creates the share for one entry on one of the owner's computers, or
+ * returns it. The organization is derived from the entry's workspace; the
+ * kind, workspace and organization are fixed when the share is first
+ * created, and a later call may only rename it. A share whose workspace now
+ * belongs elsewhere is refused until its owner ends it and shares again.
+ */
+export async function createLiveShare(
+  owner: { id: number },
+  params: LiveShareCreateParams,
+): Promise<LiveShare> {
+  // Derived before the row is written, outside any lock: a binding that
+  // changes in between is caught by the recheck at every mint.
+  const organizationId = await workspaceOrganization(
+    owner.id,
+    params.workspaceClientLocalId,
+  );
+  const containerType = TYPE_FOR_KIND[params.kind];
+  const find = (): Promise<LiveContainer | null> =>
+    prisma.sharedContainer.findFirst({
+      where: {
+        ownerUserId: owner.id,
+        hostDeviceId: params.hostDeviceId,
+        hostEntryId: params.entryId,
+      },
+      select: CONTAINER_SELECT,
+    });
+  let container = await find();
+  if (container === null) {
+    try {
+      container = await prisma.sharedContainer.create({
+        data: {
+          containerType,
+          title: params.title,
+          ownerUserId: owner.id,
+          organizationId,
+          hostDeviceId: params.hostDeviceId,
+          hostEntryId: params.entryId,
+          hostWorkspaceId: params.workspaceClientLocalId,
+        },
+        select: CONTAINER_SELECT,
+      });
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+      // A concurrent create for the same entry won.
+      container = await find();
+      if (container === null) throw error;
+    }
+  }
+  if (container.containerType !== containerType) {
+    throw new LiveShareError(
+      'conflict',
+      'This entry is already shared as a different kind.',
+    );
+  }
+  const otherWorkspace = (): LiveShareError =>
+    new LiveShareError(
+      'conflict',
+      'This entry is already shared from another workspace.',
+    );
+  if (
+    container.hostWorkspaceId !== null &&
+    container.hostWorkspaceId !== params.workspaceClientLocalId
+  ) {
+    throw otherWorkspace();
+  }
+  if (container.organizationId !== organizationId) throw organizationChanged();
+  if (container.hostWorkspaceId === null) {
+    // A share from before workspaces were recorded gets its workspace once,
+    // now that the derived organization matches it. Only a null workspace is
+    // written, so a concurrent call naming another workspace can't win twice.
+    await prisma.sharedContainer.updateMany({
+      where: { id: container.id, hostWorkspaceId: null },
+      data: { hostWorkspaceId: params.workspaceClientLocalId },
+    });
+    container = await find();
+    if (container === null) throw notFound();
+    if (container.hostWorkspaceId !== params.workspaceClientLocalId) {
+      throw otherWorkspace();
+    }
+  }
+  if (container.title !== params.title) {
+    container = await prisma.sharedContainer.update({
+      where: { id: container.id },
+      data: { title: params.title },
+      select: CONTAINER_SELECT,
+    });
+  }
+  return toLiveShare(container);
+}
+
+/**
+ * Drops revocations past their retention. The relay's pull does this too;
+ * running it beside removals keeps the table bounded while the relay's
+ * live-share switch is off and nothing pulls.
+ *
+ * Retention is measured on database time, the clock that stamps each
+ * revocation and that the relay's pull reads (CAN-10213). This server's own
+ * clock may run ahead of it, and would then drop rows the relay has yet to
+ * list.
+ */
+async function pruneLiveShareRevocations(): Promise<void> {
+  try {
+    const cutoff = new Date(
+      (await readDatabaseTimeMs()) - DEVICE_RELAY_REVOCATION_RETENTION_MS,
+    );
+    await prisma.liveShareGrantRevocation.deleteMany({
+      where: { revokedAt: { lt: cutoff } },
+    });
+  } catch (error: unknown) {
+    log.warn('Live share revocation cleanup failed', {
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
+  }
+}
+
+/** Ends a share: its grants and invites go with it, each grant revoked. */
+export async function deleteLiveShare(
+  owner: { id: number },
+  shareId: string,
+): Promise<{ deleted: boolean }> {
+  const container = await prisma.sharedContainer.findFirst({
+    where: {
+      externalId: shareId,
+      ownerUserId: owner.id,
+      containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] },
+    },
+    select: { id: true },
+  });
+  if (!container) return { deleted: false };
+  const { count } = await prisma.sharedContainer.deleteMany({
+    where: { id: container.id },
+  });
+  await pruneLiveShareRevocations();
+  return { deleted: count > 0 };
+}
+
+interface ViewerRows {
+  grants: {
+    externalId: string;
+    recipientEmail: string | null;
+    createdAt: Date;
+    recipientUserId: number;
+  }[];
+  invites: { externalId: string; normalizedEmail: string; createdAt: Date }[];
+}
+
+async function viewerRows(
+  containerId: number,
+  db: Pick<Db, 'sharedContainerGrant' | 'sharedContainerPendingInvite'>,
+): Promise<ViewerRows> {
+  const [grants, invites] = await Promise.all([
+    db.sharedContainerGrant.findMany({
+      where: { containerId },
+      select: {
+        externalId: true,
+        recipientEmail: true,
+        createdAt: true,
+        recipientUserId: true,
+      },
+    }),
+    db.sharedContainerPendingInvite.findMany({
+      where: { containerId },
+      select: { externalId: true, normalizedEmail: true, createdAt: true },
+    }),
+  ]);
+  return { grants, invites };
+}
+
+function viewersOf(rows: ViewerRows): LiveShareViewer[] {
+  return [
+    // Every live grant is created from an email the owner entered.
+    ...rows.grants.flatMap((grant) =>
+      grant.recipientEmail === null
+        ? []
+        : [
+            {
+              viewerId: grant.externalId,
+              email: grant.recipientEmail,
+              addedAt: grant.createdAt.toISOString(),
+            },
+          ],
+    ),
+    ...rows.invites.map((invite) => ({
+      viewerId: invite.externalId,
+      email: invite.normalizedEmail,
+      addedAt: invite.createdAt.toISOString(),
+    })),
+  ].sort(
+    (left, right) =>
+      left.addedAt.localeCompare(right.addedAt) ||
+      left.viewerId.localeCompare(right.viewerId),
+  );
+}
+
+export async function listLiveShareViewers(
+  owner: { id: number },
+  shareId: string,
+): Promise<LiveShareViewerListResult> {
+  const container = await ownedContainer(owner.id, shareId);
+  return {
+    viewers: viewersOf(await viewerRows(container.id, prisma)),
+    maxViewers: LIVE_SHARE_MAX_VIEWERS,
+  };
+}
+
+async function allowsOutsideSharing(
+  organizationId: number,
+  db: Pick<Db, 'organizationConfig'> = prisma,
+): Promise<boolean> {
+  const config = await db.organizationConfig.findUnique({
+    where: { organizationId },
+    select: { allowExternalLiveSharing: true },
+  });
+  // No config row means the defaults, and the default is on (D21).
+  return config?.allowExternalLiveSharing ?? true;
+}
+
+async function isMember(
+  organizationId: number,
+  userId: number,
+  db: Pick<Db, 'organizationUser'> = prisma,
+): Promise<boolean> {
+  const membership = await db.organizationUser.findFirst({
+    where: { organizationId, userId },
+    select: { userId: true },
+  });
+  return membership !== null;
+}
+
+/** The account an entered email may become a grant for, or null. */
+async function grantableRecipient(
+  email: string,
+): Promise<{ id: number } | null> {
+  const user = await findActiveUserByVerifiedEmail(email);
+  if (user === null) return null;
+  const account = await prisma.user.findUnique({
+    where: { id: user.id },
+    select: { isServiceAccount: true },
+  });
+  return account === null || account.isServiceAccount ? null : { id: user.id };
+}
+
+async function ownerEmails(ownerUserId: number): Promise<Set<string>> {
+  const owner = await prisma.user.findUnique({
+    where: { id: ownerUserId },
+    select: {
+      email: true,
+      name: true,
+      verifiedEmails: { select: { email: true } },
+    },
+  });
+  return new Set(
+    [owner?.email, ...(owner?.verifiedEmails ?? []).map(({ email }) => email)]
+      .map(normalizeEmailAddress)
+      .filter((email): email is string => email !== null),
+  );
+}
+
+export interface AddViewerOptions {
+  now?: () => Date;
+}
+
+/**
+ * Adds a person by email. Already on the share: returns them unchanged. A
+ * new person gets a grant at once when the email is verified on a grantable
+ * account, otherwise a pending invite; either way an email goes out and the
+ * owner sees the same row.
+ */
+export async function addLiveShareViewer(
+  owner: { id: number; name: string; email: string },
+  shareId: string,
+  rawEmail: string,
+  options: AddViewerOptions = {},
+): Promise<LiveShareViewer> {
+  const now = options.now?.() ?? new Date();
+  const email = normalizeEmailAddress(rawEmail);
+  if (email === null) {
+    throw new LiveShareError('invalid', 'Enter a valid email address.');
+  }
+  const container = await ownedContainer(owner.id, shareId);
+  if ((await ownerEmails(owner.id)).has(email)) {
+    throw new LiveShareError('invalid', "You can't share with yourself.");
+  }
+  const existing = viewersOf(await viewerRows(container.id, prisma)).find(
+    (viewer) => viewer.email === email,
+  );
+  if (existing) return existing;
+
+  const recipient = await grantableRecipient(email);
+  const memberAudience =
+    recipient !== null &&
+    container.organizationId !== null &&
+    (await isMember(container.organizationId, recipient.id));
+  // Members of the owning organization are inside it; everyone else, and
+  // every address that matches no account, is outside.
+  if (
+    container.organizationId !== null &&
+    !memberAudience &&
+    !(await allowsOutsideSharing(container.organizationId))
+  ) {
+    throw new LiveShareError(
+      'outside_sharing_disabled',
+      'This organization only allows sharing with its members.',
+    );
+  }
+
+  const added = await prisma.$transaction(async (tx) => {
+    // One owner's adds run one at a time, across all their shares, so the
+    // viewer limit, the hourly limit and the email cooldown count each other.
+    // Binding rechecks take the same lock, so the workspace read here is
+    // current: a change committed before it refuses the add, and one after
+    // it queues a recheck that revokes this person too.
+    await lockLiveShareOwner(tx, owner.id);
+    await requireStandingWorkspace(container, tx);
+    await tx.sharedContainer.update({
+      where: { id: container.id },
+      data: { updatedAt: now },
+      select: { id: true },
+    });
+    // Membership and the setting are read again here, under the settings
+    // lock, so the audience is current and an add can't land after the
+    // setting was turned off.
+    let member = false;
+    if (container.organizationId !== null) {
+      await lockOrganizationSettings(tx, container.organizationId);
+      member =
+        recipient !== null &&
+        (await isMember(container.organizationId, recipient.id, tx));
+      if (
+        !member &&
+        !(await allowsOutsideSharing(container.organizationId, tx))
+      ) {
+        throw new LiveShareError(
+          'outside_sharing_disabled',
+          'This organization only allows sharing with its members.',
+        );
+      }
+    }
+    const rows = await viewerRows(container.id, tx);
+    const again = viewersOf(rows).find((viewer) => viewer.email === email);
+    if (again) return { viewer: again, created: false, emailedRecently: true };
+    if (rows.grants.length + rows.invites.length >= LIVE_SHARE_MAX_VIEWERS) {
+      throw new LiveShareError(
+        'viewer_limit',
+        `A share can have at most ${LIVE_SHARE_MAX_VIEWERS} people.`,
+      );
+    }
+    // Attempts are append-only, so removing people or ending a share never
+    // frees room. Every entered email counts, whatever it became, so the
+    // limit reveals nothing about who has an account.
+    const cooldownStart = new Date(
+      now.getTime() - LIVE_SHARE_INVITE_EMAIL_COOLDOWN_MS,
+    );
+    await tx.liveShareInviteAttempt.deleteMany({
+      where: { ownerUserId: owner.id, createdAt: { lt: cooldownStart } },
+    });
+    const recent = await tx.liveShareInviteAttempt.count({
+      where: {
+        ownerUserId: owner.id,
+        createdAt: {
+          gte: new Date(now.getTime() - LIVE_SHARE_INVITE_RATE_WINDOW_MS),
+        },
+      },
+    });
+    if (recent >= LIVE_SHARE_INVITE_RATE_LIMIT) {
+      throw new LiveShareError(
+        'rate_limited',
+        'Too many people added in the last hour. Try again later.',
+      );
+    }
+    const emailedRecently =
+      (await tx.liveShareInviteAttempt.count({
+        where: { ownerUserId: owner.id, normalizedEmail: email },
+      })) > 0;
+    await tx.liveShareInviteAttempt.create({
+      data: { ownerUserId: owner.id, normalizedEmail: email, createdAt: now },
+      select: { id: true },
+    });
+    // One grant per account per share. Another email of a person already on
+    // it stays an unclaimable invite, so the owner can't tell the two apart.
+    const grantFor =
+      recipient !== null &&
+      !rows.grants.some((grant) => grant.recipientUserId === recipient.id)
+        ? recipient
+        : null;
+    if (grantFor !== null) {
+      const grant = await tx.sharedContainerGrant.create({
+        data: {
+          containerId: container.id,
+          audience: member ? 'ORGANIZATION' : 'DIRECT',
+          organizationId: member ? container.organizationId : null,
+          recipientUserId: grantFor.id,
+          recipientEmail: email,
+          capabilities: ['VIEW'],
+          lastNotifiedAt: now,
+        },
+        select: { externalId: true, createdAt: true },
+      });
+      return {
+        viewer: {
+          viewerId: grant.externalId,
+          email,
+          addedAt: grant.createdAt.toISOString(),
+        },
+        created: true,
+        emailedRecently,
+      };
+    }
+    const invite = await tx.sharedContainerPendingInvite.create({
+      data: {
+        containerId: container.id,
+        normalizedEmail: email,
+        invitedByUserId: owner.id,
+        capabilities: ['VIEW'],
+        lastNotifiedAt: now,
+      },
+      select: { externalId: true, createdAt: true },
+    });
+    return {
+      viewer: {
+        viewerId: invite.externalId,
+        email,
+        addedAt: invite.createdAt.toISOString(),
+      },
+      created: true,
+      emailedRecently,
+    };
+  });
+
+  if (added.created && !added.emailedRecently) {
+    // The share stands even when the email can't go out.
+    await sendLiveShareInviteEmail({
+      email,
+      viewerId: added.viewer.viewerId,
+      title: container.title,
+      // The template needs a name; an account with none reads as its email.
+      ownerName: owner.name.trim() || owner.email,
+      ownerEmail: owner.email,
+      organizationName: await organizationName(container.organizationId),
+      existingAccount: recipient !== null,
+    }).catch((error: unknown) => {
+      log.warn('Live share invite email failed', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+    });
+  }
+  return added.viewer;
+}
+
+async function organizationName(
+  organizationId: number | null,
+): Promise<string | null> {
+  if (organizationId === null) return null;
+  const organization = await prisma.organization.findUnique({
+    where: { id: organizationId },
+    select: { name: true },
+  });
+  return organization?.name ?? null;
+}
+
+/** Removes a person or their pending invite; the grant is revoked at once. */
+export async function removeLiveShareViewer(
+  owner: { id: number },
+  shareId: string,
+  viewerId: string,
+): Promise<{ removed: boolean }> {
+  const container = await ownedContainer(owner.id, shareId);
+  const grants = await prisma.sharedContainerGrant.deleteMany({
+    where: { containerId: container.id, externalId: viewerId },
+  });
+  const invites = await prisma.sharedContainerPendingInvite.deleteMany({
+    where: { containerId: container.id, externalId: viewerId },
+  });
+  await pruneLiveShareRevocations();
+  return { removed: grants.count + invites.count > 0 };
+}
+
+// ---------------------------------------------------------------------------
+// Viewers
+// ---------------------------------------------------------------------------
+
+async function verifiedEmailsOf(userId: number): Promise<string[]> {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      email: true,
+      emailVerified: true,
+      status: true,
+      isAnonymous: true,
+      isServiceAccount: true,
+      verifiedEmails: { select: { email: true } },
+    },
+  });
+  if (
+    !user ||
+    user.status !== 'ACTIVE' ||
+    user.isAnonymous ||
+    user.isServiceAccount
+  ) {
+    return [];
+  }
+  return [
+    ...new Set(
+      [
+        ...(user.emailVerified ? [user.email] : []),
+        ...user.verifiedEmails.map(({ email }) => email),
+      ]
+        .map(normalizeEmailAddress)
+        .filter((email): email is string => email !== null),
+    ),
+  ];
+}
+
+/**
+ * Turns pending live-share invites into grants for every address this
+ * active, registered account has verified. An unverified address never
+ * claims, so registering someone else's address gets nothing. The grant
+ * keeps the invite's id, so the owner's row doesn't change.
+ */
+export async function claimPendingLiveShareInvites(
+  userId: number,
+): Promise<number> {
+  const emails = await verifiedEmailsOf(userId);
+  if (emails.length === 0) return 0;
+  // Live invites only, and none on a share this account already holds a
+  // grant on: those stay invites (below), and re-checking them under the
+  // owner's lock on every list would serialize the owner's adds for nothing.
+  const held = await prisma.sharedContainerGrant.findMany({
+    where: {
+      recipientUserId: userId,
+      container: { containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] } },
+    },
+    select: { containerId: true },
+  });
+  const invites = await prisma.sharedContainerPendingInvite.findMany({
+    where: {
+      normalizedEmail: { in: emails },
+      containerId: { notIn: held.map(({ containerId }) => containerId) },
+      container: { containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] } },
+    },
+    select: {
+      id: true,
+      externalId: true,
+      containerId: true,
+      normalizedEmail: true,
+      createdAt: true,
+      lastNotifiedAt: true,
+    },
+    orderBy: { id: 'asc' },
+  });
+  let claimed = 0;
+  for (const invite of invites) {
+    const container = await prisma.sharedContainer.findFirst({
+      where: {
+        id: invite.containerId,
+        containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] },
+      },
+      select: { id: true, ownerUserId: true, organizationId: true },
+    });
+    if (container === null || container.ownerUserId === userId) continue;
+    // Another account may hold the same verified address; never guess.
+    const emailOwner = await findActiveUserByVerifiedEmail(
+      invite.normalizedEmail,
+    );
+    if (emailOwner?.id !== userId) continue;
+    const claim = prisma.$transaction(async (tx) => {
+      // The owner's adds and this account's other claims to the share run
+      // one at a time with this one, and the setting is read under its lock.
+      await lockLiveShareOwner(tx, container.ownerUserId);
+      let member = false;
+      if (container.organizationId !== null) {
+        await lockOrganizationSettings(tx, container.organizationId);
+        member = await isMember(container.organizationId, userId, tx);
+        if (
+          !member &&
+          !(await allowsOutsideSharing(container.organizationId, tx))
+        ) {
+          return false;
+        }
+      }
+      const held = await tx.sharedContainerGrant.findFirst({
+        where: { containerId: container.id, recipientUserId: userId },
+        select: { id: true },
+      });
+      // Already on the share through another address: the invite stays, so
+      // the owner can't tell the two addresses belong to one person.
+      if (held !== null) return false;
+      const removed = await tx.sharedContainerPendingInvite.deleteMany({
+        where: { id: invite.id },
+      });
+      if (removed.count !== 1) return false;
+      await tx.sharedContainerGrant.create({
+        data: {
+          externalId: invite.externalId,
+          containerId: container.id,
+          audience: member ? 'ORGANIZATION' : 'DIRECT',
+          organizationId: member ? container.organizationId : null,
+          recipientUserId: userId,
+          recipientEmail: invite.normalizedEmail,
+          capabilities: ['VIEW'],
+          createdAt: invite.createdAt,
+          lastNotifiedAt: invite.lastNotifiedAt,
+        },
+        select: { id: true },
+      });
+      return true;
+    });
+    // A grant for this account appearing at the same moment leaves the
+    // invite in place, as an existing grant does; the rest still claim.
+    const done = await claim.catch((error: unknown) => {
+      if (isUniqueViolation(error)) return false;
+      throw error;
+    });
+    if (done) claimed += 1;
+  }
+  return claimed;
+}
+
+/** Sign-in hook: the lazy claim in the shared-with-me list is the recovery path. */
+export async function claimPendingLiveShareInvitesBestEffort(
+  userId: string | number,
+): Promise<void> {
+  const id = Number(userId);
+  if (!Number.isInteger(id)) return;
+  try {
+    await claimPendingLiveShareInvites(id);
+  } catch (error) {
+    log.warn('Pending live share invite claim failed', {
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
+  }
+}
+
+export interface LiveGrantRow {
+  id: number;
+  externalId: string;
+  audience: 'ORGANIZATION' | 'DIRECT';
+  recipientUserId: number;
+  createdAt: Date;
+  container: LiveContainer;
+}
+
+/**
+ * Whether a live grant still stands beyond its row, checked at every mint:
+ * the owner is an active, registered account; the share's workspace still
+ * belongs to the share's organization (or to none), as its owner's project
+ * binding says now (D28); an `ORGANIZATION` grant's holder is still a member
+ * (the membership cascade deletes the row too); and a grant to someone
+ * outside the owning organization is allowed by its setting. A share from
+ * before workspaces were recorded never stands.
+ */
+export async function liveGrantStands(grant: LiveGrantRow): Promise<boolean> {
+  const { container } = grant;
+  if (container.hostWorkspaceId === null) return false;
+  const owner = await prisma.user.findUnique({
+    where: { id: container.ownerUserId },
+    select: { status: true, isAnonymous: true },
+  });
+  if (!owner || owner.status !== 'ACTIVE' || owner.isAnonymous) return false;
+  if (!(await liveShareWorkspaceStands(container))) return false;
+  const { organizationId } = container;
+  if (organizationId === null) return true;
+  if (await isMember(organizationId, grant.recipientUserId)) return true;
+  return (
+    grant.audience === 'DIRECT' && (await allowsOutsideSharing(organizationId))
+  );
+}
+
+function decodeCursor(cursor: string | undefined): number | null {
+  if (cursor === undefined) return null;
+  const value = Number(Buffer.from(cursor, 'base64url').toString('utf8'));
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new LiveShareError('invalid', 'Invalid cursor.');
+  }
+  return value;
+}
+
+/** The live shares the caller can watch now, newest first. */
+export async function listLiveSharesSharedWithMe(
+  user: { id: number },
+  params: { cursor?: string; limit?: number },
+): Promise<LiveShareSharedWithMeResult> {
+  const before = decodeCursor(params.cursor);
+  const limit = params.limit ?? LIVE_SHARE_LIST_DEFAULT_LIMIT;
+  try {
+    await claimPendingLiveShareInvites(user.id);
+  } catch (error) {
+    log.warn('Lazy live share invite claim failed', {
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
+  }
+  // Shares this person holds whose workspace binding changed are rechecked
+  // first, so the list drops one that no longer stands. A recheck that is
+  // backed off (CAN-10197) leaves its share listed until it is due again.
+  await processLiveShareBindingRechecks({ viewerUserId: user.id });
+  const page = await prisma.sharedContainerGrant.findMany({
+    where: {
+      recipientUserId: user.id,
+      container: { containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] } },
+      ...(before === null ? {} : { id: { lt: before } }),
+    },
+    orderBy: { id: 'desc' },
+    take: limit + 1,
+    select: {
+      id: true,
+      externalId: true,
+      audience: true,
+      recipientUserId: true,
+      createdAt: true,
+      container: { select: CONTAINER_SELECT },
+    },
+  });
+  const rows = page.slice(0, limit);
+  const shares = await sharedWithMeRows(user.id, rows);
+  const last = rows.at(-1);
+  return {
+    shares,
+    nextCursor:
+      page.length > limit && last !== undefined
+        ? Buffer.from(String(last.id), 'utf8').toString('base64url')
+        : null,
+  };
+}
+
+/**
+ * One page's rows, in four batched reads whatever its size: the owners,
+ * their organizations, those organizations' settings and the caller's own
+ * memberships in them. A grant that no longer stands (as `liveGrantStands`
+ * decides) is left out, not reported.
+ */
+async function sharedWithMeRows(
+  viewerUserId: number,
+  rows: readonly LiveGrantRow[],
+): Promise<LiveShareSharedWithMe[]> {
+  if (rows.length === 0) return [];
+  const ownerIds = [...new Set(rows.map((row) => row.container.ownerUserId))];
+  const organizationIds = [
+    ...new Set(
+      rows.flatMap((row) =>
+        row.container.organizationId === null
+          ? []
+          : [row.container.organizationId],
+      ),
+    ),
+  ];
+  const [owners, organizations, configs, memberships] = await Promise.all([
+    prisma.user.findMany({
+      where: { id: { in: ownerIds } },
+      select: {
+        id: true,
+        externalId: true,
+        name: true,
+        image: true,
+        status: true,
+        isAnonymous: true,
+      },
+    }),
+    prisma.organization.findMany({
+      where: { id: { in: organizationIds } },
+      select: { id: true, externalId: true, name: true },
+    }),
+    prisma.organizationConfig.findMany({
+      where: { organizationId: { in: organizationIds } },
+      select: { organizationId: true, allowExternalLiveSharing: true },
+    }),
+    // personal-org-memberships: authorization -- Only the shares' owning organizations, which are never Personal; membership decides whether an outside grant still stands.
+    prisma.organizationUser.findMany({
+      where: { userId: viewerUserId, organizationId: { in: organizationIds } },
+      select: { organizationId: true },
+    }),
+  ]);
+  const ownerById = new Map(owners.map((owner) => [owner.id, owner]));
+  const organizationById = new Map(
+    organizations.map((organization) => [organization.id, organization]),
+  );
+  const outsideAllowed = new Map(
+    configs.map((config) => [
+      config.organizationId,
+      config.allowExternalLiveSharing,
+    ]),
+  );
+  const memberOf = new Set(memberships.map((row) => row.organizationId));
+  return rows.flatMap((row): LiveShareSharedWithMe[] => {
+    const { container } = row;
+    const kind = kindOf(container.containerType);
+    const owner = ownerById.get(container.ownerUserId);
+    if (
+      kind === null ||
+      container.hostDeviceId === null ||
+      // A share from before workspaces were recorded can't be opened.
+      container.hostWorkspaceId === null ||
+      !owner ||
+      owner.status !== 'ACTIVE' ||
+      owner.isAnonymous
+    ) {
+      return [];
+    }
+    const organizationId = container.organizationId;
+    if (
+      organizationId !== null &&
+      row.audience === 'DIRECT' &&
+      !memberOf.has(organizationId) &&
+      // No config row means the defaults, and the default is on (D21).
+      outsideAllowed.get(organizationId) === false
+    ) {
+      return [];
+    }
+    const organization =
+      organizationId === null
+        ? undefined
+        : organizationById.get(organizationId);
+    return [
+      {
+        shareId: container.externalId,
+        grantId: row.externalId,
+        kind,
+        title: container.title,
+        owner: {
+          userId: owner.externalId,
+          name: owner.name,
+          ...(owner.image ? { image: owner.image } : {}),
+        },
+        organization:
+          organization === undefined
+            ? null
+            : { id: organization.externalId, name: organization.name },
+        hostDeviceId: container.hostDeviceId,
+        sharedAt: row.createdAt.toISOString(),
+      },
+    ];
+  });
+}

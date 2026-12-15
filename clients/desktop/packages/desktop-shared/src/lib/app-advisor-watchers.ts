@@ -1202,7 +1202,7 @@ export function describeWatcherFiredKind(watcher: {
         target.hookLabel ?? getHookTriggerDisplayName(target.triggerName),
       );
     case 'automation':
-      return withDetail('Automation run', target.automationName);
+      return withDetail('Scheduled run', target.automationName);
     case 'github_pull_requests': {
       const [first] = target.items;
       return withDetail(

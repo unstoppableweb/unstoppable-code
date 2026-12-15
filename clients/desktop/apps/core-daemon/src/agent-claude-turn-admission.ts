@@ -63,12 +63,17 @@ export type HostedClaudeRefusal =
   | 'native_auth'
   | 'hosted_session_unsupported';
 
-/** Refusal only. Never consult a broker, open a store or start an SDK here. */
+/**
+ * The turn's refusal, or null once it is admitted: only with complete facts
+ * and a Claude turn harness composed in the host. Never consult a broker,
+ * open a store or start an SDK here.
+ */
 export function hostedClaudeRefusal(
   params: WorkerAgentTurnRunParams,
   launch: WorkerAgentTurnLaunch,
   facts?: HostedClaudeFacts,
-): HostedClaudeRefusal {
+  harness = false,
+): HostedClaudeRefusal | null {
   if (
     params.providerId !== 'claude' ||
     (launch.executionHarness !== null &&
@@ -133,6 +138,7 @@ export function hostedClaudeRefusal(
     return 'secret_guards_unavailable';
   if (facts.defaultProfile !== true || facts.equivalentCredentials !== true)
     return 'native_auth';
-  // Even complete facts cannot make a native grant safe at SDK handoff.
-  return 'hosted_session_unsupported';
+  // R3-Val (Val, Dec 15): complete facts admit the turn once the host
+  // composes a Claude turn harness; without one nothing can run it.
+  return harness ? null : 'hosted_session_unsupported';
 }

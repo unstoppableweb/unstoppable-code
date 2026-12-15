@@ -8,7 +8,7 @@ import { peekOpenCodeRuntimeAvailability } from '../opencode/runtime-availabilit
 import { resolveClaudePlanType } from '@canopy/desktop-shared/lib/account-proxy-claude-plan';
 import { peekCopilotRuntimeAvailability } from '../copilot/runtime-availability';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -44,6 +44,21 @@ import {
   logMainProcessWarn,
 } from '../lib/main-process-logging';
 import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
+import type {
+  CoreProviderAuthEventsItem,
+  CoreProviderAuthObserveParams,
+  CoreProviderAuthObserveResult,
+  CoreProviderAuthProviderState,
+  CoreProviderAuthSnapshot,
+  CoreProviderAuthStatus,
+} from '@canopy/protocol/canopy-core';
+import {
+  followProviderAuthEventsOnDaemon,
+  observeProviderAuthOnDaemon,
+  ProviderAuthOwnerUnavailableError,
+  readProviderAuthStateOnDaemon,
+  selectDaemonProviderAuth,
+} from './daemon-provider-auth-route';
 
 const execFileAsync = promisify(execFile);
 
@@ -171,30 +186,7 @@ function recordProviderAuthProbeFailure(
 }
 
 type AuthObservedProvider = Extract<AgentProviderType, 'claude' | 'codex'>;
-type AuthObservationConfidence = 'confirmed' | 'unknown';
 
-interface ProviderAuthObservation {
-  provider: AuthObservedProvider;
-  status: AgentProviderAuthStatus;
-  confidence: AuthObservationConfidence;
-  fingerprint: string | null;
-  forceInvalidation?: boolean;
-  /** An explicit transition already interrupted old-account sessions. */
-  explicitInvalidationApplied?: boolean;
-}
-
-const lastConfirmedFingerprints = new Map<AuthObservedProvider, string>();
-const pendingConfirmedFingerprints = new Map<AuthObservedProvider, string>();
-const invalidationInFlight = new Map<AuthObservedProvider, Promise<void>>();
-const providersWithUnknownSessionBaseline = new Set<AuthObservedProvider>();
-/**
- * When each provider's last session-baseline probe came back *successful but
- * indeterminate*. Such a probe records no fingerprint, so
- * {@link ensureProviderAuthBaselineForSession}'s fast path can never engage;
- * this stamp bounds how often the (uncached) probe is repeated for a state that
- * may never resolve on its own. Cleared as soon as a confirmed probe lands.
- */
-const indeterminateBaselineAtMs = new Map<AuthObservedProvider, number>();
 /**
  * Cooldown between repeat baseline probes for a stable-indeterminate provider.
  * Matches the provider status-cache TTL below so the two reconverge on the same
@@ -202,28 +194,124 @@ const indeterminateBaselineAtMs = new Map<AuthObservedProvider, number>();
  */
 const INDETERMINATE_BASELINE_RETRY_TTL_MS = 30_000;
 const CLAUDE_AUTH_STATUS_CACHE_TTL_MS = 30_000;
-let claudeAuthStatusCache: {
-  status: AgentProviderAuthStatus;
-  checkedAtMs: number;
-} | null = null;
 let claudeAuthStatusRefresh: Promise<AgentProviderAuthStatus> | null = null;
-/**
- * The last *confirmed* (non-`probeFailed`) status seen for each provider. Only
- * ever written on a successful probe, so it survives an arbitrarily long run of
- * consecutive probe failures — unlike the working cache, which is overwritten
- * with the `probeFailed` status on the first failure. A probe-failure retains
- * identity/plan from HERE, so a sustained outage never blanks out the last
- * known-good identity after the first failure.
- */
-let lastConfirmedClaudeAuthStatus: AgentProviderAuthStatus | null = null;
 const CODEX_AUTH_STATUS_CACHE_TTL_MS = 30_000;
-let codexAuthStatusCache: {
-  status: AgentProviderAuthStatus;
-  checkedAtMs: number;
-} | null = null;
 let codexAuthStatusRefresh: Promise<AgentProviderAuthStatus> | null = null;
-/** See {@link lastConfirmedClaudeAuthStatus}; the Codex equivalent. */
-let lastConfirmedCodexAuthStatus: AgentProviderAuthStatus | null = null;
+
+// ---------------------------------------------------------------------------
+// CAN-9909 A3: core-daemon is the one writer of the native auth state (the
+// confirmed and pending fingerprints, the session-baseline flags, the status
+// cache and the last confirmed sign-in). Main runs the probes, sends each
+// result with `core.providerAuth.observe`, and reacts to each revision itself:
+// it interrupts its own sessions, drops its Codex speed catalog and tells its
+// sign-in listeners. `visible` is a read-only mirror of the daemon's latest
+// revision for the synchronous peeks below; only daemon snapshots replace it.
+// ---------------------------------------------------------------------------
+
+const PROVIDERS = ['claude', 'codex'] as const;
+
+/** The newest daemon revision main has seen. */
+let latest: CoreProviderAuthSnapshot | null = null;
+/** Only successfully applied owner snapshots are visible to synchronous callers. */
+interface Follower {
+  visible?: CoreProviderAuthProviderState;
+  /** Session and listener effects survive an empty owner epoch. */
+  sessions: string | null;
+  unknownBaseline: boolean;
+  notified: string | null;
+  epoch?: string;
+  revision: number;
+  observations: number;
+  deferred?: Promise<void>;
+  resume?: () => void;
+  tail?: Promise<void>;
+  failed: boolean;
+  signIn: number;
+  unrecorded?: number;
+  signingIn: number;
+  /** The last explicit sign-in (post-login probe or managed commit). */
+  explicitSignIn: number;
+  explicitSigningIn: number;
+  /** Callers waiting for in-flight sign-ins to settle. */
+  settled: Array<() => void>;
+  reportPending: boolean;
+  reporting: boolean;
+  /**
+   * The interrupt each explicit sign-in owes, keyed by its observation
+   * sequence, whichever delivery runs it: its lost reply's fallback, its
+   * stream item or a reconnect read of the owner's decision for it.
+   */
+  retirements: Map<number, Retirement>;
+}
+
+interface Retirement {
+  reason: string;
+  done?: Promise<void>;
+}
+
+/** The fallback and the owner's delivery of one sign-in interrupt once. */
+function retireOnce(
+  provider: AuthObservedProvider,
+  retirement: Retirement,
+): Promise<void> {
+  retirement.done ??= enqueueProviderInvalidation(
+    provider,
+    retirement.reason,
+    'interrupt',
+  );
+  return retirement.done;
+}
+
+function newFollower(): Follower {
+  return {
+    sessions: null,
+    unknownBaseline: false,
+    notified: null,
+    revision: 0,
+    observations: 0,
+    failed: false,
+    signIn: 0,
+    signingIn: 0,
+    explicitSignIn: 0,
+    explicitSigningIn: 0,
+    settled: [],
+    reportPending: false,
+    reporting: false,
+    retirements: new Map(),
+  };
+}
+
+const followers = { claude: newFollower(), codex: newFollower() };
+let ownerInSync = false;
+let generation = 0;
+let contacts = 0;
+const observationSource = randomUUID();
+let stopFollowing: (() => void) | null = null;
+const hydratedSignIns = new Map<AuthObservedProvider, string>();
+
+function mirrorCurrent(provider: AuthObservedProvider): boolean {
+  const follower = followers[provider];
+  return (
+    ownerInSync &&
+    follower.unrecorded === undefined &&
+    !follower.signingIn &&
+    !follower.tail &&
+    !follower.failed &&
+    selectDaemonProviderAuth()
+  );
+}
+
+function mirrorState(
+  provider: AuthObservedProvider,
+): CoreProviderAuthProviderState | null {
+  return followers[provider].visible ?? null;
+}
+
+function mirrorCache(
+  provider: AuthObservedProvider,
+): { status: AgentProviderAuthStatus; checkedAtMs: number } | null {
+  return mirrorState(provider)?.cache ?? null;
+}
 
 /**
  * How a confirmed sign-in came about: the first confirmation this launch, a
@@ -250,31 +338,30 @@ type ConfirmedProviderAuthListener = (
 const confirmedProviderAuthListeners = new Set<ConfirmedProviderAuthListener>();
 
 /**
- * Each provider's last confirmed signed-in event, replayed to a listener that
- * subscribes after it fired: the startup auth prewarm can confirm an account
- * before the deferred startup work subscribes, and a repeat observation of
- * that account is never reported again. Cleared by a confirmed sign-out.
- */
-const lastConfirmedSignedInEvents = new Map<
-  AuthObservedProvider,
-  ConfirmedProviderAuthEvent
->();
-
-/**
  * Hear each confirmed sign-in: the first confirmed observation of a signed-in
  * account, an explicit sign-in, a managed Codex sign-in, and a passive account
  * change once it is confirmed. A provider already confirmed signed in when
- * the listener subscribes is replayed to it at once. A repeat observation of
- * the same account, a sign-out, and an inconclusive probe are not reported.
- * Listeners run in the observation's call path, so they must be quick and
+ * the listener subscribes is replayed to it at once, from the daemon's last
+ * confirmed sign-in. A repeat observation of the same account, a sign-out,
+ * and an inconclusive probe are not reported. Listeners must be quick and
  * must not throw; a throw is logged and the other listeners still run.
  */
 export function subscribeConfirmedProviderAuth(
   listener: ConfirmedProviderAuthListener,
 ): () => void {
+  followProviderAuthOwner();
   confirmedProviderAuthListeners.add(listener);
-  for (const event of Array.from(lastConfirmedSignedInEvents.values()))
-    deliverConfirmedProviderAuth(listener, event);
+  for (const provider of PROVIDERS) {
+    const signIn = mirrorState(provider)?.lastSignIn;
+    if (signIn)
+      deliverConfirmedProviderAuth(listener, {
+        provider,
+        ...signIn,
+        ...(hydratedSignIns.get(provider) === signIn.fingerprint && {
+          connectSource: 'at_startup' as const,
+        }),
+      });
+  }
   return (): void => {
     confirmedProviderAuthListeners.delete(listener);
   };
@@ -294,25 +381,379 @@ function deliverConfirmedProviderAuth(
   }
 }
 
-function notifyConfirmedProviderAuth(
-  provider: AuthObservedProvider,
-  status: AgentProviderAuthStatus,
-  fingerprint: string,
-  connectSource: ProviderAccountConnectSource,
-): void {
-  if (!status.authenticated) {
-    lastConfirmedSignedInEvents.delete(provider);
-    return;
-  }
-  const event: ConfirmedProviderAuthEvent = {
-    provider,
-    status,
-    fingerprint,
-    connectSource,
-  };
-  lastConfirmedSignedInEvents.set(provider, event);
+function notifyConfirmedProviderAuth(event: ConfirmedProviderAuthEvent): void {
   for (const listener of Array.from(confirmedProviderAuthListeners))
     deliverConfirmedProviderAuth(listener, event);
+}
+
+/** Keep the evidence until an owner acknowledgement or successful retirement. */
+function flushBaselineReport(provider: AuthObservedProvider): void {
+  const follower = followers[provider];
+  if (!follower.reportPending || follower.reporting || !ownerInSync) return;
+  follower.reporting = true;
+  void observeOnOwner({
+    provider,
+    kind: 'baseline_failed',
+    reason: 'baseline-unrecorded',
+    status: null,
+    fingerprint: null,
+    forceInvalidation: false,
+    explicitInvalidationApplied: false,
+  })
+    .catch(() => undefined)
+    .finally(() => {
+      follower.reporting = false;
+    });
+}
+
+/**
+ * Apply one provider's effects in revision order. A state read can overtake
+ * both deliveries of a transition, so the owner also projects the last
+ * session decision. Only successful work advances the session watermark.
+ */
+async function applySnapshot(
+  provider: AuthObservedProvider,
+  follower: Follower,
+  snapshot: CoreProviderAuthSnapshot,
+  transition?: CoreProviderAuthEventsItem['transition'],
+): Promise<void> {
+  const state = snapshot.providers[provider];
+  const now = state.confirmedFingerprint;
+  const initial = follower.epoch === undefined;
+  if (transition?.outcome === 'pending')
+    logMainProcessWarn(
+      `provider-auth: observed possible ${provider} auth transition; awaiting confirmation (${transition.reason})`,
+    );
+  else if (transition?.outcome === 'passive')
+    logMainProcessInfo(
+      `provider-auth: confirmed passive ${provider} auth transition; preserving active turns (${transition.reason})`,
+    );
+  else if (transition?.outcome === 'explicit')
+    logMainProcessInfo(
+      `provider-auth: applying explicit ${provider} auth transition (${transition.reason})`,
+    );
+  const change = state.sessionChange;
+  const missed =
+    !initial &&
+    change &&
+    (follower.epoch !== snapshot.epoch || change.revision > follower.revision)
+      ? change
+      : undefined;
+  const decision = missed?.policy ?? transition?.invalidate;
+  // The decision names its observation; only that sign-in's record matches.
+  const decided =
+    missed ??
+    (transition && change?.revision === snapshot.revision ? change : undefined);
+  const observed =
+    decided?.observation?.source === observationSource
+      ? decided.observation.sequence
+      : undefined;
+  const untracked = follower.unknownBaseline || follower.reportPending;
+  const mustRetire =
+    now !== null &&
+    (untracked || (follower.sessions !== null && follower.sessions !== now));
+  if (decision !== 'applied' && (decision || mustRetire)) {
+    const reason =
+      missed?.reason ??
+      (transition?.invalidate ? transition.reason : 'daemon-resync');
+    const retirement =
+      decision === 'interrupt' && observed !== undefined
+        ? follower.retirements.get(observed)
+        : undefined;
+    if (retirement && observed !== undefined) {
+      follower.retirements.delete(observed);
+      await retireOnce(provider, retirement);
+    } else
+      await enqueueProviderInvalidation(
+        provider,
+        reason,
+        decision ?? 'preserve',
+      );
+  }
+  if (followers[provider] !== follower) return;
+  // Older sign-ins' decisions are never replayed past this one: drop the
+  // records their fallbacks already ran.
+  if (observed !== undefined)
+    for (const [sequence, record] of follower.retirements)
+      if (sequence < observed && record.done)
+        follower.retirements.delete(sequence);
+  if (now === null) {
+    // An empty epoch does not establish a new session or notification base.
+    follower.unknownBaseline ||= state.unknownSessionBaseline;
+    if (state.unknownSessionBaseline) follower.reportPending = false;
+    else if (follower.sessions !== null || follower.unknownBaseline)
+      follower.reportPending = true;
+  } else {
+    follower.sessions = now;
+    follower.unknownBaseline = false;
+    follower.reportPending = false;
+  }
+  follower.epoch = snapshot.epoch;
+  follower.revision = snapshot.revision;
+  follower.visible = state;
+  follower.failed = false;
+  if (now !== null && follower.notified !== now) {
+    hydratedSignIns.delete(provider);
+    const signIn = transition?.signIn ?? state.lastSignIn;
+    const previous = follower.notified;
+    follower.notified = signIn?.fingerprint ?? null;
+    if (signIn) {
+      const hydrated = initial && !transition?.signIn;
+      if (hydrated) hydratedSignIns.set(provider, signIn.fingerprint);
+      notifyConfirmedProviderAuth({
+        provider,
+        ...signIn,
+        connectSource: hydrated
+          ? 'at_startup'
+          : previous !== null && signIn.connectSource === 'at_startup'
+            ? 'external_change'
+            : signIn.connectSource,
+      });
+    }
+  }
+  flushBaselineReport(provider);
+}
+
+/** A read across a gap waits for every outstanding observation of its provider. */
+function queueEffects(
+  provider: AuthObservedProvider,
+  snapshot: CoreProviderAuthSnapshot,
+  gap: boolean,
+  transition?: CoreProviderAuthEventsItem['transition'],
+): void {
+  const follower = followers[provider];
+  if (gap && follower.observations > 0)
+    follower.deferred ??= new Promise<void>((resolve) => {
+      follower.resume = resolve;
+    });
+  const gate = follower.deferred;
+  const previous = follower.tail ?? Promise.resolve();
+  const next = previous
+    .catch(() => undefined)
+    .then(async () => {
+      if (gate) await gate;
+      await applySnapshot(provider, follower, snapshot, transition);
+    });
+  follower.tail = next;
+  const finish = (): void => {
+    if (follower.tail === next) follower.tail = undefined;
+  };
+  void next.then(finish, () => {
+    follower.failed = true;
+    finish();
+  });
+}
+
+function acceptSnapshot(
+  snapshot: CoreProviderAuthSnapshot,
+  transition?: CoreProviderAuthEventsItem['transition'],
+  readSentAt?: number,
+): void {
+  const previous = latest;
+  const sameEpoch = previous?.epoch === snapshot.epoch;
+  if (sameEpoch && snapshot.revision < previous.revision) return;
+  const duplicate = sameEpoch && snapshot.revision === previous.revision;
+  const gap =
+    previous !== null &&
+    (!sameEpoch || !transition || snapshot.revision > previous.revision + 1);
+  latest = snapshot;
+  ownerInSync = true;
+  for (const provider of PROVIDERS) {
+    const follower = followers[provider];
+    if (
+      readSentAt !== undefined &&
+      follower.unrecorded !== undefined &&
+      readSentAt > follower.unrecorded &&
+      !follower.signingIn &&
+      snapshot.providers[provider].cache?.status.authenticated === true
+    )
+      follower.unrecorded = undefined;
+    if (duplicate) {
+      if (follower.failed && !follower.tail)
+        queueEffects(provider, snapshot, false);
+      else flushBaselineReport(provider);
+      continue;
+    }
+    queueEffects(
+      provider,
+      snapshot,
+      gap,
+      transition?.provider === provider ? transition : undefined,
+    );
+  }
+}
+
+function followProviderAuthOwner(): void {
+  if (stopFollowing || !selectDaemonProviderAuth()) return;
+  stopFollowing = followProviderAuthEventsOnDaemon({
+    onItem: (item) => acceptSnapshot(item.snapshot, item.transition),
+    onDetached: () => {
+      generation += 1;
+      ownerInSync = false;
+    },
+    onAttached: () => {
+      const attached = generation;
+      const sentAt = ++contacts;
+      void readProviderAuthStateOnDaemon()
+        .then((snapshot) => {
+          if (attached === generation)
+            acceptSnapshot(snapshot, undefined, sentAt);
+        })
+        .catch(() => undefined);
+    },
+  });
+}
+
+async function observeOnOwner(
+  params: CoreProviderAuthObserveParams,
+  retirement?: Retirement,
+): Promise<CoreProviderAuthObserveResult> {
+  const { provider, kind, status } = params;
+  followProviderAuthOwner();
+  const follower = followers[provider];
+  const sentAt = ++contacts;
+  const attached = generation;
+  const positive = status?.authenticated === true && !status.probeFailed;
+  const explicit = positive && isExplicitSignIn(params);
+  if (positive) {
+    follower.signIn = sentAt;
+    follower.unrecorded = sentAt;
+    follower.signingIn += 1;
+  }
+  if (explicit) {
+    follower.explicitSignIn = sentAt;
+    follower.explicitSigningIn += 1;
+  }
+  follower.observations += 1;
+  // Kept past a lost reply, so a later delivery of its decision reuses it.
+  if (retirement) follower.retirements.set(sentAt, retirement);
+  let replied = false;
+  try {
+    const result = await observeProviderAuthOnDaemon({
+      ...params,
+      order: { source: observationSource, sequence: sentAt },
+    });
+    // A reply can outlive its stream. Never use an old connection to replace
+    // a newer epoch or to restore confidence after a detach.
+    if (
+      attached === generation ||
+      (ownerInSync && result.snapshot.epoch === latest?.epoch)
+    ) {
+      acceptSnapshot(result.snapshot, result.transition);
+      if (
+        follower.unrecorded !== undefined &&
+        sentAt >= follower.unrecorded &&
+        result.transition.outcome !== 'superseded' &&
+        (positive ||
+          (kind === 'probe' && !status?.probeFailed && !follower.signingIn))
+      )
+        follower.unrecorded = undefined;
+    }
+    replied = true;
+    return result;
+  } catch (error) {
+    if (attached === generation) ownerInSync = false;
+    throw error;
+  } finally {
+    if (positive) follower.signingIn -= 1;
+    if (explicit) follower.explicitSigningIn -= 1;
+    follower.observations -= 1;
+    if (!follower.observations) {
+      follower.resume?.();
+      follower.resume = undefined;
+      follower.deferred = undefined;
+    }
+    if (!follower.signingIn)
+      for (const resolve of follower.settled.splice(0)) resolve();
+    await follower.tail;
+    // A reply means the owner's delivery is the only one; nothing to share.
+    if (replied) follower.retirements.delete(sentAt);
+  }
+}
+
+/** Resolves once no sign-in is in flight and its effects have been applied. */
+async function signInsSettled(provider: AuthObservedProvider): Promise<void> {
+  const follower = followers[provider];
+  while (follower.signingIn > 0 || follower.tail) {
+    if (follower.signingIn > 0)
+      await new Promise<void>((resolve) => follower.settled.push(resolve));
+    else await follower.tail?.catch(() => undefined);
+  }
+}
+
+/**
+ * The answer for a probe a newer sign-in superseded: once that sign-in has
+ * settled the owner's state is the answer, not "couldn't verify".
+ */
+async function supersededProbeAnswer(
+  provider: AuthObservedProvider,
+  started: number | undefined,
+  fallback: AgentProviderAuthStatus,
+): Promise<AgentProviderAuthStatus> {
+  if (started === undefined || !probeSuperseded(provider, started, false))
+    return fallback;
+  await signInsSettled(provider);
+  return currentProbeAnswer(provider, fallback);
+}
+
+/**
+ * A sign-in the user just made through the app. Only another explicit sign-in
+ * may supersede it; a routine check that confirmed the same account first
+ * must not swallow its transition and session interrupt.
+ */
+function isExplicitSignIn(params: CoreProviderAuthObserveParams): boolean {
+  return (
+    params.status?.authenticated === true &&
+    !params.status.probeFailed &&
+    (params.forceInvalidation || params.explicitInvalidationApplied)
+  );
+}
+
+/** True when a sign-in newer than this probe's start was sent to the owner. */
+function probeSuperseded(
+  provider: AuthObservedProvider,
+  started: number,
+  explicit: boolean,
+): boolean {
+  const follower = followers[provider];
+  return explicit
+    ? started < follower.explicitSignIn || follower.explicitSigningIn > 0
+    : started < follower.signIn || follower.signingIn > 0;
+}
+
+/** The answer while the owner can't record a probe: unknown, never signed out. */
+function ownerUnavailableStatus(label: string): AgentProviderAuthStatus {
+  return {
+    authenticated: false,
+    accountLabel: null,
+    detail: null,
+    error: `Could not verify ${label} authentication.`,
+    probeFailed: true,
+  };
+}
+
+/** The status's own fields only, so the owner's strict schema accepts it. */
+function wireStatus(status: AgentProviderAuthStatus): CoreProviderAuthStatus {
+  const wire: CoreProviderAuthStatus = {
+    authenticated: status.authenticated,
+    accountLabel: status.accountLabel,
+    detail: status.detail,
+    error: status.error,
+  };
+  if (status.accountEmail !== undefined)
+    wire.accountEmail = status.accountEmail;
+  if (status.planType !== undefined) wire.planType = status.planType;
+  if (status.workspaceName !== undefined)
+    wire.workspaceName = status.workspaceName;
+  if (status.accountKind !== undefined) wire.accountKind = status.accountKind;
+  if (status.authFingerprint !== undefined)
+    wire.authFingerprint = status.authFingerprint;
+  if (status.probeFailed !== undefined) wire.probeFailed = status.probeFailed;
+  if (status.userSuppliedCredential !== undefined)
+    wire.userSuppliedCredential = status.userSuppliedCredential;
+  if (status.probeRetryable !== undefined)
+    wire.probeRetryable = status.probeRetryable;
+  return wire;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -461,6 +902,8 @@ export function fingerprintCodexRecoveryIdentity(
   return `credential:${status.accountKind ?? 'unknown'}:${credentialRevision}`;
 }
 
+const invalidationInFlight = new Map<AuthObservedProvider, Promise<void>>();
+
 async function enqueueProviderInvalidation(
   provider: AuthObservedProvider,
   reason: string,
@@ -494,128 +937,27 @@ async function enqueueProviderInvalidation(
   }
 }
 
-export async function observeProviderAuthStatus(
-  observation: ProviderAuthObservation,
-  reason: string,
-): Promise<void> {
-  if (observation.confidence === 'unknown') {
-    pendingConfirmedFingerprints.delete(observation.provider);
-    return;
-  }
-
-  const fingerprint =
-    observation.fingerprint ?? fingerprintStatus(observation.status);
-  const previous = lastConfirmedFingerprints.get(observation.provider);
-  if (previous === undefined) {
-    lastConfirmedFingerprints.set(observation.provider, fingerprint);
-    pendingConfirmedFingerprints.delete(observation.provider);
-    // An in-app sign-in can be the first confirmed check of this launch; the
-    // Codex auth terminal applies its transition before probing.
-    notifyConfirmedProviderAuth(
-      observation.provider,
-      observation.status,
-      fingerprint,
-      observation.forceInvalidation === true ||
-        observation.explicitInvalidationApplied === true
-        ? 'in_app'
-        : 'at_startup',
-    );
-    if (
-      observation.forceInvalidation === true ||
-      providersWithUnknownSessionBaseline.delete(observation.provider)
-    ) {
-      await enqueueProviderInvalidation(
-        observation.provider,
-        reason,
-        observation.forceInvalidation === true ? 'interrupt' : 'preserve',
-      );
-    }
-    return;
-  }
-
-  if (
-    observation.forceInvalidation === true ||
-    observation.explicitInvalidationApplied === true
-  ) {
-    lastConfirmedFingerprints.set(observation.provider, fingerprint);
-    pendingConfirmedFingerprints.delete(observation.provider);
-    logMainProcessInfo(
-      `provider-auth: applying explicit ${observation.provider} auth transition (${reason})`,
-    );
-    if (previous !== fingerprint)
-      notifyConfirmedProviderAuth(
-        observation.provider,
-        observation.status,
-        fingerprint,
-        'in_app',
-      );
-    if (observation.explicitInvalidationApplied !== true) {
-      await enqueueProviderInvalidation(
-        observation.provider,
-        reason,
-        'interrupt',
-      );
-    }
-    return;
-  }
-
-  if (previous === fingerprint) {
-    pendingConfirmedFingerprints.delete(observation.provider);
-    return;
-  }
-
-  if (pendingConfirmedFingerprints.get(observation.provider) !== fingerprint) {
-    pendingConfirmedFingerprints.set(observation.provider, fingerprint);
-    logMainProcessWarn(
-      `provider-auth: observed possible ${observation.provider} auth transition; awaiting confirmation (${reason})`,
-    );
-    return;
-  }
-
-  lastConfirmedFingerprints.set(observation.provider, fingerprint);
-  pendingConfirmedFingerprints.delete(observation.provider);
-  logMainProcessInfo(
-    `provider-auth: confirmed passive ${observation.provider} auth transition; preserving active turns (${reason})`,
-  );
-  notifyConfirmedProviderAuth(
-    observation.provider,
-    observation.status,
-    fingerprint,
-    'external_change',
-  );
-  await enqueueProviderInvalidation(observation.provider, reason, 'preserve');
-}
-
 export function resetProviderAuthStateForTests(): void {
-  lastConfirmedFingerprints.clear();
-  pendingConfirmedFingerprints.clear();
+  stopFollowing?.();
+  stopFollowing = null;
+  latest = null;
+  generation += 1;
+  for (const provider of PROVIDERS) followers[provider] = newFollower();
+  hydratedSignIns.clear();
+  ownerInSync = false;
   confirmedProviderAuthListeners.clear();
-  lastConfirmedSignedInEvents.clear();
   invalidationInFlight.clear();
-  providersWithUnknownSessionBaseline.clear();
-  indeterminateBaselineAtMs.clear();
-  claudeAuthStatusCache = null;
   claudeAuthStatusRefresh = null;
-  lastConfirmedClaudeAuthStatus = null;
-  codexAuthStatusCache = null;
   codexAuthStatusRefresh = null;
-  lastConfirmedCodexAuthStatus = null;
   lastNativeAuthFailureReprobeAtMs.clear();
-}
-
-export function markProviderAuthSessionCreatedWithoutBaseline(
-  provider: AuthObservedProvider,
-): void {
-  if (!lastConfirmedFingerprints.has(provider)) {
-    providersWithUnknownSessionBaseline.add(provider);
-  }
 }
 
 export async function ensureProviderAuthBaselineForSession(
   provider: AuthObservedProvider,
   reason: string,
 ): Promise<boolean> {
-  if (lastConfirmedFingerprints.has(provider)) {
+  const state = mirrorState(provider);
+  if (state?.confirmedFingerprint) {
     return true;
   }
 
@@ -633,56 +975,59 @@ export async function ensureProviderAuthBaselineForSession(
   // the steady-state cost drops to at most one probe per TTL. The `catch` path
   // below deliberately does NOT take this cooldown: a thrown probe is genuinely
   // transient and should be retried on the next session check.
-  const indeterminateAtMs = indeterminateBaselineAtMs.get(provider);
+  const indeterminateAtMs = state?.indeterminateBaselineAtMs ?? null;
   if (
-    indeterminateAtMs !== undefined &&
+    indeterminateAtMs !== null &&
     Date.now() - indeterminateAtMs < INDETERMINATE_BASELINE_RETRY_TTL_MS
   ) {
     return false;
   }
+  // Without the owner nothing can be recorded, so no baseline exists; the
+  // owner hears of this session on the next contact.
+  if (!selectDaemonProviderAuth()) {
+    followers[provider].reportPending = true;
+    return false;
+  }
 
   try {
+    const started = ++contacts;
     const status =
       provider === 'claude'
         ? await checkClaudeAuthStatus()
         : await checkCodexAuthStatus();
     // A *successful* probe can still be indeterminate (Codex custom
-    // `model_provider`). Apply the same rule as `checkCodexAuthStatusObserved`:
-    // never label an unknown `confirmed`, and never give it a fingerprint.
-    //
-    // (Note the fingerprint here was never a *wrong identity* — `fingerprintStatus`
-    // returns the literal `'unauthenticated'` for both an indeterminate and a
-    // confirmed logout. The defect being fixed is the `confidence` label.)
+    // `model_provider`): the owner never labels it confirmed, records no
+    // fingerprint, marks the session as created without a baseline (so a
+    // later real login still invalidates it) and stamps the cooldown above.
     const indeterminate = status.probeFailed === true;
-    await observeProviderAuthStatus(
-      {
-        provider,
-        status,
-        confidence: indeterminate ? 'unknown' : 'confirmed',
-        fingerprint: indeterminate
-          ? null
-          : provider === 'codex'
-            ? fingerprintCodexAuthStatus(status)
-            : fingerprintStatus(status),
-      },
+    if (started < followers[provider].signIn || followers[provider].signingIn)
+      return Boolean(mirrorState(provider)?.confirmedFingerprint);
+    const baseline = await observeOnOwner({
+      provider,
+      kind: 'baseline',
       reason,
-    );
-    if (indeterminate) {
-      // `observeProviderAuthStatus` short-circuits on `'unknown'` and records
-      // NOTHING, so no baseline exists. Without this marker a later real login
-      // seeds the fingerprint as a first observation (`previous === undefined`),
-      // enqueues no invalidation, and the live session keeps running against the
-      // pre-login state. This is the same "session created without a baseline"
-      // situation the `catch` path below handles, so it takes the same escape
-      // hatch — reached via a successful-but-unknown probe rather than a throw.
-      markProviderAuthSessionCreatedWithoutBaseline(provider);
-      indeterminateBaselineAtMs.set(provider, Date.now());
-      return false;
-    }
-    indeterminateBaselineAtMs.delete(provider);
-    return true;
+      status: wireStatus(status),
+      fingerprint: indeterminate
+        ? null
+        : provider === 'codex'
+          ? fingerprintCodexAuthStatus(status)
+          : fingerprintStatus(status),
+      forceInvalidation: false,
+      explicitInvalidationApplied: false,
+    });
+    return !indeterminate && baseline.transition.outcome !== 'superseded';
   } catch {
-    markProviderAuthSessionCreatedWithoutBaseline(provider);
+    await observeOnOwner({
+      provider,
+      kind: 'baseline_failed',
+      reason,
+      status: null,
+      fingerprint: null,
+      forceInvalidation: false,
+      explicitInvalidationApplied: false,
+    }).catch(() => {
+      followers[provider].reportPending = true;
+    });
     return false;
   }
 }
@@ -847,27 +1192,138 @@ export async function checkClaudeAuthStatus(): Promise<AgentProviderAuthStatus> 
   );
 }
 
+/**
+ * Recheck the mirror after awaiting a shared refresh. A superseded refresh
+ * answers unknown, so the owner's current state wins whenever it is in sync;
+ * the failure stands only when there is no trusted state to answer with.
+ */
+function currentProbeAnswer(
+  provider: AuthObservedProvider,
+  answer: AgentProviderAuthStatus,
+): AgentProviderAuthStatus {
+  const cache = mirrorCache(provider);
+  if (cache && mirrorCurrent(provider)) return cache.status;
+  if (answer.probeFailed) return answer;
+  return ownerUnavailableStatus(provider === 'claude' ? 'Claude' : 'Codex');
+}
+
+async function observeProbe(
+  params: CoreProviderAuthObserveParams,
+  started: number,
+): Promise<boolean> {
+  // The account can change both while the provider answers and while
+  // transport acquires its connection. Fence both sides of that wait.
+  if (probeSuperseded(params.provider, started, isExplicitSignIn(params)))
+    return false;
+  // Keyed to this observation: a lost reply's fallback and the owner's own
+  // delivery of the same revision (stream or reconnect read) share it.
+  const retirement: Retirement | undefined = params.forceInvalidation
+    ? { reason: params.reason }
+    : undefined;
+  try {
+    const result = await observeOnOwner(params, retirement);
+    if (result.transition.outcome === 'superseded') return false;
+    if (params.status?.probeFailed) return true;
+    const cache = mirrorCache(params.provider);
+    return (
+      mirrorCurrent(params.provider) &&
+      result.snapshot.epoch === latest?.epoch &&
+      cache?.status.authenticated === params.status?.authenticated &&
+      !cache?.status.probeFailed &&
+      cache?.status.accountEmail === params.status?.accountEmail &&
+      cache?.status.authFingerprint === params.status?.authFingerprint
+    );
+  } catch (error) {
+    if (!(error instanceof ProviderAuthOwnerUnavailableError)) throw error;
+    if (retirement) await retireOnce(params.provider, retirement);
+    return false;
+  }
+}
+
+/**
+ * Record a thrown probe on the owner. The owner keeps the last *confirmed*
+ * status (authenticated/identity/plan) flagged `probeFailed` when one exists,
+ * and the cold failure otherwise; it retains from the last confirmed status,
+ * not the working cache, so a second consecutive failure keeps the identity.
+ */
+async function recordProbeFailure(
+  provider: AuthObservedProvider,
+  reason: string,
+  failureStatus: AgentProviderAuthStatus,
+  error: unknown,
+  started: number | undefined,
+): Promise<AgentProviderAuthStatus> {
+  // A probe that started before a newer sign-in says nothing about the new
+  // account: recording it would mark that verified account inconclusive. A
+  // failure that started after the sign-in was sent is newer, so it stands.
+  if (started !== undefined && started < followers[provider].signIn) {
+    recordProviderAuthProbeFailure(
+      provider,
+      error,
+      mirrorState(provider)?.lastConfirmedStatus != null,
+    );
+    return supersededProbeAnswer(provider, started, failureStatus);
+  }
+  let result: CoreProviderAuthObserveResult | null = null;
+  try {
+    result = await observeOnOwner({
+      provider,
+      kind: 'probe_failed',
+      reason,
+      status: wireStatus(failureStatus),
+      fingerprint: null,
+      forceInvalidation: false,
+      explicitInvalidationApplied: false,
+    });
+  } catch {
+    // Unrecorded: the cold failure is still unknown, never signed out.
+  }
+  recordProviderAuthProbeFailure(
+    provider,
+    error,
+    result?.snapshot.providers[provider].lastConfirmedStatus != null,
+  );
+  // A sign-in sent while the owner call was out is newer than this failure:
+  // answer with the settled state, as a failure skipped up front would.
+  return supersededProbeAnswer(
+    provider,
+    started,
+    result?.status ?? failureStatus,
+  );
+}
+
 export async function checkClaudeAuthStatusObserved(
   reason: string,
   options: { forceAuthenticatedInvalidation?: boolean } = {},
 ): Promise<AgentProviderAuthStatus> {
+  const force = options.forceAuthenticatedInvalidation === true;
+  // With no owner to record it, a routine check answers unknown unprobed.
+  if (!force && !selectDaemonProviderAuth())
+    return ownerUnavailableStatus('Claude');
+  let started: number | undefined;
   try {
+    started = ++contacts;
     const status = await checkClaudeAuthStatus();
-    await observeProviderAuthStatus(
+    const recorded = await observeProbe(
       {
         provider: 'claude',
-        status,
-        confidence: 'confirmed',
+        kind: 'probe',
+        reason,
+        status: wireStatus(status),
         fingerprint: fingerprintStatus(status),
-        forceInvalidation:
-          options.forceAuthenticatedInvalidation === true &&
-          status.authenticated,
+        forceInvalidation: force && status.authenticated,
+        explicitInvalidationApplied: false,
       },
-      reason,
+      started,
     );
-    claudeAuthStatusCache = { status, checkedAtMs: Date.now() };
-    lastConfirmedClaudeAuthStatus = status;
-    return status;
+    // An unrecorded routine answer is unknown: never a sign-out to route on.
+    return recorded || (force && status.authenticated)
+      ? status
+      : await supersededProbeAnswer(
+          'claude',
+          started,
+          ownerUnavailableStatus('Claude'),
+        );
   } catch (error: unknown) {
     // The probe itself failed — this is NOT a confirmed logout. Mark it
     // `probeFailed` so no consumer reads `authenticated: false` as signed out.
@@ -890,30 +1346,7 @@ export async function checkClaudeAuthStatusObserved(
         : 'Could not verify Claude authentication.',
       probeFailed: true,
     };
-    await observeProviderAuthStatus(
-      {
-        provider: 'claude',
-        status: failureStatus,
-        confidence: 'unknown',
-        fingerprint: null,
-      },
-      reason,
-    );
-    // Preserve the last *confirmed* status (authenticated/identity/plan) when
-    // one exists, flagged `probeFailed`; otherwise cache the cold failure.
-    // Retain from `lastConfirmedClaudeAuthStatus` (only ever written on a
-    // successful probe) rather than the working cache — the cache is already
-    // `probeFailed` after the first failure, so reading it here would blank out
-    // the identity on the SECOND consecutive failure. Reading the dedicated
-    // confirmed status keeps the identity across an arbitrarily long outage.
-    const retained = lastConfirmedClaudeAuthStatus;
-    const retainedConfirmed = retained != null;
-    const cacheStatus: AgentProviderAuthStatus = retainedConfirmed
-      ? { ...retained, probeFailed: true }
-      : failureStatus;
-    claudeAuthStatusCache = { status: cacheStatus, checkedAtMs: Date.now() };
-    recordProviderAuthProbeFailure('claude', error, retainedConfirmed);
-    return cacheStatus;
+    return recordProbeFailure('claude', reason, failureStatus, error, started);
   }
 }
 
@@ -925,7 +1358,14 @@ export async function getCachedClaudeAuthStatusObserved(
     maxAgeMs?: number;
   } = {},
 ): Promise<AgentProviderAuthStatus> {
+  // With no owner the mirror may be stale: unknown, never a cached sign-out.
+  if (
+    options.forceAuthenticatedInvalidation !== true &&
+    !selectDaemonProviderAuth()
+  )
+    return ownerUnavailableStatus('Claude');
   const baseMaxAgeMs = options.maxAgeMs ?? CLAUDE_AUTH_STATUS_CACHE_TTL_MS;
+  const claudeAuthStatusCache = mirrorCache('claude');
   const maxAgeMs =
     claudeAuthStatusCache?.status.probeFailed === true
       ? Math.min(baseMaxAgeMs, PROBE_FAILURE_TTL_MS)
@@ -933,13 +1373,17 @@ export async function getCachedClaudeAuthStatusObserved(
   if (
     options.forceRefresh !== true &&
     claudeAuthStatusCache &&
+    // A cached sign-out may be stale while the mirror is out of sync.
+    (claudeAuthStatusCache.status.authenticated || mirrorCurrent('claude')) &&
     Date.now() - claudeAuthStatusCache.checkedAtMs <= maxAgeMs
   ) {
     return claudeAuthStatusCache.status;
   }
 
+  if (options.forceAuthenticatedInvalidation)
+    return checkClaudeAuthStatusObserved(reason, options);
   if (claudeAuthStatusRefresh) {
-    return claudeAuthStatusRefresh;
+    return currentProbeAnswer('claude', await claudeAuthStatusRefresh);
   }
 
   claudeAuthStatusRefresh = checkClaudeAuthStatusObserved(reason, {
@@ -947,7 +1391,7 @@ export async function getCachedClaudeAuthStatusObserved(
   }).finally(() => {
     claudeAuthStatusRefresh = null;
   });
-  return claudeAuthStatusRefresh;
+  return currentProbeAnswer('claude', await claudeAuthStatusRefresh);
 }
 
 function codexAccountToAuthStatus(
@@ -1089,38 +1533,43 @@ export function verifiedCodexAccountStatus(
   return { ...status, authFingerprint: fingerprint };
 }
 
-/** The managed lease has already applied invalidation; commit without yielding. */
-export function commitVerifiedCodexAccount(
+/**
+ * Record a managed sign-in the runtime's login lease verified; the lease has
+ * already interrupted the old account's sessions. The owner records it as an
+ * explicit transition. If the owner can't record it the sign-in still stands:
+ * nothing is recorded, and the next probe confirms the new account.
+ */
+export async function commitVerifiedCodexAccount(
   verified: AgentProviderAuthStatus,
-): AgentProviderAuthStatus {
+): Promise<AgentProviderAuthStatus> {
   const fingerprint =
     verified.authFingerprint ?? fingerprintCodexAuthStatus(verified);
-  const previous = lastConfirmedFingerprints.get('codex');
-  lastConfirmedFingerprints.set('codex', fingerprint);
-  pendingConfirmedFingerprints.delete('codex');
-  logMainProcessInfo(
-    'provider-auth: applying explicit codex auth transition (managed-login)',
-  );
-  codexAuthStatusCache = { status: verified, checkedAtMs: Date.now() };
-  lastConfirmedCodexAuthStatus = verified;
-  invalidateCodexSpeedCatalog('auth-transition');
-  if (previous !== fingerprint)
-    notifyConfirmedProviderAuth('codex', verified, fingerprint, 'in_app');
+  try {
+    await observeOnOwner({
+      provider: 'codex',
+      kind: 'managed_commit',
+      reason: 'managed-login',
+      status: wireStatus(verified),
+      fingerprint,
+      forceInvalidation: false,
+      explicitInvalidationApplied: true,
+    });
+  } catch (error) {
+    // The verified sign-in stands either way; the next probe records it.
+    logMainProcessWarn(
+      'provider-auth: managed codex sign-in not recorded',
+      error instanceof Error ? error.message : String(error),
+    );
+  } finally {
+    invalidateCodexSpeedCatalog('auth-transition');
+  }
   return verified;
 }
 
-export function acceptVerifiedCodexAccount(
+export async function acceptVerifiedCodexAccount(
   response: unknown,
 ): Promise<AgentProviderAuthStatus> {
-  try {
-    return Promise.resolve(
-      commitVerifiedCodexAccount(verifiedCodexAccountStatus(response)),
-    );
-  } catch (error) {
-    return Promise.reject(
-      error instanceof Error ? error : new Error(String(error)),
-    );
-  }
+  return commitVerifiedCodexAccount(verifiedCodexAccountStatus(response));
 }
 
 export async function checkCodexAuthStatusObserved(
@@ -1136,6 +1585,7 @@ export async function checkCodexAuthStatusObserved(
   } = {},
 ): Promise<AgentProviderAuthStatus> {
   let explicitInvalidationApplied = false;
+  let started: number | undefined;
   try {
     if (
       options.prepareExplicitTransitionBeforeProbe === true &&
@@ -1150,13 +1600,19 @@ export async function checkCodexAuthStatusObserved(
       // the previous account; start over now that they are gone.
       invalidateCodexSpeedCatalog('auth-transition');
     }
+    // With no owner to record it, a routine check answers unknown unprobed.
+    if (
+      options.forceAuthenticatedInvalidation !== true &&
+      !selectDaemonProviderAuth()
+    )
+      return ownerUnavailableStatus('Codex');
+    started = ++contacts;
     const status = await checkCodexAuthStatus();
     // A *successful* `account/read` can still be indeterminate — see
-    // `codexAccountToAuthStatus`. Such a status must be observed with the same
-    // confidence as a thrown probe: not `confirmed`, no fingerprint (so it
-    // never reads as an account transition), and it must NOT overwrite
-    // `lastConfirmedCodexAuthStatus`, which exists to preserve the last
-    // genuinely confirmed identity across inconclusive reads.
+    // `codexAccountToAuthStatus`. The owner observes such a status with the
+    // same confidence as a thrown probe: not `confirmed`, no fingerprint (so
+    // it never reads as an account transition), and it never overwrites the
+    // last genuinely confirmed identity kept across inconclusive reads.
     const indeterminate = status.probeFailed === true;
     const fingerprint = indeterminate
       ? null
@@ -1165,11 +1621,12 @@ export async function checkCodexAuthStatusObserved(
       ...status,
       authFingerprint: fingerprint,
     };
-    await observeProviderAuthStatus(
+    const recorded = await observeProbe(
       {
         provider: 'codex',
-        status: rendererStatus,
-        confidence: indeterminate ? 'unknown' : 'confirmed',
+        kind: 'probe',
+        reason,
+        status: wireStatus(rendererStatus),
         fingerprint,
         forceInvalidation:
           !explicitInvalidationApplied &&
@@ -1177,12 +1634,18 @@ export async function checkCodexAuthStatusObserved(
           status.authenticated,
         explicitInvalidationApplied,
       },
-      reason,
+      started,
     );
-    codexAuthStatusCache = { status: rendererStatus, checkedAtMs: Date.now() };
-    if (!indeterminate) {
-      lastConfirmedCodexAuthStatus = rendererStatus;
-    }
+    // An unrecorded routine answer is unknown: never a sign-out to route on.
+    if (
+      !recorded &&
+      (!status.authenticated || options.forceAuthenticatedInvalidation !== true)
+    )
+      return await supersededProbeAnswer(
+        'codex',
+        started,
+        ownerUnavailableStatus('Codex'),
+      );
     return rendererStatus;
   } catch (error: unknown) {
     // The probe itself failed — treat as unknown, never a confirmed logout.
@@ -1200,28 +1663,7 @@ export async function checkCodexAuthStatusObserved(
         : 'Could not verify Codex authentication.',
       probeFailed: true,
     };
-    await observeProviderAuthStatus(
-      {
-        provider: 'codex',
-        status: failureStatus,
-        confidence: 'unknown',
-        fingerprint: null,
-      },
-      reason,
-    );
-    // Preserve the last *confirmed* status when one exists, flagged
-    // `probeFailed`; otherwise cache the cold failure. Retain from
-    // `lastConfirmedCodexAuthStatus` (written only on a successful probe) so a
-    // second consecutive failure does not blank out the identity — see the
-    // Claude path for the full rationale.
-    const retained = lastConfirmedCodexAuthStatus;
-    const retainedConfirmed = retained != null;
-    const cacheStatus: AgentProviderAuthStatus = retainedConfirmed
-      ? { ...retained, probeFailed: true }
-      : failureStatus;
-    codexAuthStatusCache = { status: cacheStatus, checkedAtMs: Date.now() };
-    recordProviderAuthProbeFailure('codex', error, retainedConfirmed);
-    return cacheStatus;
+    return recordProbeFailure('codex', reason, failureStatus, error, started);
   }
 }
 
@@ -1240,7 +1682,14 @@ export async function getCachedCodexAuthStatusObserved(
     maxAgeMs?: number;
   } = {},
 ): Promise<AgentProviderAuthStatus> {
+  // With no owner the mirror may be stale: unknown, never a cached sign-out.
+  if (
+    options.forceAuthenticatedInvalidation !== true &&
+    !selectDaemonProviderAuth()
+  )
+    return ownerUnavailableStatus('Codex');
   const baseMaxAgeMs = options.maxAgeMs ?? CODEX_AUTH_STATUS_CACHE_TTL_MS;
+  const codexAuthStatusCache = mirrorCache('codex');
   // Shorten the TTL to retry a FAILED probe soon — but only when retrying could
   // change the answer. A stable unknown (`probeRetryable: false`, i.e. a custom
   // `model_provider` account) keeps the normal TTL; clamping it would poll ~10x
@@ -1253,13 +1702,17 @@ export async function getCachedCodexAuthStatusObserved(
   if (
     options.forceRefresh !== true &&
     codexAuthStatusCache &&
+    // A cached sign-out may be stale while the mirror is out of sync.
+    (codexAuthStatusCache.status.authenticated || mirrorCurrent('codex')) &&
     Date.now() - codexAuthStatusCache.checkedAtMs <= maxAgeMs
   ) {
     return codexAuthStatusCache.status;
   }
 
+  if (options.forceAuthenticatedInvalidation)
+    return checkCodexAuthStatusObserved(reason, options);
   if (codexAuthStatusRefresh) {
-    return codexAuthStatusRefresh;
+    return currentProbeAnswer('codex', await codexAuthStatusRefresh);
   }
 
   codexAuthStatusRefresh = checkCodexAuthStatusObserved(reason, {
@@ -1267,7 +1720,7 @@ export async function getCachedCodexAuthStatusObserved(
   }).finally(() => {
     codexAuthStatusRefresh = null;
   });
-  return codexAuthStatusRefresh;
+  return currentProbeAnswer('codex', await codexAuthStatusRefresh);
 }
 
 /**
@@ -1386,7 +1839,7 @@ export function refreshProviderAuthAfterNativeFailure(
 
 /**
  * Cheap, synchronous projection of native provider availability for the Portal
- * chat-summary entity (CAN-1217). Reads ONLY the module-level caches — never
+ * chat-summary entity (CAN-1217). Reads ONLY the daemon-fed mirror — never
  * spawns a probe — so it is safe to call on every chat-summary projection. A
  * provider key is set to the LAST OBSERVED `authenticated` value whenever a
  * cache entry exists (the TTL is intentionally NOT enforced here — a stale
@@ -1397,19 +1850,17 @@ export function refreshProviderAuthAfterNativeFailure(
  */
 export function peekProviderNativeAuthAvailability(): RemoteControlChatProviderAvailability {
   const availability: RemoteControlChatProviderAvailability = { ollama: true };
-  // A `probeFailed` status is "unknown", not signed-out: omit the key (like a
-  // cold cache) so Portal availability never asserts signed-out from a blip.
-  if (
-    claudeAuthStatusCache &&
-    claudeAuthStatusCache.status.probeFailed !== true
-  ) {
-    availability.claude = claudeAuthStatusCache.status.authenticated;
-  }
-  if (
-    codexAuthStatusCache &&
-    codexAuthStatusCache.status.probeFailed !== true
-  ) {
-    availability.codex = codexAuthStatusCache.status.authenticated;
+  for (const provider of PROVIDERS) {
+    const cache = mirrorCache(provider);
+    // A `probeFailed` status is "unknown", not signed-out: omit the key (like a
+    // cold cache) so Portal availability never asserts signed-out from a blip.
+    // A sign-out read while out of sync with the owner may be stale too.
+    if (
+      cache &&
+      cache.status.probeFailed !== true &&
+      (cache.status.authenticated || mirrorCurrent(provider))
+    )
+      availability[provider] = cache.status.authenticated;
   }
   return availability;
 }
@@ -1427,6 +1878,7 @@ export function peekProviderNativeAuthAvailability(): RemoteControlChatProviderA
  * subscription on the same answer ({@link isProviderNativelyAuthenticated}).
  */
 export function peekClaudeAuthInconclusiveWithoutSignIn(): boolean {
+  const claudeAuthStatusCache = mirrorCache('claude');
   return (
     claudeAuthStatusCache !== null &&
     claudeAuthStatusCache.status.probeFailed === true &&
@@ -1487,19 +1939,19 @@ export function peekRemoteControlProviderAvailability(
 export function peekFreshProviderNativeAuthAvailability(): RemoteControlChatProviderAvailability {
   const availability: RemoteControlChatProviderAvailability = { ollama: true };
   const now = Date.now();
-  if (
-    claudeAuthStatusCache &&
-    claudeAuthStatusCache.status.probeFailed !== true &&
-    now - claudeAuthStatusCache.checkedAtMs <= CLAUDE_AUTH_STATUS_CACHE_TTL_MS
-  ) {
-    availability.claude = claudeAuthStatusCache.status.authenticated;
-  }
-  if (
-    codexAuthStatusCache &&
-    codexAuthStatusCache.status.probeFailed !== true &&
-    now - codexAuthStatusCache.checkedAtMs <= CODEX_AUTH_STATUS_CACHE_TTL_MS
-  ) {
-    availability.codex = codexAuthStatusCache.status.authenticated;
+  for (const provider of PROVIDERS) {
+    const cache = mirrorCache(provider);
+    const ttlMs =
+      provider === 'claude'
+        ? CLAUDE_AUTH_STATUS_CACHE_TTL_MS
+        : CODEX_AUTH_STATUS_CACHE_TTL_MS;
+    if (
+      cache &&
+      cache.status.probeFailed !== true &&
+      now - cache.checkedAtMs <= ttlMs &&
+      (cache.status.authenticated || mirrorCurrent(provider))
+    )
+      availability[provider] = cache.status.authenticated;
   }
   return availability;
 }
@@ -1544,8 +1996,7 @@ export interface ProviderAccountIdentity {
 export function peekProviderAccountIdentity(
   provider: AuthObservedProvider,
 ): ProviderAccountIdentity | null {
-  const cache =
-    provider === 'claude' ? claudeAuthStatusCache : codexAuthStatusCache;
+  const cache = mirrorCache(provider);
   if (!cache) {
     return null;
   }
@@ -1564,8 +2015,7 @@ export function peekProviderAccountIdentity(
 export function peekUsageResumeAuthProbeFailed(
   provider: AuthObservedProvider,
 ): boolean {
-  const cache =
-    provider === 'claude' ? claudeAuthStatusCache : codexAuthStatusCache;
+  const cache = mirrorCache(provider);
   return cache?.status.probeFailed === true;
 }
 
@@ -1585,8 +2035,7 @@ export type ProviderBillingAccountKind = NonNullable<
 export function peekProviderBillingAccountKind(
   provider: AuthObservedProvider,
 ): ProviderBillingAccountKind {
-  const cache =
-    provider === 'claude' ? claudeAuthStatusCache : codexAuthStatusCache;
+  const cache = mirrorCache(provider);
   if (!cache || !cache.status.authenticated) {
     return 'unknown';
   }
@@ -1714,8 +2163,7 @@ export async function isProviderNativelyAuthenticatedForRouting(
   provider: Extract<AgentProviderType, 'claude' | 'codex'>,
   reason: string,
 ): Promise<boolean> {
-  const cache =
-    provider === 'claude' ? claudeAuthStatusCache : codexAuthStatusCache;
+  const cache = mirrorCache(provider);
   if (
     cache &&
     cache.status.probeFailed !== true &&

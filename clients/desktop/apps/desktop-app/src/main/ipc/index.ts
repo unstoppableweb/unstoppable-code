@@ -49,7 +49,6 @@ import { registerSlackInterestTermsHandlers } from './slack-interest-terms';
 import { registerCostHandlers } from './cost';
 import { registerWorkspaceHandlers } from './workspaces';
 import { registerLifecycleJournalHandlers } from './lifecycle-journal';
-import { registerBundleHandlers } from './bundles';
 import { registerCollectionHandlers } from '../collections/collection-handlers';
 import { registerChatHandlers } from './chat';
 import { registerChatProjectHandlers } from './chat-projects';
@@ -201,7 +200,6 @@ export interface WindowAccessors {
   /** Renderers allowed to drive their own layers; the main renderer by default. */
   isOverlayLayerOpener?: OverlayLayerHandlerAccessors['isOverlayLayerOpener'];
   getAppAdvisorWindow: () => BrowserWindow | null;
-  openAppAdvisorApprovalsSettings: (sender: WebContents) => Promise<void>;
   openAppAdvisorWorkflowDraft: (
     sender: WebContents,
     botId: string,
@@ -362,7 +360,6 @@ export function registerAllIpcHandlers(
     queueSharedPlanSync(plan, 'diagram'),
   );
   registerWorktreeSummaryHandlers(getMainWindow);
-  registerBundleHandlers();
   registerCollectionHandlers();
   registerRepoHandlers(canopyRuntime);
   registerCloneJobHandlers();

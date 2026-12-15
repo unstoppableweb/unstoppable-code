@@ -1,25 +1,29 @@
 import type {
+  CanopyCallerDescriptor,
   CoworkFolderStatus,
   CoworkUnstartedSend,
 } from '@canopy/protocol/canopy-core';
-import { checkCoworkExternalFolder } from '../lib/cowork-folder-guard';
+import { readCoworkFolderCheckInDaemon } from '../lib/daemon-workspace-read-route';
 import { requireCoworkFolderProject } from '../lib/cowork-folder-project';
 import { validateId } from '../lib/validation';
 
-/** Host registry binding; the daemon does not yet own the Cowork path registry. */
+/**
+ * The folder check is core-daemon's (CAN-9912 L6): main forwards it on its
+ * own session and never answers it in process. The unstarted-send rollback
+ * stays here with the chat and Work Entry writers.
+ */
 export function createCoworkFolderAdapter(): {
-  'core.workspace.cowork.folder.check': (params: {
-    workspaceId: string;
-  }) => Promise<CoworkFolderStatus>;
+  'core.workspace.cowork.folder.check': (
+    params: { workspaceId: string },
+    context?: { readonly caller?: CanopyCallerDescriptor },
+  ) => Promise<CoworkFolderStatus>;
   'core.workspace.cowork.send.rollback': (
     params: CoworkUnstartedSend,
   ) => Promise<void>;
 } {
   return {
-    'core.workspace.cowork.folder.check': async ({ workspaceId }) => {
-      const canonical = await requireCoworkFolderProject(workspaceId);
-      return checkCoworkExternalFolder(canonical);
-    },
+    'core.workspace.cowork.folder.check': (params, context) =>
+      readCoworkFolderCheckInDaemon(params, context?.caller),
     'core.workspace.cowork.send.rollback': async (params) => {
       const workspaceId = await requireCoworkFolderProject(params.workspaceId);
       validateId(params.worktreeId, 'worktreeId');

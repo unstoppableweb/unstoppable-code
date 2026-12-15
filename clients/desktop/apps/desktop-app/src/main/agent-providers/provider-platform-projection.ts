@@ -29,13 +29,10 @@ export async function isProviderPlatformSupportedThroughWorker(
   providerId: WorkerAgentProviderId,
 ): Promise<boolean> {
   const params: WorkerAgentProviderPlatformGetParams = { scope: {} };
-  const result = await getProviderPlatformInDaemon(
-    params,
-    () =>
-      dispatcher.query('worker.agent.provider.platform.get', params, {
-        caller: { ...caller, grants: [WORKER_AGENT_GRANTS.read] },
-      }),
-    { caller },
+  const result = await getProviderPlatformInDaemon(params, () =>
+    dispatcher.query('worker.agent.provider.platform.get', params, {
+      caller: { ...caller, grants: [WORKER_AGENT_GRANTS.read] },
+    }),
   );
   return result.providerIds.includes(providerId);
 }

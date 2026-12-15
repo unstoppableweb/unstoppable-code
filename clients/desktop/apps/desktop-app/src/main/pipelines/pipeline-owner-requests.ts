@@ -54,6 +54,7 @@ import {
   type PipelineOwnerMcpDeps,
 } from './pipeline-owner-mcp';
 import { daemonPipelineOwnerGeneration } from './daemon-pipeline-owner';
+import { answerBotModeStep } from './bot-mode-step-port';
 import {
   createDesktopPipelineLedgerPort,
   isPipelineLedgerAttemptOpen,
@@ -898,6 +899,22 @@ export class PipelineOwnerRunContext {
           ),
         );
         return answer.success ? settled(answer.data) : failed(UNANSWERED);
+      }
+      case 'owner.pipeline.botModeStep': {
+        // The owner context is this app's record of the run, never the
+        // request's. The set is the request's: the daemon is the executor
+        // (it could skip asking at all), and its set is the step's own, with
+        // each parent's and a child workflow's author joined.
+        const answer = await answerBotModeStep(
+          action.step,
+          action.origins,
+          executionContext,
+        );
+        return settled({
+          kind: 'pipeline.botModeStep',
+          allowed: answer.allowed,
+          ...(!answer.allowed && { message: answer.message }),
+        });
       }
       default:
         return failed(NOT_THIS_RUN);

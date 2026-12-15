@@ -428,13 +428,13 @@ export function buildAgentWatcherCatalog<
     },
     {
       trigger: 'automation_run',
-      title: 'Automation run completion',
+      title: 'Scheduled run completion',
       targetKind: 'automation',
       setupTool: 'setup_watchers',
       requiredFields: ['automationId'],
       optionalFields: [],
       usageGuidance:
-        'Fires once per armed watcher when a run of the target automation reaches its outcome. Failed and skipped runs fire immediately with that status. A successful run fires when its dispatched chat turn ends or its dispatched pipeline reaches a terminal status; Orchestrator prompt dispatches still fire at dispatch; bot chat completion watches are separate. Use this exact setup shape: {"watchers":[{"trigger":"automation_run","target":{"kind":"automation","automationId":"..."}}]}. Automations are global to the user; discover ids with the automation.list / automation.get dispatch actions. The watcher is consumed on fire — re-arm it per run for recurring automations, or use the inline watchers field on the automation.create / automation.run_now dispatch actions to arm atomically with the automation. Unknown automation ids are rejected.',
+        'Fires once per armed watcher when a run of the target schedule reaches its outcome. Failed and skipped runs fire immediately with that status. A successful run fires when its dispatched chat turn ends or its dispatched pipeline reaches a terminal status; Orchestrator prompt dispatches still fire at dispatch; bot chat completion watches are separate. Use this exact setup shape: {"watchers":[{"trigger":"automation_run","target":{"kind":"automation","automationId":"..."}}]}. Schedules are global to the user; discover ids with the automation.list / automation.get dispatch actions. The watcher is consumed on fire — re-arm it per run for recurring schedules, or use the inline watchers field on the automation.create / automation.run_now dispatch actions to arm atomically with the schedule. Unknown schedule ids are rejected.',
       keywords: [
         'automation',
         'automations',

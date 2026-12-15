@@ -31,6 +31,8 @@ export function getDisplayBlockKey(
       return `automation:${block.timestamp}:${block.activityName ?? ''}`;
     case 'voice_turn':
       return `voice-turn:${block.sessionId}:${block.speaker}:${block.timestamp}`;
+    case 'live_share_comment':
+      return `live-share-comment:${block.commentId}`;
     case 'claude_terminal_sync_warning':
       return `claude-terminal-sync-warning:${block.timestamp}:${index}`;
     case 'account_proxy_switch':

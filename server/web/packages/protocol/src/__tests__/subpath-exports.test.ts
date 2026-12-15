@@ -19,7 +19,7 @@ import { TextDecoder, TextEncoder } from 'node:util';
  *
  * That is how `@canopy/protocol/llm-gateway` shipped unexported and stayed
  * green for weeks: nothing bundled it under real Node resolution until the
- * `build:worker:routing-backtest` esbuild target pulled
+ * since-removed `build:worker:routing-backtest` esbuild target pulled
  * `@canopy/agent-transcript` into the web image, and the staging deploy broke
  * with "The path ./llm-gateway is not exported by package @canopy/protocol".
  *
@@ -379,6 +379,7 @@ it('re-exports the same Git selection helpers from core-runtime/node and desktop
         import * as compatibility from '@canopy/desktop-shared/lib/git-executable.ts';
         const names = Object.keys(helpers).sort();
         assert.deepEqual(names, [
+          'GIT_ATTRIBUTE_SOURCE_MIN_VERSION',
           'LINUX_SYSTEM_GIT_PATH',
           'MAC_COMMAND_LINE_TOOLS_GIT_PATH',
           'MAC_HOMEBREW_GIT_PATHS',
@@ -388,8 +389,10 @@ it('re-exports the same Git selection helpers from core-runtime/node and desktop
           'getLinuxGitCandidates',
           'getMacGitCandidates',
           'getWindowsGitCandidates',
+          'gitVersionSupportsAttributeSource',
           'isMacGitShim',
           'parseGitVersion',
+          'parseGitVersionNumbers',
           'parseWhereExeOutput',
           'selectLinuxExplicitGitChoice',
           'shapeGitExecutableStatus',

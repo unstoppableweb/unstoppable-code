@@ -27,6 +27,7 @@
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { BotModeSchema } from '@canopy/protocol/bots/bot-mode';
+import { BotTriggerChangeSchema } from '@canopy/protocol/bots/bot-triggers';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type {
@@ -166,6 +167,12 @@ const saveRequestSchema = z.discriminatedUnion('kind', [
     botId: customBotId,
     kind: z.literal('botModeIntroSeen'),
   }),
+  // CAN-10216: one change to the Bot's triggers.
+  z.strictObject({
+    botId: customBotId,
+    kind: z.literal('triggers'),
+    change: BotTriggerChangeSchema,
+  }),
   alwaysAllowLoadSchema.extend({ enabled: z.boolean() }),
 ]);
 
@@ -207,6 +214,11 @@ export interface BotSettingsHandlerDependencies {
     botId: BotId,
     patch: BotSettingsPatch,
   ) => Promise<BotSettingsFile>;
+  /**
+   * CAN-10216: the Bot triggers release switch. A triggers save is refused
+   * unless it answers true; absent, it is off.
+   */
+  isTriggersEnabled?: () => boolean;
   /** CAN-9953: the proposal service's Always allow switch. */
   readAlwaysAllow: () => Promise<boolean>;
   setAlwaysAllow: (enabled: boolean) => Promise<void>;
@@ -420,6 +432,7 @@ export function createBotSettingsHandlers(
         botMode: settings.botMode,
         botModeIntroSeenAt: settings.botModeIntroSeenAt,
         resumeAfterUsageLimits: settings.resumeAfterUsageLimits,
+        triggers: settings.triggers,
       };
     }
     const settings = await dependencies
@@ -434,6 +447,7 @@ export function createBotSettingsHandlers(
       botMode: settings.botMode,
       botModeIntroSeenAt: settings.botModeIntroSeenAt,
       resumeAfterUsageLimits: settings.resumeAfterUsageLimits,
+      triggers: settings.triggers,
     };
   };
 
@@ -660,6 +674,36 @@ export function createBotSettingsHandlers(
         }
         if (saved.kind === 'botMode') {
           return { kind: 'botMode', botMode: saved.botMode };
+        }
+        return SETTINGS_UNREADABLE;
+      }
+      case 'triggers': {
+        // The release switch is checked here, at main's window route,
+        // before anything is written (CAN-10216).
+        if (dependencies.isTriggersEnabled?.() !== true)
+          throw new Error('Bot triggers are turned off.');
+        if (dependencies.updateSettings) {
+          const saved = await updateReadableSettings(botId, {
+            triggersChange: next.change,
+          });
+          if (saved === null) return SETTINGS_UNREADABLE;
+          return { kind: 'triggers', triggers: saved.triggers };
+        }
+        const saved = await dependencies
+          .runtime()
+          .instruction(
+            'core.bots.settings.save',
+            { botId, kind: 'triggers', change: next.change },
+            { caller: PERSON_CALLER },
+          );
+        if (saved.kind === 'refused') {
+          if (saved.reason === 'unsupported_definition_version') {
+            throw new BotDefinitionVersionError(undefined);
+          }
+          return SETTINGS_UNREADABLE;
+        }
+        if (saved.kind === 'triggers') {
+          return { kind: 'triggers', triggers: saved.triggers };
         }
         return SETTINGS_UNREADABLE;
       }

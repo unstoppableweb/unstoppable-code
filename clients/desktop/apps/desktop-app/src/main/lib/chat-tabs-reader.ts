@@ -108,6 +108,23 @@ export async function readChatTabsFile(
   );
 }
 
+/** Reads the committed tab and queue effort without hydrating the live queue. */
+export async function readLegacyIncompatibleEffort(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+  entryId?: string,
+): Promise<boolean> {
+  validateWorktreeChatScope(projectId, worktreeId);
+  const { getChatStateService } =
+    await import('../services/chat-state-service');
+  return getChatStateService().hasLegacyIncompatibleEffort(
+    { projectId, worktreeId },
+    chatId,
+    entryId,
+  );
+}
+
 /** Explicit full-history consumer. Only this chat is read; artifact bodies
  * are restored for portability/reconstruction, never for ordinary UI pages. */
 export async function readChatTranscript(

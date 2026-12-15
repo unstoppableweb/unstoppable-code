@@ -112,7 +112,7 @@ export const createStaleSessionSlice: StateCreator<
     );
   },
 
-  handleStaleSessionHandOff: async (options): Promise<void> => {
+  handleStaleSessionHandOff: async (options, send): Promise<void> => {
     const context = getActiveStaleSessionContext(get());
     if (!context) return;
 
@@ -223,6 +223,7 @@ ${summary}
         chatId: replacementTab.id,
       },
       currentStaleSession?.droppedInputMode,
+      send,
     );
   },
 

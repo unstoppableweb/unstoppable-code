@@ -52,7 +52,7 @@ export const GITHUB_CLOUD_INSTALL_STATE_COOKIE =
 export const GITHUB_CLOUD_INSTALL_MAX_FUTURE_SKEW_MS = 30 * 1000;
 
 export const GITHUB_CLOUD_RETURN_TO_MAX_LENGTH = 512;
-export const GITHUB_CLOUD_DEFAULT_RETURN_TO = '/account/integrations';
+export const GITHUB_CLOUD_DEFAULT_RETURN_TO = '/account/git';
 
 /** The Setup-URL route as mounted inside the pod and on same-origin hosts. */
 export const GITHUB_CLOUD_SETUP_SAME_ORIGIN_PATH =
@@ -62,7 +62,9 @@ export const GITHUB_CLOUD_SETUP_SAME_ORIGIN_PATH =
 const BOUNCED_PARAM = 'bounced';
 
 const SETUP_ROUTE_SUFFIX = '/integrations/github/setup';
-const RETURN_TO_ROOTS = ['/account/integrations', '/chat'];
+// `/account/integrations` held GitHub before Git had its own page; an
+// install started there still returns there, and that page forwards it.
+const RETURN_TO_ROOTS = ['/account/git', '/account/integrations', '/chat'];
 const RETURN_TO_PARSE_BASE = 'https://return-to.invalid';
 const NONCE_BYTES = 32;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -309,10 +311,10 @@ function isCredentialParam(name: string, value: string): boolean {
  * {@link isSafeReturnPath} (single leading `/`, no backslash or control
  * characters, same origin before and after normalization). On top of it this
  * flow adds its own layers: at most 512 characters before and after
- * normalization, only the `/account/integrations` and `/chat` subtrees, no
- * encoded slash, backslash or control character in the path, credential and
- * setup-flow query parameters dropped (other parameters kept) and the fragment
- * dropped. The result is normalized, unlike `safeReturnPath`.
+ * normalization, only the `/account/git`, `/account/integrations` and `/chat`
+ * subtrees, no encoded slash, backslash or control character in the path,
+ * credential and setup-flow query parameters dropped (other parameters kept)
+ * and the fragment dropped. The result is normalized, unlike `safeReturnPath`.
  */
 export function safeGitHubCloudReturnTo(value: unknown): string {
   if (

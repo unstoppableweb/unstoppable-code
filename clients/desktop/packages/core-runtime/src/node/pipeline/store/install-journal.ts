@@ -35,7 +35,12 @@ import {
   type WorkflowProvenanceEvent,
 } from '@canopy/protocol/pipelines';
 import type { PipelineAssetInstallPlan } from './assets';
-import type { PipelineDefinitionStore } from './definitions-store';
+import type {
+  PipelineDefinitionStore,
+  StoredPipelineWriteResult,
+} from './definitions-store';
+
+type MaybePromise<T> = T | Promise<T>;
 
 /** The install record fields the journal reads; a host's records hold more. */
 export interface PipelineInstallJournalRecord {
@@ -142,11 +147,43 @@ export interface PipelineInstallJournalEnvironment<
   ) => Promise<void>;
   readonly definitions: Pick<
     PipelineDefinitionStore,
-    | 'inspectStoredPipelineDocument'
-    | 'removeUnlistedStoredPipelineDocument'
-    | 'removeStoredPipeline'
-    | 'writeStoredPipeline'
-  >;
+    'inspectStoredPipelineDocument'
+  > & {
+    /**
+     * Removes a created document no index lists while its bytes still hash
+     * to `expectedSha256`; a host may send it to the definitions' writer,
+     * keyed by `undoKey`, which a retry after a restart repeats (CAN-7524).
+     */
+    readonly removeUnlistedStoredPipelineDocument: (
+      id: string,
+      expectedSha256: string,
+      undoKey?: string,
+    ) => MaybePromise<
+      ReturnType<
+        PipelineDefinitionStore['removeUnlistedStoredPipelineDocument']
+      >
+    >;
+    /**
+     * Undoes a created definition; a host may send it to the definitions'
+     * writer, keyed by `undoKey`, which a retry after a restart repeats.
+     */
+    readonly removeStoredPipeline: (
+      id: string,
+      options?: { readonly expectedRevision?: number | null },
+      undoKey?: string,
+    ) => MaybePromise<
+      ReturnType<PipelineDefinitionStore['removeStoredPipeline']>
+    >;
+    /**
+     * Restores a replaced definition; a host may send it to the definitions'
+     * writer, keyed by `undoKey`, which a retry after a restart repeats.
+     */
+    readonly writeStoredPipeline: (
+      input: Parameters<PipelineDefinitionStore['writeStoredPipeline']>[0],
+      options?: Parameters<PipelineDefinitionStore['writeStoredPipeline']>[1],
+      undoKey?: string,
+    ) => MaybePromise<StoredPipelineWriteResult<{ readonly revision: number }>>;
+  };
   /** Reads a definition an install replaces, to keep it for rollback. */
   readonly pipelineService: {
     readonly getPipeline: PipelineDefinitionStore['getStoredPipeline'];
@@ -289,6 +326,10 @@ interface IntentAssets {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isReceiptPublicationDeferred(error: unknown): boolean {
+  return isRecord(error) && error.reason === 'replay_unavailable';
 }
 
 function isAssetRelativePath(value: unknown): value is string {
@@ -563,6 +604,7 @@ export interface PipelineInstallJournal<
     onListed?: () => void;
   }) => Promise<void>;
   readonly isPipelineDefinitionClaimed: (definitionId: string) => boolean;
+  readonly openInstallDefinitionIds: () => Promise<ReadonlySet<string> | null>;
   readonly whenPipelineInstallsRecovered: () => Promise<void>;
   readonly whenPipelineDefinitionRecovered: (
     definitionId: string,
@@ -1340,7 +1382,23 @@ export function createPipelineInstallJournal<
    * the install (a later edit), which keeps its records and receipt with it,
    * and `kept` when another install adopted the copy.
    */
+  /**
+   * The key one undo write is sent under: the same for a retry of the same
+   * step at the same revision, so a retry after a restart whose first answer
+   * was lost is answered with what that write committed.
+   */
+  function undoKey(
+    intentId: string,
+    step: 'remove' | 'restore' | 'remove-unlisted',
+    definitionId: string,
+    /** The revision, or an unlisted document's content hash. */
+    version: number | string,
+  ): string {
+    return `install-undo:${intentId}:${step}:${definitionId}:${version}`;
+  }
+
   async function undoDefinition(
+    intentId: string,
     definition: IntentDefinition,
   ): Promise<'removed' | 'undone' | 'edited' | 'kept' | number> {
     const id = definition.definitionId;
@@ -1385,9 +1443,10 @@ export function createPipelineInstallJournal<
       }
       if (state.hash !== definition.contentHash) return 'edited';
       if (state.kind === 'unlisted') {
-        const removed = removeUnlistedStoredPipelineDocument(
+        const removed = await removeUnlistedStoredPipelineDocument(
           id,
           definition.contentHash,
+          undoKey(intentId, 'remove-unlisted', id, definition.contentHash),
         );
         if (!removed.ok) throw new Error(removed.message);
         await removeCreatedAssets(definition);
@@ -1412,9 +1471,11 @@ export function createPipelineInstallJournal<
         hashPipelinePackageYaml(current.rawContent) !== definition.contentHash
       )
         return 'edited';
-      const removed = removeStoredPipeline(id, {
-        expectedRevision: current.revision,
-      });
+      const removed = await removeStoredPipeline(
+        id,
+        { expectedRevision: current.revision },
+        undoKey(intentId, 'remove', id, current.revision),
+      );
       if (!removed.ok) {
         if (removed.reason === 'revision_conflict') return 'edited';
         throw new Error(removed.message);
@@ -1427,7 +1488,7 @@ export function createPipelineInstallJournal<
     if (!previous) return 'kept';
     if (state.kind !== 'stored') return 'edited';
     if (state.hash !== definition.contentHash) return 'edited';
-    const restored = writeStoredPipeline(
+    const restored = await writeStoredPipeline(
       {
         id,
         name: previous.name,
@@ -1437,6 +1498,7 @@ export function createPipelineInstallJournal<
         rawContent: previous.text,
       },
       { expectedRevision: state.revision, requireExisting: true },
+      undoKey(intentId, 'restore', id, state.revision),
     );
     if (!restored.ok) {
       if (restored.reason === 'revision_conflict') return 'edited';
@@ -1551,7 +1613,7 @@ export function createPipelineInstallJournal<
       [];
     for (const definition of [...intent.definitions].reverse()) {
       try {
-        const outcome = await undoDefinition(definition);
+        const outcome = await undoDefinition(intent.id, definition);
         if (typeof outcome === 'number') {
           if (definition.writtenRevision !== undefined) {
             definition.restoredRevision = outcome;
@@ -1726,6 +1788,22 @@ export function createPipelineInstallJournal<
           intent.markerClears ? new Set() : noteUndoneDefinitions(intent),
         );
       } catch (error) {
+        // Where the daemon keeps the definitions, main keeps no receipts to
+        // publish this one into: the record stays for a later publication
+        // and blocks nothing (CAN-7524).
+        if (
+          intent.markerClears &&
+          intent.commitReceiptCiphertext !== undefined &&
+          isReceiptPublicationDeferred(error)
+        ) {
+          unresolvedCommittedIntents.set(intent.id, intent);
+          settle('ready', new Set());
+          logMainProcessWarn(
+            '[pipeline-install] Kept a committed import for the next recovery',
+            { intentId: intent.id, reason: 'replay_unavailable' },
+          );
+          continue;
+        }
         // Its record stays for the next start; until then no install of this
         // process may take over what it covers, and no run starts against it.
         claimDefinitions(intent);
@@ -1808,6 +1886,42 @@ export function createPipelineInstallJournal<
    */
   function isPipelineDefinitionClaimed(definitionId: string): boolean {
     return claimedDefinitions.has(definitionId);
+  }
+
+  /**
+   * The definitions an open install names (CAN-7524): every one a live
+   * install of this process claims, and every one an install record on disk
+   * names. The records are read from disk, so this holds after a restart
+   * before recovery has listed them. Null when a record can't be read or is
+   * a newer version's, so a caller keeps whatever it would remove.
+   */
+  async function openInstallDefinitionIds(): Promise<ReadonlySet<string> | null> {
+    const ids = new Set(claimedDefinitions.keys());
+    let names: string[];
+    try {
+      names = await readdir(getPipelineInstallIntentsDir());
+    } catch (error) {
+      return isRecord(error) && error.code === 'ENOENT' ? ids : null;
+    }
+    for (const name of names) {
+      if (!INTENT_FILE.test(name)) continue;
+      let text: string;
+      try {
+        text = await readFile(
+          intentPath(name.slice(0, -'.json'.length)),
+          'utf8',
+        );
+      } catch (error) {
+        // Finished and removed since the listing.
+        if (isRecord(error) && error.code === 'ENOENT') continue;
+        return null;
+      }
+      const parsed = parseIntentFile(text);
+      if (parsed.kind !== 'intent') return null;
+      for (const definition of parsed.intent.definitions)
+        ids.add(definition.definitionId);
+    }
+    return ids;
   }
 
   /**
@@ -2308,6 +2422,7 @@ export function createPipelineInstallJournal<
   return {
     recoverInterruptedPipelineInstalls,
     isPipelineDefinitionClaimed,
+    openInstallDefinitionIds,
     whenPipelineInstallsRecovered,
     whenPipelineDefinitionRecovered,
     pipelineDefinitionRecoveryRefusal,

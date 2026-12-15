@@ -9,12 +9,20 @@ import {
   type ReactNode,
 } from 'react';
 import type {
+  CloudSpeechFunding,
   VoiceAgentModelChoices,
   VoiceChoiceOption,
   VoiceFeaturesClient,
   VoicePreferences,
 } from '@canopy/app-core/client';
-import type { VoiceModelStatus } from '@canopy/protocol/canopy-core';
+import {
+  CLOUD_SPEECH_MODELS,
+  findCloudSpeechModel,
+  snapCloudSpeechSpeed,
+  type CloudSpeechModel,
+  type CloudSpeechModelId,
+  type VoiceModelStatus,
+} from '@canopy/protocol/canopy-core';
 import {
   Button,
   MODEL_REPLACED_CHOOSE_MODEL_LABEL,
@@ -30,6 +38,7 @@ import {
   StatusLabel,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
+import { CreditsNotice } from '../credits/CreditsNotice';
 import { useReadAloudTurnState, useVoiceFeatures } from './use-voice-features';
 
 /** What Preview reads, under its own read aloud key. */
@@ -40,8 +49,106 @@ const PREVIEW_TEXT = 'Hi! This is how replies sound when you read them aloud.';
 const SPEEDS = ['0.75', '1', '1.25', '1.5', '2'] as const;
 type SpeedValue = (typeof SPEEDS)[number];
 
+/**
+ * The step that shows `speed`: its nearest step, so a speed saved from the
+ * paid voice's steps (1.2×) does not read as 1× on the Standard voice.
+ */
 function speedValue(speed: number): SpeedValue {
-  return SPEEDS.find((value) => Number(value) === speed) ?? '1';
+  let best: SpeedValue = '1';
+  if (!Number.isFinite(speed)) return best;
+  for (const value of SPEEDS) {
+    if (Math.abs(Number(value) - speed) < Math.abs(Number(best) - speed))
+      best = value;
+  }
+  return best;
+}
+
+/** The free voice's value in the voice model picker. */
+const LOCAL_SPEECH_MODEL = 'local';
+type SpeechModelValue = typeof LOCAL_SPEECH_MODEL | CloudSpeechModelId;
+
+/** The voice model picker's choices: the free voice, then the paid ones. */
+const SPEECH_MODEL_OPTIONS: readonly SettingsSelectItem<SpeechModelValue>[] = [
+  { value: LOCAL_SPEECH_MODEL, label: 'Standard', description: 'Free' },
+  ...CLOUD_SPEECH_MODELS.map((model) => ({
+    value: model.id,
+    label: model.label,
+    description: 'Uses AI Credits',
+  })),
+];
+
+/** A speed step's label: `1.2×`. */
+function speedLabel(speed: number): string {
+  return `${speed}×`;
+}
+
+/**
+ * Whether the paid voice can speak now. False while the first answer is
+ * still coming, and on hosts without it, so the tab never offers a voice
+ * that would not speak. Read again when the host says it may have changed.
+ */
+function useCloudSpeechAvailable(voice: VoiceFeaturesClient): boolean {
+  const cloud = voice.cloudSpeech;
+  const [available, setAvailable] = useState(false);
+  useEffect(() => {
+    if (!cloud) {
+      setAvailable(false);
+      return undefined;
+    }
+    let cancelled = false;
+    const read = (): void => {
+      void cloud.status().then(
+        (next) => {
+          if (!cancelled) setAvailable(next.available);
+        },
+        () => {
+          if (!cancelled) setAvailable(false);
+        },
+      );
+    };
+    read();
+    const unsubscribe = cloud.subscribe(read);
+    return (): void => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [cloud]);
+  return cloud ? available : false;
+}
+
+/**
+ * The paid voice's funding while `active` (a paid voice speaks), or null.
+ * Nothing reads the balance while the free voice is chosen; choosing it
+ * drops the last answer at once.
+ */
+function useCloudSpeechFunding(
+  voice: VoiceFeaturesClient,
+  active: boolean,
+): CloudSpeechFunding | null {
+  const cloud = voice.cloudSpeech;
+  const [funding, setFunding] = useState<CloudSpeechFunding | null>(null);
+  useEffect(() => {
+    setFunding(null);
+    if (!cloud || !active) return undefined;
+    let cancelled = false;
+    const read = (): void => {
+      void cloud.funding().then(
+        (next) => {
+          if (!cancelled) setFunding(next);
+        },
+        () => {
+          if (!cancelled) setFunding('unknown');
+        },
+      );
+    };
+    read();
+    const unsubscribe = cloud.subscribe(read);
+    return (): void => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [cloud, active]);
+  return active ? funding : null;
 }
 
 /** A download size as the recognition model's row says it: `106 MB`. */
@@ -308,18 +415,34 @@ function useSavedVoicePreferences(voice: VoiceFeaturesClient): {
 }
 
 /**
- * The voice picker with Preview, and the speaking speed. A change saves at
- * once, and Preview waits for it: main reads the voice when a session
- * starts, so Preview plays what the next read aloud will.
+ * The voice model (only while the paid voice can speak), the voice picker
+ * with Preview, and the speaking speed. A change saves at once, and Preview
+ * waits for it: main reads the voice when a session starts, so Preview plays
+ * what the next read aloud will (a billed read with the paid voice).
+ *
+ * The voice and speed rows follow the voice that speaks now: with the paid
+ * voice unavailable they show the free voice's choices, whatever is saved,
+ * and the saved choice comes back once it is available again.
  */
-function ReadAloudRows({
+function SpeakingVoiceRows({
   voice,
+  cloudModel,
+  available,
+  preferences,
+  saveFailed,
+  save,
+  whenSaved,
 }: {
   readonly voice: VoiceFeaturesClient;
+  /** The paid model that speaks now, or null for the free voice. */
+  readonly cloudModel: CloudSpeechModel | null;
+  readonly available: boolean;
+  readonly preferences: VoicePreferences | null;
+  readonly saveFailed: boolean;
+  readonly save: (patch: Partial<VoicePreferences>) => void;
+  readonly whenSaved: () => Promise<boolean>;
 }): JSX.Element {
-  const { preferences, saveFailed, save, whenSaved } =
-    useSavedVoicePreferences(voice);
-  const [voices, setVoices] = useState<
+  const [localVoices, setLocalVoices] = useState<
     readonly { readonly id: string; readonly label: string }[]
   >([]);
   const preview = useReadAloudTurnState(voice, PREVIEW_KEY);
@@ -327,7 +450,7 @@ function ReadAloudRows({
   useEffect(() => {
     let cancelled = false;
     void voice.model.status().then((status) => {
-      if (!cancelled && status.model) setVoices(status.model.voices);
+      if (!cancelled && status.model) setLocalVoices(status.model.voices);
     });
     return (): void => {
       cancelled = true;
@@ -346,8 +469,50 @@ function ReadAloudRows({
     });
   };
 
+  const voices = cloudModel ? cloudModel.voices : localVoices;
+  const savedVoice = cloudModel ? preferences?.cloudVoice : preferences?.voice;
+  // Main speaks with the default voice when the saved one isn't offered (a
+  // local voice not installed, a cloud voice no longer listed); show it.
+  const shownVoice =
+    preferences === null
+      ? null
+      : voices.some(({ id }) => id === savedVoice)
+        ? (savedVoice ?? null)
+        : cloudModel
+          ? cloudModel.defaultVoiceId
+          : (voices[0]?.id ?? null);
+  const speeds: readonly string[] = cloudModel
+    ? cloudModel.speeds.map(String)
+    : SPEEDS;
+  // Each voice model shows the stored speed as its nearest step, and keeps
+  // the stored speed until the person picks a step.
+  const shownSpeed =
+    preferences === null
+      ? null
+      : cloudModel
+        ? String(snapCloudSpeechSpeed(cloudModel, preferences.speed))
+        : speedValue(preferences.speed);
+
   return (
     <>
+      {available ? (
+        <SettingsRowsRow
+          label="Voice model"
+          htmlFor="settings-voice-model"
+          dataTestId="voice-model-picker-row"
+          control={
+            <SettingsSelect<SpeechModelValue>
+              id="settings-voice-model"
+              aria-label="Voice model"
+              options={SPEECH_MODEL_OPTIONS}
+              value={preferences?.speechModel ?? null}
+              onValueChange={(next) => save({ speechModel: next })}
+              disabled={preferences === null}
+              data-testid="voice-model-picker"
+            />
+          }
+        />
+      ) : null}
       <SettingsRowsRow
         label="Voice"
         htmlFor="settings-voice-picker"
@@ -366,7 +531,7 @@ function ReadAloudRows({
               `Getting voice ready, ${preview.percent}%`
             )
           ) : (
-            'The voice that reads replies aloud.'
+            'Reads replies aloud and speaks in voice mode.'
           )
         }
         control={
@@ -384,16 +549,10 @@ function ReadAloudRows({
               id="settings-voice-picker"
               aria-label="Voice"
               options={voices.map(({ id, label }) => ({ value: id, label }))}
-              // Main falls back to the model's default (first) voice when the
-              // stored one isn't installed; show that same voice.
-              value={
-                preferences === null
-                  ? null
-                  : voices.some(({ id }) => id === preferences.voice)
-                    ? preferences.voice
-                    : (voices[0]?.id ?? null)
+              value={shownVoice}
+              onValueChange={(next) =>
+                save(cloudModel ? { cloudVoice: next } : { voice: next })
               }
-              onValueChange={(next) => save({ voice: next })}
               disabled={preferences === null || voices.length === 0}
               data-testid="voice-picker"
             />
@@ -406,10 +565,10 @@ function ReadAloudRows({
         control={
           <SegmentedControl
             label="Speaking speed"
-            value={preferences ? speedValue(preferences.speed) : null}
-            options={SPEEDS.map((value) => ({
+            value={shownSpeed}
+            options={speeds.map((value) => ({
               value,
-              label: `${value}×`,
+              label: speedLabel(Number(value)),
               dataTestId: `voice-speed-${value}`,
             }))}
             onChange={(next) => save({ speed: Number(next) })}
@@ -419,6 +578,65 @@ function ReadAloudRows({
         }
       />
     </>
+  );
+}
+
+/**
+ * Under the Speaking voice group while a paid voice speaks and a conclusive
+ * read says no wallet that could pay has credits. Speech then uses the free
+ * voice, so the notice says so and offers the purchase.
+ */
+function CloudSpeechCreditsNotice(): JSX.Element {
+  return (
+    <CreditsNotice
+      condition="out_of_credits"
+      outOfCredits
+      owner={{ kind: 'personal' }}
+      placement="card"
+      title="No credits"
+      data-testid="voice-cloud-credits-notice"
+    >
+      Speech uses the Standard voice until you add credits.
+    </CreditsNotice>
+  );
+}
+
+/**
+ * The Speaking voice section: one voice for read aloud, voice mode and
+ * calls. The paid model applies only while it can speak; the credits notice
+ * shows only while it does.
+ */
+function SpeakingVoiceSection({
+  voice,
+}: {
+  readonly voice: VoiceFeaturesClient;
+}): JSX.Element {
+  const { preferences, saveFailed, save, whenSaved } =
+    useSavedVoicePreferences(voice);
+  const available = useCloudSpeechAvailable(voice);
+  const cloudModel =
+    available && preferences && preferences.speechModel !== LOCAL_SPEECH_MODEL
+      ? (findCloudSpeechModel(preferences.speechModel) ?? null)
+      : null;
+  const funding = useCloudSpeechFunding(voice, cloudModel !== null);
+  return (
+    <SettingsRowsSection
+      title="Speaking voice"
+      dataTestId="voice-speaking-voice"
+    >
+      <SettingsRowsGroup>
+        <SpeakingVoiceRows
+          voice={voice}
+          cloudModel={cloudModel}
+          available={available}
+          preferences={preferences}
+          saveFailed={saveFailed}
+          save={save}
+          whenSaved={whenSaved}
+        />
+      </SettingsRowsGroup>
+      {funding === 'unfunded' ? <CloudSpeechCreditsNotice /> : null}
+    </SettingsRowsSection>
   );
 }
 
@@ -624,9 +842,9 @@ function VoiceModeRows({
 }
 
 /**
- * The Voice settings tab's shared sections (CAN-8467, CAN-8468): the voice
- * and its speed, voice mode's settings, then the speech models voice
- * features download. Renders nothing
+ * The Voice settings tab's shared sections (CAN-8467, CAN-8468, CAN-9879):
+ * the speaking voice (its model, voice and speed), voice mode's settings,
+ * then the speech models voice features download. Renders nothing
  * where voice features are unavailable or off. Hosts add their own rows
  * after these (desktop's Dictation).
  */
@@ -640,11 +858,7 @@ export function VoiceSettingsSections({
   if (voice === null) return null;
   return (
     <>
-      <SettingsRowsSection title="Read aloud" dataTestId="voice-read-aloud">
-        <SettingsRowsGroup>
-          <ReadAloudRows voice={voice} />
-        </SettingsRowsGroup>
-      </SettingsRowsSection>
+      <SpeakingVoiceSection voice={voice} />
       <SettingsRowsSection title="Voice mode" dataTestId="voice-mode-settings">
         <SettingsRowsGroup>
           <VoiceModeRows voice={voice} />
@@ -652,7 +866,7 @@ export function VoiceSettingsSections({
       </SettingsRowsSection>
       <SettingsRowsSection
         title="Speech models"
-        description="Voice features run on this computer. These files download once."
+        description="The Standard voice and dictation run on this computer. These files download once."
         dataTestId="voice-speech-models"
       >
         <SettingsRowsGroup>

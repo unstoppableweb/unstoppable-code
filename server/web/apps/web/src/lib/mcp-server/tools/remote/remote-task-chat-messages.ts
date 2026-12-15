@@ -510,7 +510,7 @@ async function runChatMessages(
       if (!parsed.success) return invalidCursor();
       if (input.noCache) return cursorWithNoCacheError();
       if (parsed.data.source === 'cached') {
-        return cachedHistoryPage(
+        return await cachedHistoryPage(
           context,
           service,
           remote,
@@ -520,7 +520,7 @@ async function runChatMessages(
           loaded.value.local,
         );
       }
-      return liveMessagesPage(context, input, binding, parsed.data, true);
+      return await liveMessagesPage(context, input, binding, parsed.data, true);
     }
 
     let live = loaded.value;
@@ -562,7 +562,7 @@ async function runChatMessages(
       live.local,
       chronological(snapshotMessages(handle, live.local.localChatId)),
     );
-    return liveMessagesPage(
+    return await liveMessagesPage(
       context,
       input,
       binding,

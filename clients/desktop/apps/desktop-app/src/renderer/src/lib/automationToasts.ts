@@ -14,7 +14,7 @@ export function showAutomationCreatedToast(
   workspaceName?: string,
 ): void {
   useGitHubStore.getState().addToast(
-    'Scheduled task automation created',
+    'Scheduled workflow created',
     'success',
     (): void => {
       useNavigationStore.getState().openAutomationEdit({

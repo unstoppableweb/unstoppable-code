@@ -1023,7 +1023,13 @@ async function run(
       };
     }
     if (create.kind !== 'completed') {
-      return failStep(context, operationKey, claimToken, create, input.taskId);
+      return await failStep(
+        context,
+        operationKey,
+        claimToken,
+        create,
+        input.taskId,
+      );
     }
     if (isRecord(create.response)) {
       const returnedChatId = readString(create.response, 'chatId');
@@ -1034,7 +1040,7 @@ async function run(
         };
       }
       if (create.response.success === false || create.response.ok === false) {
-        return failCompletedResponse('The chat could not be created.');
+        return await failCompletedResponse('The chat could not be created.');
       }
     }
 
@@ -1057,7 +1063,7 @@ async function run(
         isRecord(create.response) &&
         readString(create.response, 'chatError') !== null
       ) {
-        return settleFirstMessageFailure(
+        return await settleFirstMessageFailure(
           context,
           operationKey,
           claimToken,
@@ -1094,7 +1100,7 @@ async function run(
         };
       }
       if (send.kind !== 'completed') {
-        return failStep(
+        return await failStep(
           context,
           operationKey,
           claimToken,
@@ -1131,7 +1137,7 @@ async function run(
           };
         }
         if (setter.kind !== 'completed') {
-          return failStep(
+          return await failStep(
             context,
             operationKey,
             claimToken,
@@ -1143,13 +1149,13 @@ async function run(
           isRecord(setter.response) &&
           (setter.response.success === false || setter.response.ok === false)
         ) {
-          return failCompletedResponse(
+          return await failCompletedResponse(
             'The chat was created, but one or more settings could not be applied.',
           );
         }
       }
     }
-    return settleSuccess(
+    return await settleSuccess(
       input,
       context,
       claimToken,

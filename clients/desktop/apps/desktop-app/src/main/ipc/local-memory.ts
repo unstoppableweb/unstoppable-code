@@ -9,7 +9,6 @@ import {
   type LocalMemoryFileSummary,
   type LocalMemoryRebuildResponse,
   type LocalMemoryScopeRequest,
-  type LocalMemorySnapshotRestoreResponse,
   type LocalMemorySnapshotSummary,
 } from '@canopy/desktop-shared/types';
 import {
@@ -34,7 +33,6 @@ import {
 } from '../canopy-runtime/desktop-ipc-caller';
 import { getActiveDesktopRuntimeIfAccepting } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
-import { getDataDir } from '../lib/paths';
 import { validateId } from '../lib/validation';
 import {
   broadcastLocalMemoryChanged,
@@ -45,16 +43,11 @@ import {
 } from '../memory/local/change-events';
 import { localMemoryRoutingSettled } from '../memory/local/replica-hooks';
 import { localMemoryStore } from '../memory/local/memory-store';
-import { backfillMemoryScopeBeforeRead } from '../memory/local/edit-coordination';
 import {
   beginLocalMemoryConsolidationRun,
   endLocalMemoryConsolidationRun,
 } from '../memory/local/consolidation-run-tracker';
-import {
-  assertBotMemoryAdmitted,
-  isBotMemoryAdmitted,
-  resolveLocalMemoryPolicy,
-} from '../memory/local/policy';
+import { resolveLocalMemoryPolicy } from '../memory/local/policy';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { getLabsExperimentsService } from '../services/labs-experiments-runtime';
 import { registerIpcHandler } from './register';
@@ -63,7 +56,6 @@ import {
   deleteMemoryItemInDaemon,
   listBotMemorySnapshotsInDaemon,
   readMemoryConsolidationStatusInDaemon,
-  restoreMemorySnapshotInDaemon,
   listMemoryDocumentsInDaemon,
   readMemoryDocumentInDaemon,
   updateMemoryItemInDaemon,
@@ -74,14 +66,9 @@ import {
   memoryReplacementRevision,
 } from '@canopy/memory-store/memory-replacement-files';
 import {
-  assertBotMemoryScopePathContained,
-  runWithMemoryWriteAdmission,
-} from '@canopy/memory-store/memory-files';
-import {
   consolidateMemoryInDaemon,
   rebuildMemoryInDaemon,
 } from '../lib/daemon-memory-consolidation-run-route';
-import { listMemorySnapshotsInDaemon } from '../lib/daemon-memory-maintenance-read-route';
 
 function scopeToExplorerTarget(
   scope: LocalMemoryScopeRequest,
@@ -136,20 +123,6 @@ function explorerRoute<T>(
   return isAccountReplica(scope)
     ? { inProcess: replicaInProcessRefused, failClosed: true }
     : { inProcess, failClosed: failsClosed(event) };
-}
-
-/**
- * Runs `read` on a Bot's own memory folder while the memory policy admits the
- * Bot, rechecked under the scope's write lock (a legacy backfill writes).
- */
-async function admittedBotScopeRead<T>(
-  botId: Extract<LocalMemoryScopeRequest, { scope: 'bot' }>['botId'],
-  scopeDir: string,
-  read: () => Promise<T>,
-): Promise<T> {
-  await assertBotMemoryAdmitted(botId);
-  await assertBotMemoryScopePathContained(scopeDir);
-  return runWithMemoryWriteAdmission(() => isBotMemoryAdmitted(botId), read);
 }
 
 interface BotWatchAdmission {
@@ -401,7 +374,7 @@ async function listLocalMemorySnapshotsForIpc(
 }
 
 /**
- * CAN-9910 M-1 (Ruling 06:42 OQ-2): consolidate, rebuild and restore run on
+ * CAN-9910 M-1 (Ruling 06:42 OQ-2): consolidate and rebuild run on
  * core-daemon only, for every sender; an outage or older build refuses.
  */
 function daemonOnly(): Promise<never> {
@@ -782,73 +755,6 @@ export function registerLocalMemoryHandlers(
       const caller = snapshotListCaller(event, isLocalAppSurface, closed);
       return listLocalMemorySnapshotsForIpc(shape, caller);
     },
-  );
-  registerIpcHandler<[unknown], LocalMemorySnapshotRestoreResponse>(
-    IPC_CHANNELS.localMemoryRestoreSnapshot,
-    (event, value) =>
-      bridgeOutageFinal<LocalMemorySnapshotRestoreResponse>(event, async () => {
-        const scope = await requestScope(event, value);
-        const snapshotId = field(record(value), 'snapshotId');
-        if (scope.scope !== 'bot') await localMemoryRoutingSettled();
-        // CAN-9910 M2a: daemon path for device-local scopes, Bot included;
-        // PR1: an account replica too. M-1: the daemon only, for every sender.
-        const replica = isAccountReplica(scope);
-        const { dir: scopeDir } = localMemoryStore.resolve(scope);
-        const target = scopeToExplorerTarget(scope);
-        // One reservation covers the revision read and the daemon write, so
-        // no local run starts in between.
-        if (!beginLocalMemoryConsolidationRun(scopeDir, 'restore')) {
-          return {
-            status: 'skipped',
-            reason: 'already-running',
-            previousSnapshotId: null,
-          };
-        }
-        try {
-          // Settings asks to restore what is there now, so the revision is
-          // the scope's revision under this reservation; the daemon checks it
-          // again under the scope's write lock before it writes.
-          // A legacy scope's pending backfill would change the revision once
-          // the daemon takes the write lock; run it first.
-          const readRevision = async (): Promise<string> => {
-            // A replica's revision is the daemon's to read; main never
-            // backfills or lists a replica folder itself.
-            if (replica && scope.scope !== 'bot')
-              return (
-                await listMemorySnapshotsInDaemon(
-                  scope.scope === 'user'
-                    ? { scope: 'user' }
-                    : { scope: 'workspace', workspaceId: scope.workspaceId },
-                  replicaInProcessRefused,
-                )
-              ).revision;
-            await backfillMemoryScopeBeforeRead(scopeDir);
-            return memoryReplacementRevision(
-              await listMemoryReplacementFiles(scopeDir, getDataDir()),
-            );
-          };
-          // A Bot's backfill writes under the scope lock: only while admitted,
-          // and only inside the Bot's own folder.
-          const expectedRevision =
-            scope.scope === 'bot'
-              ? await admittedBotScopeRead(scope.botId, scopeDir, readRevision)
-              : await readRevision();
-          const result = await restoreMemorySnapshotInDaemon(
-            target,
-            { snapshotId, expectedRevision, idempotencyKey: randomUUID() },
-            daemonOnly,
-            true,
-          );
-          if (scope.scope === 'bot') await requestScope(event, scope);
-          broadcastLocalMemoryChanged(scope);
-          return {
-            status: result.status,
-            previousSnapshotId: result.previousSnapshotId,
-          };
-        } finally {
-          endLocalMemoryConsolidationRun(scopeDir);
-        }
-      }),
   );
   registerIpcHandler<[unknown], void>(
     IPC_CHANNELS.localMemoryWatch,

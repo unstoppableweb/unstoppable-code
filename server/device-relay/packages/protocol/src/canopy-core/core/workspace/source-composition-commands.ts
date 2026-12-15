@@ -20,12 +20,12 @@ import {
 } from './guarded-commands';
 
 /*
- * The keyed source, composition, rename and fork lifecycles (CAN-5552,
+ * The keyed source, composition and rename lifecycles (CAN-5552,
  * W7b-4): #15 `core.workspace.sourceRepo.initialize`, #16 `.type.convert`,
  * #17 `.sourceChanges.apply`, #18–20 `core.workspace.composition.combine`,
- * `.split` and `.promote`, #27 `core.worktree.branch.rename` and #29
- * `core.sharedContainer.fork`. The composition schemas conform to their
- * catalog pages; the other five are new pages traced from the desktop's
+ * `.split` and `.promote`, and #27 `core.worktree.branch.rename`. The
+ * composition schemas conform to their catalog pages; the other four are new
+ * pages traced from the desktop's
  * typed in-process requests (A5). CAN-5710 adds, without changing the option
  * form, the combine's worktree form and `core.workspace.composition.retry`,
  * which the cloud's Add repository needs. Host paths, host-derived fields and the
@@ -442,86 +442,6 @@ export const CoreWorktreeBranchRenameErrorSchema =
     retry: CanopyKeyedRetryDirectiveSchema,
   });
 
-// --- core.sharedContainer.fork (#29) ----------------------------------------
-
-/** `normalizeUuid`'s input: any UUID spelling, normalized by the host. */
-const uuid = z
-  .string()
-  .regex(
-    /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/,
-  );
-
-// A5: a new workspace's `parentDirectory` is a host path, so the host's own
-// default location applies. The owner is the explicit account context the
-// share was accepted in; the host refuses any other (`owner-mismatch`).
-export const CoreSharedContainerForkParamsSchema = z.strictObject({
-  containerId: slug,
-  revisionId: slug,
-  /** Ownership hint; absent for a personal container shared directly. */
-  organizationId: uuid.optional(),
-  sourceOwnerDisplayName: z.string().min(1).max(256).regex(/\S/),
-  destination: z.discriminatedUnion('kind', [
-    z.strictObject({
-      kind: z.literal('existing-workspace'),
-      workspaceId: slug,
-    }),
-    z.strictObject({
-      kind: z.literal('new-workspace'),
-      owner: z.discriminatedUnion('kind', [
-        z.strictObject({ kind: z.literal('personal') }),
-        z.strictObject({
-          kind: z.literal('organization'),
-          organizationId: uuid,
-        }),
-      ]),
-    }),
-  ]),
-  /** The capability package digest the fork confirmation disclosed. */
-  expectedPackageDigest: z
-    .string()
-    .regex(/^pp:v1:[A-Za-z0-9_-]{43}$/)
-    .optional(),
-  /** The `workspaces` collection revision, when supplied. */
-  expectedRevision: revision.optional(),
-  _meta: keyedMeta,
-});
-export type CoreSharedContainerForkParams = z.output<
-  typeof CoreSharedContainerForkParamsSchema
->;
-
-export const CoreSharedContainerForkResultSchema = openResult({
-  containerType: z.enum(['CODE_WORKTREE', 'COWORK_WORK_ENTRY']),
-  workspaceId: slug,
-  worktreeId: slug,
-  warnings: z.array(warning),
-  provenance: openResult({
-    sourceContainerId: z.string().min(1).max(512),
-    sourceRevisionId: z.string().min(1).max(512),
-    sourceRevisionCreatedAt: z.string().max(512).optional(),
-    sourceOwnerDisplayName: z.string().max(512),
-    organizationId: z.string().max(512).optional(),
-    forkedAt: z.string().max(512),
-  }),
-});
-export type CoreSharedContainerForkResult = z.output<
-  typeof CoreSharedContainerForkResultSchema
->;
-
-export const CoreSharedContainerForkErrorSchema =
-  CanopyErrorPayloadSchema.extend({
-    code: z
-      .enum([
-        'core.sharedContainer.invalidState',
-        'core.sharedContainer.revisionConflict',
-        'core.sharedContainer.idempotencyKeyReused',
-        'core.sharedContainer.requestInProgress',
-        'core.sharedContainer.recoveryRequired',
-        'core.sharedContainer.outcomeExpired',
-      ])
-      .optional(),
-    retry: CanopyKeyedRetryDirectiveSchema,
-  });
-
 const lifecycle = {
   plane: 'core',
   version: 1,
@@ -594,13 +514,5 @@ export const CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS =
       params: CoreWorktreeBranchRenameParamsSchema,
       result: CoreWorktreeBranchRenameResultSchema,
       error: CoreWorktreeBranchRenameErrorSchema,
-    }),
-    'core.sharedContainer.fork': defineCanopyInstruction({
-      ...lifecycle,
-      domain: 'sharedContainer',
-      requiredGrants: ['core.workspace.write'],
-      params: CoreSharedContainerForkParamsSchema,
-      result: CoreSharedContainerForkResultSchema,
-      error: CoreSharedContainerForkErrorSchema,
     }),
   });

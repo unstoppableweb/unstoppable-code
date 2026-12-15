@@ -132,6 +132,8 @@ function mayExemptSessionFolder(folder: string, root: string): boolean {
 export interface HeadlessApprovalSession extends NativeToolApprovalPort {
   /** Exempts a folder the host stages for the agent, such as its skills. */
   exemptWorkingFolder(path: string): void;
+  /** Headless runs never carry a Bot chat (CAN-10173): always null. */
+  botModeToolRefusal(tool: string, input: unknown): null;
 }
 
 /** No prompt transport: every decision requiring a person is denied. */
@@ -253,6 +255,7 @@ export function createHeadlessApprovalSession(options: {
     exemptWorkingFolder(path) {
       stagedFolders.push(path);
     },
+    botModeToolRefusal: (): null => null,
     async check(check) {
       try {
         options.signal.throwIfAborted();

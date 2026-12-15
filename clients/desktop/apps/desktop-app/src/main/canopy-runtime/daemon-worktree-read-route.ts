@@ -1,6 +1,7 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import { isValidId } from '@canopy/core-runtime/node/identifiers';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   isReservedProjectId,
   STANDALONE_CHAT_PROJECT_ID,
@@ -50,9 +51,11 @@ import {
  * closed: a latched or unreachable daemon (host setup included), a dropped
  * session or a lapsed lease (`not_found` with the lease-required message)
  * refuses as `unavailable` with nothing read in process (CAN-9913 PR 7.9n,
- * 7.11g, 7.11o). They still read in process on an unselected platform, for a
- * daemon that does not advertise the operation or answers
- * `capability_unavailable`, and for anything the daemon does not hold. Any
+ * 7.11g, 7.11o). Worktree list and get from those windows have no in-process
+ * path at all on a selected host (CAN-9912 D3-1, Ruling 9767): a daemon that
+ * does not advertise or serve them refuses as typed `capability_unavailable`
+ * (see {@link daemonWorktreeListUnserved}). The summary reads still read in
+ * process for such a daemon and for anything the daemon does not hold. Any
  * other refusal is the answer. Remote Control's `core.worktree.summary.*`
  * reads keep the in-process outage fallback.
  */
@@ -111,6 +114,22 @@ export function isDaemonWorktreeFolderId(
 
 type WorktreeListGetOperation = 'core.worktree.list' | 'core.worktree.get';
 
+/**
+ * A routed worktree list or get the daemon does not serve (not advertised,
+ * or `capability_unavailable`): refused typed, never read in process
+ * (CAN-9912 D3-1). A newer daemon serves it, so the retry is after a
+ * manifest refresh.
+ */
+export function daemonWorktreeListUnserved(
+  operation: WorktreeListGetOperation,
+): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: `The app's background service does not serve ${operation}. Restart the app to update it.`,
+    retry: { kind: 'after_refresh', resource: 'core.runtime.manifest.get' },
+  });
+}
+
 function withDaemonAuthority<
   Params extends
     | CanopyQueryParams<'core.worktree.list'>
@@ -135,7 +154,9 @@ function namesOtherAuthority(
 
 /**
  * A worktree list: the daemon's answer where selected, else `inProcess`. A
- * window's read fails closed on a daemon outage (CAN-9913 PR 7.11o).
+ * window's read fails closed on a daemon outage (CAN-9913 PR 7.11o) and on a
+ * daemon that does not serve it (CAN-9912 D3-1). On a selected host every
+ * window listing is the daemon's, so a cursor it did not mint is expired.
  */
 export async function readWorktreeListInDaemon(
   params: CanopyQueryParams<'core.worktree.list'>,
@@ -150,11 +171,9 @@ export async function readWorktreeListInDaemon(
   ) {
     return inProcess();
   }
+  if (!selectDaemonW5WorktreeReadHost()) return inProcess();
   if (params.cursor !== undefined) {
-    if (!isDaemonCursorKnown(caller, params.cursor)) {
-      return inProcess();
-    }
-    if (!selectDaemonW5WorktreeReadHost()) throw expiredCursor();
+    if (!isDaemonCursorKnown(caller, params.cursor)) throw expiredCursor();
     rememberCursor(caller, params.cursor);
     const page = await onDaemonCallerFailClosed(
       caller,
@@ -170,7 +189,6 @@ export async function readWorktreeListInDaemon(
     rememberCursor(caller, page.nextCursor);
     return page;
   }
-  if (!selectDaemonW5WorktreeReadHost()) return inProcess();
   const page = await onDaemonCallerFailClosed(
     caller,
     ['core.worktree.read'],
@@ -181,14 +199,15 @@ export async function readWorktreeListInDaemon(
         withDaemonAuthority(params, authorityId),
       ),
   );
-  if (page === null) return inProcess();
+  if (page === null) throw daemonWorktreeListUnserved('core.worktree.list');
   rememberCursor(caller, page.nextCursor);
   return page;
 }
 
 /**
  * A worktree get: the daemon's answer where selected, else `inProcess`. A
- * window's read fails closed on a daemon outage (CAN-9913 PR 7.11o).
+ * window's read fails closed on a daemon outage (CAN-9913 PR 7.11o) and on a
+ * daemon that does not serve it (CAN-9912 D3-1).
  */
 export async function readWorktreeGetInDaemon(
   params: CanopyQueryParams<'core.worktree.get'>,
@@ -204,18 +223,18 @@ export async function readWorktreeGetInDaemon(
   ) {
     return inProcess();
   }
-  return (
-    (await onDaemonCallerFailClosed(
-      caller,
-      ['core.worktree.read'],
-      'core.worktree.get',
-      (session, authorityId) =>
-        session.query(
-          'core.worktree.get',
-          withDaemonAuthority(params, authorityId),
-        ),
-    )) ?? inProcess()
+  const worktree = await onDaemonCallerFailClosed(
+    caller,
+    ['core.worktree.read'],
+    'core.worktree.get',
+    (session, authorityId) =>
+      session.query(
+        'core.worktree.get',
+        withDaemonAuthority(params, authorityId),
+      ),
   );
+  if (worktree === null) throw daemonWorktreeListUnserved('core.worktree.get');
+  return worktree;
 }
 
 type WorktreeListGetHandlers<Context> = Pick<
@@ -225,7 +244,9 @@ type WorktreeListGetHandlers<Context> = Pick<
 
 /**
  * The workspace adapter's worktree list and get routed to the daemon where
- * selected. Calls inside a legacy projection always read in process.
+ * selected. Calls inside a legacy projection always read in process: the
+ * sidebar and workspace config IPC channels rebuild their answers from
+ * captures only main's adapter makes.
  */
 export function daemonWorktreeReads<
   Context extends { readonly caller?: CanopyCallerDescriptor } | undefined,

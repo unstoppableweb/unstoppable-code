@@ -7,6 +7,7 @@
  * the action's outputs plus `failure_reason`, so `continue_on_error` and later
  * expressions can branch on it. Input values are user text and never logged.
  */
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import { createHash } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
@@ -111,6 +112,8 @@ export interface HostActionStepOptions {
   initiationSource?: UsageInitiationSource;
   /** The execution's `agent_origin`, for an agent-originated run. */
   agentOrigin?: PipelineAgentChatAddress;
+  /** The execution's stored `bot_mode_origins` (CAN-10162). */
+  botModeOrigins?: StoredBotModeOrigins;
   /** The execution's trusted initiator; never taken from step inputs. */
   initiator?: PipelineExecutionInitiator;
   /** The step's effective working directory; `text_file` and `attachments` stay inside it. */
@@ -818,7 +821,8 @@ async function callHostWithDeadline(
  * A host action is bundled-only, so its directory sits directly under the
  * bundled actions root; its name there is the resolver's parsed ref.
  */
-function hostActionIdOf(
+/** A host action's id: its folder under the bundled actions (CAN-6082). */
+export function hostActionIdOf(
   action: ResolvedActionRuntime,
   bundledActionsDir: string,
 ): string {
@@ -1025,6 +1029,9 @@ export async function runHostAction(
       : {}),
     ...(options.agentOrigin !== undefined
       ? { agentOrigin: options.agentOrigin }
+      : {}),
+    ...(options.botModeOrigins !== undefined
+      ? { botModeOrigins: options.botModeOrigins }
       : {}),
     ...(options.initiator !== undefined
       ? { initiator: options.initiator }

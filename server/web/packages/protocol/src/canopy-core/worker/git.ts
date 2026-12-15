@@ -16,6 +16,12 @@ export const WORKER_GIT_GRANTS = {
    * it: desktop source-change apply adds it one call at a time.
    */
   worktreeWrite: 'worker.git.worktree.write',
+  /**
+   * Lets a session name the paired Remote Control device a routed file
+   * revert was sent for (CAN-9912). Only the launching desktop's proven peer
+   * holds it; a request naming a device without it is refused.
+   */
+  bridgeOrigin: 'worker.git.bridgeOrigin',
 } as const;
 
 /**
@@ -41,6 +47,11 @@ export const WORKER_GIT_DEFAULT_BRANCH_SOURCES = [
 
 export type WorkerGitDefaultBranchSource =
   (typeof WORKER_GIT_DEFAULT_BRANCH_SOURCES)[number];
+
+/** Revision 2 serves remote-default effects for routed lists (CAN-9912). */
+export const WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION = 2;
+/** Revision 2 connection-local JSON-RPC notification, never an instruction. */
+export const WORKER_GIT_BRANCH_LIST_CANCEL = 'worker.git.branch.list.cancel';
 
 export const WORKER_GIT_BRANCH_LIST_ERROR_CODES = [
   'worker.git.branch.invalidScope',
@@ -71,6 +82,8 @@ export const WorkerGitBranchListParamsSchema = z.strictObject({
   includeHeadState: z.literal(true).optional(),
   /** Deadline-sensitive catalogues may use only local default-branch facts. */
   allowRemoteLookup: z.literal(false).optional(),
+  /** Revision 2 opt-in. The core drops it for callers without Git write authority. */
+  recordRemoteDefault: z.literal(true).optional(),
   /** Advisory remote knowledge; never authorizes repository access or writes. */
   defaultBranchHint: z
     .strictObject({

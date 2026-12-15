@@ -35,6 +35,7 @@ export {
   canArchiveBot,
   runBotArchive,
   useBotArchive,
+  useBotArchiveRequest,
   type BotArchiveControls,
   type BotArchiveNote,
   type BotArchiveOutcome,
@@ -51,6 +52,7 @@ export {
 export {
   NEW_BOT_MAX_INSTRUCTIONS_LENGTH,
   applyNewBotTemplate,
+  freeNewBotName,
   isNewBotDraftValid,
   newBotDraft,
   newBotInstructions,
@@ -70,6 +72,8 @@ export {
 export {
   botEditRequest,
   botIdentityDraft,
+  botPinsAfter,
+  editBotPins,
   isBotIdentityValid,
   validateBotIdentity,
   type BotIdentityDraft,
@@ -82,3 +86,8 @@ export {
   type BotSettingsDialogControls,
   type BotSettingsDialogOptions,
 } from './use-bot-settings-dialog';
+export {
+  useDefaultBotIdentity,
+  type DefaultBotIdentityControls,
+  type DefaultBotNameError,
+} from './use-default-bot-identity';

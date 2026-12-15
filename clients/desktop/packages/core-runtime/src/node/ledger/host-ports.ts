@@ -1,6 +1,7 @@
 import type { LedgerJournal } from '@canopy/protocol/canopy-core';
 import type { WorkspaceType } from '@canopy/protocol/workspace-type';
 import type { WorktreeKeyRow } from '../w5/worktree-storage-keys';
+import type { LedgerLifecyclePersistence } from './lifecycle';
 import type { LedgerLifecycleIntentFile } from './lifecycle-intents';
 import type {
   LedgerStorageArguments,
@@ -127,6 +128,12 @@ export interface LedgerHostPorts {
   readonly recordAppDiagnostic: (record: LedgerHostDiagnostic) => void;
   readonly requestLedgerSync: () => void;
   readonly drainLedgerScopeBeforePurge: (ledgerId: string) => Promise<void>;
+  /**
+   * The lifecycle's strict container readers when that persistence is
+   * written elsewhere: core-daemon reads it back from Electron main (LG-3b).
+   * The readers over the ports above otherwise.
+   */
+  readonly lifecyclePersistence?: LedgerLifecyclePersistence;
 }
 
 export class LedgerHostPortsUnavailableError extends Error {
@@ -144,14 +151,22 @@ let installed: LedgerHostPorts | undefined;
  * Installs the host's ports once. The same ports again is a no-op; different
  * ports while some are installed throw, so one host's Ledger never reads
  * another host's data root. Returns the uninstall handle (for tests).
+ *
+ * `replace`: core-daemon's composition owns the Ledger of its process. One
+ * daemon runs per process in production; a test process starts many, and
+ * the newest takes over. Its uninstall puts the previous ports back.
  */
-export function installLedgerHostPorts(ports: LedgerHostPorts): () => void {
-  if (installed !== undefined && installed !== ports) {
+export function installLedgerHostPorts(
+  ports: LedgerHostPorts,
+  { replace = false }: { readonly replace?: boolean } = {},
+): () => void {
+  if (installed !== undefined && installed !== ports && !replace) {
     throw new Error('Different Agent Ledger host ports are already installed');
   }
+  const previous = installed === ports ? undefined : installed;
   installed = ports;
   return (): void => {
-    if (installed === ports) installed = undefined;
+    if (installed === ports) installed = previous;
   };
 }
 
@@ -206,3 +221,6 @@ export const getObservabilityService = (): {
 export const requestLedgerSync = (): void => host().requestLedgerSync();
 export const drainLedgerScopeBeforePurge: LedgerHostPorts['drainLedgerScopeBeforePurge'] =
   (ledgerId) => host().drainLedgerScopeBeforePurge(ledgerId);
+export const ledgerLifecyclePersistence = ():
+  | LedgerLifecyclePersistence
+  | undefined => host().lifecyclePersistence;

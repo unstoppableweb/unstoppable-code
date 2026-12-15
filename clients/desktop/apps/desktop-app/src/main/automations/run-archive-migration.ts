@@ -1,40 +1,30 @@
-import { readFile } from 'node:fs/promises';
-import { getAutomationsFilePath } from '../lib/paths';
+import { migrateAutomationRuns } from '../lib/daemon-automation-store-route';
 import { hasMigrationRun, markMigrationRun } from '../lib/migrations';
-import { isAutomationRunArchiveRecord } from '@canopy/core-runtime/node/automation/run-archive-writer';
-import { getAutomationRunArchive } from './service';
+import { getDataDir } from '../lib/paths';
 
 const MIGRATION_KEY = 'automation_run_archive';
 
-export async function migrateAutomationRunArchive(): Promise<void> {
-  if (await hasMigrationRun(MIGRATION_KEY)) return;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(await readFile(getAutomationsFilePath(), 'utf8'));
-  } catch (error) {
-    if (
-      error instanceof SyntaxError ||
-      (typeof error === 'object' &&
-        error !== null &&
-        'code' in error &&
-        error.code === 'ENOENT')
-    ) {
+const migrations = new Map<string, Promise<void>>();
+
+/**
+ * Backfills the run archive from `automations.json` once per data root. The
+ * daemon does the work, so a failed attempt (daemon still starting or
+ * reconnecting) is forgotten and the next caller runs it again: the startup
+ * step, every scheduler start retry and every run history read.
+ */
+export function migrateAutomationRunArchive(): Promise<void> {
+  const root = getDataDir();
+  let migration = migrations.get(root);
+  if (!migration) {
+    migration = (async (): Promise<void> => {
+      if (await hasMigrationRun(MIGRATION_KEY)) return;
+      await migrateAutomationRuns();
       await markMigrationRun(MIGRATION_KEY);
-      return;
-    }
-    throw error;
+    })();
+    migrations.set(root, migration);
+    migration.catch(() => {
+      if (migrations.get(root) === migration) migrations.delete(root);
+    });
   }
-  const recentRuns =
-    typeof parsed === 'object' &&
-    parsed !== null &&
-    'recentRuns' in parsed &&
-    Array.isArray(parsed.recentRuns)
-      ? parsed.recentRuns
-      : [];
-  const archive = getAutomationRunArchive();
-  for (const value of recentRuns) {
-    if (!isAutomationRunArchiveRecord(value)) continue;
-    await archive.appendRun(value);
-  }
-  await markMigrationRun(MIGRATION_KEY);
+  return migration;
 }

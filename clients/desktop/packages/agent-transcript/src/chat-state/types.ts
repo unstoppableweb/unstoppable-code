@@ -4,7 +4,10 @@ import type {
   CodeGraphSnapshotState,
 } from '@canopy/protocol/code-graph-state';
 import type { AgentArtifactCarryByTurn } from '@canopy/protocol/agent-artifacts';
-import type { BotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import type {
+  BotModeOrigins,
+  StoredBotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
 import type { AgentModelConfig } from '@canopy/protocol/agent-model-config';
 import type {
   AgentProviderType,
@@ -373,6 +376,8 @@ export interface ChatSendAdmittedApproval {
 }
 
 export interface ChatSendMessageRequest {
+  /** Host-only: an older controller cannot acknowledge Persistent effort. */
+  legacyCodexEffort?: true;
   projectId: string;
   worktreeId: string;
   chatId: string;
@@ -528,6 +533,15 @@ export interface ChatSendMessageRequest {
    * so usage metrics and transcript markers can distinguish them.
    */
   initiationSource?: UsageInitiationSource;
+  /**
+   * Renderer-supplied (CAN-10162 C1c): the Bots a send the renderer made for
+   * a Bot's tool call carries, from the set main put on that call. The
+   * `chat:send-message` handler takes it off every request before its
+   * untrusted-input check; it keeps it only from this computer's own app
+   * window on an `app_advisor` send and writes it into the main-owned
+   * `botModeOrigins`. Nothing else reads it.
+   */
+  routedBotModeOrigins?: BotModeOrigins;
   /** Host-created delivery identity. Persisted queue replay must recheck live ownership. */
   managedDelegationDeliveryId?: string;
   /**
@@ -557,6 +571,15 @@ export interface ChatSendMessageRequest {
   agentSenderProvenance?: AgentSenderProvenance;
   /** Host-only origin for a scheduler send on the retained native route. */
   nativeAutomationRunInputId?: string;
+  /**
+   * Host-only (CAN-10162 C2a): the Bot mode origins of an automation's run
+   * that main fires on the retained native route, kept on its user message
+   * with any its captured sender carries. Every ingress must reject it. C3:
+   * main also sets it to the Bots that started the work this message
+   * delivers (a watcher's arming turn, a fork's source turn); read and
+   * validated at each call, it only adds limits.
+   */
+  botModeOrigins?: StoredBotModeOrigins;
   /**
    * Main-only: an accepted agent send held until its code task finishes
    * setup. `startedChat` marks the first message of a chat the sender started
@@ -673,6 +696,18 @@ export interface ChatSendMessageRequest {
       }
     | {
         kind: 'file-comment-instructions';
+        text: string;
+      }
+    | {
+        /**
+         * Main-only (CAN-10119): the live share message the owner attached,
+         * as `core.liveShareComment.owner.quote` wraps it from the core
+         * store (attributed, untrusted data). Main resolves it at the turn's
+         * provider chokepoint from the quote marker's comment id; no request
+         * carries it, and renderer, Portal and tool ingress reject it, so no
+         * caller supplies quote text.
+         */
+        kind: 'live-share-quote';
         text: string;
       };
   /**
@@ -4675,6 +4710,8 @@ export type PreparedChatCreateTabResult =
     };
 
 export interface ChatCommandExecutionOptions {
+  /** Host-only: this caller cannot read the Persistent effort selection. */
+  legacyCodexEffort?: true;
   canCommitCreate?: () => boolean;
   /**
    * Optional async guard re-run at the durable publication boundary for

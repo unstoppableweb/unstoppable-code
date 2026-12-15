@@ -405,6 +405,8 @@ export interface McpServerStatusEntry {
   }>;
   /** ISO-8601 timestamp of the most recent status check. */
   lastCheckedAt?: string;
+  /** ISO-8601 timestamp of when the probe was admitted, before the probe ran. */
+  probeStartedAt?: string;
 }
 
 /**

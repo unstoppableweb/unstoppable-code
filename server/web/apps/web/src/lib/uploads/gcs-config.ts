@@ -111,6 +111,31 @@ export function isOwnAvatarPath(
 }
 
 /**
+ * A Bot's picture in its owner's profile pictures:
+ * `canopy/avatars/user/{userExternalId}/bots/{sha256 of the PNG}.png`. The
+ * content hash names it, so a repeat upload of one picture finds the stored
+ * one, and ownership follows from the path as for a profile picture.
+ */
+export function botAvatarObjectKey(
+  userExternalId: string,
+  pngSha256: string,
+): string {
+  return `${AVATAR_OBJECT_PREFIX}/${userExternalId}/bots/${pngSha256}.png`;
+}
+
+const BOT_AVATAR_LEAF = /^[0-9a-f]{64}\.png$/;
+
+/** Whether `key` is one of the user's Bot pictures ({@link botAvatarObjectKey}). */
+export function isOwnBotAvatarKey(
+  key: string,
+  userExternalId: string,
+): boolean {
+  if (userExternalId === '' || userExternalId.includes('/')) return false;
+  const base = `${AVATAR_OBJECT_PREFIX}/${userExternalId}/bots/`;
+  return key.startsWith(base) && BOT_AVATAR_LEAF.test(key.slice(base.length));
+}
+
+/**
  * Returns true only when `filePath` is a well-formed org logo object owned by
  * the given org. Guards the logo commit route so a caller cannot publish
  * another org's (or an arbitrary) quarantined object by supplying its path.

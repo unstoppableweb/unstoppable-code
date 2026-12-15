@@ -247,12 +247,8 @@ import {
   type StepBillingRoute,
 } from '@canopy/execution-engine/pipelines/step-billing-route';
 import {
-  getAgentObservabilityAppEventsDayFilePath,
-  getAgentObservabilityAppEventsDir,
   getAgentObservabilityAuditDayFilePath,
   getAgentObservabilityAuditDir,
-  getAgentObservabilitySessionEventsDayFilePath,
-  getAgentObservabilitySessionEventsDir,
   getAgentObservabilitySnapshotPath,
   getAgentObservabilityTranscriptDayDir,
   getAgentObservabilityTranscriptFilePath,
@@ -276,6 +272,10 @@ import {
   type AuditEntryEnqueueCause,
 } from './audit-stream-hooks';
 import { appendJsonlLines } from './jsonl-append';
+import {
+  DaemonDiagnosticsOutbox,
+  appendDiagnosticsOnDaemon,
+} from '../canopy-runtime/daemon-observability-diagnostics-route';
 import {
   bucketEntries,
   buildAuditDayWindow,
@@ -355,6 +355,7 @@ import { CLAUDE_SYNTHETIC_MODEL_SENTINEL } from '../lib/claude-synthetic';
 import { skillSuggestionTurnRecorder } from '../skill-suggestions/turn-recorder';
 import { chatLearningTurnRecorder } from '../memory/local/transcript-learning-recorder';
 import { allowsAutomaticCall } from '../local-only/policy';
+import { settleLocalSessionDiagnostics } from './chat-wait-diagnostics';
 import type {
   CloudOAuthDiagnosticOutcome,
   CloudOAuthDiagnosticStage,
@@ -3206,6 +3207,8 @@ async function readClaudeAuthStatus(
 ): Promise<ClaudeAuthStatus | null> {
   try {
     const status = await host.claude.checkAuthStatus('usage-refresh');
+    // An answer that could not verify the account is unknown, not signed out.
+    if (status.probeFailed === true) return null;
     const detailParts = status.detail?.match(/^(.*?)\s+\((.*)\)$/);
     return {
       loggedIn: status.authenticated,
@@ -3760,8 +3763,8 @@ export class ObservabilityService {
     string,
     ChatTurnUsageEvent
   >();
-  private pendingAppDiagnostics: AppDiagnosticRecord[] = [];
-  private pendingSessionDiagnostics: SessionDiagnosticRecord[] = [];
+  // CAN-9905: core-daemon writes the diagnostics log; main only sends.
+  private readonly diagnosticsOutbox = new DaemonDiagnosticsOutbox();
   // Earlier-process entries have no transcript state; reopening one corrupts it.
   private readonly finalizedChatEntryIdsInProcess = new Set<string>();
   private usageProviders = {
@@ -3797,6 +3800,8 @@ export class ObservabilityService {
   >();
   private claudeUsageEventOrder = 0;
   private claudeUsageAuthDisagreement = false;
+  /** The latest Claude auth answer could not verify the account. */
+  private claudeUsageAuthInconclusive = false;
   private claudeUsageRefreshDebounce: {
     trailing: ReturnType<typeof setTimeout> | null;
     maxWait: ReturnType<typeof setTimeout> | null;
@@ -4187,7 +4192,10 @@ export class ObservabilityService {
   nativeUsageResumeAuthDisagrees(
     provider: MergedUsageRefreshProvider,
   ): boolean {
-    return provider === 'claude' && this.claudeUsageAuthDisagreement;
+    return (
+      provider === 'claude' &&
+      (this.claudeUsageAuthDisagreement || this.claudeUsageAuthInconclusive)
+    );
   }
 
   loadSnapshot(): AgentObservabilitySnapshot {
@@ -5299,7 +5307,7 @@ export class ObservabilityService {
       this.host.instrumentation,
       sanitized,
     );
-    this.pendingAppDiagnostics.push(sanitized);
+    this.diagnosticsOutbox.enqueue('app', { ...sanitized });
     this.scheduleFlush(estimatePendingRecordBytes(sanitized));
   }
 
@@ -5310,7 +5318,7 @@ export class ObservabilityService {
     const sanitizedEvent = this.workflowSessionDiagnostics.project(
       sanitizeTurnDispatchSlowDiagnostic(event),
     );
-    this.pendingSessionDiagnostics.push(sanitizedEvent);
+    this.diagnosticsOutbox.enqueue('session', { ...sanitizedEvent });
     this.scheduleFlush(estimatePendingRecordBytes(sanitizedEvent));
   }
 
@@ -8531,9 +8539,7 @@ export class ObservabilityService {
       this.pendingPersistedEntries = this.pendingPersistedEntries.filter(
         (entry) => !ownsRecord(entry),
       );
-      this.pendingSessionDiagnostics = this.pendingSessionDiagnostics.filter(
-        (entry) => !ownsRecord(entry),
-      );
+      this.removePendingSessionDiagnostics(ownsRecord);
       // Usage metrics intentionally survive worktree archive/deletion so
       // deletion outcomes remain computable after worktree-scoped data is gone.
       this.recentEntries = this.recentEntries.filter(
@@ -8575,9 +8581,7 @@ export class ObservabilityService {
     const ownsRecord = savedWorktreeRecordMatcher(projectId, worktreeId);
     try {
       await this.enqueuePersistenceTask(async (): Promise<void> => {
-        this.pendingSessionDiagnostics = this.pendingSessionDiagnostics.filter(
-          (entry) => !ownsRecord(entry),
-        );
+        this.removePendingSessionDiagnostics(ownsRecord);
         await purgePersistedWorktreeObservabilityData(projectId, worktreeId);
       });
     } finally {
@@ -8598,13 +8602,12 @@ export class ObservabilityService {
     records: number,
   ): Promise<void> {
     await this.enqueuePersistenceTask(async (): Promise<void> => {
-      const unwritten = this.pendingSessionDiagnostics.filter(
-        (entry) => entry.waitOperationId === waitOperationId,
-      ).length;
-      const ownsRecord = savedWorktreeRecordMatcher(projectId, worktreeId);
-      this.pendingSessionDiagnostics = this.pendingSessionDiagnostics.filter(
-        (entry) => !ownsRecord(entry),
+      const unwritten = this.diagnosticsOutbox.count(
+        ({ stream, record }) =>
+          stream === 'session' && record.waitOperationId === waitOperationId,
       );
+      const ownsRecord = savedWorktreeRecordMatcher(projectId, worktreeId);
+      this.removePendingSessionDiagnostics(ownsRecord);
       if (unwritten < records)
         await purgePersistedWorktreeSessionDiagnostics(projectId, worktreeId);
     });
@@ -9163,6 +9166,9 @@ export class ObservabilityService {
 
   async dispose(): Promise<void> {
     this.disposing = true;
+    // Records already on their way are written by the flush below; nothing
+    // recorded after dispose arms another (CAN-10210).
+    await settleLocalSessionDiagnostics();
     await this.storedStateLoad?.catch((): void => undefined);
     await this.workflowAvailabilityHydration;
     if (this.costHistoryRepairTimer) {
@@ -10211,6 +10217,9 @@ export class ObservabilityService {
   }
 
   private scheduleFlush(addedBytes = 0): void {
+    // Dispose ends with its own flush; a disposed service writes nothing
+    // more on its own (CAN-10210).
+    if (this.disposing) return;
     const now = Date.now();
     this.flushWindowStartedAt ??= now;
     this.scheduledWriteBytes += addedBytes;
@@ -10687,6 +10696,14 @@ export class ObservabilityService {
       return;
     }
 
+    // An unverifiable answer keeps the signed-in summary it cannot disprove,
+    // but automated resume waits until an answer verifies it.
+    this.claudeUsageAuthInconclusive = authStatus === null;
+    if (
+      authStatus === null &&
+      this.usageProviders.claude.authState === 'authenticated'
+    )
+      return;
     if (authStatus?.loggedIn !== true) {
       // Match passive auth transitions: one disagreeing probe must not erase
       // signed-in usage while a usable provider credential is still present.
@@ -11392,9 +11409,17 @@ export class ObservabilityService {
   }
 
   private hasPendingDiagnosticWrites(): boolean {
-    return (
-      this.pendingAppDiagnostics.length > 0 ||
-      this.pendingSessionDiagnostics.length > 0
+    return this.diagnosticsOutbox.hasPending();
+  }
+
+  /** Drops a purged worktree's session diagnostics not yet sent. */
+  private removePendingSessionDiagnostics(
+    ownsRecord: (record: SessionDiagnosticRecord) => boolean,
+  ): void {
+    this.diagnosticsOutbox.remove(
+      ({ stream, record }) =>
+        stream === 'session' &&
+        ownsRecord(record as unknown as SessionDiagnosticRecord),
     );
   }
 
@@ -11655,36 +11680,8 @@ export class ObservabilityService {
     });
   }
 
-  private async flushAppDiagnostics(): Promise<boolean> {
-    return this.flushJsonlQueue({
-      pending: () => this.pendingAppDiagnostics,
-      replacePending: (entries) => {
-        this.pendingAppDiagnostics = entries;
-      },
-      directory: getAgentObservabilityAppEventsDir(),
-      dayFor: (entry) => toIsoDay(entry.timestamp),
-      pathForDay: getAgentObservabilityAppEventsDayFilePath,
-      errorMessage: '[observability] failed to append app diagnostics',
-    });
-  }
-
-  private async flushSessionDiagnostics(): Promise<boolean> {
-    return this.flushJsonlQueue({
-      pending: () => this.pendingSessionDiagnostics,
-      replacePending: (entries) => {
-        this.pendingSessionDiagnostics = entries;
-      },
-      directory: getAgentObservabilitySessionEventsDir(),
-      dayFor: (entry) => toIsoDay(entry.timestamp),
-      pathForDay: getAgentObservabilitySessionEventsDayFilePath,
-      errorMessage: '[observability] failed to append session diagnostics',
-    });
-  }
-
   private async flushDiagnostics(): Promise<boolean> {
-    const appFailed = await this.flushAppDiagnostics();
-    const sessionFailed = await this.flushSessionDiagnostics();
-    return appFailed || sessionFailed;
+    return this.diagnosticsOutbox.flush();
   }
 
   private async flushSnapshot(): Promise<void> {
@@ -11887,51 +11884,8 @@ export class ObservabilityService {
         }),
     ).catch(() => {});
 
-    const appEventsDir = getAgentObservabilityAppEventsDir();
-    let appEventDays: string[] = [];
-    try {
-      appEventDays = await readdir(appEventsDir);
-    } catch {
-      appEventDays = [];
-    }
-
-    await Promise.all(
-      appEventDays
-        .filter((name) => name.endsWith('.jsonl'))
-        .map(async (filename) => {
-          const day = filename.replace(/\.jsonl$/, '');
-          const fileDayTime = retainedDayStartTime(day);
-          if (fileDayTime === null || fileDayTime >= cutoffTime) {
-            return;
-          }
-          await rm(getAgentObservabilityAppEventsDayFilePath(day), {
-            force: true,
-          });
-        }),
-    ).catch(() => {});
-
-    const sessionEventsDir = getAgentObservabilitySessionEventsDir();
-    let sessionEventDays: string[] = [];
-    try {
-      sessionEventDays = await readdir(sessionEventsDir);
-    } catch {
-      sessionEventDays = [];
-    }
-
-    await Promise.all(
-      sessionEventDays
-        .filter((name) => name.endsWith('.jsonl'))
-        .map(async (filename) => {
-          const day = filename.replace(/\.jsonl$/, '');
-          const fileDayTime = retainedDayStartTime(day);
-          if (fileDayTime === null || fileDayTime >= cutoffTime) {
-            return;
-          }
-          await rm(getAgentObservabilitySessionEventsDayFilePath(day), {
-            force: true,
-          });
-        }),
-    ).catch(() => {});
+    // The daemon prunes the diagnostics log (CAN-9905); an empty append asks it now.
+    void appendDiagnosticsOnDaemon([]).catch(() => undefined);
 
     await retainWorkflowTranscripts(cutoffTime).catch(() => {});
     for (const path of this.workflowTranscriptAvailability.keys()) {

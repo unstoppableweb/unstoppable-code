@@ -19,8 +19,8 @@ const PENDING_TTL_MS = BOT_APPROVAL_LIMITS.ttlMs;
 const GRANT_TTL_MS = BOT_APPROVAL_LIMITS.ttlMs;
 /** A Decline is repeated, and a claimed row kept for its replay, this long. */
 const RECENT_MS = BOT_APPROVAL_LIMITS.ttlMs;
-const CLOSED_RETENTION_MS = 7 * BOT_APPROVAL_LIMITS.ttlMs;
-const MAX_CLOSED = 200;
+const CLOSED_RETENTION_MS = BOT_APPROVAL_LIMITS.closedRetentionMs;
+const MAX_CLOSED = BOT_APPROVAL_LIMITS.closedKept;
 
 const at = (now: Date, plusMs = 0): string =>
   new Date(now.getTime() + plusMs).toISOString();

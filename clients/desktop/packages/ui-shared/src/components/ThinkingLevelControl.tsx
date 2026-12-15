@@ -1,4 +1,4 @@
-import { ControlButton } from '../primitives/Button';
+import { Button, ControlButton } from '../primitives/Button';
 import {
   createContext,
   useCallback,
@@ -12,10 +12,9 @@ import {
   type RefObject,
 } from 'react';
 import {
-  THINKING_LEVEL_LABELS,
   isThinkingLevel,
-  normalizeThinkingForUi,
   thinkingDotCount,
+  type StandardThinkingLevel,
   type ThinkingLevel,
 } from '@canopy/protocol/thinking';
 import { CheckIcon, FastModeIcon, FastModeOnIcon } from '../icons/AppIcons';
@@ -141,10 +140,7 @@ export function ThinkingLevelControl(
   } = props;
   const providerHint = useContext(ThinkingLevelProviderHintContext);
   const supportedUiLevels = thinkingControlLevels(supportedLevels, includeLow);
-  const normalizedValue =
-    value === undefined || (value === 'low' && includeLow)
-      ? value
-      : normalizeThinkingForUi(value);
+  const normalizedValue = value === 'low' && !includeLow ? 'medium' : value;
   const labelText = thinkingLevelLabel(value, includeLow);
   const valueRef = useRef(value);
   useEffect(() => {
@@ -210,7 +206,7 @@ export function ThinkingLevelControl(
           ...workspaceDefaultOption,
           ...supportedUiLevels.map((level) => ({
             value: level,
-            label: level === 'low' ? 'Low' : THINKING_LEVEL_LABELS[level],
+            label: thinkingLevelLabel(level, includeLow),
           })),
         ]}
       />
@@ -298,10 +294,7 @@ export function ThinkingLevelPicker({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuId = useId();
   const levels = thinkingControlLevels(supportedLevels, includeLow);
-  const current =
-    value === undefined || (value === 'low' && includeLow)
-      ? value
-      : normalizeThinkingForUi(value);
+  const current = value === 'low' && !includeLow ? 'medium' : value;
   const options: Array<ThinkingLevel | undefined> = allowWorkspaceDefault
     ? [undefined, ...levels]
     : [...levels];
@@ -463,17 +456,30 @@ export function ThinkingLevelPanelPicker({
   // Starting at Low keeps the model's Low and drops Off.
   const lowFloor = lowestLevel === 'low';
   const keepsLow = includeLow || lowFloor;
+  const ordinary = thinkingControlLevels(supportedLevels, keepsLow);
   const levels = lowFloor
-    ? supportedLevels.filter((level) => level !== 'off')
-    : thinkingControlLevels(supportedLevels, includeLow);
-  const current =
-    value === undefined || (value === 'low' && keepsLow)
-      ? value
-      : normalizeThinkingForUi(value);
+    ? ordinary.filter((level) => level !== 'off')
+    : ordinary;
+  const current = value === 'low' && !keepsLow ? 'medium' : value;
+  const persistent = current === 'persistent';
+  const showPersistent = supportedLevels.includes('persistent') || persistent;
+  // Keep the slider at the last ordinary choice. Clicking any stop, including
+  // the same one, exits Persistent. A reopened chat may have no prior choice.
+  const [previous, setPrevious] = useState<{
+    key?: string;
+    level: StandardThinkingLevel;
+  } | null>(null);
+  const prior = previous?.key === selectionKey ? previous?.level : undefined;
+  const standard =
+    prior && levels.includes(prior)
+      ? prior
+      : levels.includes('high')
+        ? 'high'
+        : levels[0];
   // A drag previews its level in the panel; the chat's setting, and the
   // trigger under the composer, change only when it lands.
-  const [draft, setDraft] = useState<ThinkingLevel | null>(null);
-  const shown = draft ?? current;
+  const [draft, setDraft] = useState<StandardThinkingLevel | null>(null);
+  const shown = draft ?? (current === 'persistent' ? standard : current);
   const index = shown === undefined ? -1 : levels.indexOf(shown);
   const nameOf = (level: ThinkingLevel | undefined): string =>
     thinkingLevelLabel(level, keepsLow);
@@ -502,7 +508,7 @@ export function ThinkingLevelPanelPicker({
       value={index}
       stops={levels.length}
       label="Effort"
-      valueText={label}
+      valueText={persistent && draft === null ? nameOf(standard) : label}
       disabled={disabled}
       onPreview={(next): void => {
         const level = levels[next];
@@ -606,7 +612,9 @@ export function ThinkingLevelPanelPicker({
         aria-label={speedOnly ? 'Speed' : 'Effort'}
         data-testid={testId ? `${testId}-panel` : undefined}
         // No text selection: a slider drag must not select the heading.
-        className="w-55 select-none"
+        className={
+          showPersistent && !speedOnly ? 'w-72 select-none' : 'w-55 select-none'
+        }
       >
         <div className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-3">
@@ -658,7 +666,43 @@ export function ThinkingLevelPanelPicker({
           {/* The heading names the level; the slider needs no scale. It
                 sits 4px low so the track (not the taller thumb) keeps the
                 panel's 12px inset at the bottom, as at the sides. */}
-          {speedOnly ? null : <div className="-mb-1">{slider}</div>}
+          {speedOnly ? null : showPersistent ? (
+            <div className="flex items-center gap-2">
+              <div className="min-w-0 flex-1">{slider}</div>
+              <Tooltip
+                label={
+                  persistent
+                    ? `Return to ${nameOf(standard)}`
+                    : 'Keep working on long-running tasks'
+                }
+                delay="long"
+              >
+                <Button
+                  data-testid={testId ? `${testId}-persistent` : undefined}
+                  variant="ghost"
+                  size="compact"
+                  disabled={disabled}
+                  aria-pressed={persistent}
+                  onClick={(): void => {
+                    setDraft(null);
+                    if (persistent) onChange(standard);
+                    else {
+                      setPrevious(
+                        current === undefined
+                          ? null
+                          : { key: selectionKey, level: current },
+                      );
+                      onChange('persistent');
+                    }
+                  }}
+                >
+                  Persistent
+                </Button>
+              </Tooltip>
+            </div>
+          ) : (
+            <div className="-mb-1">{slider}</div>
+          )}
           {allowWorkspaceDefault && !speedOnly ? (
             <MenuItem
               data-testid={testId ? `${testId}-default` : undefined}

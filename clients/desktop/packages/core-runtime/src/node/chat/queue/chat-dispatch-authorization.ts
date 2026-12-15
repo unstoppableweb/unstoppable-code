@@ -202,7 +202,14 @@ export type ChatDispatchOutcome = {
       readonly blockedByTurnId: string;
       readonly receiptGeneration: number;
       readonly promptCommitted: boolean;
+      /** CAN-9909 D3: the row its parker already committed, first in line. */
+      readonly queueEntryId?: string;
     }
+  /**
+   * CAN-9909 D3: a daemon launch already durable, its hand-off not yet
+   * known: the queue keeps D and neither restores the row nor settles it.
+   */
+  | { readonly kind: 'held' }
   | {
       readonly kind: 'refused';
       readonly reason:
@@ -473,7 +480,7 @@ export type ChatDispatchQueueAction =
   | { readonly kind: 'ignore-stale' }
   | (DispatchAttempt &
       (
-        | { readonly kind: 'retain-accepted-start' }
+        | { readonly kind: 'retain-accepted-start' | 'retain-held' }
         | {
             readonly kind: 'durable-hand-back';
             readonly blockedByTurnId: string;
@@ -483,6 +490,8 @@ export type ChatDispatchQueueAction =
             readonly emitVisiblePrompt: false;
             readonly revokeAuthorization: true;
             readonly releaseOwnerAfter: 'hand-back-commit';
+            /** D3: already durable under this id; restore it, write nothing. */
+            readonly committedRowId?: string;
           }
         | {
             readonly kind: 'retire-after-refusal-commit';
@@ -520,6 +529,8 @@ export function getChatDispatchOutcomeAction(
   switch (outcome.kind) {
     case 'accepted':
       return { kind: 'retain-accepted-start', ...attempt };
+    case 'held':
+      return { kind: 'retain-held', ...attempt };
     case 'parked':
       return {
         kind: 'durable-hand-back',
@@ -531,6 +542,9 @@ export function getChatDispatchOutcomeAction(
         emitVisiblePrompt: false,
         revokeAuthorization: true,
         releaseOwnerAfter: 'hand-back-commit',
+        ...(outcome.queueEntryId !== undefined && {
+          committedRowId: outcome.queueEntryId,
+        }),
       };
     case 'refused':
       return {

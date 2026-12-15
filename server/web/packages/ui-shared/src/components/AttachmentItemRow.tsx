@@ -52,7 +52,8 @@ function AttachmentItemRowContent({
       </div>
       {metadata !== undefined ? (
         <span
-          className={`shrink-0 text-2xs tabular-nums fg-secondary${hasActions ? ' transition-opacity pointer-fine:group-hover:opacity-0 pointer-fine:group-focus-within:opacity-0' : ''}`}
+          // Keep the stacking context stable as the size fades under the tray.
+          className={`shrink-0 text-2xs tabular-nums fg-secondary${hasActions ? ' isolate transition-opacity pointer-fine:group-hover:opacity-0 pointer-fine:group-focus-within:opacity-0' : ''}`}
         >
           {metadata}
         </span>

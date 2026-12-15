@@ -82,13 +82,21 @@ const DROPPED_ASSISTANT_BLOCKS: ReadonlySet<string> = new Set([
   'redacted_thinking',
 ]);
 
-function translateMessages(messages: unknown[]): JsonRecord[] {
+function translateMessages(
+  messages: unknown[],
+  instructions: string[],
+): JsonRecord[] {
   const out: JsonRecord[] = [];
   for (const message of messages) {
     if (!isRecord(message))
       throw new BobTranslationError('A message is malformed.');
     const role = message.role;
     const content = message.content;
+    if (role === 'system' || role === 'developer') {
+      const text = systemText(content);
+      if (text) instructions.push(text);
+      continue;
+    }
     if (role !== 'user' && role !== 'assistant')
       throw new BobTranslationError(
         `Unsupported message role: ${String(role)}.`,
@@ -214,10 +222,16 @@ export function translateAnthropicRequest(
   if (!model) throw new BobTranslationError('The request names no model.');
   const messages = arrayField(request, 'messages');
   if (!messages) throw new BobTranslationError('The request has no messages.');
-  const chatMessages: JsonRecord[] = [];
   const system = systemText(request.system);
-  if (system) chatMessages.push({ role: 'system', content: system });
-  chatMessages.push(...normalizeChatMessages(translateMessages(messages)));
+  const instructions = system ? [system] : [];
+  const chatMessages = normalizeChatMessages(
+    translateMessages(messages, instructions),
+  );
+  if (instructions.length > 0)
+    chatMessages.unshift({
+      role: 'system',
+      content: instructions.join('\n\n'),
+    });
   const stream = request.stream === true;
   const body: JsonRecord = { model, messages: chatMessages, stream };
   if (stream) body.stream_options = { include_usage: true };

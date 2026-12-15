@@ -129,7 +129,7 @@ async function getScopedAutomationShareSnapshot(
   ) {
     throw new CanopyCloudClientError(
       'http-error',
-      'This shared automation changed.',
+      'This shared workflow changed.',
       409,
       'automation_share_changed',
     );
@@ -159,7 +159,7 @@ async function getCuratedAutomationSnapshot(
   ) {
     throw new CanopyCloudClientError(
       'http-error',
-      'This curated automation changed.',
+      'This curated workflow changed.',
       409,
       'automation_share_changed',
     );

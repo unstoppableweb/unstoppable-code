@@ -181,6 +181,7 @@ export interface ClaudeMcpHttpProxyService {
       | 'projectId'
       | 'worktreeId'
       | 'chatId'
+      | 'chatTurn'
       | 'sdkSessionId'
       | 'authToken'
       | 'createdAt'
@@ -496,10 +497,18 @@ export interface ClaudeSessionHostToolsPort {
   ): string | null;
   /**
    * Bot modes (CAN-10155): the refusal for a Bot chat's tool call its mode
-   * doesn't allow, or null to proceed. Null at once for other chats.
+   * doesn't allow, or null to proceed. Null at once for other chats. The
+   * chat's ids let its turn's origins apply (CAN-10162).
    */
   botModeToolRefusal(
-    chat: { readonly projectId: string; readonly cwd?: string },
+    chat: {
+      readonly projectId: string;
+      readonly worktreeId: string;
+      readonly chatId: string;
+      /** The session's declaration (CAN-10162 C4), as its route's. */
+      readonly chatTurn: boolean;
+      readonly cwd?: string;
+    },
     toolName: string,
     toolInput: unknown,
   ): Promise<string | null> | null;

@@ -40,7 +40,13 @@ function ActorText({
     case 'you':
       return 'You';
     case 'bot':
-      return actor.deleted ? `${actor.name} (deleted)` : actor.name;
+      // A Bot's name is user-authored, so session replay masks it.
+      return (
+        <>
+          <span className={REPLAY_MASK_CLASS}>{actor.name}</span>
+          {actor.deleted ? ' (deleted)' : null}
+        </>
+      );
     case 'agent':
       return actor.projectName === undefined ? (
         'An agent'

@@ -21,6 +21,10 @@ export const BACKGROUND_SERVICE_UNREACHABLE_REASONS = [
   // Another account can reach the data folder or a runtime file in it, so
   // no daemon starts until its access is removed (CAN-7917).
   'data_folder_shared',
+  // The computer's security policy refused or killed the daemon at launch:
+  // an exec denial, a kill before it was ready, or a Windows policy launch
+  // error. Only IT can lift it.
+  'security_policy_blocked',
 ] as const;
 export type BackgroundServiceUnreachableReason =
   (typeof BACKGROUND_SERVICE_UNREACHABLE_REASONS)[number];
@@ -41,6 +45,8 @@ export const BACKGROUND_SERVICE_HANDOFF_FAILURES = [
   'in_process_host_running',
   // The handoff's daemon failed because the data folder is shared (CAN-7917).
   'data_folder_shared',
+  // The handoff's daemon was refused or killed by a security policy.
+  'security_policy_blocked',
 ] as const;
 export type BackgroundServiceHandoffFailure =
   (typeof BACKGROUND_SERVICE_HANDOFF_FAILURES)[number];
@@ -55,6 +61,74 @@ export const BACKGROUND_SERVICE_BACKUP_WARNINGS = [
 ] as const;
 export type BackgroundServiceBackupWarning =
   (typeof BACKGROUND_SERVICE_BACKUP_WARNINGS)[number];
+
+/**
+ * Security software the computer found installed while a security policy
+ * blocked the service: macOS system extensions and Santa's own verdict, or
+ * the Windows policy a launch error names. Codes only; copy names them.
+ * Additive.
+ */
+export const BACKGROUND_SERVICE_SECURITY_TOOLS = [
+  'crowdstrike_falcon',
+  'sentinelone',
+  'jamf_protect',
+  'santa',
+  'carbon_black',
+  'microsoft_defender',
+  'sophos',
+  'cortex_xdr',
+  'elastic_defend',
+  'cisco_secure_endpoint',
+  'trend_micro',
+  'eset',
+  'bitdefender',
+  'kaspersky',
+  'malwarebytes',
+  'huntress',
+  'tanium',
+  // AppLocker or Software Restriction Policies (Windows launch error 1260).
+  'applocker',
+  // App Control for Business, formerly WDAC (Windows launch error 4551).
+  'app_control',
+] as const;
+export type BackgroundServiceSecurityTool =
+  (typeof BACKGROUND_SERVICE_SECURITY_TOOLS)[number];
+/** Each tool's product name, as its vendor writes it. */
+const SECURITY_TOOL_NAMES: Record<BackgroundServiceSecurityTool, string> = {
+  crowdstrike_falcon: 'CrowdStrike Falcon',
+  sentinelone: 'SentinelOne',
+  jamf_protect: 'Jamf Protect',
+  santa: 'Santa',
+  carbon_black: 'Carbon Black',
+  microsoft_defender: 'Microsoft Defender',
+  sophos: 'Sophos',
+  cortex_xdr: 'Cortex XDR',
+  elastic_defend: 'Elastic Defend',
+  cisco_secure_endpoint: 'Cisco Secure Endpoint',
+  trend_micro: 'Trend Micro',
+  eset: 'ESET',
+  bitdefender: 'Bitdefender',
+  kaspersky: 'Kaspersky',
+  malwarebytes: 'Malwarebytes',
+  huntress: 'Huntress',
+  tanium: 'Tanium',
+  applocker: 'AppLocker',
+  app_control: 'App Control for Business',
+};
+
+export function securityToolName(tool: BackgroundServiceSecurityTool): string {
+  return SECURITY_TOOL_NAMES[tool];
+}
+
+/**
+ * The support article that tells IT what to allow, on the brand's marketing
+ * origin. Linked from the security policy notice and Copy details for IT.
+ */
+export const BACKGROUND_SERVICE_SECURITY_POLICY_HELP_PATH =
+  '/support/troubleshooting/allow-the-app-on-a-managed-computer';
+
+/** At most this many tools are named; more would not help IT. */
+export const BACKGROUND_SERVICE_SECURITY_TOOLS_MAX = 3;
 
 /*
  * The closed launch facts main logs for a degraded handoff (CAN-8317),
@@ -120,6 +194,10 @@ export const BACKGROUND_SERVICE_LAUNCH_SIGNALS = [
   'SIGXCPU',
   'SIGXFSZ',
 ] as const;
+/** CreateProcessW's refusals of the daemon's image, mirrored from core-client. */
+export const BACKGROUND_SERVICE_LAUNCH_WIN32_ERRORS = [
+  2, 3, 5, 193, 225, 226, 577, 1260, 4551,
+] as const;
 export const BACKGROUND_SERVICE_LAUNCH_NATIVE_STAGES = [
   'load_failed',
   'native_unknown',
@@ -130,6 +208,7 @@ export const BACKGROUND_SERVICE_LAUNCH_OPERATIONS = [
   'read_token',
   'prepare_runtime',
   'verify_private_file',
+  'spawn',
 ] as const;
 export const BACKGROUND_SERVICE_LAUNCH_PRIVACY_CAUSES = [
   'foreign_trustee',
@@ -155,6 +234,12 @@ const BACKGROUND_SERVICE_LAUNCH_SHAPE = {
   exitCode: z.number().int().min(0).max(255).optional(),
   signal: z.enum(BACKGROUND_SERVICE_LAUNCH_SIGNALS).optional(),
   nativeStage: z.enum(BACKGROUND_SERVICE_LAUNCH_NATIVE_STAGES).optional(),
+  /** win32: CreateProcessW's refusal of the daemon's image. */
+  win32Error: z
+    .union(
+      BACKGROUND_SERVICE_LAUNCH_WIN32_ERRORS.map((code) => z.literal(code)),
+    )
+    .optional(),
   /** The discovery step that failed. */
   operation: z.enum(BACKGROUND_SERVICE_LAUNCH_OPERATIONS).optional(),
   /** Why a path the host needs is not private. */
@@ -200,6 +285,24 @@ const BACKGROUND_SERVICE_STATUS_SHAPE = {
    */
   settingsHeld: z.literal(true).optional(),
   operationTrackingLost: z.literal(true).optional(),
+  /**
+   * With `reason` `security_policy_blocked`: the security software found on
+   * the computer, if any. Without `securityToolCertain`, it only appears to
+   * be what blocked the service.
+   */
+  securityTools: z
+    .array(z.enum(BACKGROUND_SERVICE_SECURITY_TOOLS))
+    .min(1)
+    .max(BACKGROUND_SERVICE_SECURITY_TOOLS_MAX)
+    .optional(),
+  /** The tool's own verdict, or the launch error, names what blocked it. */
+  securityToolCertain: z.literal(true).optional(),
+  /**
+   * With `reason` `security_policy_blocked`: the only evidence is the
+   * daemon being killed before it was ready, so a security policy is the
+   * likely cause, not a certain one. Copy hedges while no tool is named.
+   */
+  securityPolicyLikely: z.literal(true).optional(),
   /** Increases with every change; a lower one is stale. */
   sequence: z.number().int().nonnegative(),
 };
@@ -232,6 +335,9 @@ const RemoteBackgroundServiceStatusSchema = z.object({
   backupWarning: z.string().optional(),
   settingsHeld: z.unknown().optional(),
   operationTrackingLost: z.unknown().optional(),
+  securityTools: z.unknown().optional(),
+  securityToolCertain: z.unknown().optional(),
+  securityPolicyLikely: z.unknown().optional(),
 });
 const RemoteLaunchFactsSchema = z.object({
   stage: BACKGROUND_SERVICE_LAUNCH_SHAPE.stage.catch(undefined),
@@ -241,6 +347,7 @@ const RemoteLaunchFactsSchema = z.object({
   exitCode: BACKGROUND_SERVICE_LAUNCH_SHAPE.exitCode.catch(undefined),
   signal: BACKGROUND_SERVICE_LAUNCH_SHAPE.signal.catch(undefined),
   nativeStage: BACKGROUND_SERVICE_LAUNCH_SHAPE.nativeStage.catch(undefined),
+  win32Error: BACKGROUND_SERVICE_LAUNCH_SHAPE.win32Error.catch(undefined),
   operation: BACKGROUND_SERVICE_LAUNCH_SHAPE.operation.catch(undefined),
   privacy: BACKGROUND_SERVICE_LAUNCH_SHAPE.privacy.catch(undefined),
   portKind: BACKGROUND_SERVICE_LAUNCH_SHAPE.portKind.catch(undefined),
@@ -263,6 +370,21 @@ function readRemoteLaunchFacts(
 const UnreachableReasonSchema = BACKGROUND_SERVICE_STATUS_SHAPE.reason;
 const HandoffFailureSchema = BACKGROUND_SERVICE_STATUS_SHAPE.handoff;
 const BackupWarningSchema = BACKGROUND_SERVICE_STATUS_SHAPE.backupWarning;
+const SecurityToolSchema = z.enum(BACKGROUND_SERVICE_SECURITY_TOOLS);
+
+/** Each unknown tool drops only itself; none known leaves no `securityTools`. */
+function readRemoteSecurityTools(
+  value: unknown,
+): BackgroundServiceSecurityTool[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const known = value
+    .flatMap((entry: unknown) => {
+      const parsed = SecurityToolSchema.safeParse(entry);
+      return parsed.success ? [parsed.data] : [];
+    })
+    .slice(0, BACKGROUND_SERVICE_SECURITY_TOOLS_MAX);
+  return known.length > 0 ? known : undefined;
+}
 
 export const INITIAL_BACKGROUND_SERVICE_STATUS: BackgroundServiceStatus =
   Object.freeze({ state: 'ok', retry: 'idle', sequence: 0 });
@@ -317,8 +439,12 @@ export function readRemoteBackgroundService(
     backupWarning,
     settingsHeld,
     operationTrackingLost,
+    securityTools,
+    securityToolCertain,
+    securityPolicyLikely,
     ...status
   } = parsed.data;
+  const knownSecurityTools = readRemoteSecurityTools(securityTools);
   const knownLaunch = readRemoteLaunchFacts(launch);
   const knownReason = UnreachableReasonSchema.safeParse(reason);
   const knownHandoff = HandoffFailureSchema.safeParse(handoff);
@@ -341,5 +467,11 @@ export function readRemoteBackgroundService(
       }),
     ...(settingsHeld === true && { settingsHeld }),
     ...(operationTrackingLost === true && { operationTrackingLost }),
+    ...(knownSecurityTools !== undefined && {
+      securityTools: knownSecurityTools,
+    }),
+    ...(knownSecurityTools !== undefined &&
+      securityToolCertain === true && { securityToolCertain }),
+    ...(securityPolicyLikely === true && { securityPolicyLikely }),
   });
 }

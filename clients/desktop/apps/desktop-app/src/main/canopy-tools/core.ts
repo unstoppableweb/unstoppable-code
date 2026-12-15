@@ -103,11 +103,15 @@ import {
 import { AgentSecretToolError } from '../agent-secrets/secret-tool-host';
 import { SecretToolUnavailableError } from '../agent-secrets/run-with-secrets';
 import { executeDesktopAgentActionTool } from '../agent-actions/desktop-surface';
-import { worktreeWatcherDestination } from '../agent-actions/desktop-watcher-port';
+import {
+  worktreeWatcherChatTurn,
+  worktreeWatcherDestination,
+} from '../agent-actions/desktop-watcher-port';
 import type { ForceMcpRemovalRequest } from '@canopy/protocol/mcp-removal';
 import { isChatVisualsEnabled } from '../lib/chat-visuals-feature-flag';
 import { executeShowVisual, type ShowVisualHost } from './show-visual-runtime';
 import { withBackgroundRefusalAsToolError } from '../services/background-execution-refusal';
+import { isBotModesEnabled } from '../bots/bot-modes-rollout';
 
 export { formatAskUserAnswers };
 export type {
@@ -227,11 +231,30 @@ export interface CanopyInjectedToolRuntime {
    * validated before dispatch. The Advisor chat stays the run's initiator.
    */
   appAdvisorPipelineTarget?: { projectId: string; worktreeId: string };
+  /**
+   * The chat whose turn runs every call, for the Bot mode gate (CAN-10162
+   * C4), with its creator's declaration: `chatTurn` is true only for a host
+   * that serves a real chat tab's turns (or a delegate of one). Without it,
+   * or with `chatTurn` false, the gate decides nothing outside a Bot's
+   * project. Work this runtime starts (a fork, an approval) copies it.
+   */
+  botModeChat?: {
+    projectId: string;
+    worktreeId: string;
+    chatId: string;
+    chatTurn: boolean;
+  };
   worktreeWatcherRuntime?: {
     projectId: string;
     worktreeId: string;
     /** The chat that scopes the watcher; for a delegate, its root chat. */
     chatId: string;
+    /**
+     * The runtime creator's declaration (CAN-10162 C4): rows this runtime
+     * arms carry a Bot mode stamp only for a declared chat turn. Never
+     * stored on the row.
+     */
+    chatTurn: boolean;
     /**
      * Managed delegate recipient. Its watchers notify this delegate through a
      * host message instead of the chat, and only it can list or delete them.
@@ -318,6 +341,25 @@ export async function executeCanopyInjectedTool(
   runtime: CanopyInjectedToolRuntime,
   context?: CanopyInjectedToolContext,
 ): Promise<CanopyInjectedToolTextResult> {
+  // Bot modes (CAN-10162 C4): a worktree turn a Bot started runs a call only
+  // where that Bot's mode allows. Off, the gate module isn't even loaded.
+  if (isBotModesEnabled()) {
+    const chat = runtime.botModeChat ?? null;
+    const { worktreeToolBotModeRefusal } =
+      await import('../app-advisor/bot-mode-gate');
+    const refusal = await worktreeToolBotModeRefusal(
+      chat && {
+        projectId: chat.projectId,
+        worktreeId: chat.worktreeId,
+        chatId: chat.chatId,
+        chatTurn: chat.chatTurn,
+      },
+      canonicalKey,
+      rawArgs,
+    );
+    if (refusal !== null)
+      return { text: JSON.stringify(refusal), isError: true };
+  }
   return withBackgroundRefusalAsToolError(() =>
     executeCanopyToolCall(
       canonicalKey,
@@ -725,6 +767,7 @@ async function executeLocalWatcher(
           ? { invocationId: context.invocationId }
           : {}),
         ...(context?.signal ? { signal: context.signal } : {}),
+        chatTurn: worktreeWatcherChatTurn(runtime),
       },
     );
   } catch (error) {
@@ -824,6 +867,7 @@ async function executeWatchGitHubItems(
       ...(context?.toolUseId ? { toolUseId: context.toolUseId } : {}),
       ...(context?.invocationId ? { invocationId: context.invocationId } : {}),
       ...(context?.signal ? { signal: context.signal } : {}),
+      chatTurn: watcherRuntime.chatTurn,
     },
   );
   // A delegate's failure is reported in its own tool result. Publishing it

@@ -1,3 +1,8 @@
+import {
+  DEFAULT_AI_GATEWAY_INCLUDE,
+  gatewayActive,
+  ownerGateways,
+} from '@/lib/model-gateway/gateways';
 import { AI_CREDITS_PROXY_ERROR_MARKER } from '@canopy/protocol';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
@@ -277,11 +282,23 @@ async function readOwnerGateway(
           modelGatewayEnforced: true,
           modelGatewayPromptCachePassthrough: true,
           useModelGatewayInCloudChats: true,
+          externalId: true,
+          aiGateways: DEFAULT_AI_GATEWAY_INCLUDE,
         },
       },
     },
   });
   const config = organization?.config ?? null;
+  const ownerKind =
+    resolution.owner.kind === 'organization' ? 'organization' : 'personal';
+  // Cloud chats route the default gateway only (CAN-10011), and only while it
+  // is switched on: an organization's Offer to members alone isn't enough.
+  const defaultGateway = ownerGateways(ownerKind, config)[0];
+  if (
+    defaultGateway !== undefined &&
+    !gatewayActive(ownerKind, defaultGateway, true)
+  )
+    return null;
   // "Use on" is a Personal choice: an organization's gateway always applies.
   if (
     resolution.owner.kind !== 'organization' &&

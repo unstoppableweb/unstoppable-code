@@ -87,6 +87,8 @@ export interface AccountMcpSignInFlow {
   readonly discardOnAbandon?: boolean;
   /** See `AccountMcpConnectOptions.discardNamedRowOnly`. */
   readonly discardNamedRowOnly?: boolean;
+  /** See `AccountMcpConnectOptions.placementAttemptId`; kept through setup. */
+  readonly placementAttemptId?: string;
   readonly onAuthorizing?: (embeddedUrl: string | undefined) => void;
   readonly onSettled?: (outcome: AccountMcpSignInOutcome) => void;
 }
@@ -120,6 +122,9 @@ function attemptOptions(
       : {}),
     ...(attempt.flow.discardOnAbandon ? { discardOnAbandon: true } : {}),
     ...(attempt.flow.discardNamedRowOnly ? { discardNamedRowOnly: true } : {}),
+    ...(attempt.flow.placementAttemptId
+      ? { placementAttemptId: attempt.flow.placementAttemptId }
+      : {}),
     ...(attempt.flow.onAuthorizing
       ? { onAuthorizing: attempt.flow.onAuthorizing }
       : {}),

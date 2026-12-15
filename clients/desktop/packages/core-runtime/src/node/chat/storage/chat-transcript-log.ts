@@ -599,7 +599,10 @@ interface ActiveSidecarMessageV2 {
   finalizing?: true;
 }
 
-/** Derived snapshots are shared across log instances, but never with callers. */
+/**
+ * Derived snapshots shared across log instances. Callers get `cloneValue`'s
+ * result, never the stored value itself.
+ */
 class BoundedTranscriptSnapshotCache<T extends object> {
   private readonly entries = new Map<
     string,
@@ -734,12 +737,35 @@ async function rememberWrittenActiveAnchors(
   }
 }
 
+/** Freezes a parsed JSON value and everything it holds. */
+export function deepFreeze(value: unknown): void {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value))
+    return;
+  Object.freeze(value);
+  for (const key of Object.keys(value)) deepFreeze(Reflect.get(value, key));
+}
+
+/**
+ * A caller's own page array over the cache's rows. The rows are frozen
+ * rather than copied: a page holds up to 64 MiB, and a deep copy for every
+ * reader filled main's heap when reads overlapped (CAN-10236).
+ */
+function sharedRecentPage(page: CommittedRecentPage): CommittedRecentPage {
+  return {
+    messages: [...page.messages],
+    ...(page.latestHumanMessage
+      ? { latestHumanMessage: page.latestHumanMessage }
+      : {}),
+  };
+}
+
 // Large recent pages are parsed once per transcript identity, not once per turn boundary.
 const recentCommittedPages =
   new BoundedTranscriptSnapshotCache<CommittedRecentPage>(
     4,
     64 * 1024 * 1024,
     64 * 1024 * 1024,
+    sharedRecentPage,
   );
 const inFlightRecentCommittedPages = new Map<
   string,
@@ -4982,7 +5008,7 @@ export class TranscriptStreamStore {
         if (inFlightRecentCommittedPages.get(path)?.promise === read.promise)
           inFlightRecentCommittedPages.delete(path);
       }
-      if (page !== undefined) return structuredClone(page);
+      if (page !== undefined) return sharedRecentPage(page);
       recentCommittedPages.delete(path);
       if (attempt < 2) continue;
       throw new Error('Committed transcript changed during page read');
@@ -5052,6 +5078,7 @@ export class TranscriptStreamStore {
     }
     if (readError) throw errorFromUnknown(readError);
     if (!page) throw new Error('Committed transcript page is unavailable');
+    deepFreeze(page);
     recentCommittedPages.set(path, identity, pageBytes, page);
     return page;
   }

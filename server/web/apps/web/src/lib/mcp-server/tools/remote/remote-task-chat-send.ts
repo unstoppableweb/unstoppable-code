@@ -1374,7 +1374,7 @@ async function run(
       claimToken,
     );
     if (currentPlan.kind === 'invalid') {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -1394,7 +1394,7 @@ async function run(
         currentPlan.plan,
       );
       if (savedSetters === null) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1417,7 +1417,7 @@ async function run(
             payload: savedSend.send.payload,
           })
         ) {
-          return releasePending(
+          return await releasePending(
             context,
             operationKey,
             claimToken,
@@ -1434,7 +1434,7 @@ async function run(
           savedSetterEnvelopes,
         );
         if (!savedPlan.ok) {
-          return releasePending(
+          return await releasePending(
             context,
             operationKey,
             claimToken,
@@ -1456,7 +1456,7 @@ async function run(
           savedPlan.envelopes,
         );
         if (!setters.ok) {
-          return releasePending(
+          return await releasePending(
             context,
             operationKey,
             claimToken,
@@ -1477,7 +1477,7 @@ async function run(
         deadline: new Date(Date.now() + 25_000),
       });
       if (resumedSend.kind === 'pending') {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1495,7 +1495,7 @@ async function run(
         resumedSend.kind !== 'completed' ||
         (isRecord(resumedSend.response) && resumedSend.response.ok === false)
       ) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1510,7 +1510,7 @@ async function run(
         payload: savedPrepared.payload,
       });
       if (parsed === null) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1523,7 +1523,7 @@ async function run(
         savedPrepared.userMessageId,
       );
       if (delivery === null || localMessageId === null) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1545,7 +1545,7 @@ async function run(
       if (delivery === 'accepted' && currentPlan.kind === 'saved') {
         const localChatId = nonEmptyString(savedPrepared.derived.localChatId);
         if (localChatId === null) {
-          return releasePending(
+          return await releasePending(
             context,
             operationKey,
             claimToken,
@@ -1574,13 +1574,13 @@ async function run(
           localMessageId,
         );
         return messageId === null
-          ? releasePending(
+          ? await releasePending(
               context,
               operationKey,
               claimToken,
               connectedChatWriteUnknownError(context, OPERATION, operationKey),
             )
-          : complete(
+          : await complete(
               input,
               context,
               currentPlan.plan.projectId,
@@ -1748,7 +1748,7 @@ async function run(
                 ),
               };
         }
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1762,7 +1762,7 @@ async function run(
       currentPlan.kind === 'saved' &&
       currentPlan.plan.projectId !== target.loaded.task.projectId
     ) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -1777,7 +1777,7 @@ async function run(
         target,
       );
       if (providerRefusal !== null) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1789,7 +1789,7 @@ async function run(
         target.loaded.local.kind === 'standalone' ? 'work_entry' : 'worktree',
       );
       if (settingsRefusal !== null) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1823,7 +1823,7 @@ async function run(
                 ),
               };
         }
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1866,7 +1866,7 @@ async function run(
         savedSendEnvelope !== undefined &&
         preparedResult.error.code === 'idempotency_conflict'
       ) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1886,7 +1886,7 @@ async function run(
               ),
             };
       }
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -1923,7 +1923,7 @@ async function run(
         ? worktreeSettingEnvelopes(input, target, pluginSelections)
         : [];
     if (newSetterEnvelopes === null) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -1937,7 +1937,7 @@ async function run(
       [...newSetterEnvelopes, sendEnvelope],
     );
     if (!stepPlan.ok) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -1956,7 +1956,12 @@ async function run(
         stepPlan.envelopes.slice(0, newSetterEnvelopes.length),
       );
       if (!setters.ok) {
-        return releasePending(context, operationKey, claimToken, setters.error);
+        return await releasePending(
+          context,
+          operationKey,
+          claimToken,
+          setters.error,
+        );
       }
     }
     const deadline = new Date(Date.now() + 25_000);
@@ -1977,7 +1982,7 @@ async function run(
         deadline,
       }));
     if (send.kind === 'pending') {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -2008,7 +2013,7 @@ async function run(
     ) {
       // Keep the pending receipt and its failed command progress. A retry must
       // reconcile this same command and replay the failure, never send again.
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -2023,7 +2028,7 @@ async function run(
       payload: prepared.payload,
     });
     if (parsedSend === null) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -2036,7 +2041,7 @@ async function run(
       prepared.userMessageId,
     );
     if (hostDelivery === null || localMessageId === null) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -2051,7 +2056,7 @@ async function run(
       localMessageId,
     );
     if (messageId === null) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -2059,7 +2064,7 @@ async function run(
       );
     }
     if (hostDelivery === 'accepted') {
-      return complete(
+      return await complete(
         input,
         context,
         target.loaded.task.projectId,
@@ -2093,7 +2098,7 @@ async function run(
         localChatId === null ||
         localQueueId === null
       ) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -2133,7 +2138,7 @@ async function run(
         deadline,
       );
       if (!refreshed.ok) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -2152,7 +2157,7 @@ async function run(
       localQueueId = queueRow === null ? null : nonEmptyString(queueRow.id);
       if (localQueueId === null) {
         if (sentMessageIsPresent(refreshed.value, localMessageId)) {
-          return complete(
+          return await complete(
             input,
             context,
             target.loaded.task.projectId,
@@ -2162,7 +2167,7 @@ async function run(
             messageId,
           );
         }
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -2183,13 +2188,13 @@ async function run(
       );
       if (input.delivery === 'queue') {
         return queuedMessageId === null
-          ? releasePending(
+          ? await releasePending(
               context,
               operationKey,
               claimToken,
               connectedChatWriteUnknownError(context, OPERATION, operationKey),
             )
-          : complete(
+          : await complete(
               input,
               context,
               target.loaded.task.projectId,
@@ -2202,7 +2207,7 @@ async function run(
       }
       const address = connectedChatAddress(refreshed.value);
       if (address === null) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -2224,7 +2229,7 @@ async function run(
       };
     }
     if (queuedMessageId === null) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -2232,7 +2237,7 @@ async function run(
       );
     }
     if (proposedControlEnvelope === null) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -2246,7 +2251,7 @@ async function run(
       proposedControlEnvelope,
     );
     if (!controlPlan.ok) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -2266,7 +2271,7 @@ async function run(
       deadline,
     });
     if (control.kind === 'pending') {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -2283,7 +2288,7 @@ async function run(
     if (control.kind === 'failed' && steering) {
       const refusal = connectedChatRefusal(control.response);
       if (refusal !== undefined) {
-        return complete(
+        return await complete(
           input,
           context,
           target.loaded.task.projectId,
@@ -2300,7 +2305,7 @@ async function run(
       control.kind !== 'completed' ||
       (isRecord(control.response) && control.response.ok === false)
     ) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -2312,7 +2317,7 @@ async function run(
         ),
       );
     }
-    return complete(
+    return await complete(
       input,
       context,
       target.loaded.task.projectId,

@@ -391,6 +391,11 @@ describe('createWindowsConfinedFs', () => {
     kind,
     size,
   });
+  // The listed handle's identity and the one its name binds to afterwards.
+  const bound = {
+    identity: Buffer.from('dir-1'),
+    boundIdentity: Buffer.from('dir-1'),
+  };
 
   it('is unavailable on every call without the addon', async () => {
     const fs = createWindowsConfinedFs(null);
@@ -407,6 +412,7 @@ describe('createWindowsConfinedFs', () => {
     [
       'a listing within the limit',
       {
+        ...bound,
         state: 'listed',
         entries: [
           entry('alpha', 'directory'),
@@ -427,7 +433,7 @@ describe('createWindowsConfinedFs', () => {
     ],
     [
       'an empty listing',
-      { state: 'listed', entries: [], truncated: false },
+      { ...bound, state: 'listed', entries: [], truncated: false },
       { state: 'listed', entries: [], truncated: false },
     ],
     ...(['absent', 'root-unavailable', 'root-changed'] as const).map(
@@ -446,16 +452,17 @@ describe('createWindowsConfinedFs', () => {
     [
       'more entries than the limit',
       {
+        ...bound,
         state: 'listed',
         entries: [entry('a'), entry('b'), entry('c'), entry('d'), entry('e')],
         truncated: false,
       },
       'io',
     ],
-    ['no truncation flag', { state: 'listed', entries: [] }, 'io'],
+    ['no truncation flag', { ...bound, state: 'listed', entries: [] }, 'io'],
     [
       'entries that are not an array',
-      { state: 'listed', entries: {}, truncated: false },
+      { ...bound, state: 'listed', entries: {}, truncated: false },
       'io',
     ],
     ...[
@@ -476,7 +483,12 @@ describe('createWindowsConfinedFs', () => {
       (bad) =>
         [
           `an entry ${JSON.stringify(bad)}`,
-          { state: 'listed', entries: [entry('ok'), bad], truncated: false },
+          {
+            ...bound,
+            state: 'listed',
+            entries: [entry('ok'), bad],
+            truncated: false,
+          },
           'io',
         ] as const,
     ),
@@ -559,6 +571,126 @@ describe('createWindowsConfinedFs', () => {
     ]);
     expect(seen[0]?.[1]).not.toBe(components);
     expect(seen[1]?.[1]).not.toBe(components);
+  });
+});
+
+describe('a listing taken while its directory is swapped (CAN-9905)', () => {
+  // A fake addon over an in-memory tree, shaped as listConfinedDirectory
+  // runs: it opens the directory by name, then `between` runs (the swap
+  // seam, where the Windows race lands), then it enumerates the directory it
+  // opened (never the name) and reports that handle's identity, taken before
+  // enumeration, beside the identity the name binds to afterwards.
+  interface Directory {
+    readonly id: string;
+    readonly names: readonly string[];
+  }
+  type Tree = Map<string, Directory>;
+  const real: Directory = { id: 'real', names: ['workspace.json'] };
+  const tree = (alpha: Directory): Tree =>
+    new Map([
+      ['', { id: 'root', names: ['alpha'] }],
+      ['alpha', alpha],
+    ]);
+  const swapped = (
+    state: Tree,
+    between: (tree: Tree) => void,
+  ): WindowsConfinedFs =>
+    createWindowsConfinedFs({
+      list: (_root, components) => {
+        const key = components.join('/');
+        const opened = state.get(key);
+        if (!opened) return Promise.resolve({ state: 'absent' });
+        between(state);
+        const bound = state.get(key);
+        return Promise.resolve({
+          state: 'listed',
+          entries: opened.names.map((name) => ({
+            name,
+            kind: 'file',
+            size: 6,
+          })),
+          truncated: false,
+          identity: Buffer.from(opened.id),
+          boundIdentity: Buffer.from(bound?.id ?? ''),
+        });
+      },
+      read: () => Promise.resolve({ state: 'absent' }),
+    });
+  const UNSAFE = { state: 'unreadable', reason: 'unsafe-path' };
+
+  it('refuses the empty directory a junction swap leaves behind, once its name binds elsewhere', async () => {
+    // Node makes a junction as an empty directory it then turns into a
+    // reparse point; the listing opened that directory, the racer's
+    // exclusive open failed against it, and the racer removed it and put
+    // the real directory back while it was enumerated.
+    const fs = swapped(tree({ id: 'transient', names: [] }), (state) => {
+      state.set('alpha', real);
+    });
+    await expect(fs.listDirectory('C:\\root', ['alpha'], 16)).resolves.toEqual(
+      UNSAFE,
+    );
+  });
+
+  it('refuses a listed directory whose name became a junction mid-listing', async () => {
+    const fs = swapped(tree(real), (state) => {
+      state.set('alpha', { id: 'junction', names: ['outside-only'] });
+    });
+    await expect(fs.listDirectory('C:\\root', ['alpha'], 16)).resolves.toEqual(
+      UNSAFE,
+    );
+  });
+
+  it('refuses a listed directory whose name was removed and made again mid-listing', async () => {
+    // A name that no longer opens at all is refused by the addon itself.
+    const fs = swapped(tree(real), (state) => {
+      state.set('alpha', { id: 'recreated', names: [] });
+    });
+    await expect(fs.listDirectory('C:\\root', ['alpha'], 16)).resolves.toEqual(
+      UNSAFE,
+    );
+  });
+
+  it('reads a swapped root as root-changed', async () => {
+    const fs = swapped(tree(real), (state) => {
+      state.set('', { id: 'decoy', names: ['decoy-only'] });
+    });
+    await expect(fs.listDirectory('C:\\root', [], 16)).resolves.toEqual({
+      state: 'root-changed',
+    });
+  });
+
+  it('lists a directory whose name still binds to the handle it enumerated', async () => {
+    const fs = swapped(tree(real), () => undefined);
+    await expect(fs.listDirectory('C:\\root', ['alpha'], 16)).resolves.toEqual({
+      state: 'listed',
+      entries: [{ name: 'workspace.json', kind: 'file', size: 6 }],
+      truncated: false,
+    });
+  });
+
+  it.each<readonly [string, Record<string, unknown>]>([
+    ['no identities', {}],
+    ['no bound identity', { identity: Buffer.from('a') }],
+    ['no handle identity', { boundIdentity: Buffer.from('a') }],
+    [
+      'empty identities',
+      { identity: Buffer.alloc(0), boundIdentity: Buffer.alloc(0) },
+    ],
+    ['string identities', { identity: 'a', boundIdentity: 'a' }],
+  ])('reads a listing with %s as io', async (_name, identities) => {
+    const fs = createWindowsConfinedFs({
+      list: () =>
+        Promise.resolve({
+          state: 'listed',
+          entries: [],
+          truncated: false,
+          ...identities,
+        }),
+      read: () => Promise.resolve({ state: 'absent' }),
+    });
+    await expect(fs.listDirectory('C:\\root', ['alpha'], 16)).resolves.toEqual(
+      IO,
+    );
   });
 });
 
@@ -659,7 +791,13 @@ describe('windowsConfinedFs', () => {
       listConfinedDirectory(this: unknown, ...args: unknown[]): unknown {
         return Promise.resolve(
           this === native && args.length === 3
-            ? { state: 'listed', entries: [], truncated: false }
+            ? {
+                state: 'listed',
+                entries: [],
+                truncated: false,
+                identity: Buffer.from('root'),
+                boundIdentity: Buffer.from('root'),
+              }
             : { state: 'wrong' },
         );
       },

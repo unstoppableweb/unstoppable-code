@@ -624,3 +624,57 @@ export const SUGGESTED_BOT_COPY = {
   hideSuggestion: 'Hide suggestion',
   hideFailed: 'Couldn’t hide this Bot. Try again.',
 } as const;
+
+/** A custom Bot's Triggers tab (CAN-10216). */
+export const BOT_TRIGGERS_COPY = {
+  tab: 'Triggers',
+  tabsLabel: 'Trigger source',
+  sources: { linear: 'Linear', github: 'GitHub', webhook: 'Webhook' },
+  notSetUp: {
+    linear: 'Linear isn’t set up',
+    github: 'GitHub isn’t set up',
+    webhook: 'Webhook isn’t set up',
+  },
+  setUpLine: {
+    linear:
+      'Hand Linear issues to this Bot by assigning, mentioning or labelling them.',
+    github: 'Let this Bot react to your pull requests in its pinned projects.',
+    githubNoPins: 'Pin a project to this Bot first.',
+    webhook: 'Give this Bot a URL that any service can call.',
+  },
+  setUpAction: {
+    linear: 'Install Linear app',
+    github: 'Turn on',
+    webhook: 'Create URL',
+  },
+  events: {
+    assigned: 'Assigned',
+    mentioned: 'Mentioned',
+    labelled: 'Labelled',
+    ci_failed: 'CI failed',
+    pr_merged: 'PR merged',
+    review_requested: 'Review requested',
+    call: 'Webhook call',
+  },
+  /** GitHub's event lines, before any project is pinned. */
+  pinnedProjects: 'its pinned projects',
+  webhookAvailableSoon: 'Available soon',
+  moreActions: 'More actions',
+  changeLabel: 'Change label',
+  labelPicker: 'Label',
+  remove: 'Remove',
+  removeTitle: {
+    linear: 'Remove the Linear trigger?',
+    github: 'Remove the GitHub trigger?',
+    webhook: 'Remove the webhook trigger?',
+  },
+  removeBody: 'Events from it stop reaching this Bot.',
+  copied: 'Copied',
+  clickToCopy: 'Click to copy',
+  copyFailed: 'Couldn’t copy',
+  loading: 'Loading triggers',
+  loadFailed: 'Couldn’t load this Bot’s triggers.',
+  unreadable:
+    'Couldn’t save, because this Bot’s settings file couldn’t be read. Try again.',
+  saveFailed: 'The change wasn’t saved. Try again.',
+} as const;

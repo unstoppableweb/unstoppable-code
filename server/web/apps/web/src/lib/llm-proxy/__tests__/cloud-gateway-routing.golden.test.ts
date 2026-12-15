@@ -423,6 +423,61 @@ it('refuses non-public gateways and other organizations without sending', async 
   expect(mockCredits).toEqual([]);
 });
 
+it('routes cloud chats to the default gateway only, and not while it is switched off (CAN-10011)', async () => {
+  const defaultGateway = {
+    id: 1,
+    externalId: '33333333-3333-4333-8333-333333333333',
+    position: 0,
+    displayName: null,
+    baseUrl: 'https://gateway.example.com',
+    kind: null,
+    models: MODELS,
+    enabled: true,
+  };
+  const otherGateway = {
+    id: 2,
+    externalId: '44444444-4444-4444-8444-444444444444',
+    position: 1,
+    displayName: 'Other',
+    baseUrl: 'https://bob.example.com',
+    kind: null,
+    models: [{ ...MODELS[0], id: 'other-x', label: 'Other X' }],
+    enabled: true,
+  };
+  mockConfig = {
+    ...mockConfig,
+    externalId: '55555555-5555-4555-8555-555555555555',
+    aiGateways: [defaultGateway, otherGateway],
+  };
+  const routed = await call('messages', {
+    model: byog('claude-x'),
+    messages: [],
+  });
+  expect(routed.status).toBe(200);
+  await routed.text();
+  // Another gateway's model is never routed for cloud chats yet.
+  await expectRefusal(
+    await call('messages', { model: byog('other-x'), messages: [] }),
+    'gateway_model_not_offered',
+  );
+  // Offer to members alone doesn't route a gateway switched off in the list.
+  mockConfig = {
+    ...mockConfig,
+    aiGateways: [
+      { ...defaultGateway, enabled: false },
+      { ...otherGateway, enabled: false },
+    ],
+  };
+  await expectRefusal(
+    await call('messages', { model: byog('claude-x'), messages: [] }),
+    'gateway_model_not_offered',
+  );
+  expect(mockSent.map(({ url }) => url)).toEqual([
+    'https://gateway.example.com/v1/messages?beta=true',
+  ]);
+  expect(mockCredits).toEqual([]);
+});
+
 it('enforces only-gateway for cloud chats and leaves AI Credits alone when the flag is off', async () => {
   mockConfig.modelGatewayEnforced = true;
   const refused = await call('messages', {
@@ -744,7 +799,23 @@ describe('IBM Bob, through the shared Chat Completions adapter', () => {
     });
     expect(codex.status).toBe(200);
     expect(await codex.text()).toContain('event: response.completed');
+    const claude = await call('messages', {
+      model: byog('bob-premium'),
+      stream: true,
+      max_tokens: 32,
+      system: 'Be brief.',
+      messages: [
+        { role: 'user', content: 'Hello.' },
+        { role: 'system', content: [{ type: 'text', text: 'Environment.' }] },
+        { role: 'user', content: 'Continue.' },
+      ],
+    });
+    expect({ status: claude.status, body: await claude.text() }).toEqual({
+      status: 200,
+      body: expect.stringContaining('event: message_stop'),
+    });
     expect(mockSent.map(({ url, address }) => [url, address])).toEqual([
+      [`${SELF_HOSTED}/v1/chat/completions`, '93.184.216.36'],
       [`${SELF_HOSTED}/v1/chat/completions`, '93.184.216.36'],
     ]);
     expect(Object.keys(mockSent[0].headers).sort()).toEqual([
@@ -753,6 +824,16 @@ describe('IBM Bob, through the shared Chat Completions adapter', () => {
       'user-agent',
       'x-api-key',
     ]);
+    expect(mockSent[1].headers).toEqual(mockSent[0].headers);
+    expect(mockSent[1].headers['x-api-key']).toBe('member-gateway-key');
+    expect(JSON.parse(mockSent[1].body)).toMatchObject({
+      model: 'premium',
+      stream: true,
+      messages: [
+        { role: 'system', content: 'Be brief.\n\nEnvironment.' },
+        { role: 'user', content: 'Hello.\n\nContinue.' },
+      ],
+    });
     expect(mockCredits).toEqual([]);
   });
 

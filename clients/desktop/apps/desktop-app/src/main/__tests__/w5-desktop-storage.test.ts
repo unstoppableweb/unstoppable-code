@@ -318,6 +318,8 @@ import {
   createAnnotationOperations,
   createFileAnnotationEngine,
 } from '@canopy/core-runtime/node/annotations';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { remoteBridgeCaller } from '../canopy-runtime/desktop-ipc-caller';
 import {
   appendFileAnnotationsForIpc,
@@ -333,6 +335,7 @@ import {
   flush,
   markFileCommentsSubmitted,
   prepareFileCommentSubmit,
+  receiveFileAnnotationUpdate,
   type CommentSession,
   type FileCommentRefusal,
 } from '../../renderer/src/components/chat/useFileComments';
@@ -1443,6 +1446,7 @@ describe('file annotation write admission (CAN-4735)', () => {
         Parameters<CommentSession['api']['save']>
       >;
       gets: jest.Mock;
+      reading: Promise<void>;
     } {
       const shown: FileAnnotationDocument[] = [];
       const refused: FileCommentRefusal[] = [];
@@ -1452,13 +1456,19 @@ describe('file annotation write admission (CAN-4735)', () => {
             save ? save() : saveFileAnnotationsForIpc(runtime, WINDOW, request),
           ),
       );
+      let started = (): void => undefined;
+      const reading = new Promise<void>((resolve) => {
+        started = resolve;
+      });
       const gets = jest.fn(
-        (request: Parameters<CommentSession['api']['get']>[0]) =>
-          overIpc(IPC_CHANNELS.fileAnnotationsGet, () =>
+        (request: Parameters<CommentSession['api']['get']>[0]) => {
+          started();
+          return overIpc(IPC_CHANNELS.fileAnnotationsGet, () =>
             readGate.then(() =>
               getFileAnnotationsForIpc(runtime, WINDOW, request),
             ),
-          ),
+          );
+        },
       );
       const session: CommentSession = {
         ...scope,
@@ -1478,8 +1488,30 @@ describe('file annotation write admission (CAN-4735)', () => {
         refuse: (refusal) => refused.push(refusal),
         submitted: new Map(),
       };
-      return { session, shown, refused, saves, gets };
+      return { session, shown, refused, saves, gets, reading };
     }
+
+    it('follows updates from another window using the path main returned for an alias', () => {
+      const first = {
+        filePath: join(root, 'configured', 'notes.md'),
+        revision: 7,
+        annotations: [],
+        commentThreads: [],
+      };
+      const { session, shown } = viewer(first);
+      const next = { ...first, revision: 8 };
+      receiveFileAnnotationUpdate(session, {
+        ...scope,
+        document: { ...next, filePath: join(root, 'unrelated.md') },
+      });
+      receiveFileAnnotationUpdate(session, {
+        ...scope,
+        worktreeId: 'other',
+        document: next,
+      });
+      receiveFileAnnotationUpdate(session, { ...scope, document: next });
+      expect(shown).toEqual([next]);
+    });
 
     /** The outside file's comments, saved while main still writes them. */
     async function seed(): Promise<FileAnnotationDocument> {
@@ -1585,7 +1617,7 @@ describe('file annotation write admission (CAN-4735)', () => {
       const readGate = new Promise<void>((resolve) => {
         release = resolve;
       });
-      const { session, shown, refused, gets } = viewer(
+      const { session, shown, refused, gets, reading } = viewer(
         stored,
         undefined,
         readGate,
@@ -1595,8 +1627,8 @@ describe('file annotation write admission (CAN-4735)', () => {
       acknowledge(session, session.acknowledged);
       expect(replyIdsIn(shown.at(-1))).toContain('comment-2');
       const run = flush(session);
-      for (let turn = 0; turn < 100 && gets.mock.calls.length === 0; turn++)
-        await new Promise((resolve) => setImmediate(resolve));
+      // Wait for the actual reread even when directory probes are slow.
+      await Promise.race([reading, run]);
       expect(gets).toHaveBeenCalledTimes(1);
 
       // The reread is held open: what the viewer shows now is what submit reads.
@@ -1640,7 +1672,7 @@ describe('file annotation write admission (CAN-4735)', () => {
         release = resolve;
       });
       const seen = viewer(stored, undefined, readGate);
-      const { session, gets } = seen;
+      const { session, gets, reading } = seen;
       let run: Promise<void>;
       if (write === 'reply') {
         session.pending.push(reply);
@@ -1648,8 +1680,8 @@ describe('file annotation write admission (CAN-4735)', () => {
       } else {
         run = dismissSessionAnnotation(session, annotation.id);
       }
-      for (let turn = 0; turn < 100 && gets.mock.calls.length === 0; turn++)
-        await new Promise((resolve) => setImmediate(resolve));
+      // Wait for the actual reread even when directory probes are slow.
+      await Promise.race([reading, run]);
       expect(gets).toHaveBeenCalledTimes(1);
       meanwhile(session);
       release();
@@ -1782,6 +1814,7 @@ describe('file annotation write admission (CAN-4735)', () => {
           engine: createFileAnnotationEngine({
             statePath: () => statePath,
             dataRoot: getDataDir,
+            platform: hostPlatformOperatingSystem(),
           }),
           roots: readAnnotationFileRoots,
           isWritable: () => true,
@@ -1881,6 +1914,7 @@ describe('file annotation write admission (CAN-4735)', () => {
         engine: daemon.annotations.createFileAnnotationEngine({
           statePath: () => statePath,
           dataRoot: getDataDir,
+          platform: hostPlatformOperatingSystem(),
         }),
         roots: readAnnotationFileRoots,
         isWritable: () => true,
@@ -2579,13 +2613,321 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
     expect(inProcess).not.toHaveBeenCalled();
   });
 
-  // Known limit: a data root the daemon spells differently (reached through
-  // an alias) refuses writes, logging the cause once with no path, and
-  // reads stay in process.
-  it("refuses a saved project's writes and keeps its reads in process when the daemon spells the data root differently, logging the cause once", async () => {
+  function linkedDataRoot(): { canonical: string; alias: string } {
+    const canonical = getDataDir();
+    mkdirSync(canonical, { recursive: true });
+    const alias = join(root, 'configured');
+    symlinkSync(canonical, alias, 'junction');
+    process.env.CANOPY_DATA_DIR = alias;
+    expect(getDataDir()).toBe(alias);
+    return { canonical, alias };
+  }
+
+  it('routes all seven operations through a symlink to the same data root', async () => {
+    setDaemonOwned('file_annotations');
+    const { canonical } = linkedDataRoot();
+    // Other cases exercise real daemon outages. This session is reachable.
+    jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false);
+    const send = jest.fn(() => Promise.resolve(SAVED));
+    const local = jest.fn(() => Promise.resolve(SAVED));
+    mockDaemon = {
+      get: jest.fn(() =>
+        Promise.resolve({
+          client: {
+            query: send,
+            instruction: send,
+            signal: new AbortController().signal,
+          },
+        }),
+      ),
+      filesContext: (): Promise<{
+        authorityId: string;
+        canonicalDataRoot: string;
+      }> =>
+        Promise.resolve({
+          authorityId: 'local',
+          canonicalDataRoot: canonical,
+        }),
+    };
+    const { queries, instructions } = withDaemonAnnotationReads(
+      {
+        queries: {
+          'core.annotation.document.get': local,
+          'core.annotation.thread.get': local,
+          'core.annotation.thread.list': local,
+        },
+        instructions: {
+          'core.annotation.document.save': local,
+          'core.annotation.document.append': local,
+          'core.annotation.document.dismiss': local,
+          'core.annotation.thread.reply': local,
+        },
+      } as unknown as CoreAnnotationAdapter,
+      roots,
+    );
+    const ctx = context(WINDOW_CALLER);
+    const file = { scope: SCOPE, file: FILE };
+    const thread = { scope: SCOPE, threadId: 'thread-1' };
+    const results = await Promise.allSettled([
+      queries['core.annotation.document.get'](file, ctx),
+      queries['core.annotation.thread.get'](thread, ctx),
+      queries['core.annotation.thread.list']({ scope: SCOPE }, ctx),
+      instructions['core.annotation.document.save'](SAVE, ctx),
+      instructions['core.annotation.document.append'](
+        { ...file, annotations: [], commentThreads: [] },
+        ctx,
+      ),
+      instructions['core.annotation.document.dismiss'](
+        { ...file, annotationId: 'note-1' },
+        ctx,
+      ),
+      instructions['core.annotation.thread.reply'](
+        { ...thread, body: 'Done', resolve: true },
+        ctx,
+      ),
+    ]);
+    expect(send).toHaveBeenCalledTimes(7);
+    expect(local).not.toHaveBeenCalled();
+    expect(results.every(({ status }) => status === 'fulfilled')).toBe(true);
+  });
+
+  function aliasStore(
+    version: number,
+    collision = false,
+  ): {
+    engine: CoreAnnotations.FileAnnotationEngine;
+    statePath: string;
+    target: string;
+    filePath: string;
+  } {
+    const { canonical, alias } = linkedDataRoot();
+    const statePath = join(canonical, 'file-annotations.json');
+    const filePath = join(alias, 'repo', 'a.ts');
+    const target = join(canonical, 'repo', 'a.ts');
+    const legacy = {
+      filePath,
+      revision: 7,
+      annotations: [noteAt(`${alias}/repo/./a.ts`)],
+      commentThreads: [threadAt(`${alias}//repo/a.ts`)],
+    };
+    json(statePath, {
+      version,
+      files: collision
+        ? [legacy, { ...legacy, filePath: target, revision: 3 }]
+        : [legacy],
+    });
+    const engine = createFileAnnotationEngine({
+      dataRoot: () => canonical,
+      platform: hostPlatformOperatingSystem(),
+      statePath: () => statePath,
+      stateVersion: 2,
+      flushDirectory: () => Promise.resolve(),
+    });
+    return { engine, statePath, target, filePath };
+  }
+
+  // The v2 writer and its path conversion run only on POSIX hosts.
+  const posixTest = constants.O_NOFOLLOW === undefined ? it.skip : it;
+  posixTest(
+    'projects canonical documents back through the configured root for local callers',
+    async () => {
+      setDaemonOwned('file_annotations');
+      const { canonical, alias } = linkedDataRoot();
+      const repo: fileBrowserRoots.FileBrowserRoot = {
+        repoId: FILE.rootId,
+        repoName: FILE.rootId,
+        absolutePath: join(canonical, 'repo'),
+        rootKind: 'git-repo',
+        gitAware: false,
+        excludedDescendantRoots: [],
+      };
+      jest.spyOn(fileBrowserRoots, 'getFileBrowserRoots').mockResolvedValue({
+        roots: [repo],
+        rootMap: new Map([[repo.repoId, repo]]),
+      });
+      const filePath = join(canonical, 'repo', 'a.ts');
+      const statePath = getFileAnnotationsStateFilePath(
+        SCOPE.projectId,
+        SCOPE.worktreeId,
+      );
+      json(statePath, {
+        version: 2,
+        files: [
+          {
+            filePath,
+            revision: 8,
+            annotations: [noteAt(filePath)],
+            commentThreads: [threadAt(filePath)],
+          },
+        ],
+      });
+      const configured = join(alias, 'repo', 'a.ts');
+      const result = await getFileAnnotationsForIpc(
+        annotationDispatcher(),
+        AGENT_CALLER,
+        { ...SCOPE, filePath: configured },
+      );
+      expect(result).toMatchObject({
+        filePath: configured,
+        revision: 8,
+        annotations: [{ filePath: configured }],
+        commentThreads: [{ anchor: { filePath: configured } }],
+      });
+
+      const instruction = daemonSession(
+        jest.fn(() =>
+          Promise.resolve({
+            document: {
+              ...SAVED.document,
+              annotations: [noteAt(FILE)],
+              commentThreads: [threadAt(FILE)],
+            },
+          }),
+        ),
+      );
+      if (!mockDaemon) throw new Error('Missing daemon session');
+      mockDaemon.filesContext = (): Promise<{
+        authorityId: string;
+        canonicalDataRoot: string;
+      }> =>
+        Promise.resolve({ authorityId: 'local', canonicalDataRoot: canonical });
+      const other = join(root, 'second-alias');
+      symlinkSync(canonical, other, 'junction');
+      for (const input of [configured, filePath, join(other, 'repo', 'a.ts')]) {
+        const saved = await saveFileAnnotationsForIpc(
+          annotationDispatcher(),
+          WINDOW_CALLER,
+          {
+            ...SCOPE,
+            document: {
+              ...result,
+              filePath: input,
+              annotations: result.annotations.map((note) => ({
+                ...note,
+                filePath: `${dirname(input)}/./a.ts`,
+              })),
+              commentThreads: result.commentThreads.map((thread) => ({
+                ...thread,
+                anchor: {
+                  ...thread.anchor,
+                  filePath: `${dirname(input)}//a.ts`,
+                },
+              })),
+            },
+            baseCommentThreadIds: [],
+          },
+        );
+        expect(saved).toMatchObject({
+          filePath: configured,
+          annotations: [{ filePath: configured }],
+          commentThreads: [{ anchor: { filePath: configured } }],
+        });
+      }
+      expect(instruction).toHaveBeenCalledTimes(3);
+      expect(instruction).toHaveBeenLastCalledWith(
+        'core.annotation.document.save',
+        expect.objectContaining({
+          document: {
+            file: FILE,
+            annotations: [noteAt(FILE)],
+            commentThreads: [threadAt(FILE)],
+          },
+        }),
+      );
+    },
+  );
+
+  posixTest(
+    'keeps the configured spelling for a retained version 1 writer',
+    async () => {
+      const { alias } = linkedDataRoot();
+      const statePath = join(alias, 'file-annotations.json');
+      const filePath = join(alias, 'repo', 'a.ts');
+      const engine = createFileAnnotationEngine({
+        dataRoot: () => alias,
+        platform: hostPlatformOperatingSystem(),
+        statePath: () => statePath,
+      });
+      const document = await engine.saveDocument({
+        scope: SCOPE,
+        document: { filePath, annotations: [], commentThreads: [] },
+        baseCommentThreadIds: [],
+      });
+      expect(document.filePath).toBe(filePath);
+      expect(JSON.parse(readFileSync(statePath, 'utf8'))).toEqual({
+        version: 1,
+        files: [document],
+      });
+    },
+  );
+
+  posixTest.each([1, 2])(
+    'keeps one revision chain for v%i documents under a data root alias',
+    async (version) => {
+      const { engine, statePath, target, filePath } = aliasStore(version);
+      const original = readFileSync(statePath, 'utf8');
+      const before = await engine.readDocument(SCOPE, target);
+      expect(readFileSync(statePath, 'utf8')).toBe(original);
+      const saved = await engine.saveDocument({
+        scope: SCOPE,
+        document: { filePath: target, annotations: [], commentThreads: [] },
+        baseCommentThreadIds: [],
+        expectedRevision: before.revision,
+      });
+      const state: unknown = JSON.parse(readFileSync(statePath, 'utf8'));
+      expect([before.revision, saved.revision]).toEqual([7, 8]);
+      expect(state).toMatchObject({
+        version: 2,
+        files: [
+          {
+            filePath: target,
+            revision: 8,
+            annotations: [{ filePath: target }],
+            commentThreads: [{ anchor: { filePath: target } }],
+          },
+        ],
+      });
+      expect(await engine.readDocument(SCOPE, filePath)).toEqual(saved);
+      await expect(
+        engine.dismissAnnotation({
+          scope: SCOPE,
+          filePath,
+          annotationId: 'note-1',
+          expectedRevision: 7,
+        }),
+      ).rejects.toMatchObject({
+        payload: { kind: 'conflict', details: { currentRevision: 8 } },
+      });
+    },
+  );
+
+  posixTest(
+    'refuses colliding canonical and aliased documents without changing either',
+    async () => {
+      const { engine, statePath, target } = aliasStore(2, true);
+      const original = readFileSync(statePath, 'utf8');
+      const refusal = { payload: { code: 'core.annotation.damagedState' } };
+      await expect(engine.readDocument(SCOPE, target)).rejects.toMatchObject(
+        refusal,
+      );
+      await expect(
+        engine.dismissAnnotation({
+          scope: SCOPE,
+          filePath: target,
+          annotationId: 'note-1',
+        }),
+      ).rejects.toMatchObject(refusal);
+      expect(readFileSync(statePath, 'utf8')).toBe(original);
+    },
+  );
+
+  it("refuses a saved project's writes and keeps reads local for a different data directory, logging once", async () => {
     setDaemonOwned('file_annotations');
     const instruction = daemonSession();
-    const spelled = join('/private', getDataDir());
+    jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false);
+    const spelled = join(root, 'different');
+    mkdirSync(spelled);
+    mkdirSync(getDataDir(), { recursive: true });
     if (mockDaemon !== undefined)
       mockDaemon.filesContext = (): Promise<{
         authorityId: string;
@@ -2608,7 +2950,7 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
         },
       });
     expect(warn.mock.calls).toEqual([
-      ['Annotation writes refused: data root reached through an alias'],
+      ['Annotation writes refused: daemon serves a different data root'],
     ]);
     expect(instruction).not.toHaveBeenCalled();
     expect(inProcess).not.toHaveBeenCalled();
@@ -3061,7 +3403,7 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
   it("surfaces a refused write as core.annotation.daemonOwned through main's dispatcher and core-client's decode, never internal", async () => {
     setDaemonOwned('file_annotations');
     daemonSession();
-    // A data root the daemon spells differently refuses the agent's save.
+    // A different data root refuses the agent's save.
     if (mockDaemon)
       mockDaemon.filesContext = (): Promise<{
         authorityId: string;
@@ -3069,7 +3411,7 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
       }> =>
         Promise.resolve({
           authorityId: 'local',
-          canonicalDataRoot: join('/private', getDataDir()),
+          canonicalDataRoot: join(root, 'different'),
         });
     const error = await settle(
       annotationDispatcher().instruction(

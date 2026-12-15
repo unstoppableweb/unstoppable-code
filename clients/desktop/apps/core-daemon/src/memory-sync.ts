@@ -73,6 +73,11 @@ interface Options {
   cloud: DaemonCloudEndpoint | null | undefined;
   normalizer: WorkspaceConfigNormalizer;
   owner?: DaemonMemoryConsolidationRunOptions['owner'];
+  /** Arms the daemon's background consolidation again after a dropped run (O6). */
+  retryConsolidation?: (
+    target: Exclude<ExplorerMemoryTarget, { scope: 'bot' }>,
+    delayMs: number,
+  ) => void;
 }
 type Event =
   | { kind: 'changed' }
@@ -105,6 +110,7 @@ export function createDaemonMemorySyncModule({
   cloud,
   normalizer,
   owner,
+  retryConsolidation,
 }: Options): RuntimeModule & {
   canWriteDeviceLocal: (target: ExplorerMemoryTarget) => boolean;
   replicas: DaemonMemoryReplicas & DaemonReplicaConsolidation;
@@ -255,10 +261,15 @@ export function createDaemonMemorySyncModule({
       onScopeChanged: changed,
       onProjectModesChanged: changed,
       requestConsolidation: (scope, delayMs): void => {
-        if (scope.kind === 'user') emit({ kind: 'retry', delayMs });
-        else {
+        if (scope.kind === 'user') {
+          emit({ kind: 'retry', delayMs });
+          retryConsolidation?.({ scope: 'user' }, delayMs);
+        } else {
           const workspaceId = projects.workspaceFor(accountId, scope.projectId);
-          if (workspaceId) emit({ kind: 'retry', workspaceId, delayMs });
+          if (workspaceId) {
+            emit({ kind: 'retry', workspaceId, delayMs });
+            retryConsolidation?.({ scope: 'workspace', workspaceId }, delayMs);
+          }
         }
       },
       recordProblem: (problem): void =>

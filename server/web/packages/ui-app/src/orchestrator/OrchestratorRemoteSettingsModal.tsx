@@ -150,7 +150,7 @@ export function OrchestratorRemoteSettingsModal({
                       value={settings.thinkingLevel}
                       supportedLevels={supportedThinkingLevels}
                       onChange={(next): void => {
-                        if (next !== undefined) {
+                        if (next !== undefined && next !== 'persistent') {
                           void saveDefaults({
                             thinkingLevel: next,
                           });

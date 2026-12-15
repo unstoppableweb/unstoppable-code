@@ -22,7 +22,7 @@ import {
  */
 export type DaemonAgentHostTestComposition = Pick<
   InProcessDaemonAgentHostOptions,
-  'helpers' | 'serve' | 'codex' | 'spawn' | 'teardownGraceMs'
+  'helpers' | 'harness' | 'serve' | 'codex' | 'spawn' | 'teardownGraceMs'
 >;
 
 /** Starts one agent host inside the daemon and returns its launcher end. */
@@ -30,6 +30,8 @@ export function launchInProcessDaemonAgentHost(options: {
   readonly dataRoot: string;
   readonly os: PlatformOperatingSystem;
   readonly environment: Readonly<Record<string, string>>;
+  /** How turns resolve their worker root (CAN-9909 G0-3a). */
+  readonly resolveCwd?: InProcessDaemonAgentHostOptions['resolveCwd'];
   readonly composition?: DaemonAgentHostTestComposition;
 }): InProcessExecutionHostLauncher {
   const { host, launcher } = createInProcessExecutionHostChannelPair();
@@ -38,6 +40,7 @@ export function launchInProcessDaemonAgentHost(options: {
     dataRoot: options.dataRoot,
     os: options.os,
     environment: options.environment,
+    ...(options.resolveCwd && { resolveCwd: options.resolveCwd }),
     ...options.composition,
   });
   return launcher;

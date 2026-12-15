@@ -1,3 +1,4 @@
+import { toAppError, type AppError } from '@canopy/protocol/app-errors';
 import { TERMINAL_SHELL_UNAVAILABLE_PREFIX } from '@canopy/protocol/terminal';
 
 const IPC_INVOKE_WRAPPER = /^error invoking remote method '[^']*':\s*/i;
@@ -34,4 +35,22 @@ export function terminalShellUnavailableMessage(error: unknown): string | null {
     .slice(TERMINAL_SHELL_UNAVAILABLE_PREFIX.length)
     .trim();
   return sentence.length > 0 ? sentence : null;
+}
+
+/**
+ * What the surface shows for a failed start, restart or lazy restore. A
+ * terminal refused because the background service is unavailable (CAN-9913
+ * PR 7.11f) keeps its typed `AppError`, so the banner shows the catalog copy,
+ * records `external.background_service_unavailable` and, on desktop, offers
+ * Restart app. A shell that cannot start shows its plain sentence; anything
+ * else shows `fallback` (`null` keeps a lazy restore's read-only bar).
+ */
+export function terminalFailureDisplay<Fallback extends string | null>(
+  error: unknown,
+  fallback: Fallback,
+): AppError | string | Fallback {
+  const appError = toAppError(error);
+  if (appError?.code === 'external.background_service_unavailable')
+    return appError;
+  return terminalShellUnavailableMessage(error) ?? fallback;
 }

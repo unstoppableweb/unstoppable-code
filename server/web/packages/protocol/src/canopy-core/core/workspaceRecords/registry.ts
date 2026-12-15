@@ -32,8 +32,11 @@ import {
 const WORKSPACE_ID_MAX = 255;
 const RESERVED_DEVICE_NAME =
   '(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][0-9]|[lL][pP][tT][0-9])';
+// The device-name lookahead guards both alternatives (CAN-9199): a Windows
+// device name is a device with or without an extension, so neither the
+// portable nor the historical lowercase form may name one.
 const WORKSPACE_ID_PATTERN = new RegExp(
-  `^(?:(?!${RESERVED_DEVICE_NAME}$)[A-Za-z0-9_-]{1,128}|[a-z0-9][a-z0-9-]{0,${WORKSPACE_ID_MAX - 1}})$`,
+  `^(?!${RESERVED_DEVICE_NAME}(?:\\.|$))(?:[A-Za-z0-9_-]{1,128}|[a-z0-9][a-z0-9-]{0,${WORKSPACE_ID_MAX - 1}})$`,
 );
 
 export const CoreWorkspaceRecordsWorkspaceIdSchema = z

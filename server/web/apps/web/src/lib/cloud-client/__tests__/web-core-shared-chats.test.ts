@@ -120,9 +120,6 @@ function mockContainer(n: number, ownerUserId: number) {
 
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/auth', () => ({}));
-jest.mock('@/lib/shared-containers/pending-invite-service', () => ({
-  claimPendingSharedContainerInvites: async () => 0,
-}));
 jest.mock('@/lib/feature-flags/cloud-chat-sharing', () => ({
   isCloudChatSharingEnabledForUserId: async () => true,
 }));

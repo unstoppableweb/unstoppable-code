@@ -62,6 +62,7 @@ export type CustomizeRowSplitTone = Extract<
   | 'add'
   | 'run'
   | 'installed'
+  | 'sign-in'
 >;
 
 /**
@@ -82,6 +83,8 @@ export interface CustomizeRowSplitAction {
   readonly busy?: boolean;
   /** Runs the state's action; omitted, the main segment opens the menu. */
   readonly onPrimary?: () => void;
+  /** The action can't run right now; the caret's menu still opens. */
+  readonly disabled?: boolean;
   /** Why the state cannot change here; shown on hover and focus. */
   readonly reason?: string;
   readonly primaryTestId?: string;
@@ -195,7 +198,7 @@ export function CustomizeRowSplitButton({
       aria-disabled={
         action.onPrimary === undefined && !hasMenu ? true : undefined
       }
-      disabled={action.busy === true}
+      disabled={action.busy === true || action.disabled === true}
       onPointerDown={primaryOpensMenu ? openOnPress : undefined}
       onClick={() => {
         if (action.onPrimary) {

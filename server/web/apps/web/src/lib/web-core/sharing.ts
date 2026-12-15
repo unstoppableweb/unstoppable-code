@@ -71,7 +71,6 @@ function listOptions(params: SharedChatListParams) {
     throw refuse('invalid_argument', 'The cursor is not valid.');
   }
   return {
-    cloudChatsOnly: true,
     ...(params.cursor === undefined ? {} : { cursor: params.cursor }),
     ...(params.limit === undefined ? {} : { limit: params.limit }),
   };

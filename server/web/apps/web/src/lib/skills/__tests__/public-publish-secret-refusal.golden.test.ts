@@ -208,6 +208,25 @@ import { PATCH as adminCurateBlueprint } from '@/app/api/admin/public-shares/blu
 import { hashWorkspaceTemplateDocument } from '@/lib/workspace-templates/workspace-template-core';
 import { POST as v1PublishSkill } from '@/app/api/v1/[brandNamespace]/skills/[skillId]/public-share/route';
 import { POST as v1PublishCollection } from '@/app/api/v1/[brandNamespace]/collections/[collectionId]/public-share/route';
+import {
+  getPublicCollectionShare,
+  updateSharedCollection,
+} from '@/lib/collections/collection-service';
+import {
+  collectionPluginPins,
+  hashRawCollection,
+  parseCollectionPluginPins,
+  parseSharedCollection,
+  sameCollectionPluginPins,
+  serializeCanonicalCollection,
+  storedCollectionPluginPins,
+} from '@/lib/collections/collection-parser';
+import { validateSharedCollectionDocument } from '@canopy/protocol/collections';
+import {
+  toSharedCollectionSummary,
+  type SkillCollectionRecord,
+} from '@/lib/collections/collection-api';
+import { Prisma } from '../../../../generated/client';
 
 const user = mockUser() as unknown as CurrentCanopyApiUser;
 const context = {
@@ -944,5 +963,251 @@ describe('publishing a template refuses a bare npm token (CAN-7475)', () => {
       ),
     );
     expect(db.calls).toContain('workspaceTemplateShare.create');
+  });
+});
+
+describe('shared Collection plugin pins (CAN-10044 slice 4h)', () => {
+  const COMMIT = 'a'.repeat(40);
+  const OTHER_COMMIT = 'b'.repeat(40);
+  const member = {
+    type: 'claude_plugin' as const,
+    marketplace: { type: 'github' as const, repo: 'acme/pin-tools' },
+    plugin_name: 'pinplug',
+  };
+  const pin = { ...member, revision: COMMIT };
+  // The raw as the cloud stores it: the canonical form of the document.
+  const raw = serializeCanonicalCollection(
+    validateSharedCollectionDocument({
+      version: 1,
+      name: 'Kit',
+      description: '',
+      items: [member],
+    }),
+  );
+  const items = parseSharedCollection(raw).document.items;
+  const rawHash = hashRawCollection(raw);
+
+  function collectionRow(reviewedPins: unknown) {
+    return {
+      id: 3,
+      externalId: COLLECTION_ID,
+      ownerType: 'USER',
+      ownerUserId: OWNER_ID,
+      createdByUserId: OWNER_ID,
+      ownerOrganizationId: null,
+      ownerOrganizationTeamId: null,
+      ownerOrganization: null,
+      ownerOrganizationTeam: null,
+      name: 'Kit',
+      description: '',
+      rawCollection: raw,
+      reviewedPins,
+      skillCount: 0,
+      pluginCount: 1,
+      customSkillCount: 0,
+      packageLink: null,
+      publicShare: null,
+      customSkillLinks: [],
+    };
+  }
+
+  it("keeps a REST write's pins for listed members and refuses a bad one without echoing it", () => {
+    expect(parseCollectionPluginPins(undefined, items)).toEqual([]);
+    const stranger = { ...pin, plugin_name: 'stranger' };
+    expect(parseCollectionPluginPins([pin, stranger], items)).toEqual([pin]);
+    const bad = { ...member, revision: '<b>not-a-commit</b>' };
+    let message = '';
+    try {
+      parseCollectionPluginPins([bad], items);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toBe('pluginPins must be pinned plugin refs');
+    expect(() => parseCollectionPluginPins(pin, items)).toThrow(
+      'pluginPins must be pinned plugin refs',
+    );
+  });
+
+  it('counts a stored pin only for the raw it was reviewed for', () => {
+    const valid = collectionPluginPins(
+      { contentHash: rawHash, pins: [pin] },
+      rawHash,
+      items,
+    );
+    expect([...valid.values()]).toEqual([pin]);
+    // Another write changed the raw without writing pins (an older pod, an
+    // MCP or admin edit): none.
+    expect(
+      collectionPluginPins(
+        { contentHash: 'other', pins: [pin] },
+        rawHash,
+        items,
+      ).size,
+    ).toBe(0);
+    // Disagreeing entries for one member: none.
+    expect(
+      collectionPluginPins(
+        {
+          contentHash: rawHash,
+          pins: [pin, { ...pin, revision: OTHER_COMMIT }],
+        },
+        rawHash,
+        items,
+      ).size,
+    ).toBe(0);
+    // A refreshed pin is a different set: the link reads out of date.
+    expect(
+      sameCollectionPluginPins(
+        valid,
+        storedCollectionPluginPins(
+          { contentHash: rawHash, pins: [{ ...pin, revision: OTHER_COMMIT }] },
+          raw,
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      sameCollectionPluginPins(
+        valid,
+        storedCollectionPluginPins({ contentHash: rawHash, pins: [pin] }, raw),
+      ),
+    ).toBe(true);
+  });
+
+  it('writes pins only from the REST update, keyed to the raw it stores', async () => {
+    const updates: unknown[] = [];
+    db.answers['skillCollection.findUnique'] = () => collectionRow(null);
+    db.answers['skillCollection.updateMany'] = (args) => {
+      updates.push((args as { data: unknown }).data);
+      return { count: 1 };
+    };
+    db.answers['skillCollectionCustomSkill.deleteMany'] = () => ({ count: 0 });
+    db.answers['skillCollectionRevision.create'] = () => ({});
+    const rest = { keepPluginPins: true };
+    const body = JSON.stringify({ rawCollection: raw, pluginPins: [pin] });
+    // Writes after the row update don't matter here: only its data does.
+    const settle = (work: Promise<unknown>) => work.catch(() => undefined);
+    await settle(
+      updateSharedCollection(user, COLLECTION_ID, body, 'standard', rest),
+    );
+    // An MCP-style update (no option) never stores or clears them.
+    await settle(updateSharedCollection(user, COLLECTION_ID, body));
+    // A content change stores them keyed to the new canonical raw.
+    const changed = serializeCanonicalCollection(
+      validateSharedCollectionDocument({
+        version: 1,
+        name: 'Kit',
+        description: 'changed',
+        items: [member],
+      }),
+    );
+    await settle(
+      updateSharedCollection(
+        user,
+        COLLECTION_ID,
+        JSON.stringify({ rawCollection: changed, pluginPins: [pin] }),
+        'standard',
+        rest,
+      ),
+    );
+    // A REST update without pins (an older app) clears them.
+    await settle(
+      updateSharedCollection(
+        user,
+        COLLECTION_ID,
+        JSON.stringify({ rawCollection: raw }),
+        'standard',
+        rest,
+      ),
+    );
+    expect(updates).toHaveLength(4);
+    expect(Reflect.get(Object(updates[0]), 'reviewedPins')).toEqual({
+      contentHash: rawHash,
+      pins: [pin],
+    });
+    expect('reviewedPins' in Object(updates[1])).toBe(false);
+    expect(Reflect.get(Object(updates[2]), 'rawCollection')).toBe(changed);
+    expect(Reflect.get(Object(updates[2]), 'reviewedPins')).toEqual({
+      contentHash: hashRawCollection(changed),
+      pins: [pin],
+    });
+    expect(Reflect.get(Object(updates[3]), 'reviewedPins')).toBe(Prisma.DbNull);
+  });
+
+  it('reads a public link out of date when its pins differ from the row', () => {
+    const summary = (linkPins: unknown) =>
+      toSharedCollectionSummary(
+        {
+          ...collectionRow({ contentHash: rawHash, pins: [pin] }),
+          createdByUser: { externalId: USER_EXTERNAL_ID, name: 'Owner' },
+          createdAt: new Date('2026-12-13T00:00:00Z'),
+          updatedAt: new Date('2026-12-13T00:00:00Z'),
+          publicShare: {
+            ...shareRow(rawHash),
+            pinnedReviewedPins: linkPins,
+          },
+        } as unknown as SkillCollectionRecord,
+        user,
+      ).publicShare?.upToDate;
+    expect(summary({ contentHash: rawHash, pins: [pin] })).toBe(true);
+    expect(
+      summary({
+        contentHash: rawHash,
+        pins: [{ ...pin, revision: OTHER_COMMIT }],
+      }),
+    ).toBe(false);
+    expect(summary(null)).toBe(false);
+  });
+
+  it('publishes valid pins and serves them only to plugin reader 2', async () => {
+    let upsert: Record<string, unknown> = {};
+    db.answers['skillCollection.findUnique'] = () =>
+      collectionRow({ contentHash: rawHash, pins: [pin] });
+    db.answers['skillCollectionPublicShare.upsert'] = (args) => {
+      upsert = (args as { update: Record<string, unknown> }).update;
+      return { ...upsert, ...shareRow(String(upsert.pinnedContentHash)) };
+    };
+    await publishSharedCollectionPublicShare(user, COLLECTION_ID);
+    expect(upsert.pinnedContentHash).toBe(rawHash);
+    expect(upsert.pinnedReviewedPins).toEqual({
+      contentHash: rawHash,
+      pins: [pin],
+    });
+
+    db.answers['skillCollection.findFirst'] = () => ({
+      externalId: COLLECTION_ID,
+      publicShare: {
+        pinnedRawCollection: raw,
+        pinnedContentHash: rawHash,
+        pinnedSkillCount: 0,
+        pinnedPluginCount: 1,
+        pinnedCustomSkillCount: 0,
+        pinnedCustomSkills: [],
+        pinnedReviewedPins: upsert.pinnedReviewedPins,
+        updatedAt: new Date('2026-12-13T00:00:00Z'),
+        packageLink: null,
+        publishedByUser: null,
+      },
+    });
+    const reader1 = await getPublicCollectionShare(COLLECTION_ID);
+    const reader2 = await getPublicCollectionShare(COLLECTION_ID, {
+      pluginReaderVersion: 2,
+    });
+    expect(JSON.stringify(reader1)).not.toContain(COMMIT);
+    expect(reader2?.contentHash).toBe(reader1?.contentHash);
+    expect(reader2?.collection.items).toEqual([
+      { ...member, revision: COMMIT },
+    ]);
+    expect({
+      ...reader2,
+      collection: reader1?.collection,
+    }).toEqual(reader1);
+
+    // A row whose pins were for another raw publishes none.
+    db.answers['skillCollection.findUnique'] = () =>
+      collectionRow({ contentHash: 'other', pins: [pin] });
+    await publishSharedCollectionPublicShare(user, COLLECTION_ID);
+    expect(JSON.stringify(upsert.pinnedReviewedPins ?? null)).not.toContain(
+      COMMIT,
+    );
   });
 });

@@ -10,7 +10,9 @@ import {
 } from 'react';
 import {
   Editor,
+  Node,
   Range,
+  Text,
   Transforms,
   Point,
   type BaseSelection,
@@ -41,11 +43,29 @@ function findTrigger(
   if (!selection || !Range.isCollapsed(selection) || children.length === 0)
     return null;
   let point = selection.anchor;
+  const leaf = Node.getIf(editor, point.path);
+  const text = Text.isText(leaf) ? leaf.text : '';
+  const isPrintableAscii = (index: number): boolean => {
+    const code = text.charCodeAt(index);
+    return code >= 32 && code <= 126;
+  };
   let query = '';
   for (let count = 0; count < 200; count++) {
-    const previous = Editor.before(editor, point, { unit: 'character' });
+    // Each Editor.before starts a new walk through the block. Between two
+    // printable ASCII characters in this leaf, one step is one code unit.
+    // Let Slate handle grapheme boundaries, other leaves and inline pills.
+    const offset = point.offset - 1;
+    const local =
+      point.path === selection.anchor.path &&
+      isPrintableAscii(offset) &&
+      isPrintableAscii(offset - 1);
+    const previous: Point | undefined = local
+      ? { path: point.path, offset }
+      : Editor.before(editor, point, { unit: 'character' });
     if (!previous) return null;
-    const character = Editor.string(editor, { anchor: previous, focus: point });
+    const character = local
+      ? text.charAt(offset)
+      : Editor.string(editor, { anchor: previous, focus: point });
     if (!character || /\s/.test(character)) return null;
     if (
       (slash && character === '/') ||

@@ -823,6 +823,47 @@ describe('core.chat.live.events revision 2 (CAN-6116)', () => {
     await ends(live);
   });
 
+  it('a tool call carrying a credential streams without the token (CAN-9881)', async () => {
+    const token = `ghp_${'A1b2C3d4E5'.repeat(3)}xY9z8W`;
+    const command = `curl -sf -H "Authorization: Bearer ${token}" https://api.example.test && echo ${token}`;
+    const core = coreStream();
+    const live = opened(fakeChat([STARTED, null], [core]).sources, 2);
+    expect(
+      itemOf(
+        await after(live, 60, () => {
+          core.send('message.delta', {
+            sourceKey: SOURCE_KEY,
+            textDelta: 'Calling.',
+          });
+          core.send('tool.call', {
+            sourceKey: SOURCE_KEY,
+            toolCallId: 'call-secret',
+            toolName: 'Bash',
+            args: { command, description: 'Call the API' },
+          });
+        }),
+      ).item,
+    ).toMatchObject({ kind: 'turn', text: 'Calling.' });
+    expect(itemOf(await after(live, 0)).item).toEqual({
+      kind: 'tool',
+      chatId: 'chat-1',
+      turnId: 'turn-1',
+      toolUseId: 'call-secret',
+      toolName: 'Bash',
+      input: JSON.stringify({
+        command: 'curl -sf -H "Authorization: <redacted>',
+        description: 'Call the API',
+      }),
+      textOffset: 8,
+    });
+    core.send('message.finish', FINISH);
+    expect(itemOf(await after(live, 0)).item).toMatchObject({
+      kind: 'turn',
+      state: 'finished',
+    });
+    await ends(live);
+  });
+
   it("a cloud chat's turn start comes from its snapshot's turn", async () => {
     mockChatInScope.mockResolvedValue({
       chat: {

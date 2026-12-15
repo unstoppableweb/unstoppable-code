@@ -16,6 +16,11 @@ export interface AccountSettingsNavFlags {
   digestsEnabled: boolean;
   integrationsEnabled: boolean;
   /**
+   * The Git page (`/account/git`, GitHub for cloud work) is listed: this
+   * deployment offers Cloud Git. Absent hides the item.
+   */
+  gitEnabled?: boolean;
+  /**
    * The External agents page is on for this user. Web only: it is a
    * hosted page, not a shared settings route, so absent hides its item.
    */

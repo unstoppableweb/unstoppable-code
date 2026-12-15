@@ -15,6 +15,21 @@ import {
   type AiGatewayKind,
 } from '@canopy/protocol/model-gateway/presets';
 import { clearCloudGatewayKeyRows } from '@/lib/model-gateway/cloud-key-clear';
+import {
+  revokeOutsideLiveShares,
+  sweepOutsideLiveShares,
+} from '@/lib/live-share/live-share-organization';
+import {
+  AI_GATEWAYS_INCLUDE,
+  assertOwnerGatewayRules,
+  gatewayActive,
+  legacyDefaultWrite,
+  legacyMirrorColumns,
+  ownerGateways,
+  saveOwnerGatewayRows,
+  validateLegacyMirror,
+  type AiGatewayRow,
+} from '@/lib/model-gateway/gateways';
 import { normalizeName } from './organization-name';
 import {
   assertNotPersonalOrganization,
@@ -25,11 +40,18 @@ import { invalidateModelPolicyForUser } from '@/lib/model-policy/model-policy-ca
 import { randomUUID } from 'node:crypto';
 import type {
   CanopyOrgEnforcedSettings,
+  ModelGatewayEnforcedPolicy,
   ModelGatewayModel,
   TelemetryEnforcedScopeMap,
 } from '@canopy/protocol';
 import { normalizeModelGatewayBaseUrl } from '@canopy/protocol';
 import { DEFAULT_COWORK_WORKSPACE_NAME } from '@canopy/protocol/ui-labels';
+import {
+  isBotModeAbove,
+  orgBotModePolicyFromConfig,
+  parseBotMode,
+  type BotMode,
+} from '@canopy/protocol/bots';
 import { trialEndFrom } from '@/lib/billing/catalog';
 import { MCP_POLICY_CATALOG } from '@/lib/mcp-server/catalog';
 import { stageMembershipInclusions } from '@/lib/oauth-server/organization-inclusions';
@@ -199,6 +221,8 @@ export async function resolveUsageStatsMinRole(
 export interface OrgEnforcedConfigState {
   externalAgentAccess: OrganizationExternalAgentAccessWire;
   allowExternalContainerSharing: boolean;
+  /** Live share outside the organization (CAN-10166); on by default. */
+  allowExternalLiveSharing: boolean;
   allowPublicArtifactSharing: boolean;
   enforceMemberDataSharing: boolean;
   enforceMemberModelPolicy: boolean;
@@ -222,6 +246,9 @@ export interface OrgEnforcedConfigState {
   prohibitMemberSessionReplay: boolean;
   prohibitMemberActiveUseSignal: boolean;
   prohibitMemberFeatureFlagIdentity: boolean;
+  /** Bot modes (CAN-10152), validated at read time; `null` is not set. */
+  botDefaultMode: BotMode | null;
+  botMaxMode: BotMode | null;
 }
 
 /**
@@ -246,6 +273,7 @@ export async function resolveOrgEnforcedConfig(
     select: {
       externalAgentAccess: true,
       allowExternalContainerSharing: true,
+      allowExternalLiveSharing: true,
       allowPublicArtifactSharing: true,
       enforceMemberDataSharing: true,
       enforceMemberModelPolicy: true,
@@ -267,12 +295,15 @@ export async function resolveOrgEnforcedConfig(
       prohibitMemberSessionReplay: true,
       prohibitMemberActiveUseSignal: true,
       prohibitMemberFeatureFlagIdentity: true,
+      botDefaultMode: true,
+      botMaxMode: true,
     },
   });
   if (!config) {
     return {
       externalAgentAccess: 'allowed',
       allowExternalContainerSharing: false,
+      allowExternalLiveSharing: true,
       allowPublicArtifactSharing: false,
       enforceMemberDataSharing: false,
       enforceMemberModelPolicy: false,
@@ -290,13 +321,17 @@ export async function resolveOrgEnforcedConfig(
       prohibitMemberSessionReplay: false,
       prohibitMemberActiveUseSignal: false,
       prohibitMemberFeatureFlagIdentity: false,
+      botDefaultMode: null,
+      botMaxMode: null,
     };
   }
+  const botModes = orgBotModePolicyFromConfig(config);
   return {
     externalAgentAccess:
       EXTERNAL_AGENT_ACCESS_TO_WIRE[config.externalAgentAccess ?? 'ALLOWED'],
     allowExternalContainerSharing:
       config.allowExternalContainerSharing === true,
+    allowExternalLiveSharing: config.allowExternalLiveSharing !== false,
     allowPublicArtifactSharing: config.allowPublicArtifactSharing === true,
     enforceMemberDataSharing: config.enforceMemberDataSharing === true,
     enforceMemberModelPolicy: config.enforceMemberModelPolicy === true,
@@ -325,6 +360,8 @@ export async function resolveOrgEnforcedConfig(
       config.prohibitMemberActiveUseSignal === true,
     prohibitMemberFeatureFlagIdentity:
       config.prohibitMemberFeatureFlagIdentity === true,
+    botDefaultMode: botModes.defaultMode,
+    botMaxMode: botModes.maxMode,
   };
 }
 
@@ -390,10 +427,19 @@ export interface OrgEnforcedConfigColumns {
   prohibitMemberSessionReplay?: boolean;
   prohibitMemberActiveUseSignal?: boolean;
   prohibitMemberFeatureFlagIdentity?: boolean;
+  /** The config row's ID: keys a default gateway no row stores yet. */
+  externalId?: string;
+  /**
+   * Every gateway, the default first (CAN-10011). Absent: the legacy columns
+   * alone describe the one gateway.
+   */
+  aiGateways?: readonly AiGatewayRow[];
 }
 
 /** Prisma `select` for every column {@link buildOrgEnforcedSettings} reads. */
 export const ORG_ENFORCED_CONFIG_SELECT = {
+  externalId: true,
+  aiGateways: AI_GATEWAYS_INCLUDE,
   enforceMemberDataSharing: true,
   enforceMemberModelPolicy: true,
   blockedModelIds: true,
@@ -416,6 +462,52 @@ export const ORG_ENFORCED_CONFIG_SELECT = {
   prohibitMemberActiveUseSignal: true,
   prohibitMemberFeatureFlagIdentity: true,
 } as const;
+
+/**
+ * The organization's `model-gateway` policies: each gateway switched on, the
+ * default first, while Offer to members is on. Without stored rows the legacy
+ * columns describe the one gateway, as before gateway lists.
+ */
+function organizationGatewayPolicies(
+  columns: OrgEnforcedConfigColumns,
+): ModelGatewayEnforcedPolicy[] {
+  const shared = {
+    enforced: columns.modelGatewayEnforced === true,
+    promptCachePassthrough:
+      columns.modelGatewayPromptCachePassthrough !== false,
+  };
+  if (columns.aiGateways === undefined) {
+    const baseUrl = columns.modelGatewayBaseUrl ?? '';
+    const { modelGatewayKind: gatewayKind } = storedGatewayKindField(columns);
+    return [
+      {
+        kind: 'model-gateway',
+        ...(gatewayKind ? { gatewayKind } : {}),
+        ...(columns.modelGatewayDisplayName
+          ? { displayName: columns.modelGatewayDisplayName }
+          : {}),
+        baseUrl: normalizeModelGatewayBaseUrl(baseUrl) ?? baseUrl,
+        models: parseGatewayModels(columns.modelGatewayModels) ?? [],
+        ...shared,
+      },
+    ];
+  }
+  const offered = columns.enforceMemberModelGateway === true;
+  return ownerGateways('organization', columns)
+    .filter((gateway) => gatewayActive('organization', gateway, offered))
+    .map((gateway) => ({
+      kind: 'model-gateway',
+      gatewayId: gateway.gatewayId,
+      ...(gateway.kind ? { gatewayKind: gateway.kind } : {}),
+      ...(gateway.displayName ? { displayName: gateway.displayName } : {}),
+      baseUrl: gateway.baseUrl,
+      models: gateway.models.map((model) => ({
+        ...model,
+        supportedThinkingLevels: [...model.supportedThinkingLevels],
+      })),
+      ...shared,
+    }));
+}
 
 /**
  * Map an org's typed config columns into the generic enforced-settings entry.
@@ -530,21 +622,11 @@ export function buildOrgEnforcedSettings(
     typeof columns.modelGatewayBaseUrl === 'string' &&
     Array.isArray(columns.modelGatewayModels)
   ) {
-    const { modelGatewayKind: gatewayKind } = storedGatewayKindField(columns);
-    policies.push({
-      kind: 'model-gateway',
-      ...(gatewayKind ? { gatewayKind } : {}),
-      ...(columns.modelGatewayDisplayName
-        ? { displayName: columns.modelGatewayDisplayName }
-        : {}),
-      baseUrl:
-        normalizeModelGatewayBaseUrl(columns.modelGatewayBaseUrl) ??
-        columns.modelGatewayBaseUrl,
-      models: columns.modelGatewayModels as unknown as ModelGatewayModel[],
-      enforced: columns.modelGatewayEnforced === true,
-      promptCachePassthrough:
-        columns.modelGatewayPromptCachePassthrough !== false,
-    });
+    // One policy per gateway offered to members, the default first; older
+    // desktops take the first (CAN-10011).
+    for (const gateway of organizationGatewayPolicies(columns)) {
+      policies.push(gateway);
+    }
   }
   // Member usage data: no plan coverage and no master switch. Prohibitions
   // only narrow, so the policy is emitted only when one flow is turned off.
@@ -1056,6 +1138,7 @@ export async function getOrganizationConfig(
     externalAgentAccess: enforcedConfig.externalAgentAccess,
     applicable: true,
     allowExternalContainerSharing: enforcedConfig.allowExternalContainerSharing,
+    allowExternalLiveSharing: enforcedConfig.allowExternalLiveSharing,
     allowPublicArtifactSharing: enforcedConfig.allowPublicArtifactSharing,
     enforceMemberDataSharing: enforcedConfig.enforceMemberDataSharing,
     enforceMemberModelPolicy: enforcedConfig.enforceMemberModelPolicy,
@@ -1078,6 +1161,8 @@ export async function getOrganizationConfig(
     prohibitMemberActiveUseSignal: enforcedConfig.prohibitMemberActiveUseSignal,
     prohibitMemberFeatureFlagIdentity:
       enforcedConfig.prohibitMemberFeatureFlagIdentity,
+    botDefaultMode: enforcedConfig.botDefaultMode,
+    botMaxMode: enforcedConfig.botMaxMode,
   };
 }
 
@@ -1183,6 +1268,29 @@ function modelPolicyTightens(
   );
 }
 
+/** A provided Bot mode that is not a known id; never echoes the input. */
+const UNKNOWN_BOT_MODE = 'Choose one of the Bot modes.';
+
+/**
+ * The Bot mode fields of a config write, each a known id, `null` (clear) or
+ * absent (unchanged). Anything else is a 400 that names no input.
+ */
+function readBotModeInput(input: {
+  botDefaultMode?: string | null;
+  botMaxMode?: string | null;
+}): { botDefaultMode?: BotMode | null; botMaxMode?: BotMode | null } {
+  const read = (value: string | null | undefined) => {
+    if (value === undefined || value === null) return value;
+    const mode = parseBotMode(value);
+    if (mode === undefined) throw new TeamServiceError(400, UNKNOWN_BOT_MODE);
+    return mode;
+  };
+  return {
+    botDefaultMode: read(input.botDefaultMode),
+    botMaxMode: read(input.botMaxMode),
+  };
+}
+
 /**
  * Update the org config. Owners + admins edit ordinary settings; outside-agent
  * access is owner-only. Upserts the 1:1 config row.
@@ -1237,6 +1345,12 @@ export async function updateOrganizationConfig(
     usageStatsMinRole?: OrganizationRole;
     externalAgentAccess?: OrganizationExternalAgentAccessWire;
     allowExternalContainerSharing?: boolean;
+    /**
+     * Live share outside the organization (CAN-10166). Turning it off
+     * revokes outside grants and every pending invite on the organization's
+     * live shares in the same transaction.
+     */
+    allowExternalLiveSharing?: boolean;
     allowPublicArtifactSharing?: boolean;
     enforceMemberDataSharing?: boolean;
     enforceMemberModelPolicy?: boolean;
@@ -1257,6 +1371,12 @@ export async function updateOrganizationConfig(
     prohibitMemberActiveUseSignal?: boolean;
     prohibitMemberFeatureFlagIdentity?: boolean;
     /**
+     * Bot modes (CAN-10152): a `BotMode` id sets it, `null` clears it. Any
+     * other string is refused here, after the role gate.
+     */
+    botDefaultMode?: string | null;
+    botMaxMode?: string | null;
+    /**
      * True when the request body proved it came from a prohibition-aware
      * client (see `parseEnforcedSync`). Defaults to false so any caller that
      * has not opted in is treated as legacy — fail closed, not open.
@@ -1272,7 +1392,12 @@ export async function updateOrganizationConfig(
       await import('@/lib/model-gateway/service');
     await requireGatewaySettings(user.id);
   }
-  return runPrismaSerializableWrite(async (tx) => {
+  // Set when this write turns outside live sharing off: swept once more
+  // after commit, with a fresh snapshot, for grants an add or claim
+  // committed while this transaction waited on the organization row.
+  let liveShareSweepOrganizationId: number | null = null;
+  const detail = await runPrismaSerializableWrite(async (tx) => {
+    liveShareSweepOrganizationId = null;
     const initialMembership = await requireMembership(user.id, orgId, tx);
     await tx.$queryRaw`SELECT id FROM organizations WHERE id = ${initialMembership.orgId} FOR UPDATE`;
     await tx.$queryRaw`SELECT user_id FROM organization_users WHERE organization_id = ${initialMembership.orgId} AND user_id = ${user.id} FOR UPDATE`;
@@ -1298,6 +1423,7 @@ export async function updateOrganizationConfig(
     const hasPolicyConfigInput =
       input.usageStatsMinRole !== undefined ||
       input.allowExternalContainerSharing !== undefined ||
+      input.allowExternalLiveSharing !== undefined ||
       input.allowPublicArtifactSharing !== undefined ||
       input.enforceMemberDataSharing !== undefined ||
       input.enforceMemberModelPolicy !== undefined ||
@@ -1310,7 +1436,9 @@ export async function updateOrganizationConfig(
       input.modelGatewayModels !== undefined ||
       input.modelGatewayEnforced !== undefined ||
       input.modelGatewayPromptCachePassthrough !== undefined ||
-      input.enforcedSync !== undefined;
+      input.enforcedSync !== undefined ||
+      input.botDefaultMode !== undefined ||
+      input.botMaxMode !== undefined;
     const hasOrdinaryConfigInput = hasPolicyConfigInput || touchesUsageData;
     const d8OnlyPatch =
       input.externalAgentAccess !== undefined && !hasOrdinaryConfigInput;
@@ -1326,6 +1454,7 @@ export async function updateOrganizationConfig(
     ) {
       throw new TeamServiceError(400, 'Invalid role');
     }
+    const botModeInput = readBotModeInput(input);
 
     const enforcedSync = input.enforcedSync;
     const enforceMemberDataSharing = input.enforceMemberDataSharing;
@@ -1346,7 +1475,8 @@ export async function updateOrganizationConfig(
     const touchesEnforcement =
       touchesDataSharing || touchesModelPolicy || touchesModelGateway;
     const touchesExternalSharing =
-      input.allowExternalContainerSharing !== undefined;
+      input.allowExternalContainerSharing !== undefined ||
+      input.allowExternalLiveSharing !== undefined;
     // Public artifact links: the same Owner/Admin gate. Turning it off writes
     // no artifact; links pause because access is computed at read time.
     const touchesPublicArtifactSharing =
@@ -1388,6 +1518,8 @@ export async function updateOrganizationConfig(
     const nextAllowExternalContainerSharing =
       input.allowExternalContainerSharing ??
       current.allowExternalContainerSharing;
+    const nextAllowExternalLiveSharing =
+      input.allowExternalLiveSharing ?? current.allowExternalLiveSharing;
     const nextAllowPublicArtifactSharing =
       input.allowPublicArtifactSharing ?? current.allowPublicArtifactSharing;
     const nextEnforceMemberModelPolicy =
@@ -1432,9 +1564,39 @@ export async function updateOrganizationConfig(
         input.prohibitMemberFeatureFlagIdentity ??
         current.prohibitMemberFeatureFlagIdentity,
     };
+    const nextBotModes = {
+      botDefaultMode:
+        botModeInput.botDefaultMode === undefined
+          ? current.botDefaultMode
+          : botModeInput.botDefaultMode,
+      botMaxMode:
+        botModeInput.botMaxMode === undefined
+          ? current.botMaxMode
+          : botModeInput.botMaxMode,
+    };
+    // Checked only when the save touches a Bot mode, against the row this
+    // transaction read, so an unrelated policies save never fails on it.
+    const touchesBotModes =
+      botModeInput.botDefaultMode !== undefined ||
+      botModeInput.botMaxMode !== undefined;
+    if (
+      touchesBotModes &&
+      nextBotModes.botDefaultMode !== null &&
+      nextBotModes.botMaxMode !== null &&
+      isBotModeAbove(nextBotModes.botDefaultMode, nextBotModes.botMaxMode)
+    ) {
+      throw new TeamServiceError(
+        400,
+        "The default Bot mode can't be higher than the highest mode members can use. Choose a lower default or a higher maximum.",
+      );
+    }
 
+    // Field shapes only. Whether an active default has a URL and models is
+    // the list's rule (`validateLegacyMirror` below, when gateway fields
+    // change): Offer to members alone doesn't make a switched-off default
+    // active, so it must not refuse an unrelated policies save (CAN-10011).
     const validatedGateway = validateGatewayState({
-      enforceMemberModelGateway: nextEnforceMemberModelGateway,
+      enforceMemberModelGateway: false,
       modelGatewayBaseUrl: nextModelGatewayBaseUrl,
       modelGatewayModels: nextModelGatewayModels,
       modelGatewayDisplayName: nextModelGatewayDisplayName,
@@ -1451,6 +1613,109 @@ export async function updateOrganizationConfig(
       current.modelGatewayKind ?? null,
       validatedGateway.baseUrl,
     );
+    // The flat gateway fields edit the default gateway only (CAN-10011):
+    // clearing its URL removes it and the next switched-on gateway becomes
+    // the default. A clear that leaves other gateways keeps the owner-level
+    // switches, which an older client clears only because it knows of one.
+    const gatewayStore = touchesModelGateway
+      ? await tx.organizationConfig.findUnique({
+          where: { organizationId: membership.orgId },
+          select: { externalId: true, aiGateways: AI_GATEWAYS_INCLUDE },
+        })
+      : null;
+    const nextGateways = touchesModelGateway
+      ? legacyDefaultWrite(
+          ownerGateways(
+            'organization',
+            {
+              ...current,
+              ...(gatewayStore ?? {}),
+            },
+            { strict: true },
+          ),
+          {
+            baseUrl: validatedGateway.baseUrl,
+            displayName: validatedGateway.displayName,
+            kind: nextModelGatewayKind,
+            models: validatedGateway.models,
+            // Turning Offer on from an older editor switches the default on
+            // too; resending Offer that is already on never undoes a
+            // switch-off made in the list. Offer turning on already needs the
+            // entitlement (`modelGatewayRequiresCapability`).
+            enabled:
+              input.enforceMemberModelGateway === true &&
+              !current.enforceMemberModelGateway
+                ? true
+                : undefined,
+          },
+        )
+      : [];
+    // Offer to members asked on with no gateway left to offer: the mirror
+    // would store it off. Refuse with the configuration's own 400 before the
+    // plan check, whose 403 would misname the problem for an organization
+    // without the plan (CAN-10011 review, fixed in CAN-10012).
+    if (
+      touchesModelGateway &&
+      input.enforceMemberModelGateway === true &&
+      nextGateways.length === 0
+    )
+      throw new TeamServiceError(
+        400,
+        'An enabled AI gateway requires a URL and at least one model.',
+      );
+    const keepsOtherGateways =
+      validatedGateway.baseUrl === null && nextGateways.length > 0;
+    const gatewayOwnerLevel = keepsOtherGateways
+      ? {
+          enforceMemberModelGateway: current.enforceMemberModelGateway,
+          modelGatewayEnforced: current.modelGatewayEnforced,
+          modelGatewayPromptCachePassthrough:
+            current.modelGatewayPromptCachePassthrough,
+        }
+      : {
+          enforceMemberModelGateway: nextEnforceMemberModelGateway,
+          modelGatewayEnforced: nextModelGatewayEnforced,
+          modelGatewayPromptCachePassthrough:
+            nextModelGatewayPromptCachePassthrough,
+        };
+    const gatewayMirror = legacyMirrorColumns(
+      'organization',
+      nextGateways,
+      gatewayOwnerLevel.enforceMemberModelGateway,
+    );
+    if (touchesModelGateway) {
+      assertOwnerGatewayRules(
+        'organization',
+        nextGateways,
+        gatewayOwnerLevel.enforceMemberModelGateway,
+      );
+      validateLegacyMirror(
+        'organization',
+        nextGateways,
+        gatewayOwnerLevel.enforceMemberModelGateway,
+      );
+    }
+    // What this write stores and returns for the gateway fields.
+    const savedGateway = touchesModelGateway
+      ? {
+          ...gatewayOwnerLevel,
+          ...gatewayMirror,
+          modelGatewayKind: parseAiGatewayKind(gatewayMirror.modelGatewayKind),
+          modelGatewayEnforced:
+            gatewayMirror.modelGatewayBaseUrl === null
+              ? false
+              : gatewayOwnerLevel.modelGatewayEnforced,
+        }
+      : {
+          enforceMemberModelGateway: current.enforceMemberModelGateway,
+          modelGatewayDisplayName: current.modelGatewayDisplayName ?? null,
+          modelGatewayBaseUrl: current.modelGatewayBaseUrl,
+          modelGatewayKind: current.modelGatewayKind ?? null,
+          modelGatewayModels: current.modelGatewayModels,
+          modelGatewayEnforced: current.modelGatewayEnforced,
+          modelGatewayPromptCachePassthrough:
+            current.modelGatewayPromptCachePassthrough,
+        };
 
     if (touchesEnforcement) {
       const entitlements = await resolveOrgEntitlements(orgId);
@@ -1542,8 +1807,11 @@ export async function updateOrganizationConfig(
         ? { usageStatsMinRole: input.usageStatsMinRole }
         : {};
     const externalSharingColumns = {
-      ...(touchesExternalSharing
+      ...(input.allowExternalContainerSharing !== undefined
         ? { allowExternalContainerSharing: nextAllowExternalContainerSharing }
+        : {}),
+      ...(input.allowExternalLiveSharing !== undefined
+        ? { allowExternalLiveSharing: nextAllowExternalLiveSharing }
         : {}),
       ...(touchesPublicArtifactSharing
         ? { allowPublicArtifactSharing: nextAllowPublicArtifactSharing }
@@ -1558,6 +1826,16 @@ export async function updateOrganizationConfig(
           }
         : {};
     const usageDataColumns = touchesUsageData ? nextUsageData : {};
+    // Only the provided fields: a value read through validation (a garbled
+    // maximum reads as the lowest mode) is never written back unasked.
+    const botModeColumns = {
+      ...(botModeInput.botDefaultMode !== undefined
+        ? { botDefaultMode: botModeInput.botDefaultMode }
+        : {}),
+      ...(botModeInput.botMaxMode !== undefined
+        ? { botMaxMode: botModeInput.botMaxMode }
+        : {}),
+    };
     const enforcedColumns = touchesEnforcement
       ? {
           enforceMemberDataSharing: nextEnforceMemberDataSharing,
@@ -1570,16 +1848,8 @@ export async function updateOrganizationConfig(
           reviewedModelIds: nextReviewedModelIds,
           ...(touchesModelGateway
             ? {
-                enforceMemberModelGateway: nextEnforceMemberModelGateway,
-                modelGatewayDisplayName: validatedGateway.displayName,
-                modelGatewayBaseUrl: validatedGateway.baseUrl,
-                modelGatewayKind: nextModelGatewayKind,
-                modelGatewayModels: validatedGateway.models.map((model) => ({
-                  ...model,
-                })),
-                modelGatewayEnforced: nextModelGatewayEnforced,
-                modelGatewayPromptCachePassthrough:
-                  nextModelGatewayPromptCachePassthrough,
+                ...savedGateway,
+                modelGatewayModels: gatewayMirror.modelGatewayModels,
               }
             : {}),
         }
@@ -1594,6 +1864,7 @@ export async function updateOrganizationConfig(
         ...externalSharingColumns,
         ...enforcedColumns,
         ...usageDataColumns,
+        ...botModeColumns,
       },
       update: {
         ...roleColumns,
@@ -1601,17 +1872,26 @@ export async function updateOrganizationConfig(
         ...externalSharingColumns,
         ...enforcedColumns,
         ...usageDataColumns,
+        ...botModeColumns,
       },
     });
-    // Removing the gateway removes every member's cloud chats key for it, so a
+    // D21: outside live sharing turned off ends it now, in this transaction.
+    if (current.allowExternalLiveSharing && !nextAllowExternalLiveSharing) {
+      await revokeOutsideLiveShares(membership.orgId, tx);
+      liveShareSweepOrganizationId = membership.orgId;
+    }
+    // Removing a gateway removes every member's cloud chats key for it, so a
     // stale key cannot return if the same URL is added again. A URL change
     // keeps the rows; they read as `stale_url` until each member saves again.
-    if (
-      touchesModelGateway &&
-      validatedGateway.baseUrl === null &&
-      current.modelGatewayBaseUrl !== null
-    )
-      await clearCloudGatewayKeyRows(tx, membership.orgId);
+    if (touchesModelGateway) {
+      const removedGateways = await saveOwnerGatewayRows(
+        tx,
+        membership.orgId,
+        gatewayStore?.aiGateways ?? [],
+        nextGateways,
+      );
+      await clearCloudGatewayKeyRows(tx, membership.orgId, removedGateways);
+    }
     if (!d8OnlyPatch) invalidateModelPolicyForUser();
 
     if (touchesEnforcement) {
@@ -1630,35 +1910,28 @@ export async function updateOrganizationConfig(
       externalAgentAccess: nextExternalAgentAccess,
       applicable: true,
       allowExternalContainerSharing: nextAllowExternalContainerSharing,
+      allowExternalLiveSharing: nextAllowExternalLiveSharing,
       allowPublicArtifactSharing: nextAllowPublicArtifactSharing,
       enforceMemberDataSharing: nextEnforceMemberDataSharing,
       enforceMemberModelPolicy: nextEnforceMemberModelPolicy,
       blockedModelIds: nextBlockedModelIds,
       reviewedModelIds: nextReviewedModelIds,
-      enforceMemberModelGateway: nextEnforceMemberModelGateway,
-      modelGatewayDisplayName: validatedGateway.displayName,
-      modelGatewayBaseUrl: validatedGateway.baseUrl,
-      modelGatewayKind: nextModelGatewayKind,
-      modelGatewayModels: validatedGateway.models,
-      modelGatewayEnforced: nextModelGatewayEnforced,
-      modelGatewayPromptCachePassthrough:
-        nextModelGatewayPromptCachePassthrough,
+      ...savedGateway,
       enforcedSync: nextScopes,
       ...nextUsageData,
+      ...nextBotModes,
       modelGatewayRevision: gatewayRevision({
         ...current,
-        enforceMemberModelGateway: nextEnforceMemberModelGateway,
-        modelGatewayDisplayName: validatedGateway.displayName,
-        modelGatewayBaseUrl: validatedGateway.baseUrl,
+        ...savedGateway,
         // Undefined drops out of the revision, as an absent kind does.
-        modelGatewayKind: nextModelGatewayKind ?? undefined,
-        modelGatewayModels: validatedGateway.models,
-        modelGatewayEnforced: nextModelGatewayEnforced,
-        modelGatewayPromptCachePassthrough:
-          nextModelGatewayPromptCachePassthrough,
+        modelGatewayKind: savedGateway.modelGatewayKind ?? undefined,
       }),
     };
   });
+  if (liveShareSweepOrganizationId !== null) {
+    await sweepOutsideLiveShares(liveShareSweepOrganizationId);
+  }
+  return detail;
 }
 
 /**

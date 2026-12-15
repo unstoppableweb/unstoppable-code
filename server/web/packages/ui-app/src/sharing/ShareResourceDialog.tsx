@@ -71,7 +71,9 @@ import {
 } from './share-errors';
 import {
   NOT_SHARED,
+  sameShareAccess,
   SHARE_PANEL_COPY,
+  widensShareAccess,
   type ShareAccess,
   type ShareAccessChoice,
   type ShareAccessKind,
@@ -87,6 +89,7 @@ import {
   useShareAccessOptions,
   type ShareAccessGate,
 } from './share-panel/useShareAccessOptions';
+import { useReviewBoundMessage } from './useReviewBoundMessage';
 
 // Create a team opens from inside the panel, never on first paint: keep the
 // shared upgrade dialog and its store out of every route that can share.
@@ -155,6 +158,7 @@ export interface ShareResourceAccount {
 export interface ShareResourceOutcome {
   /** Absolute (or server-relative) share link, when the audience mints one. */
   readonly shareUrl?: string;
+  readonly acceptedShare?: ShareResourceExistingShare;
   /** Overrides the default sentence for a pending or partial share. */
   readonly message?: string;
   /**
@@ -193,7 +197,25 @@ export interface ShareResourceShareInput {
    * without the panel's own confirmation.
    */
   readonly update?: true;
+  /**
+   * An audience change on the reviewed existing share that keeps its
+   * published version (CAN-8296): the host changes who has access to that
+   * version and publishes nothing. Set only when the host's `audienceChange`
+   * said so; never on a first share or Publish update. Carries no
+   * `packageSelection`.
+   */
+  readonly keepPublishedVersion?: true;
 }
+
+/**
+ * What an audience change on an existing share does to its content
+ * (CAN-8296). `keeps-published-version`: only who has access changes; local
+ * edits stay unpublished. `publishes-changes`: the move goes through the
+ * share path, so it also publishes the resource as it is now.
+ */
+export type ShareAudienceChange =
+  | 'keeps-published-version'
+  | 'publishes-changes';
 
 /**
  * Thrown by a host's `share()` when an update lost a conditional write: the
@@ -398,8 +420,10 @@ export const SHARE_RESOURCE_COPY = {
     `This ${noun} and ${String(count)} more`,
   checkingContents: (noun: string): string =>
     `Checking what's included with this ${noun}…`,
+  // Points to Includes, which shows the failure and its Try again, rather
+  // than repeating the error under General access.
   contentsFailed: (noun: string): string =>
-    `Couldn't check what's included with this ${noun}. Try again under Includes.`,
+    `To share this ${noun}, select Try again under Includes.`,
   contentsBlocked: (noun: string): string =>
     `Fix what's listed under Includes to share this ${noun}.`,
   notReady: (noun: string): string => `Getting this ${noun} ready to share…`,
@@ -417,6 +441,23 @@ export const SHARE_RESOURCE_COPY = {
     `Your ${noun} was shared, but this window couldn't finish updating.`,
   signIn: 'Log in',
   createTeam: 'Create a team',
+  appliesRightAway: 'Applies right away.',
+  appliesRightAwayExceptPublic:
+    'Applies right away. Anyone with the link asks you to confirm first.',
+  // CAN-10035: with staged access a pick waits for Share.
+  appliesOnShare: 'Nothing changes until you press Share.',
+  appliesOnShareExceptPublic:
+    'Nothing changes until you press Share. Anyone with the link asks you to confirm first.',
+  keepsEdits: "Changing access won't publish your edits.",
+  keepsEditsScoped:
+    "Changing team or organization access won't publish your edits.",
+  publicPublishesChanges:
+    'Making it public also publishes your unpublished changes.',
+  publicPublishesCurrent: (noun: string): string =>
+    `Making it public publishes this ${noun} as it is now.`,
+  confirmPublishesChanges: 'This also publishes your unpublished changes.',
+  confirmPublishesCurrent: (noun: string): string =>
+    `This publishes the ${noun} as it is now.`,
   stopSharingToast: 'Sharing stopped',
 } as const;
 
@@ -490,6 +531,10 @@ export interface ShareResourceDialogProps {
   readonly context?: WorkspaceContext;
   /** The resource's name, the panel's title. */
   readonly subtitle?: string;
+  /** The resource's icon, before its name. */
+  readonly titleIcon?: ReactNode;
+  /** One muted line under the name, e.g. the resource's description. */
+  readonly titleDescription?: string;
   /** Resource-specific notes at the top of the panel. */
   readonly notes?: ReactNode;
   /**
@@ -546,10 +591,36 @@ export interface ShareResourceDialogProps {
    * stays open, as for a dependency problem, even on an existing share.
    */
   readonly includesNeedAttention?: boolean;
+  /**
+   * `inline` puts the host's rows straight under General access, with no
+   * Includes disclosure: for a host whose rows are already a compact summary
+   * (a Bot: its instructions, problems and counts). Default `disclosure`.
+   */
+  readonly includesPlacement?: 'disclosure' | 'inline';
+  /**
+   * CAN-10035: a General access pick only stages; the footer's one primary
+   * button applies it (Share) or stops the share (Stop sharing). Default
+   * off: a pick applies at once.
+   */
+  readonly stagedAccess?: boolean;
   /** The dependency review. Absent on hosts that cannot analyze locally. */
   readonly capabilityPackage?: ShareResourceCapabilityPackage;
   /** The resource's current share, when it has one. */
   readonly existingShare?: ShareResourceExistingShare;
+  /**
+   * Declares what moving the existing share to `nextScope` does to its
+   * content. Absent: the host doesn't say, and the panel promises nothing
+   * about content. Asked only for an existing share, never for a first share
+   * or Publish update.
+   */
+  readonly audienceChange?: (
+    nextScope: ShareResourceScope,
+  ) => ShareAudienceChange;
+  /**
+   * Shown after a change that removes people's access succeeds, e.g. what
+   * happens to copies they already installed.
+   */
+  readonly narrowedAccessNote?: string;
   /**
    * The share's audience can't change once shared: General access shows it
    * locked with `hint` as the reason.
@@ -708,6 +779,8 @@ export function ShareResourceDialog({
   scopes,
   context,
   subtitle,
+  titleIcon,
+  titleDescription,
   notes,
   audienceAvailability,
   landing,
@@ -720,8 +793,12 @@ export function ShareResourceDialog({
   extraOptions,
   includesSummary,
   includesNeedAttention = false,
+  includesPlacement = 'disclosure',
+  stagedAccess = false,
   capabilityPackage,
   existingShare: rawExistingShare,
+  audienceChange,
+  narrowedAccessNote,
   audienceLocked,
   stopSharing,
   marketplace,
@@ -771,6 +848,11 @@ export function ShareResourceDialog({
     readonly access: ShareAccess;
     readonly link: string | null;
     readonly revision: string | undefined;
+    /**
+     * Only the audience changed (CAN-8296): the published version, and so
+     * Changes not published, stay the host's answer.
+     */
+    readonly keptPublishedVersion?: true;
   } | null>(null);
   const contentRevisionRef = useRef(contentRevision);
   contentRevisionRef.current = contentRevision;
@@ -788,15 +870,21 @@ export function ShareResourceDialog({
      * link-only Retry is recorded against it, not a newer preview.
      */
     readonly revision: string | undefined;
+    readonly keptPublishedVersion?: true;
     /** The cloud refused the link for good: no Retry. */
     readonly final?: true;
   } | null>(null);
   const [retryingPublic, setRetryingPublic] = useState(false);
+  // What happens to people who lost access, after a change that removed it.
+  const [narrowed, setNarrowed] = useState(false);
   const [lastError, setLastError] = useState<ShareErrorState | null>(null);
   const [completionError, setCompletionError] = useState<string | null>(null);
   const [retryingCompletion, setRetryingCompletion] = useState(false);
   const [publishing, setPublishing] = useState(false);
-  const [publishError, setPublishError] = useState<string | null>(null);
+  // CAN-9777 rule 2: a refused Publish update shows beside the review it
+  // applies to and goes once a newer review replaces it.
+  const { message: publishError, set: setPublishError } =
+    useReviewBoundMessage(reviewRevision);
   // The revision this panel last published, while it is still current.
   const [publishedState, setPublished] = useState<{
     readonly revision: string | undefined;
@@ -809,6 +897,7 @@ export function ShareResourceDialog({
     null,
   );
   const [sharing, setSharing] = useState(false);
+  const shareInFlight = useRef(false);
   const [uncertain, setUncertain] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -869,7 +958,9 @@ export function ShareResourceDialog({
   const link =
     access.kind === 'none'
       ? null
-      : (committed?.link ?? rawExistingShare?.link?.url ?? null);
+      : committed !== null
+        ? committed.link
+        : (rawExistingShare?.link?.url ?? null);
   const shared = access.kind !== 'none';
 
   const unavailable = useMemo((): ShareAccessUnavailable => {
@@ -955,6 +1046,7 @@ export function ShareResourceDialog({
     loadedAccount?.connected,
     loadedAccount?.capabilities,
     loadedAccount?.organizationOwnershipPolicy,
+    marketplace?.resourceKey,
   ]);
   useEffect(() => {
     epoch.current += 1;
@@ -973,7 +1065,7 @@ export function ShareResourceDialog({
     setPreflightState({ status: 'checking' });
     const isCurrent = captureEpoch();
     preflight((): void => {
-      if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
+      if (cancelled || !isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
     })
       .then((result) => {
         if (!cancelled) setPreflightState(result);
@@ -1113,6 +1205,8 @@ export function ShareResourceDialog({
     if (shareDisabled)
       return shareDisabledReason ?? SHARE_RESOURCE_COPY.notReady(resourceNoun);
     if (!pkg.active) return null;
+    // A share used the last analysis; the fresh one is on its way.
+    if (pkg.consumed) return SHARE_RESOURCE_COPY.checkingContents(resourceNoun);
     if (pkg.failed) return SHARE_RESOURCE_COPY.contentsFailed(resourceNoun);
     if (pkg.blocked || packageBlocked)
       return SHARE_RESOURCE_COPY.contentsBlocked(resourceNoun);
@@ -1163,11 +1257,14 @@ export function ShareResourceDialog({
    * Shares at one audience through the host. Resolves the link to copy (or
    * null) once it landed, and rejects with the sentence to show otherwise.
    */
-  const shareAt = useCallback(
+  const performShare = useCallback(
     async (
       next: ShareAccessChoice,
       { publish = false }: { readonly publish?: boolean } = {},
-    ): Promise<{ readonly link: string | null }> => {
+    ): Promise<{
+      readonly link: string | null;
+      readonly access?: ShareAccess;
+    }> => {
       // Rule U′: Publish update only after a successful check of the share
       // it updates (`contentsReason` is null while that check isn't ready).
       if (publish && !(accountReady && preflightReady))
@@ -1181,6 +1278,16 @@ export function ShareResourceDialog({
       const isCurrent = captureEpoch();
       if (next.kind === 'public' && publicOwnerLockedRef.current)
         throw new Error(copy.publicLockedHint);
+      // CAN-8296: an audience change on the existing share keeps its
+      // published version when the host says so. A first share and Publish
+      // update always send the resource as it is now.
+      const keepPublishedVersion =
+        !publish &&
+        rawExistingShare !== undefined &&
+        audienceChange?.(next.kind) === 'keeps-published-version';
+      const before = access;
+      if (!publish && sameShareAccess(before, next)) return { link: null };
+      setNarrowed(false);
       const binding = JSON.stringify([
         accountKey,
         next.kind,
@@ -1190,6 +1297,7 @@ export function ShareResourceDialog({
         throw new Error(SHARE_RESOURCE_COPY.uncertain(resourceNoun));
       // A ready analysis can expire while the panel stays open.
       if (
+        !keepPublishedVersion &&
         packageActive &&
         pkg.analysis &&
         Date.parse(pkg.analysis.expiresAt) <= Date.now()
@@ -1197,20 +1305,17 @@ export function ShareResourceDialog({
         pkg.retry();
         throw new Error(PACKAGE_RECHECK_MESSAGE);
       }
-      let selection = packageActive ? pkg.selection() : undefined;
+      // A kept move sends no package: the shared copy keeps its own.
+      let selection =
+        packageActive && !keepPublishedVersion ? pkg.selection() : undefined;
       setLastError(null);
       setPartial(null);
-      setPublished(null);
+      if (!keepPublishedVersion) setPublished(null);
       setRemovePublicError(null);
       const revision = contentRevisionRef.current;
       pkg.resetProgress();
       if (publish) setPublishing(true);
       else setSharing(true);
-      const settle = (): void => {
-        if (!mounted.current) return;
-        setSharing(false);
-        setPublishing(false);
-      };
       // An audience-sensitive package was analyzed for the current audience;
       // a move across public and not public checks the other analysis
       // first, in either direction, and shares that one. That analysis is
@@ -1242,7 +1347,6 @@ export function ShareResourceDialog({
             audience: next.kind === 'public' ? 'public' : 'scoped',
           });
         } catch (error: unknown) {
-          settle();
           if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
           throw new Error(
             shareFailureMessage(resourceNoun, describeError(error)),
@@ -1255,12 +1359,10 @@ export function ShareResourceDialog({
         // The panel may have moved on (another account, resource or
         // audience) while this analysis ran.
         if (!isCurrent()) {
-          settle();
           releaseCrossAudience();
           throw new Error(CONTEXT_CHANGED_MESSAGE);
         }
         if (analysis.blockers.length > 0) {
-          settle();
           releaseCrossAudience();
           throw new Error(
             analysis.blockers.map((blocker) => blocker.message).join(' '),
@@ -1268,16 +1370,19 @@ export function ShareResourceDialog({
         }
         selection = { ...selection, analysisId: analysis.analysisId, analysis };
       }
+      const sentAnalysisId = selection?.analysisId ?? null;
       let outcome: ShareResourceOutcome;
       try {
         outcome = await share({
           ...shareInputFor(next),
           ...(publish ? { update: true } : {}),
+          ...(keepPublishedVersion ? { keepPublishedVersion: true } : {}),
           ...(publicOwnerLockedRef.current &&
           rawExistingShare?.audience === 'public'
             ? { preservePublicLink: true }
             : {}),
           ...(marketplace ||
+          audienceChange ||
           (keepsOrganizationOwnership && next.kind === 'public')
             ? {
                 assertAllowed: (): void => {
@@ -1294,6 +1399,14 @@ export function ShareResourceDialog({
           error instanceof ShareConflictError
             ? null
             : classifyShareFailure(error);
+        // Only a refusal known to precede the write leaves the analysis
+        // unused (CAN-10122).
+        if (
+          sentAnalysisId !== null &&
+          !(error instanceof ShareConflictError) &&
+          failure?.commitState !== 'not-committed'
+        )
+          pkg.consume(sentAnalysisId);
         // A share that may have landed consumed its analysis; any other
         // failure leaves the cross-audience one unused.
         if (
@@ -1332,9 +1445,9 @@ export function ShareResourceDialog({
                 shareFailureCopy(resourceNoun, failure))
               : shareFailureMessage(resourceNoun, describeError(error)),
         );
-      } finally {
-        settle();
       }
+      // The share used its analysis; a single-use one is never sent again.
+      if (sentAnalysisId !== null) pkg.consume(sentAnalysisId);
       if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
       if (outcome.delivery === 'pending') {
         // Accepted but unconfirmed: close without completion or a link,
@@ -1346,12 +1459,27 @@ export function ShareResourceDialog({
         });
         return { link: null };
       }
-      onShareSucceeded?.({ scope: next.kind, outcome });
+      const accepted =
+        outcome.acceptedShare === undefined
+          ? next
+          : existingShareAccess(
+              outcome.acceptedShare,
+              publicOwnerLockedRef.current,
+            );
       if (outcome.publicLinkFailed === true) {
+        if (outcome.acceptedShare !== undefined) {
+          setCommitted({
+            access: accepted,
+            link: null,
+            revision,
+            ...(keepPublishedVersion ? { keptPublishedVersion: true } : {}),
+          });
+        }
         setPartial({
           message: outcome.message ?? publicShareDegradedLabel(resourceNoun),
           retryError: null,
           revision,
+          ...(keepPublishedVersion ? { keptPublishedVersion: true } : {}),
         });
         return { link: null };
       }
@@ -1363,17 +1491,47 @@ export function ShareResourceDialog({
           shareFailureMessage(resourceNoun, describeError(error)),
         );
       }
-      const landed = outcome.shareUrl ?? null;
-      if (mounted.current) {
-        setCommitted({ access: next, link: landed, revision });
-        if (publish) setPublished({ revision });
+      if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
+      const landed =
+        accepted.kind === 'none' ? null : (outcome.shareUrl ?? null);
+      if (accepted.kind !== 'none')
+        onShareSucceeded?.({ scope: accepted.kind, outcome });
+      if (isCurrent()) {
+        if (
+          outcome.message !== undefined &&
+          outcome.acceptedShare !== undefined
+        )
+          notify({ tone: 'warning', message: outcome.message });
+        setCommitted({
+          access: accepted,
+          link: landed,
+          revision,
+          ...(keepPublishedVersion ? { keptPublishedVersion: true } : {}),
+        });
+        if (publish || (!keepPublishedVersion && audienceChange !== undefined))
+          setPublished({ revision });
+        // A narrower audience, or another team or organization, removed
+        // someone's access.
+        if (
+          !publish &&
+          before.kind !== 'none' &&
+          outcome.message === undefined &&
+          (!widensShareAccess(before, accepted) ||
+            (before.kind === 'team' &&
+              accepted.kind === 'organization' &&
+              before.target.organizationId !== undefined &&
+              before.target.organizationId !== accepted.target.id)) &&
+          !sameShareAccess(before, accepted)
+        )
+          setNarrowed(true);
       }
-      return { link: landed };
+      return { link: landed, access: accepted };
     },
     [
       access,
       accountKey,
       accountReady,
+      audienceChange,
       capabilityPackage,
       captureEpoch,
       complete,
@@ -1389,21 +1547,48 @@ export function ShareResourceDialog({
       packageActive,
       pkg,
       preflightReady,
-      rawExistingShare?.audience,
+      rawExistingShare,
       resourceNoun,
       share,
       uncertain,
     ],
   );
 
+  const shareAt = useCallback(
+    async (
+      next: ShareAccessChoice,
+      options?: { readonly publish?: boolean },
+    ): Promise<{
+      readonly link: string | null;
+      readonly access?: ShareAccess;
+    }> => {
+      if (shareInFlight.current) return { link: null };
+      shareInFlight.current = true;
+      try {
+        return await performShare(next, options);
+      } finally {
+        shareInFlight.current = false;
+        if (mounted.current) {
+          setSharing(false);
+          setPublishing(false);
+        }
+      }
+    },
+    [performShare],
+  );
+
   const onChangeAccess = useCallback(
-    (next: ShareAccessChoice): Promise<{ readonly link: string | null }> =>
-      shareAt(next),
+    (
+      next: ShareAccessChoice,
+    ): Promise<{
+      readonly link: string | null;
+      readonly access?: ShareAccess;
+    }> => shareAt(next),
     [shareAt],
   );
 
   const handleRetryPublic = useCallback((): void => {
-    if (!retryPublicLink || retryingPublic) return;
+    if (!retryPublicLink || shareInFlight.current) return;
     if (publicOwnerLockedRef.current) {
       setPartial((current) =>
         current === null
@@ -1415,6 +1600,8 @@ export function ShareResourceDialog({
     const isCurrent = captureEpoch();
     // The link pins the version the share sent, not a newer preview.
     const pinned = partial?.revision;
+    const keptPublishedVersion = partial?.keptPublishedVersion;
+    shareInFlight.current = true;
     setRetryingPublic(true);
     retryPublicLink((): void => {
       if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
@@ -1423,20 +1610,38 @@ export function ShareResourceDialog({
       .then(async (outcome) => {
         if (!isCurrent()) return;
         if (outcome.publicLinkFailed === true) {
+          if (outcome.acceptedShare !== undefined)
+            setCommitted({
+              access: existingShareAccess(
+                outcome.acceptedShare,
+                publicOwnerLockedRef.current,
+              ),
+              link: null,
+              revision: pinned,
+              ...(keptPublishedVersion ? { keptPublishedVersion: true } : {}),
+            });
           setPartial({
             message: outcome.message ?? publicShareDegradedLabel(resourceNoun),
             retryError: null,
             revision: pinned,
+            ...(keptPublishedVersion ? { keptPublishedVersion: true } : {}),
           });
           return;
         }
         await complete();
-        if (!mounted.current) return;
+        if (!isCurrent()) return;
         setPartial(null);
         setCommitted({
-          access: { kind: 'public' },
+          access:
+            outcome.acceptedShare === undefined
+              ? { kind: 'public' }
+              : existingShareAccess(
+                  outcome.acceptedShare,
+                  publicOwnerLockedRef.current,
+                ),
           link: outcome.shareUrl ?? null,
           revision: pinned,
+          ...(keptPublishedVersion ? { keptPublishedVersion: true } : {}),
         });
         if (outcome.shareUrl !== undefined) void copyText(outcome.shareUrl);
       })
@@ -1455,6 +1660,7 @@ export function ShareResourceDialog({
         );
       })
       .finally(() => {
+        shareInFlight.current = false;
         if (mounted.current) setRetryingPublic(false);
       });
   }, [
@@ -1464,9 +1670,9 @@ export function ShareResourceDialog({
     copyText,
     describeError,
     partial?.revision,
+    partial?.keptPublishedVersion,
     resourceNoun,
     retryPublicLink,
-    retryingPublic,
   ]);
 
   const removePublicLink = useCallback(async (): Promise<void> => {
@@ -1508,7 +1714,7 @@ export function ShareResourceDialog({
     shareAt(access, { publish: true }).catch((error: unknown) => {
       if (mounted.current) setPublishError(describeError(error));
     });
-  }, [access, describeError, publishing, shareAt]);
+  }, [access, describeError, publishing, setPublishError, shareAt]);
 
   // A public link with nothing under it ends with the link; one with a team
   // or organization under it keeps that audience when the link goes.
@@ -1785,7 +1991,11 @@ export function ShareResourceDialog({
       : resourceCount === 0
         ? SHARE_RESOURCE_COPY.includesOnly(resourceNoun)
         : SHARE_RESOURCE_COPY.includesMore(resourceNoun, resourceCount));
-  const includes = hasIncludes ? (
+  const includes = !hasIncludes ? null : includesPlacement === 'inline' ? (
+    <div className="flex flex-col gap-2" data-testid={`${p}-includes`}>
+      {includesBody}
+    </div>
+  ) : (
     <Disclosure
       variant="box"
       label={SHARE_RESOURCE_COPY.includes}
@@ -1798,7 +2008,7 @@ export function ShareResourceDialog({
     >
       {includesBody}
     </Disclosure>
-  ) : null;
+  );
 
   // Copies: an edited resource shows Changes not published and Publish
   // update, with the version the audience has.
@@ -1806,11 +2016,16 @@ export function ShareResourceDialog({
     publishesUpdates || landing !== undefined || marketplace !== undefined;
   const publicStale =
     access.kind === 'public' && rawExistingShare?.publicLinkStale === true;
-  // Once this panel published, the host's earlier answer is out of date.
+  // Once this panel published, the host's earlier answer is out of date. An
+  // audience-only change publishes nothing, so the host's answer stands.
+  const contentCommitted =
+    committed !== null && committed.keptPublishedVersion !== true;
   const unpublished =
     !published &&
-    committed === null &&
-    (rawExistingShare?.unpublishedChanges === true || publicStale);
+    !contentCommitted &&
+    (rawExistingShare?.unpublishedChanges === true ||
+      publicStale ||
+      (audienceChange !== undefined && publishedState !== null));
   const versionDate =
     access.kind === 'public' && rawExistingShare?.publicLinkPinnedAt
       ? rawExistingShare.publicLinkPinnedAt
@@ -1824,7 +2039,7 @@ export function ShareResourceDialog({
   const offerPublish =
     copiesShare &&
     shared &&
-    committed === null &&
+    !contentCommitted &&
     rawExistingShare !== undefined &&
     rawExistingShare.unpublishedChanges !== false &&
     !(access.kind === 'public' && publicOwnerLocked);
@@ -1878,6 +2093,11 @@ export function ShareResourceDialog({
 
   const panelNotice = (
     <>
+      {narrowed && narrowedAccessNote !== undefined && (
+        <Notice intent="neutral" data-testid={`${p}-narrowed-access`}>
+          {narrowedAccessNote}
+        </Notice>
+      )}
       {partial !== null && (
         <Notice
           intent="attention"
@@ -2003,6 +2223,50 @@ export function ShareResourceDialog({
     </>
   );
 
+  // CAN-8296: what a pick does, said before it is made. A host that doesn't
+  // declare its audience changes gets only the timing.
+  const publicPick = offered.includes('public') && access.kind !== 'public';
+  const declared =
+    rawExistingShare !== undefined && audienceChange !== undefined;
+  const publicPublishes =
+    declared && publicPick && audienceChange('public') === 'publishes-changes';
+  const scopedKeeps =
+    declared &&
+    (['team', 'organization'] as const).some(
+      (kind) =>
+        offered.includes(kind) &&
+        audienceChange(kind) === 'keeps-published-version',
+    );
+  // Whether there are edits to publish is the host's answer, not this
+  // panel's: unknown never reads as nothing to publish.
+  const accessMenuNote = ((): string => {
+    const notes: string[] = [
+      stagedAccess
+        ? publicPick
+          ? SHARE_RESOURCE_COPY.appliesOnShareExceptPublic
+          : SHARE_RESOURCE_COPY.appliesOnShare
+        : publicPick
+          ? SHARE_RESOURCE_COPY.appliesRightAwayExceptPublic
+          : SHARE_RESOURCE_COPY.appliesRightAway,
+    ];
+    if (unpublished && scopedKeeps)
+      notes.push(
+        publicPublishes
+          ? SHARE_RESOURCE_COPY.keepsEditsScoped
+          : SHARE_RESOURCE_COPY.keepsEdits,
+      );
+    if (publicPublishes && unpublished)
+      notes.push(SHARE_RESOURCE_COPY.publicPublishesChanges);
+    else if (publicPublishes)
+      notes.push(SHARE_RESOURCE_COPY.publicPublishesCurrent(resourceNoun));
+    return notes.join(' ');
+  })();
+  const publicConfirmNote = !publicPublishes
+    ? undefined
+    : unpublished
+      ? SHARE_RESOURCE_COPY.confirmPublishesChanges
+      : SHARE_RESOURCE_COPY.confirmPublishesCurrent(resourceNoun);
+
   if (
     creatingTeam &&
     canCreateTeam &&
@@ -2051,6 +2315,8 @@ export function ShareResourceDialog({
       resourceNoun={resourceNoun}
       testIdPrefix={p}
       title={subtitle ?? capitalize(resourceNoun)}
+      {...(titleIcon === undefined ? {} : { titleIcon })}
+      {...(titleDescription === undefined ? {} : { titleDescription })}
       {...(anchorRef === undefined ? {} : { anchorRef })}
       {...(ownerDocument === undefined ? {} : { ownerDocument })}
       access={access}
@@ -2064,11 +2330,18 @@ export function ShareResourceDialog({
         ? {}
         : { accessDisabled: { reason: contentsReason } })}
       {...(describeAccess === undefined ? {} : { describeAccess })}
+      accessMenuNote={accessMenuNote}
+      accessPending={busy}
+      {...(publicConfirmNote === undefined ? {} : { publicConfirmNote })}
       {...(shareDetails === null ? {} : { includes: shareDetails })}
       maxWidth={hasIncludes ? 'lg' : 'md'}
       {...(notes === undefined ? {} : { notes })}
       notice={panelNotice}
+      {...(narrowedAccessNote === undefined
+        ? {}
+        : { onAccessPick: () => setNarrowed(false) })}
       onChangeAccess={onChangeAccess}
+      {...(stagedAccess ? { stagedAccess: true } : {})}
       {...(panelStopSharing === undefined
         ? {}
         : { stopSharing: panelStopSharing })}

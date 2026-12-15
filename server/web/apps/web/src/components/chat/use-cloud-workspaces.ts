@@ -1317,6 +1317,8 @@ interface CloudCapabilityState {
    * another request's bundle.
    */
   readonly inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections;
+  /** The stamp of the defaults `capabilitySelections` used (CAN-9977). */
+  readonly capabilityDefaultsRevision?: string;
   readonly warnings?: string[];
   /**
    * The named bundle's records of selected capabilities it could not fully
@@ -3275,6 +3277,7 @@ function readCapabilityFields(value: Record<string, unknown>): {
   capabilityBundles?: NonNullable<CloudChatSummary['capabilityBundles']>;
   capabilitySelections?: RemoteControlChatTabPluginSelections;
   inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections;
+  capabilityDefaultsRevision?: string;
   capabilityWarnings?: string[];
   capabilityUnavailable?: CapabilityUnavailable[];
 } {
@@ -3311,6 +3314,11 @@ function readCapabilityFields(value: Record<string, unknown>): {
     ...(selections !== undefined ? { capabilitySelections: selections } : {}),
     ...(selections !== undefined && inheritedSelections !== undefined
       ? { inheritedCapabilitySelections: inheritedSelections }
+      : {}),
+    // Kept with or without a selection: a chat that selects nothing still
+    // names the defaults its picker shows (CAN-9977).
+    ...(typeof value.capabilityDefaultsRevision === 'string'
+      ? { capabilityDefaultsRevision: value.capabilityDefaultsRevision }
       : {}),
     ...(warnings !== undefined ? { capabilityWarnings: warnings } : {}),
     ...((): { capabilityUnavailable?: CapabilityUnavailable[] } => {
@@ -3412,6 +3420,12 @@ function webCoreCommandTarget(
 }
 
 /**
+ * The server's `WORKSPACE_DEFAULTS_CONFLICT_CODES.changed`: a capability save
+ * named project defaults other than the stored ones (CAN-9977).
+ */
+const WORKSPACE_DEFAULTS_CHANGED_CODE = 'workspace_defaults_changed';
+
+/**
  * A chat's capability save (REG-2782): over the web core while it serves the
  * chat (CAN-6092), else `PUT /cloud/chats/<id>/capabilities`. Both answer the
  * PUT's fields; null when the web core answer carries none.
@@ -3422,6 +3436,8 @@ async function saveChatCapabilities(
   chatId: string,
   pluginSelections: Record<string, unknown>,
   headers: Readonly<Record<string, string>> = {},
+  /** The stamp of the defaults the picker showed (CAN-9977). */
+  basedOnDefaultsRevision?: string,
 ): Promise<CloudCapabilitiesResponse | null> {
   const target = webCoreChatTarget(state, chatId);
   const answer =
@@ -3431,6 +3447,7 @@ async function saveChatCapabilities(
           connection,
           target,
           pluginSelections,
+          basedOnDefaultsRevision,
         );
   // A chat on REST, or a selection too large for the web core's update.
   if (answer === undefined)
@@ -3439,7 +3456,12 @@ async function saveChatCapabilities(
       {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({ pluginSelections }),
+        body: JSON.stringify({
+          pluginSelections,
+          ...(basedOnDefaultsRevision === undefined
+            ? {}
+            : { basedOnDefaultsRevision }),
+        }),
       },
     );
   if (answer === null) return null;
@@ -9637,6 +9659,7 @@ export function useCloudWorkspaces({
             {
               selections: result.capabilitySelections,
               inheritedSelections: result.inheritedCapabilitySelections,
+              defaultsRevision: result.capabilityDefaultsRevision,
               activeDigest: applied.activeBundle?.digest,
               pendingDigest: applied.pendingBundle?.digest,
               warnings: result.warnings,
@@ -9727,8 +9750,9 @@ export function useCloudWorkspaces({
     [turnEnd, turnEndReactions],
   );
   // A running turn that changes files or makes an artifact refreshes the
-  // Files tab, mention index and deliverables at once, as REST's stream did;
-  // its end still refreshes them all (CAN-6924).
+  // Files tab, mention index and deliverables, as REST's stream did, at most
+  // once per 2 s per workspace (CAN-9502); its end still refreshes them all
+  // (CAN-6924).
   const handleWebCoreFilesChanged = useCallback((chatId: string): void => {
     refreshCloudChatFiles(
       shellStateRef.current?.chatSummaries,
@@ -10342,6 +10366,7 @@ export function useCloudWorkspaces({
           {
             selections: result.capabilitySelections,
             inheritedSelections: result.inheritedCapabilitySelections,
+            defaultsRevision: result.capabilityDefaultsRevision,
             activeDigest: result.capabilityBundles?.activeBundle?.digest,
             pendingDigest: result.capabilityBundles?.pendingBundle?.digest,
             warnings: result.warnings,
@@ -13531,6 +13556,10 @@ export function useCloudWorkspaces({
         if (selections === null) {
           return commandError(commandId, 'no selections');
         }
+        const basedOn =
+          typeof payload.basedOnDefaultsRevision === 'string'
+            ? payload.basedOnDefaultsRevision
+            : undefined;
         let result: CloudCapabilitiesResponse | null;
         try {
           // Queued on the chat's save chain so two rapid Saves reach the
@@ -13542,11 +13571,26 @@ export function useCloudWorkspaces({
               shellStateRef.current,
               chatId,
               selections,
+              {},
+              basedOn,
             ),
           );
         } catch (error) {
           if (error instanceof CloudRequestError && error.status === 400) {
             return commandError(commandId, 'invalid capability selections');
+          }
+          // The project's defaults changed since the picker read them
+          // (CAN-9977): read the projects again, so the picker shows the
+          // chat as it now is, with the person's edits, before a new save.
+          if (
+            error instanceof CloudRequestError &&
+            error.code === WORKSPACE_DEFAULTS_CHANGED_CODE
+          ) {
+            requestReload();
+            return {
+              ...commandError(commandId, error.message),
+              errorCode: WORKSPACE_DEFAULTS_CHANGED_CODE,
+            };
           }
           throw error;
         }

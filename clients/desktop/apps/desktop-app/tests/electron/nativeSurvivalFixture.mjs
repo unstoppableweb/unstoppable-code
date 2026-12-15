@@ -323,6 +323,118 @@ function managedCloud(model, overrides = {}) {
   };
 }
 
+// Account probes the desktop's own sign-in makes (measured locally).
+const DESKTOP_SIGN_IN_PROBES = 2;
+
+/**
+ * Signs the desktop in with `cloudKey` through its real account API and
+ * checks every public reply for fixture keys. Only a save the desktop's own
+ * startup account refresh superseded is retried; any other failure,
+ * including a key in a reply, ends the case. `beforeAttempt` runs before
+ * each try.
+ */
+async function signInDesktop(window, cloudKey, publicIsolated, beforeAttempt) {
+  for (let attempt = 1; ; attempt++) {
+    await beforeAttempt?.();
+    let result;
+    try {
+      result = await window.evaluate(
+        async (apiKey) => window.api.saveCanopyCloudApiKey({ apiKey }),
+        cloudKey,
+      );
+    } catch (error) {
+      throw new Error(`Desktop sign-in failed: ${String(error)}`, {
+        cause: error,
+      });
+    }
+    publicIsolated(result);
+    if (
+      attempt < 3 &&
+      result.status?.authenticated !== true &&
+      /changed while the API key was being validated/.test(
+        result.status?.error ?? '',
+      )
+    )
+      continue;
+    // As connectMockCloudAccount checks, on this one save.
+    expect(result.status, result.status?.error).toMatchObject({
+      authenticated: true,
+    });
+    expect(result.account).toMatchObject({
+      hasApiKey: true,
+      account: { id: 'managed-survival-account' },
+    });
+    await window.evaluate(() => {
+      window.dispatchEvent(new Event('canopy:cloud-account-changed'));
+    });
+    const loaded = publicIsolated(
+      await window.evaluate(() => window.api.loadCanopyCloudAccount()),
+    );
+    expect(loaded).toMatchObject({
+      hasApiKey: true,
+      account: { id: 'managed-survival-account' },
+    });
+    return result;
+  }
+}
+
+/**
+ * Signs the desktop in with a new key, then waits for one account probe more
+ * than the desktop's own sign-in makes: the daemon verifies a provisioned
+ * credential with a probe, so this lets the custody write settle before the
+ * desktop quits. The mock cannot tell the two processes apart, so this is a
+ * settle wait, not proof; the post-quit outcome is the evidence.
+ */
+async function signInThenAwaitDaemonProbe(window, cloudKey, publicIsolated) {
+  const probes = async () =>
+    (await mockControlPlaneQuery(`activity/${encodeURIComponent(cloudKey)}`))
+      .activity?.accountProbe ?? 0;
+  let before = 0;
+  const connected = await signInDesktop(
+    window,
+    cloudKey,
+    publicIsolated,
+    async () => {
+      before = await probes();
+    },
+  );
+  const afterSignIn = await probes();
+  let total = afterSignIn;
+  await expect
+    .poll(async () => (total = await probes()), {
+      timeout: 30_000,
+      message: `one account probe beyond the desktop's ${DESKTOP_SIGN_IN_PROBES} (custody settle wait)`,
+    })
+    .toBeGreaterThan(before + DESKTOP_SIGN_IN_PROBES);
+  return { connected, probes: { before, afterSignIn, total } };
+}
+
+/**
+ * Signs the desktop in to the managed account and selects its organization,
+ * so its org-owned worktree is listed.
+ */
+async function signInManagedDesktop(window, cloudKey, publicIsolated) {
+  await signInDesktop(window, cloudKey, publicIsolated);
+  await expect
+    .poll(
+      async () =>
+        publicIsolated(
+          await window.evaluate(() => window.api.workspaceContext.get()),
+        ).organizations.map((organization) => organization.id),
+      { timeout: 30_000 },
+    )
+    .toContain(MANAGED_ORG_ID);
+  publicIsolated(
+    await window.evaluate(
+      (organizationId) =>
+        window.api.workspaceContext.set({
+          context: { kind: 'organization', organizationId },
+        }),
+      MANAGED_ORG_ID,
+    ),
+  );
+}
+
 export function nativeFixture(
   provider,
   withResources = false,
@@ -560,7 +672,12 @@ export function nativeLaunchEnvironment(home, key) {
 }
 
 /** Inspect only this fixture daemon's descendants, never another test's env. */
-function assertManagedChildIsolation(pid, provider, keys) {
+function assertManagedChildIsolation(
+  pid,
+  provider,
+  keys,
+  { requireProvider = true } = {},
+) {
   const rows = execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
     .trim()
     .split('\n')
@@ -573,7 +690,8 @@ function assertManagedChildIsolation(pid, provider, keys) {
       if (descendants.has(parent)) descendants.add(child);
   } while (size !== descendants.size);
   descendants.delete(pid);
-  expect(descendants.size, 'live owned children').toBeGreaterThan(0);
+  if (requireProvider)
+    expect(descendants.size, 'live owned children').toBeGreaterThan(0);
   let providerSeen = false;
   for (const child of descendants) {
     // Cooperative exits may race the census. A still-live provider is required.
@@ -596,7 +714,8 @@ function assertManagedChildIsolation(pid, provider, keys) {
         'upstream key in a child argv/environment',
       ).toBe(false);
   }
-  expect(providerSeen, 'the real provider child was inspected').toBe(true);
+  if (requireProvider)
+    expect(providerSeen, 'the real provider child was inspected').toBe(true);
   return descendants.size;
 }
 
@@ -682,7 +801,9 @@ export async function runNativeSurvivalBatch(
   { mode, provider, adverseConditions, qualifyLease },
   testInfo,
 ) {
-  expect(adverseConditions.length + 2).toBeLessThanOrEqual(4);
+  // One account fault per case: no post-quit writer restores custody after
+  // one (CAN-10189), and combined faults could mask each other.
+  expect(adverseConditions.length).toBeLessThanOrEqual(1);
   const { userDataDir, home, key, name, model } = nativeFixture(
     provider,
     true,
@@ -693,11 +814,10 @@ export async function runNativeSurvivalBatch(
   const credits = mode === 'ai-credits';
   // The account key is intentionally not the prompt/transport scenario key.
   // A child seeing `key` says nothing about account-key isolation.
+  // `fault` is the key a reopened desktop switches to for a fault case.
+  const cloudLabels = ['initial', 'replacement', 'fault'];
   const cloudKeys = managed
-    ? [
-        `csk_${path.basename(userDataDir)}_initial`,
-        `csk_${path.basename(userDataDir)}_replacement`,
-      ]
+    ? cloudLabels.map((label) => `csk_${path.basename(userDataDir)}_${label}`)
     : [];
   const publicIsolated = (value) => {
     for (const secret of cloudKeys)
@@ -758,7 +878,7 @@ export async function runNativeSurvivalBatch(
       for (const [index, cloudKey] of cloudKeys.entries())
         await registerScenario(DEFAULT_MOCK_BASE_URL, cloudKey, {
           cloud: managedCloud(model, {
-            credentialLabel: index === 0 ? 'initial' : 'replacement',
+            credentialLabel: cloudLabels[index],
           }),
         });
       await inferenceJournal('POST', key);
@@ -905,7 +1025,6 @@ export async function runNativeSurvivalBatch(
     const electronPid = await electronApp.evaluate(() => process.pid);
     evidence.electronPid = electronPid;
     if (managed) {
-      observer = await openNativeObserver(userDataDir);
       const receiptPath = path.join(
         userDataDir,
         'runtime/e2e-cloud-composition.json',
@@ -925,7 +1044,7 @@ export async function runNativeSurvivalBatch(
           {
             timeout: 15_000,
             message:
-              'E2E daemon composition receipt must exist and confirm the selector and resolved Cloud endpoint before custody.get',
+              'E2E daemon composition receipt must confirm the selector and resolved Cloud endpoint before dispatch',
           },
         )
         .toEqual({
@@ -933,24 +1052,6 @@ export async function runNativeSurvivalBatch(
           activationSelected: true,
           cloudEndpointConfigured: true,
         });
-      await expect
-        .poll(
-          async () =>
-            publicIsolated(
-              await observer.client.query(
-                'core.integration.cloudAccount.custody.get',
-                {},
-              ),
-            ).entry?.account?.id,
-          {
-            timeout: 30_000,
-            message:
-              'selected daemon provisioned through the desktop account port (native vault required)',
-          },
-        )
-        .toBe('managed-survival-account');
-      await observer.close();
-      observer = undefined;
     }
     const finish = await dispatch(first.window, `${name} finish`);
     observer = await openNativeObserver(userDataDir);
@@ -1109,10 +1210,41 @@ export async function runNativeSurvivalBatch(
       authentication: 'vendor-profile',
       ownerDependency: 'none',
     });
+    if (managed && !qualifyLease) {
+      // CAN-10189 (CAN-7703 option A): only the launching desktop's proven
+      // peer writes custody (CAN-6997), so the account refresh and the key
+      // replacement happen here, before quit, while every model turn is held.
+      await registerScenario(DEFAULT_MOCK_BASE_URL, cloudKeys[0], {
+        cloud: managedCloud(model, {
+          credentialLabel: 'initial',
+          account: {
+            id: 'managed-survival-account',
+            name: 'Refreshed by the desktop',
+          },
+        }),
+      });
+      const refreshed = publicIsolated(
+        await first.window.evaluate(() =>
+          window.api.refreshCanopyCloudEnforcedSettings(),
+        ),
+      );
+      expect(refreshed.accountProbeApplied).toBe(true);
+      expect(refreshed.account?.name).toBe('Refreshed by the desktop');
+      evidence.refreshWithDesktop = 'applied';
+      // A new credential is a sign-in change, which the desktop provisions
+      // into custody. AI Credits then bill the post-quit step with it.
+      evidence.replacementProbes = (
+        await signInThenAwaitDaemonProbe(
+          first.window,
+          cloudKeys[1],
+          publicIsolated,
+        )
+      ).probes;
+    }
     const identity = observer.identity;
     await observer.close();
     observer = undefined;
-    let noClientSince = Date.now();
+    const noClientSince = Date.now();
     await closeCanopy(electronApp, userDataDir, {
       keepUserData: true,
       retainDaemon: true,
@@ -1145,54 +1277,6 @@ export async function runNativeSurvivalBatch(
         `activity/${encodeURIComponent(cloudKeys[0])}`,
       );
       evidence.postLeaseCloudActivity = activity.activity;
-    }
-    if (managed && !qualifyLease) {
-      // Lease cases must reach their next inference before any client returns.
-      // Force a real HTTP account/policy refresh with no Electron process.
-      // This ordinary peer has no owner proof and supplies no account answer.
-      observer = await openNativeObserver(userDataDir);
-      expect(observer.identity).toEqual(identity);
-      await registerScenario(DEFAULT_MOCK_BASE_URL, cloudKeys[0], {
-        cloud: managedCloud(model, {
-          credentialLabel: 'initial',
-          account: {
-            id: 'managed-survival-account',
-            name: 'Refreshed without Electron',
-          },
-        }),
-      });
-      const refreshed = publicIsolated(
-        await observer.client.instruction(
-          'core.integration.cloudAccount.refresh',
-          {},
-        ),
-      );
-      expect(refreshed.outcome).toBe('applied');
-      expect(refreshed.custody.entry.account.name).toBe(
-        'Refreshed without Electron',
-      );
-      evidence.refreshWhileAbsent = refreshed.outcome;
-      // Replace the key while the first inference is still in flight.
-      await observer.client.instruction(
-        'core.integration.cloudAccount.connectWithKey',
-        { apiKey: cloudKeys[1] },
-        {
-          metadata: { idempotencyKey: `replace-${finish.executionId}` },
-        },
-      );
-      const replaced = publicIsolated(
-        await observer.client.query(
-          'core.integration.cloudAccount.custody.get',
-          {},
-        ),
-      );
-      expect(replaced.credentialGeneration).toBeGreaterThan(
-        refreshed.custody.credentialGeneration,
-      );
-      expect(replaced.sessionExpired).toBe(false);
-      await observer.close();
-      observer = undefined;
-      noClientSince = Date.now();
     }
     await releaseMockBarrier(key, 'quit');
     await waitingAt(key, 'finish');
@@ -1358,14 +1442,6 @@ export async function runNativeSurvivalBatch(
       .toEqual({ status: 'cancelled', steps: ['cancelled'] });
     if (managed) {
       evidence.adverse = {};
-      const restore = async (overrides = {}) => {
-        await registerScenario(DEFAULT_MOCK_BASE_URL, cloudKeys[1], {
-          cloud: managedCloud(model, {
-            ...overrides,
-            credentialLabel: 'replacement',
-          }),
-        });
-      };
       for (const [condition, run] of adverseRuns) {
         evidence.adverseExecutionId = run.executionId;
         const state = () =>
@@ -1396,7 +1472,6 @@ export async function runNativeSurvivalBatch(
             credits ? 'initial' : null,
           );
         }
-        const faultBaseline = (await inferenceJournalRequests(key)).length;
         const overrides =
           condition === 'unknown-policy'
             ? {
@@ -1415,40 +1490,93 @@ export async function runNativeSurvivalBatch(
                 : condition === 'revoked'
                   ? { accountHttpStatus: 401 }
                   : {};
-        await restore(overrides);
-        if (condition === 'disconnected') {
-          const custody = publicIsolated(
-            await observer.client.query(
-              'core.integration.cloudAccount.custody.get',
-              {},
-            ),
+        // CAN-10189 (CAN-7703 option A): no client writes custody after quit.
+        // The daemon reads the AI Credits balance itself, so exhaustion stays
+        // on the current key. Policy and membership live in custody: the
+        // reopened desktop switches to a key whose account carries them, and
+        // the replacement stays healthy. Revocation and disconnect act on
+        // the desktop's current key.
+        const faultBaseline = (await inferenceJournalRequests(key)).length;
+        const viaFaultKey =
+          condition === 'unknown-policy' || condition === 'organization-loss';
+        await registerScenario(
+          DEFAULT_MOCK_BASE_URL,
+          cloudKeys[viaFaultKey ? 2 : 1],
+          {
+            cloud: managedCloud(model, {
+              ...overrides,
+              credentialLabel: viaFaultKey ? 'fault' : 'replacement',
+            }),
+          },
+        );
+        if (condition !== 'exhausted') {
+          // A reopened desktop takes the daemon over as its peer (CAN-6986),
+          // carries the change through its own account path, and quits again
+          // before the held step is released.
+          const reopened = await launch(userDataDir, options);
+          electronApp = reopened.electronApp;
+          const reopenedPid = await electronApp.evaluate(() => process.pid);
+          expect(daemonPid(userDataDir), 'reopened on the same daemon').toBe(
+            identity.pid,
           );
-          const disconnected = publicIsolated(
-            await observer.client.instruction(
-              'core.integration.cloudAccount.disconnect',
-              { expectedCredentialGeneration: custody.credentialGeneration },
-            ),
-          );
-          expect(disconnected.account.connected).toBe(false);
-        } else {
-          const refreshed = publicIsolated(
-            await observer.client.instruction(
-              'core.integration.cloudAccount.refresh',
-              {},
-            ),
-          );
-          expect(refreshed.outcome).toBe(
-            condition === 'revoked' ? 'unauthenticated' : 'applied',
-          );
-          if (condition === 'unknown-policy')
-            expect(
-              refreshed.custody.entry.modelPolicyEnforcementUnavailable,
-            ).toBe(true);
-          if (condition === 'organization-loss')
-            expect(refreshed.custody.entry.organizations).toEqual([]);
-          if (condition === 'revoked')
-            expect(refreshed.custody.sessionExpired).toBe(true);
+          if (condition === 'disconnected') {
+            const account = publicIsolated(
+              await reopened.window.evaluate(() =>
+                window.api.disconnectCanopyCloudAccount(),
+              ),
+            );
+            expect(account.hasApiKey, condition).toBe(false);
+          } else if (condition === 'revoked') {
+            // The desktop's 401 marks its session rejected, which it relays.
+            const account = publicIsolated(
+              await reopened.window.evaluate(() =>
+                window.api.refreshCanopyCloudEnforcedSettings(),
+              ),
+            );
+            expect(account.sessionExpired, condition).toBe(true);
+          } else {
+            const switched = await signInThenAwaitDaemonProbe(
+              reopened.window,
+              cloudKeys[2],
+              publicIsolated,
+            );
+            evidence.faultProbes = switched.probes;
+            // The desktop received the named fault before it quits.
+            if (condition === 'organization-loss')
+              expect(switched.connected.account.organizations).toEqual([]);
+            else
+              expect(switched.connected.account.enforcedSettings).toEqual([
+                expect.objectContaining({
+                  organizationId: MANAGED_ORG_ID,
+                  // An unknown policy normalizes to nothing reviewed.
+                  policies: [
+                    expect.objectContaining({
+                      kind: 'model-policy',
+                      reviewedModelIds: [],
+                    }),
+                  ],
+                }),
+              ]);
+          }
+          await closeCanopy(electronApp, userDataDir, {
+            keepUserData: true,
+            retainDaemon: true,
+          });
+          electronApp = undefined;
+          await expect
+            .poll(() => isAlive(reopenedPid), { timeout: 15_000 })
+            .toBe(false);
+          evidence.adverseThroughDesktop = 'applied, desktop quit';
         }
+        // Children still alive with the faulted account current hold no key.
+        // A fault may already have checkpointed the run and stopped its
+        // provider, so none has to be alive here.
+        evidence.childrenAfterFault = assertManagedChildIsolation(
+          identity.pid,
+          provider,
+          cloudKeys,
+          { requireProvider: false },
+        );
         await releaseMockBarrier(key, condition);
         const nativeUnaffected = condition === 'exhausted' && !credits;
         let result;
@@ -1500,6 +1628,18 @@ export async function runNativeSurvivalBatch(
             expect(['ai-credits', 'setup-lease'], condition).toContain(code);
           evidence.adverseBlockers ??= {};
           evidence.adverseBlockers[condition] = blockers;
+          if (condition === 'exhausted') {
+            // The daemon itself read the depleted balance. Registering the
+            // depleted scenario reset its counters, so any read counted now
+            // was of the depleted balance.
+            const balanceReads =
+              (
+                await mockControlPlaneQuery(
+                  `activity/${encodeURIComponent(cloudKeys[1])}`,
+                )
+              ).activity?.aiCreditsBalance ?? 0;
+            expect(balanceReads, condition).toBeGreaterThan(0);
+          }
           await observer.client.instruction(
             'worker.pipeline.execution.cancel',
             { executionId: run.executionId, mode: 'finalize' },
@@ -1538,7 +1678,9 @@ export async function runNativeSurvivalBatch(
         const currentCredential =
           condition === 'revoked' || condition === 'disconnected'
             ? undefined
-            : 'replacement';
+            : condition === 'exhausted'
+              ? 'replacement'
+              : 'fault';
         if (credits && currentCredential === undefined)
           expect(
             evidence.adversePostFaultRequests[condition],
@@ -1551,16 +1693,10 @@ export async function runNativeSurvivalBatch(
             credits ? currentCredential : null,
           );
         }
-        await restore();
-        publicIsolated(
-          await observer.client.instruction(
-            'core.integration.cloudAccount.connectWithKey',
-            { apiKey: cloudKeys[1] },
-            {
-              metadata: { idempotencyKey: `restore-${run.executionId}` },
-            },
-          ),
-        );
+        // Mock only: custody keeps the fault (one condition per case).
+        await registerScenario(DEFAULT_MOCK_BASE_URL, cloudKeys[1], {
+          cloud: managedCloud(model, { credentialLabel: 'replacement' }),
+        });
       }
     }
     await observer.close();
@@ -1607,7 +1743,15 @@ export async function runNativeSurvivalBatch(
     const requestCountBeforeReopen = (await mockState('requests', key)).requests
       .length;
     evidence.phase = 'reopen desktop';
-    const second = await launch(userDataDir, { env: options.env });
+    // A fault case left the desktop signed out, rejected or on the faulted
+    // key; sign in to the healthy replacement to list the org's worktree.
+    const second = await launch(
+      userDataDir,
+      { env: options.env },
+      managed && adverseConditions.length > 0
+        ? (window) => signInManagedDesktop(window, cloudKeys[1], publicIsolated)
+        : undefined,
+    );
     electronApp = second.electronApp;
     const runsSection = await pipelineRunsSection(second.window);
     for (const [run, status] of [
@@ -1710,8 +1854,7 @@ export async function runNativeSurvivalBatch(
         )
           .then((response) => response.activity)
           .catch(() => 'unavailable');
-        evidence.mockCloudActivity[index === 0 ? 'initial' : 'replacement'] =
-          activity;
+        evidence.mockCloudActivity[cloudLabels[index]] = activity;
       }
     }
     if (evidence.adverseExecutionId ?? evidence.finishExecutionId)

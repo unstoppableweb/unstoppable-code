@@ -294,3 +294,21 @@ export const SLACK_CONNECT_UNFINISHED_TITLE = "Connecting didn't finish.";
  */
 export const SLACK_CONTINUE_IN_BROWSER_TEXT =
   'Finish logging in with Slack in your browser.';
+
+/** An agent's Slack tab: its computer's link starts work. */
+export const SLACK_AGENT_CONNECTED_TEXT = 'Connected';
+/** An agent's Slack tab: the Slack links couldn't be read. */
+export const SLACK_AGENT_LOAD_FAILED_TEXT =
+  "Couldn't load your Slack connection";
+
+/** An agent's Slack tab: no Slack link starts work on its computer. */
+export const SLACK_AGENT_NOT_CONNECTED_TEXT = 'Not connected';
+
+/**
+ * An agent's Slack tab: the agent's computer, another than this one, has a
+ * link but doesn't listen for Slack. This computer says
+ * `messagingNotListeningHereText('slack')` instead.
+ */
+export function slackAgentNotListeningText(computerName: string): string {
+  return `${computerName} isn't listening for Slack messages`;
+}

@@ -15,7 +15,10 @@ import type {
   PersistedChatMessage,
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import { isModelHarness, isThinkingLevel } from '@canopy/desktop-shared/types';
+import {
+  isModelHarness,
+  isChatThinkingLevel,
+} from '@canopy/desktop-shared/types';
 import type {
   TranscriptPage,
   TranscriptTurnSummary,
@@ -99,7 +102,7 @@ function unloadedTab(tab: Snapshot['tabs']['items'][number]): PersistedChatTab {
     executionHarness: isModelHarness(settings?.executionHarness)
       ? settings.executionHarness
       : undefined,
-    thinkingLevel: isThinkingLevel(settings?.thinkingLevel)
+    thinkingLevel: isChatThinkingLevel(settings?.thinkingLevel)
       ? settings.thinkingLevel
       : undefined,
     approvalMode: settings?.approvalMode ?? undefined,

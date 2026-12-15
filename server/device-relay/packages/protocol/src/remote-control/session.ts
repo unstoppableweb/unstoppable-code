@@ -3,6 +3,10 @@ import { CanonicalMacSchema } from './security';
 import { DEVICE_PLATFORMS, DEVICE_KINDS } from '../device-relay/index';
 import { CanopyRetryDirectiveSchema } from '../canopy-core/errors';
 import {
+  BotAgentGlyphSchema,
+  BotNameSchema,
+} from '../canopy-core/core/bots/record';
+import {
   AGENT_SECRET_NAME_PATTERN,
   AGENT_SECRET_VALUE_MAX_LENGTH,
 } from '../agent-secrets/names';
@@ -148,7 +152,7 @@ export const REMOTE_EVENTS = {
  * Version 1 is every release before this check. After a bump, run
  * `pnpm run remote-control:contract:write`; see docs/remote-control-protocol.md.
  */
-export const REMOTE_PROTOCOL_VERSION = 32;
+export const REMOTE_PROTOCOL_VERSION = 34;
 
 /**
  * The first protocol a host takes a delivery row's `editToken` at (CAN-8815).
@@ -249,6 +253,151 @@ export type RemoteTransportFeatures = z.infer<
   typeof RemoteTransportFeaturesSchema
 >;
 
+/**
+ * Returns the remainder of a Persistent slash prompt, including an empty
+ * string when it needs a prompt. Callers must first identify a Codex send.
+ */
+export function codexPersistentPromptText(text: string): string | undefined {
+  return /^\s*\/persistent(?:\s+|$)([\s\S]*)$/.exec(text)?.[1]?.trim();
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return isRecord(value) ? value : undefined;
+}
+
+function isCodexRoute(route: Record<string, unknown>): boolean {
+  return (
+    route.providerType === 'codex' &&
+    (route.executionHarness === undefined || route.executionHarness === 'codex')
+  );
+}
+
+/** Public wire sends may omit their source. The chat host verifies attribution. */
+// The paired retry adapter already uses this ID namespace. A retry can
+// resend literal queue text under a fresh ID, even after switching models.
+export const FAILED_TURN_RETRY_PREFIX = 'failed-turn-retry';
+
+export function isCodexPersistentComposerPrompt(command: unknown): boolean {
+  return (
+    isRecord(command) &&
+    typeof command.text === 'string' &&
+    codexPersistentPromptText(command.text) !== undefined &&
+    (command.initiationSource === undefined ||
+      command.initiationSource === 'user' ||
+      command.initiationSource === 'portal') &&
+    !command.agentSent &&
+    !command.agentSenderProvenance &&
+    !command.agentSendSetup &&
+    !command.watcherFired &&
+    !command.watcherDeliveryId &&
+    !command.quickTurn &&
+    command.inputMode !== 'voice' &&
+    !(
+      typeof command.userMessageId === 'string' &&
+      command.userMessageId.startsWith(`${FAILED_TURN_RETRY_PREFIX}-`)
+    ) &&
+    !command.automationDispatch &&
+    !command.systemInitiation &&
+    !command.planReviewApproval &&
+    !command.trackedPlanImplementation &&
+    !command.managedDelegationDeliveryId &&
+    !command.hiddenContext &&
+    !command.turnOverride &&
+    !command.asyncQuestionId
+  );
+}
+
+/** Browser worktree sends inherit the tab's route instead of naming it. */
+export function inheritedPersistentPromptTarget(
+  payload: unknown,
+): { projectId: string; worktreeId: string; chatId: string } | undefined {
+  if (!isRecord(payload)) return undefined;
+  const { projectId, worktreeId, command } = payload;
+  if (
+    !isRecord(command) ||
+    command.type !== 'chat.send_message' ||
+    command.providerType !== undefined ||
+    (command.executionHarness !== undefined &&
+      command.executionHarness !== 'codex') ||
+    typeof projectId !== 'string' ||
+    typeof worktreeId !== 'string' ||
+    typeof command.chatId !== 'string' ||
+    !isCodexPersistentComposerPrompt(command)
+  )
+    return undefined;
+  return { projectId, worktreeId, chatId: command.chatId };
+}
+
+/** Match only the selected tab, never the active tab of the other computer. */
+export function chatStateUsesCodex(state: unknown, chatId: string): boolean {
+  const tabs = record(record(state)?.tabsFile)?.tabs;
+  return (
+    Array.isArray(tabs) &&
+    tabs.some(
+      (tab: unknown) => isRecord(tab) && tab.id === chatId && isCodexRoute(tab),
+    )
+  );
+}
+
+/** Detect Persistent settings or a known Codex send before crossing a legacy wire. */
+export function requestsCodexPersistentEffort(
+  channel: string,
+  payload: unknown,
+  { classifyPrompt = true }: { classifyPrompt?: boolean } = {},
+): boolean {
+  const request = record(payload);
+  if (!request) return false;
+  const hasExplicitEffort = (value: unknown): boolean => {
+    const settings = record(value);
+    return (
+      settings?.thinkingLevel === 'persistent' ||
+      record(settings?.modelConfig)?.thinkingLevel === 'persistent'
+    );
+  };
+  if (channel === 'thinking:level-toggle')
+    return request.level === 'persistent';
+  if (channel === 'chat:queue-edit' || channel === 'chat:queue-force')
+    return (
+      hasExplicitEffort(request) || hasExplicitEffort(request.turnOverride)
+    );
+  if (channel !== 'chat:command' && channel !== 'chat:send-message')
+    return false;
+  const command =
+    channel === 'chat:command' ? record(request.command) : request;
+  if (!command) return false;
+  if (channel === 'chat:command') {
+    switch (command.type) {
+      case 'chat.create_tab':
+        return hasExplicitEffort(command) || hasExplicitEffort(command.seedTab);
+      case 'chat.patch_tab_settings':
+        return hasExplicitEffort(command.patch);
+      case 'chat.set_model':
+        return hasExplicitEffort(command.settings);
+      case 'chat.edit_queued_message':
+      case 'chat.force_queued_message':
+      case 'chat.steer_queued_message':
+        return (
+          hasExplicitEffort(command) || hasExplicitEffort(command.turnOverride)
+        );
+      case 'chat.send_message':
+        break;
+      default:
+        return false;
+    }
+  }
+  return (
+    hasExplicitEffort(command) ||
+    hasExplicitEffort(command.turnOverride) ||
+    (classifyPrompt &&
+      isCodexRoute(command) &&
+      isCodexPersistentComposerPrompt(command))
+  );
+}
+
 /** Controller → host: the controller's version, checked before any call. */
 export const HelloParamsSchema = z.object({
   version: RemoteVersionSchema,
@@ -271,6 +420,8 @@ export const HelloParamsSchema = z.object({
   exactWorktreeBaseBranch: z.boolean().optional(),
   /** This controller parses `reason` in a `secret-request.settle` result. */
   secretRequestSettleReason: z.boolean().optional(),
+  /** This controller understands the native Codex Persistent effort. */
+  codexPersistentEffort: z.boolean().optional(),
   /** This controller can carry web preview traffic as tunnel streams. */
   webPreview: z.object({ version: z.number().int().positive() }).optional(),
   /**
@@ -591,21 +742,6 @@ export const REMOTE_BROWSER_CORE_OPERATIONS = {
 } as const;
 
 /**
- * The core operations a host serves a desktop controller's windows beyond
- * `REMOTE_CORE_OPERATIONS` (CAN-8398 2a, CAN-6501 PR 8): the Share dialog's
- * preview and scope save, and the recipient's accepted list and fork
- * provenance, each with exactly the grants it requires. All of them meet the
- * per-call gate. Run status stays on its channel until `run.get` answers
- * within the core deadline (CAN-9515).
- */
-export const REMOTE_DESKTOP_CORE_OPERATIONS = {
-  'core.publication.preview.get': 1,
-  'core.publication.fileScope.update': 1,
-  'core.sharedContainer.acceptance.list': 1,
-  'core.sharedContainer.forkProvenance.get': 1,
-} as const;
-
-/**
  * The longest a host runs a forwarded gated call: its deadline is the
  * controller's expiry or this, whichever comes first, so a far-off expiry
  * never holds a call longer. The daemon files route's own default.
@@ -653,12 +789,30 @@ export const HelloResultSchema = z.object({
        */
       planApprovalRevision: z.boolean().optional(),
       /**
+       * The host takes a file by its root and a path inside it, without this
+       * computer's path (CAN-8398 R-a): a scoped `file:read-content` naming
+       * only `file`, and a `chat.send_message` mention naming `file` instead of
+       * `absolutePath`. Absent means the controller sends host paths.
+       */
+      rootRelativeFiles: z.boolean().optional(),
+      /**
+       * Beyond rootRelativeFiles (CAN-8398 R-a2): a mention by root and path
+       * is contained by real path, so an in-root link resolves, and one that
+       * can't be resolved is dropped alone instead of failing the send; a
+       * `chat:send-message` mention may name `file`; and a shared container
+       * viewer read may name only `file`. Absent means an R-a host: mention by
+       * path, or expect a whole-send refusal.
+       */
+      rootRelativeReferences: z.boolean().optional(),
+      /**
        * The host serves `secret-request.settle` to this controller. Absent
        * means unsupported.
        */
       secretRequestSettle: z.boolean().optional(),
       /** Both peers support explicit local:/remote: worktree base refs. */
       exactWorktreeBaseBranch: z.boolean().optional(),
+      /** Both peers support the native Codex Persistent effort. */
+      codexPersistentEffort: z.boolean().optional(),
       /** The host honors typed steer intent in sends (chat_send_steer_intent_v1). */
       chatSendSteerIntent: z.boolean().optional(),
       /**
@@ -678,6 +832,11 @@ export const HelloResultSchema = z.object({
        * archive request.
        */
       botsArchive: z.boolean().optional(),
+      /**
+       * The host serves `organization-suggested-bots:list` and its cue to
+       * this browser (CAN-9877). Absent means unsupported.
+       */
+      suggestedBots: z.boolean().optional(),
       /**
        * The host queues an imported plan's instruction for the chat named by
        * `tracked-plans:import`'s `originChatId`, and serves its
@@ -722,6 +881,27 @@ export const HelloResultSchema = z.object({
   transport: RemoteTransportFeaturesSchema.optional(),
   /** The session clock; missing from hosts that predate CAN-4182. */
   clock: SessionClockReadingSchema.optional(),
+  /**
+   * The name the person gave this computer's Orchestrator (CAN-10102), for
+   * a phone that shows it in place of "Orchestrator". Only the name, never
+   * the Bot record: a phone has no Bot registry read. Per chat, a phone gets
+   * a display-only identity on `chat:get-state` instead
+   * (`RemoteChatBotIdentity`). Sent to an admitted mobile
+   * controller only, and only for a custom name. Absent means
+   * "Orchestrator", including from hosts that predate it. Bounded as a
+   * stored Bot name is.
+   */
+  orchestratorName: BotNameSchema.optional(),
+  /**
+   * The avatar the person picked for this computer's Orchestrator
+   * (CAN-10020), for a phone that draws it in place of the default mark
+   * wherever it names the Orchestrator. Sent to an admitted mobile
+   * controller only, and only for an icon or emoji: an image avatar is
+   * omitted, as `RemoteChatBotIdentity` sends none, and the phone keeps the
+   * default mark. Absent means the default mark, including from hosts that
+   * predate it.
+   */
+  orchestratorGlyph: BotAgentGlyphSchema.optional(),
 });
 export type HelloResult = z.infer<typeof HelloResultSchema>;
 

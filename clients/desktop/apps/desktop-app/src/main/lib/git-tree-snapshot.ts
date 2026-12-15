@@ -16,6 +16,11 @@ import type {
   ArchivedGitAttributePolicy,
   ChangedFileInfo,
 } from '@canopy/desktop-shared/types';
+import {
+  GIT_ATTRIBUTE_SOURCE_MIN_VERSION,
+  gitVersionSupportsAttributeSource,
+  parseGitVersionNumbers,
+} from '@canopy/protocol/git-executable';
 import { parseDiffOutput } from './git-diff-parser';
 import { isErrnoException } from './type-guards';
 import {
@@ -41,10 +46,6 @@ const BYTE_PRESERVING_GIT_CONFIG = [
   'core.autocrlf=false',
   '-c',
   'core.eol=lf',
-];
-/** `--attr-source` / `GIT_ATTR_SOURCE` first shipped in Git 2.41.0. */
-const ATTRIBUTE_SOURCE_MIN_GIT_VERSION: readonly [number, number, number] = [
-  2, 41, 0,
 ];
 const TRANSFORMING_ATTRIBUTES = [
   'filter',
@@ -585,25 +586,6 @@ function snapshotGitEnv(
     : env;
 }
 
-/** `[major, minor, patch]` from `git --version`, including vendor suffixes. */
-export function parseGitVersionNumbers(
-  banner: string,
-): [number, number, number] | null {
-  const match = /\bgit version (\d+)\.(\d+)(?:\.(\d+))?/i.exec(banner);
-  if (!match) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3] ?? '0')];
-}
-
-export function gitVersionSupportsAttributeSource(banner: string): boolean {
-  const version = parseGitVersionNumbers(banner);
-  if (!version) return false;
-  for (let index = 0; index < version.length; index++) {
-    const required = ATTRIBUTE_SOURCE_MIN_GIT_VERSION[index] ?? 0;
-    if (version[index] !== required) return version[index] > required;
-  }
-  return true;
-}
-
 function getBytePreservingGitConfig(): string[] {
   if (process.platform === 'win32') return BYTE_PRESERVING_GIT_CONFIG;
   return [...BYTE_PRESERVING_GIT_CONFIG, '-c', 'core.fileMode=true'];
@@ -1053,7 +1035,7 @@ async function resolveSnapshotAttributeSupport(
   const banner = await runGit(repoPath, ['--version']);
   if (!gitVersionSupportsAttributeSource(banner)) {
     const version = parseGitVersionNumbers(banner)?.join('.') ?? 'unknown';
-    const minimum = ATTRIBUTE_SOURCE_MIN_GIT_VERSION.slice(0, 2).join('.');
+    const minimum = GIT_ATTRIBUTE_SOURCE_MIN_VERSION.slice(0, 2).join('.');
     throw worktreeSnapshotRefusal(
       GIT_CAPTURE_TRANSFORMING_ATTRIBUTE,
       inTree
@@ -1708,7 +1690,7 @@ export async function resolveRestoreAttributeSource(
     const version = parseGitVersionNumbers(banner)?.join('.') ?? 'unknown';
     throw worktreeSnapshotRefusal(
       GIT_CAPTURE_TRANSFORMING_ATTRIBUTE,
-      `Cannot restore an archive that ignores in-tree Git attributes on Git ${version}; Git ${ATTRIBUTE_SOURCE_MIN_GIT_VERSION.slice(0, 2).join('.')} or later is required.`,
+      `Cannot restore an archive that ignores in-tree Git attributes on Git ${version}; Git ${GIT_ATTRIBUTE_SOURCE_MIN_VERSION.slice(0, 2).join('.')} or later is required.`,
     );
   }
   const attributeSource = await resolveEmptyTreeId(referenceRepoPath);

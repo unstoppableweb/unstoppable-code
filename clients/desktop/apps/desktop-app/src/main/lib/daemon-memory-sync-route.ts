@@ -7,7 +7,6 @@ import {
 } from '@canopy/core-runtime';
 import {
   IPC_CHANNELS,
-  type LocalMemoryScopeRequest,
   type MemorySyncSettingsPatch,
   type MemorySyncState,
   type MemorySyncConflict,
@@ -334,21 +333,11 @@ async function connect(signal: AbortSignal): Promise<ElectronDaemonClient> {
           disconnected();
           return;
         }
-        if (frame.item.kind === 'changed') {
-          // A first enable can start in the daemon without a desktop command.
-          rereadRouting();
-          refresh();
-          return;
-        }
-        const { workspaceId, delayMs } = frame.item;
-        const scope: LocalMemoryScopeRequest = workspaceId
-          ? { scope: 'workspace', workspaceId }
-          : { scope: 'user' };
-        void import('../memory/local/consolidation-scheduler')
-          .then((scheduler) =>
-            scheduler.retryLocalMemoryConsolidation(scope, delayMs),
-          )
-          .catch(() => undefined);
+        // A retry frame is the daemon's own to act on (CAN-9910 O6).
+        if (frame.item.kind !== 'changed') return;
+        // A first enable can start in the daemon without a desktop command.
+        rereadRouting();
+        refresh();
       },
     },
   );

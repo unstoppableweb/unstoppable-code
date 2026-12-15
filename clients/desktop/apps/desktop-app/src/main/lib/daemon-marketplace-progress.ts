@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import {
+import type {
+  MarketplaceProgressClient,
   MarketplaceProgressRelay,
-  type MarketplaceProgressClient,
 } from '@canopy/core-runtime/node/catalog/marketplace-progress';
 import type { CatalogMarketplaceOperationProgress } from '@canopy/protocol/canopy-core';
 import {
   daemonPluginWriteRoute,
+  marketplaceProgressRelay as relay,
   type DaemonPluginWriteRoute,
 } from './daemon-plugin-write-route';
 
@@ -19,7 +20,6 @@ export type MarketplaceSession = () => Promise<{
   >;
 }>;
 
-const relay = new MarketplaceProgressRelay();
 export const marketplaceRefreshState = (): ReturnType<
   MarketplaceProgressRelay['refreshState']
 > => relay.refreshState();

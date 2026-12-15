@@ -12,7 +12,6 @@ import { prisma } from '@/lib/prisma';
 import {
   listSharedByMe,
   listSharedWithMe,
-  resolveLatestAccessibleRevision,
 } from '@/lib/shared-containers/container-service';
 import { SharedContainerServiceError } from '@/lib/shared-containers/shared-container-errors';
 import { SharedResourceAuthError } from '@/lib/shared-resources/shared-resource-auth';
@@ -137,7 +136,6 @@ const detailOutputSchema = z.strictObject({
 
 type SummaryProjection = z.output<typeof summarySchema>;
 type ListOutput = z.output<typeof listOutputSchema>;
-type DetailOutput = z.output<typeof detailOutputSchema>;
 
 function truncateText(
   value: string,
@@ -289,20 +287,6 @@ function listFailure(error: unknown) {
     return toolError('not_found', 'Shared containers were not found.');
   }
   return toolError('internal_error', 'Shared containers could not be loaded.');
-}
-
-function detailFailure(error: unknown) {
-  if (
-    (error instanceof SharedContainerServiceError ||
-      error instanceof SharedResourceAuthError) &&
-    (error.status === 403 || error.status === 404)
-  ) {
-    return toolError('not_found', 'The shared container was not found.');
-  }
-  return toolError(
-    'internal_error',
-    'The shared container could not be loaded.',
-  );
 }
 
 /** Lists shared containers through the browser/account surface for the connection user. */
@@ -501,7 +485,7 @@ export const workSharedContainerGet = defineTool({
   server: 'account',
   title: 'Read shared container',
   description:
-    'Reads latest shared-container metadata after rechecking current resource access. It does not return artifact payloads, artifact storage locations, or other artifact details; omittedFields identifies those omissions. Lapsed organization details remain not-found even when a list may show a VIEW-only item.',
+    'Retired: the shared workspaces it read are no longer available, so it always returns not-found. Use work_shared_containers_list to see the chats shared with or by you.',
   group: 'work',
   access: 'read',
   requiredScope: 'work:read',
@@ -538,75 +522,12 @@ export const workSharedContainerGet = defineTool({
   shippingSlice: 'S7',
   input: detailInputSchema,
   output: detailOutputSchema,
-  run: async (input, context) => {
-    try {
-      const detail = await resolveLatestAccessibleRevision(
-        { id: context.user.id },
-        undefined,
-        input.containerId,
-      );
-      if (detail.organizationId !== undefined) {
-        const owner = await organizationOwnerFilter(
-          context,
-          'read',
-        )(detail.organizationId);
-        if (owner === null) {
-          return {
-            ok: false,
-            error: toolError(
-              'not_found',
-              'The shared container was not found.',
-            ),
-          };
-        }
-      }
-
-      const container = projectSummary(detail);
-      const latestRevision =
-        detail.latestRevision === undefined
-          ? undefined
-          : {
-              id: detail.latestRevision.id,
-              revision: detail.latestRevision.revision,
-              schemaVersion: detail.latestRevision.schemaVersion,
-              ...(detail.latestRevision.parentRevisionId === undefined
-                ? {}
-                : { parentRevisionId: detail.latestRevision.parentRevisionId }),
-              ...(detail.latestRevision.actorUserId === undefined
-                ? {}
-                : { actorUserId: detail.latestRevision.actorUserId }),
-              createdAt: detail.latestRevision.createdAt,
-            };
-      const truncatedFields = [
-        ...(container.titleTruncated ? (['title'] as const) : []),
-        ...(container.ownerNameTruncated ? (['owner.name'] as const) : []),
-        ...(container.organizationNameTruncated
-          ? (['organizationName'] as const)
-          : []),
-        ...(container.workspaceNameTruncated
-          ? (['cloudWorkspace.name'] as const)
-          : []),
-      ];
-      const output: DetailOutput = {
-        container,
-        ...(latestRevision === undefined ? {} : { latestRevision }),
-        truncatedFields: [...truncatedFields],
-        omittedFields: [...DETAIL_OMITTED_FIELDS],
-      };
-      const text =
-        'Loaded the latest shared-container metadata. Artifact details and owner images are omitted.';
-      if (!resultFits(output, text)) {
-        return {
-          ok: false,
-          error: toolError(
-            'resource_exhausted',
-            'The shared container is too large to return safely.',
-          ),
-        };
-      }
-      return { ok: true, output, text };
-    } catch (error) {
-      return { ok: false, error: detailFailure(error) };
-    }
-  },
+  // CAN-10121 retired whole-workspace shares, the only containers this read
+  // served; cloud chats were never readable here. The tool stays in the
+  // catalog so existing consent policies that name it keep validating.
+  run: () =>
+    Promise.resolve({
+      ok: false,
+      error: toolError('not_found', 'The shared container was not found.'),
+    }),
 });

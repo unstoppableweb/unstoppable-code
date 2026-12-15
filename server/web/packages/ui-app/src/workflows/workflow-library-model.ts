@@ -248,6 +248,12 @@ export interface WorkflowLibraryRow {
   readonly lastRun?: WorkflowLastRun;
   /** Epoch milliseconds; absent for pipelines and anything switched off. */
   readonly nextRunAt?: number;
+  /**
+   * Shown in place of the next run while a routine waits for its provider's
+   * usage limit to reset (CAN-9815), such as `Waiting for Claude reset`. The
+   * host sets it only while the wait is current; web rows never carry it.
+   */
+  readonly waitingLabel?: string;
   /** Epoch milliseconds of the last edit, when the host knows it. */
   readonly changedAt?: number;
   /** `undefined` when the item has no on/off state (no switch is drawn). */

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { DEFAULT_VOICE_DICTATION_ENABLED } from '@canopy/desktop-shared/constants/preferences';
+import { readDisplayPreferences } from '@/lib/mountReads';
 import { localPlatform } from '@/lib/local-platform';
 import {
   shouldProbeVoiceSupport,
@@ -8,9 +9,8 @@ import {
 import { onVoiceDictationEnabledChanged } from '@/lib/voice/voice-dictation-pref';
 
 /**
- * Feature-detects on-device voice dictation support and reads the user's
- * dictation preference, mirroring `ChatInput`'s gating so the mic button is
- * omitted entirely (rather than shown-and-disabled) wherever it can't work.
+ * The chat, Home and configuration composers share the same platform and
+ * preference checks. Unsupported platforms skip both requests on mount.
  */
 export function useVoiceDictationGate(): {
   voiceSupported: boolean;
@@ -37,16 +37,20 @@ export function useVoiceDictationGate(): {
       .catch(() => {
         if (!cancelled) setVoiceSupported(false);
       });
-    void window.api
-      .loadPreferences()
+    // A settings change can arrive while the initial read is in flight.
+    let preferenceChanged = false;
+    void readDisplayPreferences('mount')
       .then((prefs) => {
-        if (!cancelled) setVoiceEnabledPref(prefs.voiceDictationEnabled);
+        if (!cancelled && !preferenceChanged) {
+          setVoiceEnabledPref(prefs.voiceDictationEnabled);
+        }
       })
       .catch(() => {
         // Leave the default in place so the mic stays visible if the
         // preference file is unreadable.
       });
     const unsubscribe = onVoiceDictationEnabledChanged((enabled) => {
+      preferenceChanged = true;
       if (!cancelled) setVoiceEnabledPref(enabled);
     });
     return (): void => {

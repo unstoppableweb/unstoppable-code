@@ -1,11 +1,5 @@
-import {
-  REVISION_DETAIL_INCLUDE,
-  projectSharedContainerRevision,
-} from './revision-detail';
 import type {
-  DismissedSharedContainerSummary,
   SharedContainerCapability,
-  SharedContainerDetail,
   SharedContainerSummary,
 } from '@canopy/protocol/shared-containers';
 import {
@@ -19,14 +13,9 @@ import {
 } from '@/lib/pagination/keyset-cursor';
 import { clampPageLimit } from '@/lib/pagination/page-limit';
 import { prisma } from '@/lib/prisma';
-import {
-  resolveContainerAccess,
-  resolveDismissedContainerAccess,
-} from './container-auth';
 import { requireMembership, TeamServiceError } from '@/lib/teams/team-service';
 import type { Prisma } from '../../../generated/client';
 import { CONTAINER_INCLUDE } from './container-relations';
-import { SharedContainerServiceError } from './shared-container-errors';
 import {
   cloudChatOwnerUserWhere,
   isCloudChatRecipientIdentityEligible,
@@ -34,8 +23,6 @@ import {
 } from './cloud-chat-eligibility';
 import { isCloudChatSharingEnabledForUserId } from '@/lib/feature-flags/cloud-chat-sharing';
 import { cloudChatOwnersWithAgentTasks } from '@/lib/cloud/cloud-chat-access';
-import { claimPendingSharedContainerInvites } from './pending-invite-service';
-import { SharedResourceAuthError } from '@/lib/shared-resources/shared-resource-auth';
 
 type ContainerRecord = Prisma.SharedContainerGetPayload<{
   include: typeof CONTAINER_INCLUDE;
@@ -53,20 +40,24 @@ export interface SharedContainerListOptions {
    * by itself.
    */
   allowedOrganizationIds?: readonly number[];
-  /**
-   * Organization lists only: list cloud chat shares and nothing else. Set by
-   * the web core's `core.sharing.*` lists (CAN-6046); REST never sets it.
-   */
-  cloudChatsOnly?: boolean;
-}
-
-export interface SharedContainerOwnerListOptions extends SharedContainerListOptions {
-  worktreeId?: string;
 }
 
 export interface SharedContainerPage<T> {
   items: T[];
   nextCursor: string | null;
+}
+
+/**
+ * Live shares (CAN-10166) are never shared-container summaries: every list
+ * here filters to cloud chats, so a live row reaching one is a bug.
+ */
+function summaryContainerType(
+  type: ContainerRecord['containerType'],
+): SharedContainerSummary['containerType'] {
+  if (type === 'LIVE_WORKTREE' || type === 'LIVE_COWORK_ENTRY') {
+    throw new Error('A live share is not a shared-container summary.');
+  }
+  return type;
 }
 
 function toSummary(
@@ -112,7 +103,7 @@ function toSummary(
         }
       : {}),
     backend: container.containerType === 'CLOUD_CHAT' ? 'cloud' : 'desktop',
-    containerType: container.containerType,
+    containerType: summaryContainerType(container.containerType),
     title:
       container.containerType === 'CLOUD_CHAT'
         ? (container.cloudChat?.title ?? container.title)
@@ -162,7 +153,7 @@ async function authorizeOrg(userId: number, organizationExternalId: string) {
 export async function listSharedByMe(
   user: Pick<CurrentCanopyApiUser, 'id'>,
   organizationExternalId: string | undefined,
-  opts: SharedContainerOwnerListOptions = {},
+  opts: SharedContainerListOptions = {},
 ): Promise<SharedContainerPage<SharedContainerSummary>> {
   // Owner management reads require organization membership.
   const membership = organizationExternalId
@@ -207,35 +198,13 @@ export async function listSharedByMe(
               workspace: { archivedAt: null, purgedAt: null },
             },
           }));
-  const nonCloudChatFilter: Prisma.SharedContainerWhereInput = {
-    containerType: { not: 'CLOUD_CHAT' },
+  // Only cloud chats are shared; worktree and Cowork shares are retired
+  // (CAN-10121) and their leftover rows are never listed.
+  if (cloudChatOwnerFilters.length === 0)
+    return { items: [], nextCursor: null };
+  const surfaceFilter: Prisma.SharedContainerWhereInput = {
+    OR: cloudChatOwnerFilters,
   };
-  const surfaceFilter: Prisma.SharedContainerWhereInput = opts.cloudChatsOnly
-    ? { OR: cloudChatOwnerFilters }
-    : cloudChatOwnerFilters.length === 0
-      ? nonCloudChatFilter
-      : {
-          // The non-cloud arm preserves existing worktree listing behavior;
-          // only CLOUD_CHAT rows take the consolidated owner predicate.
-          OR: [nonCloudChatFilter, ...cloudChatOwnerFilters],
-        };
-  const organizationScopeFilter: Prisma.SharedContainerWhereInput =
-    membership !== null
-      ? { organizationId: membership.orgId }
-      : opts.allowedOrganizationIds === undefined
-        ? { organizationId: null }
-        : {
-            OR: [
-              { organizationId: null },
-              ...(opts.allowedOrganizationIds.length === 0
-                ? []
-                : [
-                    {
-                      organizationId: { in: [...opts.allowedOrganizationIds] },
-                    },
-                  ]),
-            ],
-          };
   const cursorFilter: Prisma.SharedContainerWhereInput | null = cursor
     ? {
         OR: [
@@ -252,21 +221,10 @@ export async function listSharedByMe(
       ownerUserId: user.id,
       ...(membership === null ? {} : { organizationId: membership.orgId }),
       AND: [
-        {
-          OR: [
-            { grants: { some: {} } },
-            // A recipient who removed the share can still restore it, so the
-            // owner keeps the container listed to see and revoke that row.
-            { dismissals: { some: {} } },
-            { pendingInvites: { some: {} } },
-            { link: { isNot: null } },
-          ],
-        },
-        ...(membership === null ? [organizationScopeFilter] : []),
+        { grants: { some: {} } },
         ...(cursorFilter ? [surfaceFilter, cursorFilter] : []),
       ],
       ...(cursorFilter ? {} : surfaceFilter),
-      ...(opts.worktreeId ? { worktree: { externalId: opts.worktreeId } } : {}),
     },
     include: CONTAINER_INCLUDE,
     orderBy: [{ updatedAt: 'desc' }, { externalId: 'desc' }],
@@ -278,13 +236,9 @@ export async function listSharedByMe(
     items: page.map((row) =>
       toSummary(
         row,
-        row.containerType === 'CLOUD_CHAT' ? ['VIEW', 'PROMPT'] : ['VIEW'],
+        ['VIEW', 'PROMPT'],
         organizationExternalId,
-        organizationExternalId
-          ? 'organization'
-          : row.organizationId === null
-            ? 'direct'
-            : 'organization',
+        'organization',
       ),
     ),
     nextCursor:
@@ -409,53 +363,26 @@ async function listAggregatedSharedWithMe(
   const cloudChatSharingEnabled =
     opts.surface !== 'desktop' &&
     (await isCloudChatSharingEnabledForUserId(user.id));
-  const organizationBranches: Prisma.SharedContainerGrantWhereInput[] =
-    organizations.map((organization) => {
-      const containerFilters: Prisma.SharedContainerWhereInput[] = [
-        { containerType: { not: 'CLOUD_CHAT' as const } },
-        ...(organization.canListCloudChats
-          ? [
-              {
-                containerType: 'CLOUD_CHAT' as const,
-                ownerUserId: { not: user.id },
-                ownerMembership: {
-                  is: {
-                    user: cloudChatOwnerUserWhere(organization.id),
-                  },
-                },
-                cloudChat: {
-                  archivedAt: null,
-                  purgedAt: null,
-                  workspace: { archivedAt: null, purgedAt: null },
-                },
-              },
-            ]
-          : []),
-      ];
-      return {
-        audience: 'ORGANIZATION',
-        organizationId: organization.id,
-        recipientUserId: user.id,
-        container: { OR: containerFilters },
-      };
-    });
-  const directOrganizationIds = [...new Set(opts.allowedOrganizationIds)];
-  const branches: Prisma.SharedContainerGrantWhereInput[] = [
-    {
-      audience: 'DIRECT',
+  const branches: Prisma.SharedContainerGrantWhereInput[] = organizations
+    .filter((organization) => organization.canListCloudChats)
+    .map((organization) => ({
+      audience: 'ORGANIZATION',
+      organizationId: organization.id,
       recipientUserId: user.id,
       container: {
-        containerType: { not: 'CLOUD_CHAT' },
-        OR: [
-          { organizationId: null },
-          ...(directOrganizationIds.length === 0
-            ? []
-            : [{ organizationId: { in: directOrganizationIds } }]),
-        ],
+        containerType: 'CLOUD_CHAT',
+        ownerUserId: { not: user.id },
+        ownerMembership: {
+          is: { user: cloudChatOwnerUserWhere(organization.id) },
+        },
+        cloudChat: {
+          archivedAt: null,
+          purgedAt: null,
+          workspace: { archivedAt: null, purgedAt: null },
+        },
       },
-    },
-    ...organizationBranches,
-  ];
+    }));
+  if (branches.length === 0) return { items: [], nextCursor: null };
   const findPage = (pageCursor: typeof cursor) => {
     const filters: Prisma.SharedContainerGrantWhereInput[] = [
       { OR: branches },
@@ -497,40 +424,22 @@ async function listAggregatedSharedWithMe(
       cloudChatSharingEnabled,
     );
     for (const row of rows) {
-      if (row.audience === 'DIRECT') {
-        try {
-          await resolveContainerAccess(user, row.container.externalId);
-        } catch (error) {
-          if (!(error instanceof SharedResourceAuthError)) throw error;
-          continue;
-        }
-        authorized.push({
-          row,
-          summary: toSummary(
-            row.container,
-            row.capabilities,
-            undefined,
-            'direct',
+      if (row.organizationId === null) continue;
+      const organization = organizationById.get(row.organizationId);
+      if (organization === undefined) continue;
+      authorized.push({
+        row,
+        summary: toSummary(
+          row.container,
+          recipientCapabilities(
+            row,
+            !cloudChatSharingEnabled,
+            ownersWithAgentTasks,
           ),
-        });
-      } else {
-        if (row.organizationId === null) continue;
-        const organization = organizationById.get(row.organizationId);
-        if (organization === undefined) continue;
-        authorized.push({
-          row,
-          summary: toSummary(
-            row.container,
-            recipientCapabilities(
-              row,
-              !cloudChatSharingEnabled,
-              ownersWithAgentTasks,
-            ),
-            organization.externalId,
-            'organization',
-          ),
-        });
-      }
+          organization.externalId,
+          'organization',
+        ),
+      });
       if (authorized.length > limit) break;
     }
     exhausted = rows.length <= limit;
@@ -561,23 +470,24 @@ export async function listSharedWithMe(
   organizationExternalId: string | undefined,
   opts: SharedContainerListOptions = {},
 ): Promise<SharedContainerPage<SharedContainerSummary>> {
-  await claimPendingSharedContainerInvites(user.id);
   if (!organizationExternalId) {
-    if (opts.allowedOrganizationIds !== undefined) {
-      return listAggregatedSharedWithMe(user, {
-        ...opts,
-        allowedOrganizationIds: opts.allowedOrganizationIds,
-      });
+    // Cloud chats are shared only inside an organization, so an unscoped read
+    // lists only the organizations a delegated reader names.
+    if (opts.allowedOrganizationIds === undefined) {
+      return { items: [], nextCursor: null };
     }
-    return listDirectSharedWithMe(user, opts);
+    return listAggregatedSharedWithMe(user, {
+      ...opts,
+      allowedOrganizationIds: opts.allowedOrganizationIds,
+    });
   }
   return listOrganizationSharedWithMe(user, organizationExternalId, opts);
 }
 
 /**
- * One organization's `listSharedWithMe` rows without the pending-invite
- * claim: a pure read that needs only the caller's eligibility facts. The web
- * core's `core.sharing.chats.sharedWithMe.list` calls it (CAN-6046).
+ * One organization's `listSharedWithMe` rows: a pure read that needs only the
+ * caller's eligibility facts. The web core's
+ * `core.sharing.chats.sharedWithMe.list` calls it (CAN-6046).
  */
 export async function listOrganizationSharedWithMe(
   user: CloudChatEligibilitySubject,
@@ -594,21 +504,24 @@ export async function listOrganizationSharedWithMe(
     MAX_SHARED_CONTAINER_LIST_LIMIT,
   );
   const cursor = opts.cursor ? decodeKeysetCursor(opts.cursor) : null;
-  const recipientCanListCloudChats = isCloudChatRecipientIdentityEligible(
-    user,
-    membership.orgId,
+  if (
+    opts.surface === 'desktop' ||
+    !isCloudChatRecipientIdentityEligible(user, membership.orgId)
+  ) {
+    return { items: [], nextCursor: null };
+  }
+  const cloudChatSharingEnabled = await isCloudChatSharingEnabledForUserId(
+    user.id,
   );
-  const cloudChatSharingEnabled =
-    opts.surface !== 'desktop' &&
-    (await isCloudChatSharingEnabledForUserId(user.id));
-  const browserContainerFilters: Prisma.SharedContainerWhereInput[] = [
-    ...(opts.cloudChatsOnly
-      ? []
-      : [{ containerType: { not: 'CLOUD_CHAT' as const } }]),
-    ...(recipientCanListCloudChats
-      ? [
+  const rows = await prisma.sharedContainerGrant.findMany({
+    where: {
+      organizationId: membership.orgId,
+      audience: 'ORGANIZATION',
+      recipientUserId: user.id,
+      container: {
+        OR: [
           {
-            containerType: 'CLOUD_CHAT' as const,
+            containerType: 'CLOUD_CHAT',
             ownerUserId: { not: user.id },
             ownerMembership: {
               is: { user: cloudChatOwnerUserWhere(membership.orgId) },
@@ -619,20 +532,8 @@ export async function listOrganizationSharedWithMe(
               workspace: { archivedAt: null, purgedAt: null },
             },
           },
-        ]
-      : []),
-  ];
-  const rows = await prisma.sharedContainerGrant.findMany({
-    where: {
-      organizationId: membership.orgId,
-      audience: 'ORGANIZATION',
-      recipientUserId: user.id,
-      container:
-        opts.surface === 'desktop'
-          ? { containerType: { not: 'CLOUD_CHAT' as const } }
-          : {
-              OR: browserContainerFilters,
-            },
+        ],
+      },
       ...(cursor
         ? {
             OR: [
@@ -675,231 +576,6 @@ export async function listOrganizationSharedWithMe(
             id: last.externalId,
           })
         : null,
-  };
-}
-
-async function listDirectSharedWithMe(
-  user: CurrentCanopyApiUser,
-  opts: SharedContainerListOptions,
-): Promise<SharedContainerPage<SharedContainerSummary>> {
-  const limit = clampPageLimit(
-    opts.limit,
-    DEFAULT_SHARED_CONTAINER_LIST_LIMIT,
-    MAX_SHARED_CONTAINER_LIST_LIMIT,
-  );
-  const cursor = opts.cursor ? decodeKeysetCursor(opts.cursor) : null;
-  const findPage = (pageCursor: typeof cursor) =>
-    prisma.sharedContainerGrant.findMany({
-      where: {
-        audience: 'DIRECT',
-        recipientUserId: user.id,
-        container: {
-          containerType: { not: 'CLOUD_CHAT' },
-          ...(opts.allowedOrganizationIds === undefined
-            ? {}
-            : {
-                OR: [
-                  { organizationId: null },
-                  { organizationId: { in: [...opts.allowedOrganizationIds] } },
-                ],
-              }),
-        },
-        ...(pageCursor
-          ? {
-              OR: [
-                { updatedAt: { lt: new Date(pageCursor.ts) } },
-                {
-                  updatedAt: new Date(pageCursor.ts),
-                  externalId: { lt: pageCursor.id },
-                },
-              ],
-            }
-          : {}),
-      },
-      include: { container: { include: CONTAINER_INCLUDE } },
-      orderBy: [{ updatedAt: 'desc' }, { externalId: 'desc' }],
-      take: limit + 1,
-    });
-  type DirectGrantRow = Awaited<ReturnType<typeof findPage>>[number];
-  const authorized: DirectGrantRow[] = [];
-  let scanCursor = cursor;
-  let exhausted = false;
-  while (authorized.length <= limit && !exhausted) {
-    const rows = await findPage(scanCursor);
-    for (const row of rows) {
-      try {
-        await resolveContainerAccess(user, row.container.externalId);
-        authorized.push(row);
-        if (authorized.length > limit) break;
-      } catch (error) {
-        if (!(error instanceof SharedResourceAuthError)) throw error;
-        // Authorization changes suspend the row without deleting it. Keep
-        // scanning so suspended rows cannot starve accessible later pages.
-      }
-    }
-    exhausted = rows.length <= limit;
-    const lastScanned = rows[rows.length - 1];
-    if (!exhausted && lastScanned) {
-      scanCursor = {
-        ts: lastScanned.updatedAt.toISOString(),
-        id: lastScanned.externalId,
-      };
-    }
-  }
-  const page = authorized.slice(0, limit);
-  const last = page[page.length - 1];
-  return {
-    items: page.map((row) =>
-      toSummary(row.container, row.capabilities, undefined, 'direct'),
-    ),
-    nextCursor:
-      authorized.length > limit && last
-        ? encodeKeysetCursor({
-            ts: last.updatedAt.toISOString(),
-            id: last.externalId,
-          })
-        : null,
-  };
-}
-
-/**
- * Shares the caller removed and may still restore. Organization-scoped when an
- * organization is given, direct rows otherwise, like `listSharedWithMe`. Every
- * row passes the live-grant evaluator over its tombstone, so a share that a
- * fresh grant could not authorize now is absent instead of restorable. The
- * scan is the same filter loop as `listDirectSharedWithMe` and is bounded by
- * the caller's own removals: only a recipient's dismiss writes a row for them.
- */
-export async function listDismissedWithMe(
-  user: CurrentCanopyApiUser,
-  organizationExternalId: string | undefined,
-  opts: SharedContainerListOptions = {},
-): Promise<SharedContainerPage<DismissedSharedContainerSummary>> {
-  const membership = organizationExternalId
-    ? await authorizeOrgMembership(user.id, organizationExternalId)
-    : null;
-  const limit = clampPageLimit(
-    opts.limit,
-    DEFAULT_SHARED_CONTAINER_LIST_LIMIT,
-    MAX_SHARED_CONTAINER_LIST_LIMIT,
-  );
-  const cursor = opts.cursor ? decodeKeysetCursor(opts.cursor) : null;
-  const findPage = (pageCursor: typeof cursor) =>
-    prisma.sharedContainerDismissal.findMany({
-      where: {
-        recipientUserId: user.id,
-        ...(membership
-          ? { audience: 'ORGANIZATION', organizationId: membership.orgId }
-          : { audience: 'DIRECT' }),
-        container: { containerType: { not: 'CLOUD_CHAT' } },
-        ...(pageCursor
-          ? {
-              OR: [
-                { createdAt: { lt: new Date(pageCursor.ts) } },
-                {
-                  createdAt: new Date(pageCursor.ts),
-                  grantExternalId: { lt: pageCursor.id },
-                },
-              ],
-            }
-          : {}),
-      },
-      include: { container: { select: { externalId: true } } },
-      orderBy: [{ createdAt: 'desc' }, { grantExternalId: 'desc' }],
-      take: limit + 1,
-    });
-  type DismissalRow = Awaited<ReturnType<typeof findPage>>[number];
-  const authorized: Array<{
-    row: DismissalRow;
-    summary: DismissedSharedContainerSummary;
-  }> = [];
-  let scanCursor = cursor;
-  let exhausted = false;
-  while (authorized.length <= limit && !exhausted) {
-    const rows = await findPage(scanCursor);
-    for (const row of rows) {
-      try {
-        const access = await resolveDismissedContainerAccess(
-          user,
-          row,
-          organizationExternalId,
-        );
-        authorized.push({
-          row,
-          summary: {
-            ...toSummary(
-              access.container,
-              row.capabilities,
-              organizationExternalId,
-              access.access,
-            ),
-            dismissedAt: row.createdAt.toISOString(),
-          },
-        });
-        if (authorized.length > limit) break;
-      } catch (error) {
-        if (!(error instanceof SharedResourceAuthError)) throw error;
-        // Suspended, not deleted: it may pass again later. Keep scanning so
-        // unrestorable rows cannot starve restorable later pages.
-      }
-    }
-    exhausted = rows.length <= limit;
-    const lastScanned = rows[rows.length - 1];
-    if (!exhausted && lastScanned) {
-      scanCursor = {
-        ts: lastScanned.createdAt.toISOString(),
-        id: lastScanned.grantExternalId,
-      };
-    }
-  }
-  const page = authorized.slice(0, limit);
-  const last = page[page.length - 1];
-  return {
-    items: page.map(({ summary }) => summary),
-    nextCursor:
-      authorized.length > limit && last
-        ? encodeKeysetCursor({
-            ts: last.row.createdAt.toISOString(),
-            id: last.row.grantExternalId,
-          })
-        : null,
-  };
-}
-
-export async function resolveLatestAccessibleRevision(
-  user: Pick<CurrentCanopyApiUser, 'id'>,
-  organizationExternalId: string | undefined,
-  containerExternalId: string,
-  packageClientVersion = 0,
-): Promise<SharedContainerDetail> {
-  const access = await resolveContainerAccess(
-    user,
-    containerExternalId,
-    organizationExternalId,
-  );
-  if (access.container.containerType === 'CLOUD_CHAT') {
-    throw new SharedContainerServiceError(404, 'Shared container not found');
-  }
-  const latestRevision = await prisma.sharedContainerRevision.findFirst({
-    where: {
-      containerId: access.container.id,
-      revision: access.container.revision,
-      // A retired revision is not readable and its package link is gone, so
-      // it must not be projected as the latest revision.
-      retirement: null,
-    },
-    include: REVISION_DETAIL_INCLUDE,
-  });
-  return {
-    ...toSummary(
-      access.container,
-      access.capabilities,
-      organizationExternalId,
-      access.access,
-    ),
-    latestRevision: latestRevision
-      ? projectSharedContainerRevision(latestRevision, packageClientVersion)
-      : undefined,
   };
 }
 

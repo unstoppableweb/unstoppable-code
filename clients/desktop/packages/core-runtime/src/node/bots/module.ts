@@ -288,6 +288,7 @@ export function createCoreBotsModule(
               botMode: stored.botMode,
               botModeIntroSeenAt: stored.botModeIntroSeenAt,
               resumeAfterUsageLimits: stored.resumeAfterUsageLimits,
+              triggers: stored.triggers,
             };
           }),
       },
@@ -578,6 +579,28 @@ export function createCoreBotsModule(
                     kind: 'resumeAfterUsageLimits',
                     resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
                   };
+                } catch (error) {
+                  if (error instanceof BotSettingsUnreadableError)
+                    return { kind: 'refused', reason: 'settings_unreadable' };
+                  if (error instanceof BotDefinitionVersionError)
+                    return {
+                      kind: 'refused',
+                      reason: 'unsupported_definition_version',
+                    };
+                  throw error;
+                }
+              }
+              // CAN-10216: one change to the Bot's triggers.
+              case 'triggers': {
+                try {
+                  const saved = await settings.update(
+                    params.botId,
+                    { triggersChange: params.change },
+                    { durable: true },
+                  );
+                  // No settings_changed: no Bot session reads triggers, and
+                  // main rebuilds the Bot's sessions on that event.
+                  return { kind: 'triggers', triggers: saved.triggers };
                 } catch (error) {
                   if (error instanceof BotSettingsUnreadableError)
                     return { kind: 'refused', reason: 'settings_unreadable' };

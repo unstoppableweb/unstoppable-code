@@ -4,6 +4,7 @@ import { getAgenticCoreConfig } from '@/lib/agentic-core/config';
 import type { CoreUserContextItem } from '@/lib/agentic-core/types';
 import { CLOUD_CHAT_CAPABILITIES } from '@/lib/canopy-client/cloud-capabilities';
 import { reconcileChatCapabilitiesBeforeTurn } from '@/lib/capabilities/capability-defaults-reconcile-service';
+import { filledDefaultRefs } from '@/lib/capabilities/capability-run-variant';
 import type { PrunedCapability } from '@/lib/capabilities/capability-hot-swap-service';
 import { resolveCloudAutoModel } from '@/lib/cloud/auto-model-routing';
 import {
@@ -74,6 +75,8 @@ export interface SendCloudChatMessageForActorInput {
   readonly hiddenContext?: readonly CloudHiddenContextItem[];
   /** The agent that sent this turn; server callers alone derive it. */
   readonly agentSender?: CloudTurnSender;
+  /** A scheduled run's step sent this turn (CAN-10104); server callers only. */
+  readonly unattended?: boolean;
 }
 
 export type SendCloudChatMessageForActorResult = Awaited<
@@ -289,7 +292,10 @@ export async function sendCloudChatMessageForActor(
       return reconcileChatCapabilitiesBeforeTurn(
         ownerChat,
         () => resolveCloudChatActorOwnChatProducerContext(ownerChat, actor),
-        { onPruned: (pruned) => capabilityPruned.push(...pruned) },
+        {
+          onPruned: (pruned) => capabilityPruned.push(...pruned),
+          ...(input.unattended === true ? { unattended: true } : {}),
+        },
       );
     },
   );
@@ -372,6 +378,10 @@ export async function sendCloudChatMessageForActor(
           ...(options.signal === undefined ? {} : { signal: options.signal }),
           ...(options.keepChatSettings === true
             ? { keepChatSettings: true }
+            : {}),
+          ...(input.unattended === true &&
+          filledDefaultRefs(turnChat).length > 0
+            ? { holdCapabilityState: true }
             : {}),
         },
       ),

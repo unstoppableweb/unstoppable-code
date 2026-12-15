@@ -12,10 +12,24 @@ import {
   CATALOG_MATERIALIZATION_ID_PREFIX,
   catalogMaterializationFingerprintInput,
   catalogMaterializationIdInput,
+  catalogSelectionRefsOf,
   type CanopyWorkspaceScope,
   type CatalogMaterializationItemDescriptor,
+  type CatalogPluginHarness,
+  type CatalogPluginHarnesses,
 } from '@canopy/protocol/canopy-core';
 import { stableStringify } from '@canopy/protocol/plans';
+import type {
+  ChatTabPluginSelections,
+  PluginSelectionTombstones,
+} from '@canopy/protocol/plugins/selections';
+import type {
+  RemoteControlPluginCatalogCollection,
+  RemoteControlPluginCatalogMcpServer,
+  RemoteControlPluginCatalogPlugin,
+  RemoteControlPluginCatalogSkill,
+} from '@canopy/protocol/remote-control/shell';
+import { normalizePluginSelectionTombstones } from '../workspace/plugin-selection-tombstones';
 
 import type {
   CanopyCallerDescriptor,
@@ -131,6 +145,8 @@ export interface CoreCatalogHost {
     refs: CatalogSelectionRefs;
     idempotencyKey: string;
     caller: CanopyCallerDescriptor;
+    /** Main's prepared manifest preimage (CAN-9912), forwarded to the guarded write. */
+    pluginDefaultsPreimage?: string | undefined;
   }): Promise<CatalogSelectionRead>;
   listSources(): Promise<CatalogSourceRecord[]>;
   /**
@@ -521,4 +537,352 @@ export function computeMcpToolsSourceFingerprint(
       }),
     )
     .digest('hex');
+}
+
+/*
+ * CAN-9911 T05: catalog snapshot/selection helpers and peer-grant marker
+ * shared between Electron main and core-daemon's `catalog-read-selection-host`.
+ * Kept in `./host` (already in main's bundle) so Electron main never imports
+ * the daemon-only host/module factory.
+ */
+
+/**
+ * The marker only the launching desktop's proven peer holds (CAN-9911 T05):
+ * core.catalog.read alone, which every same-user session gets, does not
+ * reach these reads on core-daemon.
+ */
+export const CATALOG_READ_SELECTION_PEER_GRANT =
+  'core.catalog.selection.peer' as const;
+
+/** Which kind of workspace a chat's connectors read under (desktop-shared ConnectorScope). */
+export type CatalogConnectorScope =
+  | {
+      readonly kind: 'org-project';
+      readonly organizationId: string;
+      readonly orgProjectId: string;
+    }
+  | { readonly kind: 'org-workspace'; readonly organizationId?: string }
+  | { readonly kind: 'personal' };
+
+export type CatalogConnectorScopeOwnership =
+  | {
+      readonly authority: 'ok';
+      readonly owner?: {
+        readonly type: 'organization';
+        readonly organizationId: string;
+        readonly projectId?: string;
+      };
+    }
+  | { readonly authority: 'absent' | 'unreadable' };
+
+export interface CatalogAllowedOrganizationItems {
+  readonly organizationId: string;
+  readonly selections: ChatTabPluginSelections;
+}
+
+/** A workspace's organization layer and what organization refs it allows. */
+export interface CatalogOrganizationLayer {
+  readonly layer: ChatTabPluginSelections;
+  readonly allowed: CatalogAllowedOrganizationItems;
+}
+
+/** The layers a chat's effective selection is computed from. */
+export interface CatalogChatSelectionLayers {
+  local: ChatTabPluginSelections | undefined;
+  projectDefaults?: ChatTabPluginSelections;
+  global?: ChatTabPluginSelections;
+  projectTombstones?: PluginSelectionTombstones;
+  chatTombstones?: PluginSelectionTombstones;
+  connectorScope?: CatalogConnectorScope;
+  organization?: ChatTabPluginSelections;
+  allowedOrganizationItems?: CatalogAllowedOrganizationItems;
+}
+
+/** The selection merge rules, injected (desktop-shared today). */
+export interface CatalogSelectionPolicy {
+  normalizePluginSelections(value: unknown): ChatTabPluginSelections;
+  chatSurfaceUsesGlobalPluginDefaults(workspaceId: string): boolean;
+  chatInheritsProjectDefaults(
+    tab: { inheritedPluginDefaultsVersion?: number } | undefined,
+  ): boolean;
+  connectorScopeForOwnership(
+    read: CatalogConnectorScopeOwnership,
+  ): CatalogConnectorScope;
+  effectiveChatPluginSelections(
+    input: CatalogChatSelectionLayers,
+  ): ChatTabPluginSelections;
+  withOnlyAllowedOrganizationRefs(
+    selections: ChatTabPluginSelections,
+    allowed: CatalogAllowedOrganizationItems | undefined,
+  ): { selections: ChatTabPluginSelections };
+  isOrganizationSkillSourceId(sourceId: string): boolean;
+  pluginSelectionsEqual(
+    a: ChatTabPluginSelections | undefined,
+    b: ChatTabPluginSelections | undefined,
+  ): boolean;
+}
+
+/** What a plugin row's installed copy adds to its entry. */
+export interface CatalogPluginFacts {
+  /** The plugin's description, else its marketplace's. */
+  description: string;
+  harnesses: CatalogPluginHarnesses;
+}
+
+/** Every list a snapshot is built from; collections are null when their index can't be read. */
+export interface CatalogSnapshotSources {
+  skills: readonly RemoteControlPluginCatalogSkill[];
+  plugins: readonly RemoteControlPluginCatalogPlugin[];
+  /** Keyed by `pluginEntryId`. */
+  pluginFacts: ReadonlyMap<string, CatalogPluginFacts>;
+  mcpServers: readonly RemoteControlPluginCatalogMcpServer[];
+  collections: readonly RemoteControlPluginCatalogCollection[] | null;
+}
+
+/** The preferences fields the global selection reads and writes. */
+export interface CatalogSelectionPreferences {
+  globalPluginSelections?: ChatTabPluginSelections;
+}
+
+export interface CatalogSelectionWorkspaceConfig {
+  defaultPluginSelections?: ChatTabPluginSelections;
+  disabledGlobalPluginSelections?: PluginSelectionTombstones;
+  owner?: {
+    readonly type: 'organization';
+    readonly organizationId: string;
+    readonly projectId?: string;
+  };
+}
+
+export interface CatalogSelectionChatTab {
+  id: string;
+  pluginSelections?: ChatTabPluginSelections;
+  disabledGlobalPluginSelections?: PluginSelectionTombstones;
+  inheritedPluginDefaultsVersion?: number;
+}
+
+/** The ports the chat layers read; each failure throws the core-runtime selection errors. */
+export interface CatalogChatSelectionPorts<
+  P extends CatalogSelectionPreferences = CatalogSelectionPreferences,
+> {
+  readonly policy: CatalogSelectionPolicy;
+  readPreferences(): Promise<{
+    preferences: P;
+    authority: 'ok' | 'absent' | 'unreadable';
+  }>;
+  readWorkspaceConfig(workspaceId: string): Promise<{
+    config: CatalogSelectionWorkspaceConfig;
+    authority: 'ok' | 'absent' | 'unreadable';
+    /** The owner binding failed validation and was dropped from `config`. */
+    ownerMalformed?: boolean;
+  }>;
+  readWorkspaceRevision(workspaceId: string): Promise<number>;
+  readChatTabs(
+    workspaceId: string,
+    worktreeId: string,
+  ): Promise<{ tabs: readonly CatalogSelectionChatTab[] }>;
+  normalizeAccountSelections(
+    value: ChatTabPluginSelections,
+  ): Promise<ChatTabPluginSelections>;
+  normalizeAccountTombstones(
+    value: PluginSelectionTombstones | undefined,
+  ): Promise<PluginSelectionTombstones | undefined>;
+  /** The organization layer of a workspace of `scope`; undefined when none applies. */
+  readOrganizationLayer(
+    workspaceId: string,
+    scope: CatalogConnectorScope,
+  ): Promise<CatalogOrganizationLayer | undefined>;
+}
+
+/** `text` within `max` UTF-16 units, never splitting a surrogate pair. */
+export function clipCatalogText(text: string, max: number | null): string {
+  if (max === null || text.length <= max) return text;
+  const head = text.slice(0, max);
+  return /[\uD800-\uDBFF]$/.test(head) ? head.slice(0, -1) : head;
+}
+
+const MEMBERS_MAX = 1024;
+const MEMBER_NAME_MAX = 512;
+const MEMBER_DESCRIPTION_MAX = 4096;
+
+/** Harness facts within the schema's bounds. */
+export function boundedCatalogPluginHarnesses(
+  harnesses: CatalogPluginHarnesses,
+): CatalogPluginHarnesses {
+  const bound = (harness: CatalogPluginHarness): CatalogPluginHarness => ({
+    ...harness,
+    members: harness.members.slice(0, MEMBERS_MAX).map((member) => ({
+      kind: member.kind,
+      name: clipCatalogText(member.name, MEMBER_NAME_MAX),
+      description: clipCatalogText(member.description, MEMBER_DESCRIPTION_MAX),
+    })),
+  });
+  return {
+    claude: bound(harnesses.claude),
+    codex: bound(harnesses.codex),
+    ollama: bound(harnesses.ollama),
+    copilot: bound(harnesses.copilot),
+    opencode: bound(harnesses.opencode),
+    ...(harnesses.antigravity
+      ? { antigravity: bound(harnesses.antigravity) }
+      : {}),
+  };
+}
+
+/** The identities a snapshot's sources list; reads no collection config. */
+export function installedCatalogRefs(
+  sources: Pick<
+    CatalogSnapshotSources,
+    'collections' | 'skills' | 'plugins' | 'mcpServers'
+  >,
+): CatalogSelectionRefs {
+  return {
+    collectionIds: (sources.collections ?? []).map(
+      (collection) => collection.id,
+    ),
+    skillRefs: sources.skills.map((skill) => ({
+      sourceId: skill.sourceId,
+      skillName: skill.skillName,
+    })),
+    pluginRefs: sources.plugins.map((plugin) => ({
+      marketplaceId: plugin.marketplaceId,
+      pluginName: plugin.pluginName,
+    })),
+    mcpServerRefs: sources.mcpServers.map((server) => ({
+      serverId: server.serverId,
+      configId: server.configId,
+    })),
+  };
+}
+
+/** The strict layers of a chat's selection (D9); throws the core-runtime selection errors. */
+export async function readCatalogChatSelectionLayers<
+  P extends CatalogSelectionPreferences,
+>(
+  ports: CatalogChatSelectionPorts<P>,
+  scope: { workspaceId: string; worktreeId: string; chatId: string },
+  /** The workspace whose project defaults, owner and revision the chat reads. */
+  layerId: string,
+): Promise<{
+  read: CatalogSelectionRead;
+  effective: ChatTabPluginSelections;
+  preferences: P;
+}> {
+  const { policy } = ports;
+  const { preferences, authority } = await ports.readPreferences();
+  if (authority === 'unreadable') throw new CatalogSelectionUnavailableError();
+  // App-managed surfaces take no workspace or global layer and have no
+  // workspace manifest, so only their chat file is read.
+  const uses = policy.chatSurfaceUsesGlobalPluginDefaults(scope.workspaceId);
+  let wsRevision = 0;
+  let config: CatalogSelectionWorkspaceConfig | null = null;
+  let ownerMalformed = false;
+  if (uses) {
+    try {
+      wsRevision = await ports.readWorkspaceRevision(layerId);
+    } catch (error) {
+      throw new CatalogSelectionUnavailableError(error);
+    }
+    const workspace = await ports.readWorkspaceConfig(layerId);
+    if (workspace.authority === 'unreadable')
+      throw new CatalogSelectionUnavailableError();
+    if (workspace.authority === 'absent')
+      throw new CatalogSelectionNotFoundError();
+    config = workspace.config;
+    ownerMalformed = workspace.ownerMalformed === true;
+  }
+  let tabs: { tabs: readonly CatalogSelectionChatTab[] };
+  try {
+    tabs = await ports.readChatTabs(scope.workspaceId, scope.worktreeId);
+  } catch (error) {
+    throw new CatalogSelectionUnavailableError(error);
+  }
+  const tab = tabs.tabs.find((candidate) => candidate.id === scope.chatId);
+  if (!tab) throw new CatalogSelectionNotFoundError();
+  const local = policy.normalizePluginSelections(tab.pluginSelections);
+  const chatTombstones = normalizePluginSelectionTombstones(
+    tab.disabledGlobalPluginSelections,
+  );
+  const inherits = policy.chatInheritsProjectDefaults(tab);
+  // In an organization's workspace a person's global connectors stay out
+  // (CAN-6230), and the organization's shared set is inherited and enforced
+  // (CAN-6237, CAN-6240), as the session resolves them. An owner that failed
+  // validation is the organization case it cannot rule out, as the session
+  // reads it.
+  const connectorScope = config
+    ? policy.connectorScopeForOwnership(
+        ownerMalformed
+          ? { authority: 'unreadable' }
+          : {
+              authority: 'ok',
+              ...(config.owner ? { owner: config.owner } : {}),
+            },
+      )
+    : undefined;
+  const organization = connectorScope
+    ? await ports.readOrganizationLayer(layerId, connectorScope)
+    : undefined;
+  const effective = config
+    ? policy.effectiveChatPluginSelections({
+        local: await ports.normalizeAccountSelections(local),
+        projectDefaults: inherits
+          ? await ports.normalizeAccountSelections(
+              policy.normalizePluginSelections(config.defaultPluginSelections),
+            )
+          : undefined,
+        global: await ports.normalizeAccountSelections(
+          policy.normalizePluginSelections(preferences.globalPluginSelections),
+        ),
+        projectTombstones: await ports.normalizeAccountTombstones(
+          config.disabledGlobalPluginSelections,
+        ),
+        chatTombstones: await ports.normalizeAccountTombstones(chatTombstones),
+        ...(connectorScope ? { connectorScope } : {}),
+        ...(organization && inherits
+          ? { organization: organization.layer }
+          : {}),
+        ...(organization
+          ? { allowedOrganizationItems: organization.allowed }
+          : {}),
+      })
+    : policy.withOnlyAllowedOrganizationRefs(
+        await ports.normalizeAccountSelections(local),
+        undefined,
+      ).selections;
+  const tombstones = catalogSelectionRefsOf(chatTombstones ?? {});
+  const globalTag = catalogContentRevision(
+    catalogSelectionRefsOf(
+      policy.normalizePluginSelections(preferences.globalPluginSelections),
+    ),
+  );
+  return {
+    read: {
+      revision: catalogContentRevision({
+        global: globalTag,
+        workspace: wsRevision,
+        local: catalogSelectionRefsOf(local),
+        tombstones,
+        inherits,
+        uses,
+        organization: organization
+          ? catalogSelectionRefsOf(organization.layer)
+          : null,
+      }),
+      selections: catalogSelectionRefsOf(effective),
+      tombstones,
+      // An organization's skill copies are not in the skill inventory the
+      // snapshot lists, but the turn loads those the workspace allows.
+      ...(organization
+        ? {
+            offered: catalogSelectionRefsOf({
+              skillRefs: organization.allowed.selections.skillRefs.filter(
+                (ref) => policy.isOrganizationSkillSourceId(ref.sourceId),
+              ),
+            }),
+          }
+        : {}),
+    },
+    effective,
+    preferences,
+  };
 }

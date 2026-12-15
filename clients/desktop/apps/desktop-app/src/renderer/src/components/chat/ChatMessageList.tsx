@@ -1,3 +1,4 @@
+import { liftLiveShareComments } from '@/live-share/live-share-comment-rows';
 import { outputlessPersistedAutoResumes } from '@canopy/ui-shared/components/chat';
 import { useQueuedHeldOn } from '@/lib/remote-control/queued-held-on';
 import {
@@ -297,6 +298,8 @@ import {
   type TranscriptStickySection,
 } from './transcriptStickySections';
 import { TurnGroupRenderer } from './TurnGroupRenderer';
+import { BotApprovalWaitingStrip } from './BotApprovalWaitingStrip';
+import { DesktopBotModeNudge } from '@/components/bots/DesktopBotModeNudge';
 import {
   DisplayedTranscriptContext,
   useDisplayedTranscriptHandle,
@@ -1287,12 +1290,17 @@ export function ChatMessageList({
       ),
     [transcriptTurns],
   );
-  const turnGroups = useIncrementalTurnGroups(
+  const groupedTurns = useIncrementalTurnGroups(
     chatId,
     framedMessages,
     agentUsage,
     trailingTurnSettled,
     compactedTurnIds,
+  );
+  // Live share messages stand on their own, never inside a turn (CAN-10119).
+  const turnGroups = useMemo(
+    () => liftLiveShareComments(groupedTurns),
+    [groupedTurns],
   );
   // A Bot's chats fold runs of silent background turns into one quiet line,
   // and its Primary chat reads as a conversation: the Bot's glyph beside
@@ -2463,12 +2471,9 @@ export function ChatMessageList({
     [scrollButtonVisibility],
   );
 
-  // Scroll pass for the pinned head. A stuck head has transcript content
-  // scrolling under its bottom edge, so it is flagged (`data-stuck`) to fade
-  // that content in below the seam instead of cutting it at a hard line. An
-  // imperative DOM attribute styled by a CSS variant, so no React re-render
-  // happens per scroll frame; it only paints the fade, never the backing, so a
-  // late frame costs nothing but the softening.
+  // Fade content as it scrolls under a pinned head. Toggling the attribute
+  // directly avoids a React render on every scroll frame. The opaque backing
+  // stays painted even when the fade is a frame late.
   const updateStickyHeadState = useCallback((el: HTMLElement): void => {
     const sections = el.querySelectorAll<HTMLElement>(
       '[data-chat-sticky-section]',
@@ -2477,6 +2482,12 @@ export function ChatMessageList({
       'sticky_geometry',
       { sections: sections.length },
     );
+    // Showing a fade changes its display. Finish measuring every section
+    // before writing any attributes, or switching chats can force a new
+    // layout for each prompt above the restored position.
+    // Flag only the fade. A group selector on the header makes Chromium
+    // restyle the entire prompt subtree for every turn above the viewport.
+    const changes: { fade: HTMLElement; stuck: boolean }[] = [];
     sections.forEach((section) => {
       const header = section.querySelector<HTMLElement>(
         '[data-testid="sticky-user-message"]',
@@ -2487,8 +2498,14 @@ export function ChatMessageList({
       const stuck =
         header.getBoundingClientRect().top >
         section.getBoundingClientRect().top + 1;
-      header.toggleAttribute('data-stuck', stuck);
+      const fade = header.querySelector<HTMLElement>('[data-sticky-fade]');
+      if (fade && fade.hasAttribute('data-stuck') !== stuck) {
+        changes.push({ fade, stuck });
+      }
     });
+    for (const { fade, stuck } of changes) {
+      fade.toggleAttribute('data-stuck', stuck);
+    }
     finishPerformanceStage();
   }, []);
 
@@ -2856,10 +2873,13 @@ export function ChatMessageList({
         }
         return;
       }
-      // ResizeObserver can lag a same-task panel collapse. Only this uncommon
-      // programmatic-save fallback reads geometry synchronously; the common
-      // authoritative paths above remain layout-read free.
-      if (el && el.clientHeight > 0) {
+      // ResizeObserver can lag a same-task panel collapse. The hidden panel
+      // already guarantees zero height, so avoid flushing layout to check it.
+      if (
+        el &&
+        !el.closest('.canopy-panel-content[hidden]') &&
+        el.clientHeight > 0
+      ) {
         saveChatScrollPosition(
           scrollTarget,
           el.scrollTop,
@@ -4474,6 +4494,32 @@ export function ChatMessageList({
                 !isWebCoreScope(worktreeTarget.projectId) &&
                 !isPairedComputerId(worktreeTarget.projectId) ? (
                   <ClaudeModLogNotices
+                    chat={{
+                      projectId: worktreeTarget.projectId,
+                      worktreeId: worktreeTarget.worktreeId,
+                      chatId,
+                    }}
+                  />
+                ) : null}
+                {/* A Bot chat's "Waiting for you" rows with no tool call to
+                  sit on among the loaded messages (CAN-10159). */}
+                {worktreeTarget &&
+                chatId &&
+                isBotProjectId(worktreeTarget.projectId) ? (
+                  <BotApprovalWaitingStrip
+                    chat={{
+                      projectId: worktreeTarget.projectId,
+                      worktreeId: worktreeTarget.worktreeId,
+                      chatId,
+                    }}
+                    messages={messages}
+                  />
+                ) : null}
+                {/* The approval-streak card under those rows (CAN-10160). */}
+                {worktreeTarget &&
+                chatId &&
+                isBotProjectId(worktreeTarget.projectId) ? (
+                  <DesktopBotModeNudge
                     chat={{
                       projectId: worktreeTarget.projectId,
                       worktreeId: worktreeTarget.worktreeId,

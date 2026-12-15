@@ -152,12 +152,25 @@ function safeScope(input: ChatWaitScope): ChatWaitScope {
   };
 }
 
+/** Local records whose service import is still on its way (CAN-10210). */
+const recordingLocally = new Set<Promise<void>>();
+
 function recordLocally(record: SessionDiagnosticRecord): void {
-  void import('./index')
+  const recording = import('./index')
     .then(({ getObservabilityService }) => {
       getObservabilityService().recordSessionDiagnostic(record);
     })
-    .catch(() => undefined);
+    .catch(() => undefined)
+    .finally(() => recordingLocally.delete(recording));
+  recordingLocally.add(recording);
+}
+
+/**
+ * Waits until every local record made so far has reached the service, so
+ * its dispose can write them (CAN-10210).
+ */
+export async function settleLocalSessionDiagnostics(): Promise<void> {
+  await Promise.all(recordingLocally);
 }
 
 export interface PurgedWorktreeRecorder {

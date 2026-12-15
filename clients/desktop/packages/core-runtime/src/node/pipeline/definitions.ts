@@ -26,6 +26,7 @@ import {
   type PipelineDefinitionFormat,
   type PipelineDefinitionImportErrorCode,
   type PipelineDefinitionImportParams,
+  type PipelineDefinitionImportPrepared,
   type PipelineDefinitionImportResult,
   type PipelineDefinitionListParams,
   type PipelineDefinitionListResult,
@@ -40,11 +41,14 @@ import {
   type PipelineDefinitionUpsertParams,
   type PipelineDefinitionValidateResult,
   type CanopyJsonValue,
+  CanopyErrorPayloadSchema,
 } from '@canopy/protocol/canopy-core';
 import {
   isSharedPipelineLocalId,
   parsePackagedPipelineId,
   parsePublicPipelineShareId,
+  validatePipelinePackageManifest,
+  type CuratedPipelineOrigin,
   type PipelinePackageManifestV1,
 } from '@canopy/protocol/pipelines';
 import { CanopyOperationError } from '../../runtime/errors';
@@ -223,6 +227,8 @@ export interface PipelineDefinitionWrite {
    * Absent, the host picks a new id.
    */
   readonly createId?: string;
+  /** The catalog entry a curated install came from, which the copy keeps. */
+  readonly curatedOrigin?: CuratedPipelineOrigin;
 }
 
 /**
@@ -254,6 +260,18 @@ function isCreateReplay(
   return replay !== undefined && 'createId' in replay;
 }
 
+/**
+ * Who sent a write, as far as its owner goes (CAN-7524). The CLI commits with
+ * no owner subscribed, as it does in process, and the owner's next reconcile
+ * applies its effects (option B). Any other caller is refused when no owner
+ * answers, and the owner must hold what it registered for the write.
+ */
+export interface PipelineDefinitionWriteCaller {
+  readonly ownerOptional?: boolean;
+  /** The client instance that sent the write, which the owner may own. */
+  readonly clientInstanceId?: string;
+}
+
 /** A copy for the writable source to create under the id core assigned. */
 export interface PipelineDefinitionCopy extends Omit<
   PipelineDefinitionWrite,
@@ -267,9 +285,30 @@ export interface PipelineDefinitionCopy extends Omit<
   };
 }
 
+/**
+ * The package bytes a copy of a package-installed source holds (CAN-7590):
+ * the sha256 of the source's stored bytes, bound to that source.
+ */
+export interface PipelineDefinitionPin {
+  readonly definitionId: string;
+  readonly contentHash: string;
+}
+
 export interface PipelineDefinitionWriteContext {
   readonly scope: CanopyWorkspaceScope;
   readonly signal: AbortSignal;
+  /**
+   * The owner's pin for a copy of a package-installed source (CAN-7590): the
+   * copy holds the source's stored bytes, checked against it before they
+   * commit, rather than the text it was given.
+   */
+  readonly pinned?: PipelineDefinitionPin;
+  /**
+   * The owner checked this write before the commit (CAN-7524). A writer
+   * that refuses what it can't check, as for an organization's copy, leaves
+   * a checked write to the owner.
+   */
+  readonly ownerChecked?: true;
 }
 
 /**
@@ -306,7 +345,10 @@ export interface PipelineDefinitionWritePort {
    * when the copy is complete.
    */
   finishCopy?(
-    copy: Pick<PipelineDefinitionCopy, 'definitionId' | 'origin'>,
+    copy: Pick<PipelineDefinitionCopy, 'definitionId' | 'origin'> & {
+      /** The revision the resend matched; a later edit is kept. */
+      readonly expectedRevision?: number;
+    },
     context: PipelineDefinitionWriteContext,
   ): Promise<void>;
   /** The stored revision of a user definition; `null` when there is none. */
@@ -317,6 +359,17 @@ export interface PipelineDefinitionWritePort {
     expectedRevision: number | null,
     context: PipelineDefinitionWriteContext,
   ): Promise<number>;
+  /**
+   * Removes the user document no index lists only while its bytes hash to
+   * `contentSha256` (CAN-7524); false when there is none. A changed or
+   * listed document is refused with `revisionConflict`. Absent, an unlisted
+   * delete is refused as unsupported.
+   */
+  removeUnlisted?(
+    definitionId: string,
+    contentSha256: string,
+    context: PipelineDefinitionWriteContext,
+  ): Promise<boolean>;
   /**
    * Records a user definition's share link, replacing the one it had. Absent,
    * the host keeps no share links and the write is refused.
@@ -338,6 +391,14 @@ export interface PipelineDefinitionWritePort {
   remoteLinks?(
     signal: AbortSignal,
   ): Promise<ReadonlyMap<string, PipelineDefinitionRemoteLink>>;
+  /**
+   * The user definitions linked to `remoteId`, so a guard can check what a
+   * clear would unlink (CAN-7524).
+   */
+  remoteLinkedDefinitions?(
+    remoteId: string,
+    context: PipelineDefinitionWriteContext,
+  ): Promise<readonly string[]>;
 }
 
 /**
@@ -347,7 +408,7 @@ export interface PipelineDefinitionWritePort {
 export class PipelineDefinitionResumableWrite extends Error {
   constructor(
     message: string,
-    readonly resume: () => Promise<PipelineDefinition>,
+    readonly resume: (signal: AbortSignal) => Promise<PipelineDefinition>,
     /**
      * The committed write, and the enabled state it still has to record
      * when its request set one.
@@ -393,7 +454,7 @@ export interface PipelineDefinitionPendingEnablement {
 
 /** A definition write the owner checks or applies effects for (CAN-7522). */
 export interface PipelineDefinitionOwnerWrite {
-  readonly op: 'upsert' | 'delete' | 'duplicate' | 'import';
+  readonly op: 'upsert' | 'delete' | 'duplicate' | 'import' | 'setEnabled';
   /** The definition written; a copy's own id once it has one. */
   readonly definitionId: string | null;
   /** A copy's source. */
@@ -402,12 +463,46 @@ export interface PipelineDefinitionOwnerWrite {
   readonly replayKey?: string;
   /** The routed write's owner key (CAN-7507), for an owner that serves it. */
   readonly ownerKey?: string;
+  /**
+   * The owner must hold what it registered under `ownerKey` (CAN-7524,
+   * CAN-7729): an effect it holds no registration for is refused.
+   */
+  readonly ownerRequired?: true;
+  /** The enabled state a setEnabled records with the owner. */
+  readonly enabled?: boolean;
 }
 
-/** A write the owner checks before the commit; an import has no check. */
-export type PipelineDefinitionOwnerCheck = PipelineDefinitionOwnerWrite & {
-  readonly op: Exclude<PipelineDefinitionOwnerWrite['op'], 'import'>;
+/**
+ * A write the owner checks before the commit; an import has no check. A
+ * share link's set or clear is checked too, at precheck revision 3
+ * (CAN-7524), and a clear names its share instead of a definition.
+ */
+export type PipelineDefinitionOwnerCheck = Omit<
+  PipelineDefinitionOwnerWrite,
+  'op'
+> & {
+  readonly op:
+    | Exclude<PipelineDefinitionOwnerWrite['op'], 'import' | 'setEnabled'>
+    | 'remoteSet'
+    | 'remoteClear';
+  readonly remoteId?: string;
 };
+
+/** A copy's source as only the owner can read it (CAN-7524). */
+export type PipelineDefinitionOwnerSource = Pick<
+  PipelineDefinitionSourceDocument,
+  'name' | 'description' | 'icon' | 'format' | 'text'
+> & { readonly checksum?: string };
+
+/**
+ * What the owner's check answers: for a copy, the source it read, and the
+ * pin of a package-installed source (CAN-7590).
+ */
+export interface PipelineDefinitionOwnerCheckAnswer {
+  readonly unlistedSha256?: string;
+  readonly source?: PipelineDefinitionOwnerSource;
+  readonly pinned?: PipelineDefinitionPin;
+}
 
 /**
  * The owner's side of a definition write (CAN-7522), for a core that commits
@@ -425,13 +520,31 @@ export interface PipelineDefinitionOwnerEffectsPort {
     write: PipelineDefinitionOwnerCheck,
     scope: CanopyWorkspaceScope,
     signal: AbortSignal,
-  ): Promise<void>;
+  ): Promise<PipelineDefinitionOwnerCheckAnswer | void>;
   /**
    * Whether the owner records a routed write's owner before its commit
    * (CAN-7507): it is sent the write's owner key and an import's effects.
    * Absent or false, it gets neither, as before.
    */
   servesOwnerKeys?(): boolean;
+  /**
+   * Whether the owner takes an edit's or delete's owner key on its check
+   * (CAN-7524), so it can tell its own install journal undo from any other
+   * write. Absent or false, the check carries no key, as before.
+   */
+  servesKeyedPrecheck?(): boolean;
+  /**
+   * Whether a keyed write from this client is the owner's own (CAN-7524),
+   * so its effect requires what the owner registered. Absent, every keyed
+   * write is.
+   */
+  marksWritesFrom?(clientInstanceId: string): boolean;
+  /**
+   * Whether this client is one of the owner's own writers (CAN-7524): the
+   * owner declared its writer clients and this is one of them. Absent, or
+   * with nothing declared, no client is.
+   */
+  isOwnWriter?(clientInstanceId: string): boolean;
   /** The owner's effects of the write on one side of its commit. */
   effects(
     write: PipelineDefinitionOwnerWrite & { readonly definitionId: string },
@@ -443,6 +556,32 @@ export interface PipelineDefinitionOwnerEffectsPort {
    * effects had run, and removes what no stored definition needs.
    */
   reconcile(signal: AbortSignal): Promise<void>;
+  /**
+   * Whether the owner pins package-installed copies (CAN-7590): its check
+   * answers a source's pin, and it finishes and rolls back copies. Absent or
+   * false, a copy of a package-installed source can't be made whole.
+   */
+  servesCopyPins?(): boolean;
+  /**
+   * Whether the owner checks a share link's set and clear (CAN-7524,
+   * precheck revision 3). Absent or false, neither is checked, so the
+   * writer refuses one on an organization's copy.
+   */
+  servesRemoteLinkPrecheck?(): boolean;
+  /**
+   * Completes the owner's side of a resent copy the app sent under its owner
+   * key: its package install, carried over or taken back. Answers the pin
+   * the copy's record holds now, if any.
+   */
+  finishCopy?(
+    write: PipelineDefinitionOwnerWrite & { readonly definitionId: string },
+    signal: AbortSignal,
+  ): Promise<{ readonly pinned?: PipelineDefinitionPin }>;
+  /** Takes back what the owner recorded for a copy refused before its commit. */
+  rollbackCopy?(
+    write: PipelineDefinitionOwnerWrite & { readonly definitionId: string },
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 
 /** A source failure with a stable code and a message safe for its caller. */
@@ -484,6 +623,14 @@ export interface PipelineDefinitionServiceOptions {
    * Absent, every write runs as it did.
    */
   readonly ownerEffects?: PipelineDefinitionOwnerEffectsPort;
+  /**
+   * Whether the app's package install ledger names a copy's source, read
+   * only when no owner pins copies: an older owner or none (CAN-7590).
+   * `unknown` when the ledger can't be read.
+   */
+  readonly packageInstalls?: (
+    definitionId: string,
+  ) => Promise<'installed' | 'none' | 'unknown'>;
 }
 
 const SOURCE_ORDER = new Map<PipelineDefinitionSource, number>(
@@ -541,8 +688,22 @@ export function pipelineDefinitionError(
   );
 }
 
+/** A routed write's typed answer, as the daemon gave it (CAN-7524). */
+function routedErrorPayload(
+  error: unknown,
+): ReturnType<typeof CanopyErrorPayloadSchema.parse> | undefined {
+  if (!(error instanceof Error) || error.name !== 'CanopyClientError')
+    return undefined;
+  const parsed = CanopyErrorPayloadSchema.safeParse(
+    Reflect.get(error, 'payload'),
+  );
+  return parsed.success ? parsed.data : undefined;
+}
+
 function toOperationError(error: unknown, fallback: string): unknown {
   if (error instanceof CanopyOperationError) return error;
+  const routed = routedErrorPayload(error);
+  if (routed) return new CanopyOperationError(routed, error);
   if (error instanceof PipelineDefinitionSourceError)
     return pipelineDefinitionError(
       error.code,
@@ -586,6 +747,15 @@ export function pipelineDefinitionRemoteSourceForId(
 
 export function pipelineDefinitionChecksum(text: string): string {
   return `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
+}
+
+function isPackageManifest(
+  value: unknown,
+  errors: string[],
+): value is PipelinePackageManifestV1 {
+  const checked = validatePipelinePackageManifest(value);
+  if (!checked.ok) errors.push(...checked.errors);
+  return checked.ok;
 }
 
 function errorMessage(error: unknown): string {
@@ -741,38 +911,50 @@ export interface PipelineDefinitionService {
      * an agent edit's author is registered.
      */
     replay?: PipelineDefinitionCreateReplay | PipelineDefinitionOwnerReplay,
+    caller?: PipelineDefinitionWriteCaller,
   ): Promise<PipelineDefinition>;
   delete(
     params: Omit<PipelineDefinitionDeleteParams, '_meta'>,
     signal: AbortSignal,
+    caller?: PipelineDefinitionWriteCaller,
+    /** The sender-bound key the owner registered the delete under (CAN-7524). */
+    replay?: PipelineDefinitionOwnerReplay,
   ): Promise<PipelineDefinitionDeleteResult>;
   duplicate(
     params: Omit<PipelineDefinitionDuplicateParams, '_meta'>,
     signal: AbortSignal,
     replay?: PipelineDefinitionCreateReplay,
+    caller?: PipelineDefinitionWriteCaller,
   ): Promise<PipelineDefinitionDuplicateResult>;
   setEnabled(
     params: Omit<PipelineDefinitionSetEnabledParams, '_meta'>,
+    signal?: AbortSignal,
+    replay?: PipelineDefinitionOwnerReplay,
   ): Promise<PipelineDefinitionSetEnabledResult>;
   setRemoteLink(
     params: Omit<PipelineDefinitionRemoteSetParams, '_meta'>,
     signal: AbortSignal,
+    caller?: PipelineDefinitionWriteCaller,
   ): Promise<PipelineDefinition>;
   clearRemoteLinks(
     params: Omit<PipelineDefinitionRemoteClearParams, '_meta'>,
     signal: AbortSignal,
+    caller?: PipelineDefinitionWriteCaller,
   ): Promise<PipelineDefinitionRemoteClearResult>;
   import(
     params: Omit<PipelineDefinitionImportParams, '_meta'>,
     signal: AbortSignal,
     replay?: PipelineDefinitionOwnerReplay,
+    caller?: PipelineDefinitionWriteCaller,
   ): Promise<PipelineDefinitionImportResult>;
   /**
    * Records the enabled state an upsert committed without, unless a later
-   * write has raised the definition's revision since.
+   * write has raised the definition's revision since. `replay` carries the
+   * resent write's owner key, which the owner's effect is sent under.
    */
   resumeEnablement(
     pending: PipelineDefinitionPendingEnablement,
+    replay?: PipelineDefinitionOwnerReplay,
     signal?: AbortSignal,
     scope?: CanopyWorkspaceScope,
   ): Promise<void>;
@@ -879,9 +1061,9 @@ export function createPipelineDefinitionService(
   // A keyed create's id that already holds a definition (CAN-7497): this
   // request's own earlier commit when the stored definition is exactly what
   // it writes, with no owner, as a create leaves it; any other definition
-  // is refused rather than answered. `partialText` is a document this same
-  // request commits before its final one, as a copy does before the host
-  // puts other bytes in place.
+  // is refused rather than answered. `partialTexts` are documents this same
+  // request can have committed instead, as a copy does before the host puts
+  // other bytes in place, or with the source's own bytes (CAN-7590).
   const replayedCreate = async (
     writer: PipelineDefinitionWritePort,
     replay: PipelineDefinitionCreateReplay | undefined,
@@ -890,7 +1072,7 @@ export function createPipelineDefinitionService(
       'name' | 'description' | 'icon' | 'text'
     >,
     signal: AbortSignal,
-    partialText?: string,
+    partialTexts: readonly string[] = [],
   ): Promise<PipelineDefinitionSourceDocument | undefined> => {
     if (replay === undefined) return undefined;
     let revision: number | null;
@@ -907,8 +1089,7 @@ export function createPipelineDefinitionService(
       stored.name === expected.name &&
       stored.description === expected.description &&
       stored.icon === expected.icon &&
-      (stored.text === expected.text ||
-        (partialText !== undefined && stored.text === partialText))
+      (stored.text === expected.text || partialTexts.includes(stored.text))
     )
       return stored;
     throw new CanopyOperationError({
@@ -992,34 +1173,136 @@ export function createPipelineDefinitionService(
   // effects after the commit never fail it, since a committed write is
   // always answered, and are left to the owner's next reconcile.
   const owner = options.ownerEffects;
+  // No owner was asked, so nothing was raised or written (CAN-7522).
+  const ownerAbsent = (error: unknown): boolean =>
+    error instanceof CanopyOperationError &&
+    error.payload.code === 'core.pipeline.ownerUnavailable';
+  // The effect of a write the app sent carries its mark (CAN-7729).
+  const marked = <Write extends PipelineDefinitionOwnerWrite>(
+    write: Write,
+    caller: PipelineDefinitionWriteCaller | undefined,
+  ): Write =>
+    write.ownerKey !== undefined &&
+    caller?.ownerOptional !== true &&
+    (caller?.clientInstanceId === undefined ||
+      owner?.marksWritesFrom?.(caller.clientInstanceId) !== false)
+      ? { ...write, ownerRequired: true }
+      : write;
+  // A caller that may write with no owner commits when none is subscribed,
+  // and the owner's next reconcile applies the effects (CAN-7524, option B).
   const beforeOwnerCommit = async (
     check: PipelineDefinitionOwnerCheck,
     write: PipelineDefinitionOwnerWrite & { readonly definitionId: string },
     scope: CanopyWorkspaceScope,
     signal: AbortSignal,
-  ): Promise<void> => {
-    if (!owner) return;
+    caller?: PipelineDefinitionWriteCaller,
+    checked?: true,
+    onCheck?: (answer: PipelineDefinitionOwnerCheckAnswer | void) => void,
+  ): Promise<boolean> => {
+    if (!owner) return false;
     try {
-      await owner.precheck(check, scope, signal);
-      await owner.effects(write, 'beforeCommit', signal);
+      if (!checked) {
+        // Awaited apart from the callback: an optional call skips its
+        // arguments when there is no callback.
+        const answer = await owner.precheck(
+          write.ownerKey !== undefined && owner.servesKeyedPrecheck?.() === true
+            ? { ...check, ownerKey: write.ownerKey }
+            : check,
+          scope,
+          signal,
+        );
+        onCheck?.(answer);
+      }
+      await owner.effects(marked(write, caller), 'beforeCommit', signal);
+      return true;
     } catch (error) {
+      if (caller?.ownerOptional === true && ownerAbsent(error)) return false;
       throw toOperationError(
         error,
         'The app could not check this workflow change.',
       );
     }
   };
+  const checkedBy = (
+    context: PipelineDefinitionWriteContext,
+    ownerChecked: boolean,
+  ): PipelineDefinitionWriteContext =>
+    ownerChecked ? { ...context, ownerChecked: true } : context;
+  // A share link has no owner effects, only the owner's check (CAN-7524).
+  // An owner below precheck revision 3 is never asked, so the
+  // writer refuses a link on an organization's copy: no fallback.
+  const remoteLinkChecked = async (
+    check: PipelineDefinitionOwnerCheck,
+    signal: AbortSignal,
+    caller: PipelineDefinitionWriteCaller | undefined,
+  ): Promise<boolean> => {
+    if (owner?.servesRemoteLinkPrecheck?.() !== true) return false;
+    try {
+      await owner.precheck(check, {}, signal);
+      return true;
+    } catch (error) {
+      if (caller?.ownerOptional === true && ownerAbsent(error)) return false;
+      throw toOperationError(error, 'The app could not check this share link.');
+    }
+  };
   // A routed create or import has no check: the owner records its owner
   // before the commit (CAN-7507), and a write it can't record is refused.
   const ownerKeyed = (): boolean => owner?.servesOwnerKeys?.() === true;
+  const ownerCopySource = async (
+    definitionId: string,
+    scope: CanopyWorkspaceScope,
+    signal: AbortSignal,
+  ): Promise<PipelineDefinitionSourceDocument> => {
+    const [source = 'user'] = pipelineDefinitionSourcesForId(definitionId);
+    let answer: PipelineDefinitionOwnerCheckAnswer | void;
+    try {
+      answer = await owner?.precheck(
+        {
+          op: 'duplicate',
+          definitionId: null,
+          origin: { source, definitionId },
+        },
+        scope,
+        signal,
+      );
+    } catch (error) {
+      throw toOperationError(
+        error,
+        'The app could not check this workflow change.',
+      );
+    }
+    const read = answer ? answer.source : undefined;
+    if (!read)
+      throw pipelineDefinitionError(
+        'core.pipeline.sourceUnavailable',
+        `The app did not read the workflow to copy: ${definitionId}`,
+      );
+    return {
+      source,
+      definitionId,
+      name: read.name,
+      description: read.description,
+      icon: read.icon,
+      readonly: true,
+      revision: 1,
+      owner: null,
+      createdAt: null,
+      updatedAt: null,
+      format: read.format,
+      text: read.text,
+      ...(read.checksum !== undefined && { checksum: read.checksum }),
+    };
+  };
   const beforeOwnerRecord = async (
     write: PipelineDefinitionOwnerWrite & { readonly definitionId: string },
     signal: AbortSignal,
+    caller?: PipelineDefinitionWriteCaller,
   ): Promise<void> => {
     if (!owner || !ownerKeyed()) return;
     try {
-      await owner.effects(write, 'beforeCommit', signal);
+      await owner.effects(marked(write, caller), 'beforeCommit', signal);
     } catch (error) {
+      if (caller?.ownerOptional === true && ownerAbsent(error)) return;
       throw toOperationError(
         error,
         'The app could not record this workflow change.',
@@ -1076,9 +1359,7 @@ export function createPipelineDefinitionService(
 
   // Only the user store is writable: curated, shared and project ids name
   // read-only sources whatever their content.
-  const writerFor = (
-    definitionId: string | null,
-  ): PipelineDefinitionWritePort => {
+  const assertUserWritable = (definitionId: string | null): void => {
     if (
       definitionId !== null &&
       !pipelineDefinitionSourcesForId(definitionId).includes('user')
@@ -1087,6 +1368,11 @@ export function createPipelineDefinitionService(
         'core.pipeline.definitionReadOnly',
         `This workflow is read-only: ${definitionId}`,
       );
+  };
+  const writerFor = (
+    definitionId: string | null,
+  ): PipelineDefinitionWritePort => {
+    assertUserWritable(definitionId);
     if (!options.writer)
       throw pipelineDefinitionError(
         'core.pipeline.sourceUnavailable',
@@ -1095,11 +1381,152 @@ export function createPipelineDefinitionService(
     return options.writer;
   };
 
+  // The owner confirms the precise hash under a main-only registration.
+  // Its check runs inside the same lock as the removal, including on startup.
+  const removeUnlisted = async (
+    definitionId: string,
+    expectedRevision: number | null,
+    contentSha256: string,
+    ownerKey: string | undefined,
+    signal: AbortSignal,
+    caller: PipelineDefinitionWriteCaller | undefined,
+  ): Promise<PipelineDefinitionDeleteResult> => {
+    if (expectedRevision !== null)
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'An unlisted delete takes no expected revision.',
+        retry: { kind: 'never' },
+      });
+    const denied = (): CanopyOperationError =>
+      new CanopyOperationError({
+        kind: 'permission_denied',
+        message: 'Only the app may remove a workflow no index lists.',
+        retry: { kind: 'never' },
+      });
+    const writer = writerFor(definitionId);
+    const port = writer.removeUnlisted?.bind(writer);
+    if (!port)
+      throw pipelineDefinitionError(
+        'core.pipeline.targetUnavailable',
+        'This host cannot remove an unlisted workflow.',
+      );
+    if (
+      !owner ||
+      !ownerKey ||
+      !caller?.clientInstanceId ||
+      !owner.isOwnWriter?.(caller.clientInstanceId) ||
+      !owner.servesKeyedPrecheck?.()
+    )
+      throw denied();
+    const remove = async (): Promise<PipelineDefinitionDeleteResult> => {
+      let removed: boolean;
+      try {
+        const check = await owner.precheck(
+          { op: 'delete', definitionId, ownerKey },
+          {},
+          signal,
+        );
+        if (check?.unlistedSha256 !== contentSha256) throw denied();
+        signal.throwIfAborted();
+        removed = await port(definitionId, contentSha256, {
+          scope: {},
+          signal,
+          ownerChecked: true,
+        });
+      } catch (error) {
+        throw toOperationError(error, 'The workflow could not be removed.');
+      }
+      return {
+        definitionId,
+        deleted: true,
+        revision: 0,
+        unlistedRemoval: { removed },
+      };
+    };
+    return withWriteLock(definitionId, remove);
+  };
+
+  // A remote revision the owner read and sent with its import (CAN-7524).
+  // Core validates it as one it read, and stores it in the user store
+  // itself: a create under the id core chose, or a replacement of the copy
+  // the owner named.
+  const preparedRemote = (
+    prepared: PipelineDefinitionImportPrepared,
+    writer: PipelineDefinitionWritePort,
+  ): PipelineDefinitionRemote => ({
+    document: prepared.document,
+    remoteVersion: prepared.remoteVersion,
+    installTarget: () => Promise.resolve(prepared.installTarget),
+    packageManifest: () => {
+      const manifest: unknown = prepared.packageManifest;
+      if (manifest === undefined) return Promise.resolve(undefined);
+      const errors: string[] = [];
+      if (isPackageManifest(manifest, errors)) return Promise.resolve(manifest);
+      return Promise.reject(
+        pipelineDefinitionError(
+          'core.pipeline.definitionInvalid',
+          `The workflow package is invalid: ${errors.join('; ')}`,
+        ),
+      );
+    },
+    install: async (write, context) => {
+      const target = write.replaces ? write.definitionId : null;
+      if (
+        target !== null &&
+        (prepared.expectedRevision === undefined ||
+          (await writer.revision(target)) !== prepared.expectedRevision)
+      )
+        throw pipelineDefinitionError(
+          'core.pipeline.revisionConflict',
+          'The workflow changed during installation.',
+        );
+      return writer.upsert(
+        {
+          definitionId: target,
+          expectedRevision:
+            target === null ? null : (prepared.expectedRevision ?? null),
+          name: write.name,
+          description: write.description,
+          icon: write.icon,
+          text: write.text,
+          pipeline: write.pipeline,
+          ...(target === null && { createId: write.definitionId }),
+          ...(prepared.curatedOrigin && {
+            curatedOrigin: prepared.curatedOrigin,
+          }),
+        },
+        context,
+      );
+    },
+  });
+
   // Each enabled state recorded on its own, which supersedes any write
   // still waiting to record one.
   const enablementGenerations = new Map<string, number>();
   const enablementGeneration = (definitionId: string): number =>
     enablementGenerations.get(definitionId) ?? 0;
+
+  // Where the owner keeps the enabled state, as the app's own preference,
+  // the owner records it, under the write's owner key; with no owner to ask
+  // the host can't change it (CAN-7524).
+  const enablementWriter = (
+    ownerKey: string | undefined,
+    signal: AbortSignal | undefined,
+  ): ((definitionId: string, enabled: boolean) => Promise<void>) | undefined =>
+    options.setDefinitionEnabled ??
+    (owner &&
+      (async (definitionId: string, enabled: boolean): Promise<void> => {
+        await owner.effects(
+          {
+            op: 'setEnabled',
+            definitionId,
+            enabled,
+            ...(ownerKey !== undefined && { ownerKey }),
+          },
+          'beforeCommit',
+          signal ?? new AbortController().signal,
+        );
+      }));
 
   // A later write or external content edit owns the enabled state once the
   // revision or checksum no longer matches the committed receipt. Transient
@@ -1108,10 +1535,11 @@ export function createPipelineDefinitionService(
   const recordCommittedEnablement = async (
     writer: PipelineDefinitionWritePort,
     pending: PipelineDefinitionPendingEnablement,
+    ownerKey: string | undefined,
     signal?: AbortSignal,
     scope: CanopyWorkspaceScope = {},
   ): Promise<'applied' | 'drifted'> => {
-    const setEnabled = options.setDefinitionEnabled;
+    const setEnabled = enablementWriter(ownerKey, signal);
     if (!setEnabled) return 'applied';
     if ((await writer.revision(pending.definitionId)) !== pending.revision)
       return 'drifted';
@@ -1139,7 +1567,12 @@ export function createPipelineDefinitionService(
       )
         return 'drifted';
     }
-    if ((await disabledIds()).has(pending.definitionId) === pending.enabled)
+    if (
+      // A host that keeps no disabled list can't tell
+      // whether the state already matches, so it always records it.
+      options.disabledDefinitionIds === undefined ||
+      (await disabledIds()).has(pending.definitionId) === pending.enabled
+    )
       await setEnabled(pending.definitionId, pending.enabled);
     return 'applied';
   };
@@ -1239,10 +1672,12 @@ export function createPipelineDefinitionService(
       );
     },
 
-    async upsert(params, signal, replay): Promise<PipelineDefinition> {
+    async upsert(params, signal, replay, caller): Promise<PipelineDefinition> {
       const writer = writerFor(params.definitionId);
-      const setEnabled = options.setDefinitionEnabled;
-      if (params.enabled !== undefined && !setEnabled)
+      if (
+        params.enabled !== undefined &&
+        !enablementWriter(replay?.ownerKey, signal)
+      )
         throw pipelineDefinitionError(
           'core.pipeline.sourceUnavailable',
           'This host cannot change whether a workflow is enabled.',
@@ -1282,20 +1717,25 @@ export function createPipelineDefinitionService(
         // A replayed create answers the enabled state the definition has now:
         // any later setEnabled is the user's, so the request's is not reapplied.
         const enabled = replayed ? undefined : params.enabled;
+        // Read under the definition lock, before any mutation. An explicit
+        // change needs a fresh snapshot after the owner records it.
+        const disabled = await disabledIds();
         // An edit is checked by the owner first; a create needs no check,
         // and a routed one has its owner recorded before the commit.
+        let ownerChecked = false;
         if (params.definitionId !== null) {
           const edit = {
             op: 'upsert',
             definitionId: params.definitionId,
           } as const;
-          await beforeOwnerCommit(
+          ownerChecked = await beforeOwnerCommit(
             edit,
             replay?.ownerKey !== undefined && ownerKeyed()
               ? { ...edit, ownerKey: replay.ownerKey }
               : edit,
             params.scope,
             signal,
+            caller,
           );
         } else if (create?.ownerKey !== undefined && !replayed)
           await beforeOwnerRecord(
@@ -1306,6 +1746,7 @@ export function createPipelineDefinitionService(
               ownerKey: create.ownerKey,
             },
             signal,
+            caller,
           );
         let written: PipelineDefinitionSourceDocument;
         try {
@@ -1319,7 +1760,7 @@ export function createPipelineDefinitionService(
                 pipeline,
                 ...(create && { createId: create.createId }),
               },
-              context,
+              checkedBy(context, ownerChecked),
             ));
         } catch (error) {
           throw toOperationError(error, 'The workflow could not be saved.');
@@ -1328,13 +1769,18 @@ export function createPipelineDefinitionService(
           {
             op: 'upsert',
             definitionId: written.definitionId,
+            ...(params.definitionId !== null &&
+              replay?.ownerKey &&
+              ownerKeyed() && { ownerKey: replay.ownerKey }),
             ...(create && { replayKey: create.createId }),
           },
           signal,
         );
         const writtenChecksum =
           written.checksum ?? pipelineDefinitionChecksum(written.text);
-        const finish = async (): Promise<PipelineDefinition> => {
+        const finish = async (
+          attemptSignal: AbortSignal,
+        ): Promise<PipelineDefinition> => {
           if (enabled !== undefined) {
             const outcome = await recordCommittedEnablement(
               writer,
@@ -1344,7 +1790,8 @@ export function createPipelineDefinitionService(
                 enabled,
                 checksum: writtenChecksum,
               },
-              signal,
+              replay?.ownerKey,
+              attemptSignal,
               params.scope,
             );
             if (outcome === 'drifted') {
@@ -1361,13 +1808,19 @@ export function createPipelineDefinitionService(
               );
             }
           }
-          return definitionFrom(written, params.scope);
+          return definitionFrom(
+            written,
+            params.scope,
+            enabled === undefined ? disabled : undefined,
+          );
         };
         const generation = enablementGeneration(written.definitionId);
         // The document is saved: every failure from here leaves a retry that
         // finishes enablement on it, unless a later enabled state, recorded
         // under this lock, superseded it.
-        const attempt = async (): Promise<PipelineDefinition> => {
+        const attempt = async (
+          attemptSignal: AbortSignal,
+        ): Promise<PipelineDefinition> => {
           if (
             enabled !== undefined &&
             enablementGeneration(written.definitionId) !== generation
@@ -1385,7 +1838,7 @@ export function createPipelineDefinitionService(
             );
           }
           try {
-            return await finish();
+            return await finish(attemptSignal);
           } catch (error) {
             if (
               error instanceof CanopyOperationError &&
@@ -1399,7 +1852,10 @@ export function createPipelineDefinitionService(
               message,
               new PipelineDefinitionResumableWrite(
                 message,
-                () => withDefinitionLock(written.definitionId, attempt),
+                (retrySignal) =>
+                  withDefinitionLock(written.definitionId, () =>
+                    attempt(retrySignal),
+                  ),
                 {
                   definitionId: written.definitionId,
                   revision: written.revision,
@@ -1413,29 +1869,58 @@ export function createPipelineDefinitionService(
             );
           }
         };
-        return attempt();
+        return attempt(signal);
       });
     },
 
-    async delete(params, signal): Promise<PipelineDefinitionDeleteResult> {
+    async delete(
+      params,
+      signal,
+      caller,
+      replay,
+    ): Promise<PipelineDefinitionDeleteResult> {
+      if (params.unlisted !== undefined)
+        return removeUnlisted(
+          params.definitionId,
+          params.expectedRevision,
+          params.unlisted.contentSha256,
+          replay?.ownerKey,
+          signal,
+          caller,
+        );
       const writer = writerFor(params.definitionId);
       const remove = async (): Promise<PipelineDefinitionDeleteResult> => {
         const write = {
           op: 'delete',
           definitionId: params.definitionId,
         } as const;
-        await beforeOwnerCommit(write, write, {}, signal);
+        // Keyed like an edit, so the owner ties this delete's effects to the
+        // write it sent (CAN-7524).
+        const ownerChecked = await beforeOwnerCommit(
+          write,
+          replay?.ownerKey !== undefined && ownerKeyed()
+            ? { ...write, ownerKey: replay.ownerKey }
+            : write,
+          {},
+          signal,
+          caller,
+        );
         let revision: number;
         try {
           revision = await writer.delete(
             params.definitionId,
             params.expectedRevision,
-            { scope: {}, signal },
+            checkedBy({ scope: {}, signal }, ownerChecked),
           );
         } catch (error) {
           throw toOperationError(error, 'The workflow could not be deleted.');
         }
-        await afterOwnerCommit(write, signal);
+        await afterOwnerCommit(
+          replay?.ownerKey && ownerKeyed()
+            ? { ...write, ownerKey: replay.ownerKey }
+            : write,
+          signal,
+        );
         return { definitionId: params.definitionId, deleted: true, revision };
       };
       // With an owner, a delete and its effects take the definition's lock.
@@ -1446,14 +1931,24 @@ export function createPipelineDefinitionService(
       params,
       signal,
       replay,
+      caller,
     ): Promise<PipelineDefinitionDuplicateResult> {
       const writer = writerFor(null);
-      const origin = await read(
-        params.sourceDefinitionId,
-        params.scope,
-        signal,
-        undefined,
-      );
+      // A source no port here can read, such as a curated, shared or project
+      // definition on the daemon, is read once by the owner, in its check.
+      const fromOwner =
+        owner !== undefined &&
+        !pipelineDefinitionSourcesForId(params.sourceDefinitionId).some(
+          (source) => portFor(source) !== undefined,
+        );
+      const origin = fromOwner
+        ? await ownerCopySource(params.sourceDefinitionId, params.scope, signal)
+        : await read(
+            params.sourceDefinitionId,
+            params.scope,
+            signal,
+            undefined,
+          );
       if (
         params.expectedChecksum !== undefined &&
         (origin.checksum ?? pipelineDefinitionChecksum(origin.text)) !==
@@ -1497,13 +1992,36 @@ export function createPipelineDefinitionService(
         definitionId: origin.definitionId,
       };
       const context = { scope: params.scope, signal };
+      // An owner that pins package-installed copies (CAN-7590) answers a
+      // source's pin in its check; the copy then holds the source's bytes.
+      const pinsCopies = !fromOwner && owner?.servesCopyPins?.() === true;
+      const withPin = (
+        pinned: PipelineDefinitionPin | undefined,
+      ): PipelineDefinitionWriteContext =>
+        pinned ? { ...context, pinned } : context;
+      let sourcePin: PipelineDefinitionPin | undefined;
+      if (replay && pinsCopies && owner)
+        try {
+          sourcePin = (
+            await owner.precheck(
+              { op: 'duplicate', definitionId: null, origin: copyOrigin },
+              params.scope,
+              signal,
+            )
+          )?.pinned;
+        } catch (error) {
+          throw toOperationError(
+            error,
+            'The app could not check this workflow change.',
+          );
+        }
       // A resend is answered only with exactly the bytes its copy holds.
       let copiedText = text;
       if (replay && writer.copiedText)
         try {
           copiedText = await writer.copiedText(
             { origin: copyOrigin, text },
-            context,
+            withPin(sourcePin),
           );
         } catch (error) {
           throw toOperationError(error, 'The workflow could not be read.');
@@ -1520,15 +2038,49 @@ export function createPipelineDefinitionService(
             replay,
             { ...fields, text: copiedText },
             signal,
-            copiedText === text ? undefined : text,
+            // A package-installed copy holds its source's own bytes; a source
+            // whose pin is gone since leaves them its plain copy's.
+            pinsCopies ? [text, origin.text] : [text],
           );
           // A matched copy can lack what a crash left unwritten after its
-          // document; it is finished, then answered as it is now stored.
+          // document; it is finished, then answered as it is now stored. The
+          // owner finishes its side first, for a copy the app sent under its
+          // key, and answers the pin its record holds now (CAN-7590).
+          let copyPin: PipelineDefinitionPin | undefined;
+          if (
+            replayed &&
+            pinsCopies &&
+            owner?.finishCopy &&
+            replay?.ownerKey !== undefined
+          )
+            try {
+              copyPin = (
+                await owner.finishCopy(
+                  {
+                    op: 'duplicate',
+                    definitionId: replayed.definitionId,
+                    origin: copyOrigin,
+                    replayKey: replay.createId,
+                    ownerKey: replay.ownerKey,
+                  },
+                  signal,
+                )
+              ).pinned;
+            } catch (error) {
+              throw toOperationError(
+                error,
+                'The workflow copy could not be finished.',
+              );
+            }
           if (replayed && writer.finishCopy) {
             try {
               await writer.finishCopy(
-                { definitionId: replayed.definitionId, origin: copyOrigin },
-                context,
+                {
+                  definitionId: replayed.definitionId,
+                  origin: copyOrigin,
+                  expectedRevision: replayed.revision,
+                },
+                withPin(copyPin),
               );
             } catch (error) {
               throw toOperationError(
@@ -1548,13 +2100,40 @@ export function createPipelineDefinitionService(
             await afterOwnerCommit(copied, signal);
             return replayed;
           }
-          await beforeOwnerCommit(
-            { ...copied, definitionId: null },
+          const keyed =
             replay?.ownerKey !== undefined && ownerKeyed()
               ? { ...copied, ownerKey: replay.ownerKey }
-              : copied,
+              : copied;
+          // With no owner that pins copies, a package-installed source's copy
+          // can't be made whole, so it is refused before anything is written.
+          if (
+            !pinsCopies &&
+            !fromOwner &&
+            options.packageInstalls &&
+            (copyOrigin.source === 'user' || copyOrigin.source === 'bundled')
+          ) {
+            const presence = await options.packageInstalls(
+              copyOrigin.definitionId,
+            );
+            if (presence !== 'none')
+              throw pipelineDefinitionError(
+                'core.pipeline.sourceUnavailable',
+                presence === 'installed'
+                  ? 'This workflow was installed from a package, so only an up-to-date desktop app can copy it. Open or update the desktop app, then copy it again.'
+                  : "This workflow's install state couldn't be read, so it wasn't copied. Open the desktop app and try again.",
+              );
+          }
+          let pinned: PipelineDefinitionPin | undefined;
+          const ownerChecked = await beforeOwnerCommit(
+            { ...copied, definitionId: null },
+            keyed,
             params.scope,
             signal,
+            caller,
+            fromOwner ? true : undefined,
+            (answer) => {
+              pinned = answer?.pinned;
+            },
           );
           let created: PipelineDefinitionSourceDocument;
           try {
@@ -1565,9 +2144,17 @@ export function createPipelineDefinitionService(
                 ...fields,
                 pipeline,
               },
-              context,
+              {
+                ...checkedBy(context, ownerChecked),
+                ...(pinned && { pinned }),
+              },
             );
           } catch (error) {
+            // What the owner recorded before the commit is taken back before
+            // the refusal answers (CAN-7590). A rollback the owner can't make
+            // is left to the reconcile pass below.
+            if (pinsCopies && owner?.rollbackCopy)
+              await owner.rollbackCopy(keyed, signal).catch(() => undefined);
             // The owner's receipts for the copy are orphans now; the pass
             // runs once this write is out of the way.
             if (owner) void reconcileOwner(new AbortController().signal);
@@ -1592,9 +2179,12 @@ export function createPipelineDefinitionService(
       params,
       signal,
       replay,
+      caller,
     ): Promise<PipelineDefinitionImportResult> {
       const named = params.definitionId ?? null;
-      writerFor(named);
+      // A remote stores its own install, so only a prepared one needs this
+      // host's writer.
+      assertUserWritable(named);
       const source = pipelineDefinitionRemoteSourceForId(
         params.remoteDefinitionId,
       );
@@ -1618,7 +2208,28 @@ export function createPipelineDefinitionService(
         expectedRemoteVersion: params.expectedRemoteVersion,
       };
       let readRemote: () => Promise<PipelineDefinitionRemote | null>;
-      if (source === 'publicShare' || source === 'package') {
+      const prepared = params.prepared;
+      if (prepared !== undefined) {
+        // Only a core that commits for an owner installs what the owner read
+        // (CAN-7524); a host with its own readers reads the remote itself.
+        if (!owner)
+          throw new CanopyOperationError({
+            kind: 'invalid_argument',
+            message: 'This host reads workflow remotes itself.',
+            retry: { kind: 'never' },
+          });
+        // A curated copy keeps its catalog origin; no other copy has one.
+        if ((source === 'curated') !== (prepared.curatedOrigin !== undefined))
+          throw new CanopyOperationError({
+            kind: 'invalid_argument',
+            message:
+              'Only a curated workflow install carries its curated origin.',
+            retry: { kind: 'never' },
+          });
+        const remote = preparedRemote(prepared, writerFor(named));
+        readRemote = (): Promise<PipelineDefinitionRemote | null> =>
+          Promise.resolve(remote);
+      } else if (source === 'publicShare' || source === 'package') {
         const reader = options.remotes?.find(
           (candidate) => candidate.source === source,
         );
@@ -1685,7 +2296,7 @@ export function createPipelineDefinitionService(
         } catch (error) {
           throw toOperationError(error, 'The workflow could not be read.');
         }
-        writerFor(replaced);
+        assertUserWritable(replaced);
       }
       if (source === 'curated') {
         // The rule the catalog applied at publication: packaged `project/`
@@ -1715,7 +2326,9 @@ export function createPipelineDefinitionService(
       const pipeline = validation.pipeline;
       const installed = remote;
       const definitionId =
-        replaced ?? (options.createDefinitionId ?? randomUUID)();
+        replaced ??
+        prepared?.createId ??
+        (options.createDefinitionId ?? randomUUID)();
       // Inside the owner's write gate, so a reconcile never runs while an
       // import's owner is recorded and not yet committed.
       return withWriteLock(replaced, async () => {
@@ -1730,7 +2343,7 @@ export function createPipelineDefinitionService(
           ...(replay?.ownerKey !== undefined &&
             replaced === null && { ownerKey: replay.ownerKey }),
         } as const;
-        await beforeOwnerRecord(imported, signal);
+        await beforeOwnerRecord(imported, signal, caller);
         let written: PipelineDefinitionSourceDocument;
         try {
           written = await installed.install(
@@ -1743,7 +2356,13 @@ export function createPipelineDefinitionService(
               text,
               pipeline,
             },
-            context,
+            // A prepared import comes only from the owner, which checked the
+            // install's context as it read and prepared it, so an authorized
+            // update of an organization's copy isn't refused as an
+            // unchecked write (CAN-9910).
+            prepared !== undefined
+              ? { ...context, ownerChecked: true }
+              : context,
           );
         } catch (error) {
           throw toOperationError(error, 'The workflow could not be installed.');
@@ -1763,8 +2382,13 @@ export function createPipelineDefinitionService(
       });
     },
 
-    async setEnabled(params): Promise<PipelineDefinitionSetEnabledResult> {
-      const setEnabled = options.setDefinitionEnabled;
+    async setEnabled(
+      params,
+      signal,
+      replay,
+    ): Promise<PipelineDefinitionSetEnabledResult> {
+      // With no owner to ask, nothing changes.
+      const setEnabled = enablementWriter(replay?.ownerKey, signal);
       if (!setEnabled)
         throw pipelineDefinitionError(
           'core.pipeline.sourceUnavailable',
@@ -1788,7 +2412,7 @@ export function createPipelineDefinitionService(
       return { definitionId: params.definitionId, enabled: params.enabled };
     },
 
-    async setRemoteLink(params, signal): Promise<PipelineDefinition> {
+    async setRemoteLink(params, signal, caller): Promise<PipelineDefinition> {
       const writer = writerFor(params.definitionId);
       const setRemoteLink = writer.setRemoteLink?.bind(writer);
       if (!setRemoteLink)
@@ -1798,6 +2422,11 @@ export function createPipelineDefinitionService(
         );
       // Under the definition's lock, so it lands in order with its writes.
       return withDefinitionLock(params.definitionId, async () => {
+        const ownerChecked = await remoteLinkChecked(
+          { op: 'remoteSet', definitionId: params.definitionId },
+          signal,
+          caller,
+        );
         // The answer carries no share link, so it is built before the write:
         // once the link commits nothing can fail and free the key for a
         // retry that would write a stale link over a newer one.
@@ -1806,10 +2435,11 @@ export function createPipelineDefinitionService(
           params.scope,
         );
         try {
-          await setRemoteLink(params.definitionId, params.remote, {
-            scope: params.scope,
-            signal,
-          });
+          await setRemoteLink(
+            params.definitionId,
+            params.remote,
+            checkedBy({ scope: params.scope, signal }, ownerChecked),
+          );
         } catch (error) {
           throw toOperationError(error, 'The share link could not be saved.');
         }
@@ -1820,6 +2450,7 @@ export function createPipelineDefinitionService(
     async clearRemoteLinks(
       params,
       signal,
+      caller,
     ): Promise<PipelineDefinitionRemoteClearResult> {
       const writer = writerFor(null);
       const clearRemoteLinks = writer.clearRemoteLinks?.bind(writer);
@@ -1828,19 +2459,24 @@ export function createPipelineDefinitionService(
           'core.pipeline.sourceUnavailable',
           'This host cannot record share links.',
         );
+      const ownerChecked = await remoteLinkChecked(
+        { op: 'remoteClear', definitionId: null, remoteId: params.remoteId },
+        signal,
+        caller,
+      );
       try {
         return {
-          cleared: await clearRemoteLinks(params.remoteId, {
-            scope: params.scope,
-            signal,
-          }),
+          cleared: await clearRemoteLinks(
+            params.remoteId,
+            checkedBy({ scope: params.scope, signal }, ownerChecked),
+          ),
         };
       } catch (error) {
         throw toOperationError(error, 'The share links could not be cleared.');
       }
     },
 
-    async resumeEnablement(pending, signal, scope): Promise<void> {
+    async resumeEnablement(pending, replay, signal, scope): Promise<void> {
       const writer = writerFor(pending.definitionId);
       // Taken before waiting for the lock: an enabled state recorded while
       // this waits supersedes it.
@@ -1851,7 +2487,13 @@ export function createPipelineDefinitionService(
             'core.pipeline.revisionConflict',
             `The workflow's enabled state changed since this write: ${pending.definitionId}`,
           );
-        await recordCommittedEnablement(writer, pending, signal, scope);
+        await recordCommittedEnablement(
+          writer,
+          pending,
+          replay?.ownerKey,
+          signal,
+          scope,
+        );
       });
     },
 

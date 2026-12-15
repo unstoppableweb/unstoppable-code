@@ -1,17 +1,5 @@
 import { z } from 'zod';
-import {
-  CanopyQueryRequestMetadataSchema,
-  CanopyRequestMetadataSchema,
-} from '../../common';
-import {
-  defineCanopyInstruction,
-  defineCanopyInstructionRegistry,
-  defineCanopyQuery,
-  defineCanopyQueryRegistry,
-} from '../../definitions';
-import { CanopyErrorPayloadSchema } from '../../errors';
 import { boundedRecord } from '../../bounded-record';
-import { inherentOperationErrorSchema } from '../shared';
 import { isSyntacticallyValidModelId } from '../../../models/model-id';
 
 // ---------------------------------------------------------------------------
@@ -132,54 +120,3 @@ export const CORE_MODEL_HARNESS_OVERRIDES_ERROR_CODES = [
 ] as const;
 export type CoreModelHarnessOverridesErrorCode =
   (typeof CORE_MODEL_HARNESS_OVERRIDES_ERROR_CODES)[number];
-
-const replaceError = CanopyErrorPayloadSchema.extend({
-  code: z.enum(CORE_MODEL_HARNESS_OVERRIDES_ERROR_CODES).optional(),
-  retry: z.strictObject({ kind: z.literal('never') }),
-});
-
-export const CORE_MODEL_HARNESS_OVERRIDES_QUERY_DEFINITIONS =
-  defineCanopyQueryRegistry('core', {
-    // Reads the file and writes nothing; a damaged file reads as empty with
-    // `cleanup`, and the next replace sets it aside.
-    'core.model.harnessOverrides.get': defineCanopyQuery({
-      plane: 'core',
-      domain: 'model',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: [CORE_MODEL_HARNESS_OVERRIDES_GRANT],
-      params: z.strictObject({
-        _meta: CanopyQueryRequestMetadataSchema.optional(),
-      }),
-      result: CoreModelHarnessOverridesGetResultSchema,
-      error: inherentOperationErrorSchema([
-        'core.model.harnessOverrides.unreadable',
-      ]),
-    }),
-  });
-
-export const CORE_MODEL_HARNESS_OVERRIDES_INSTRUCTION_DEFINITIONS =
-  defineCanopyInstructionRegistry('core', {
-    // Compare-and-swap: a lost reply is never replayed; the caller reads the
-    // file again and its hash tells whether the write landed.
-    'core.model.harnessOverrides.replace': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'model',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'none',
-      requiredGrants: [CORE_MODEL_HARNESS_OVERRIDES_GRANT],
-      params: CoreModelHarnessOverridesReplaceParamsSchema.extend({
-        _meta: CanopyRequestMetadataSchema.optional(),
-      }),
-      result: CoreModelHarnessOverridesReplaceResultSchema,
-      error: replaceError,
-    }),
-  });
-
-/** Every operation the daemon serves for model harness overrides. */
-export const CORE_MODEL_HARNESS_OVERRIDES_OPERATIONS: readonly string[] = [
-  ...Object.keys(CORE_MODEL_HARNESS_OVERRIDES_QUERY_DEFINITIONS),
-  ...Object.keys(CORE_MODEL_HARNESS_OVERRIDES_INSTRUCTION_DEFINITIONS),
-];

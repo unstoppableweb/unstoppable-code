@@ -25,7 +25,7 @@
 import {
   SLACK_INTEREST_RELEVANCE_MIN_SCORE,
   SLACK_INTEREST_TRIAGE_MAX,
-} from '@canopy/protocol/canopy-core';
+} from '@canopy/protocol/canopy-core/core/slack/interest-profile';
 
 /** How long the worker waits for relevance scores, reaching included. */
 export const RELEVANCE_WINDOW_MS = 15_000;

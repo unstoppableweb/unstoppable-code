@@ -44,6 +44,7 @@ export interface HostBridge {
 }
 
 interface BridgeRecord {
+  supportsCodexPersistentEffort: boolean;
   controllerDeviceId: string;
   controllerKind: DeviceKind;
   /** Owns the edit holds this bridge's session takes, across its windows (CAN-8548). */
@@ -263,6 +264,12 @@ export function remoteBridgeCommitGuard(sender: {
     bridgesByWebContentsId.get(id) === record && record.isAuthorized();
 }
 
+/** Local windows have no bridge and don't need to negotiate. */
+export function remoteBridgeHasLegacyEffort(sender: { id: number }): boolean {
+  const bridge = bridgesByWebContentsId.get(sender.id);
+  return bridge !== undefined && !bridge.supportsCodexPersistentEffort;
+}
+
 /** The edit hold owner of a bridge sender's session, if any (CAN-8548). */
 export function remoteBridgeHoldOwner(sender: {
   id: number;
@@ -339,6 +346,7 @@ export async function createBridgeWindow(options: {
   holdOwner: string;
   /** Whether the owning session's controller is a full-control desktop. */
   fullControl?: boolean;
+  supportsCodexPersistentEffort: boolean;
 }): Promise<HostBridge> {
   installIpcListeners();
   const window = new BrowserWindow({
@@ -397,6 +405,7 @@ export async function createBridgeWindow(options: {
     oneWindow: options.oneWindow,
     readsSendRefusal: options.readsSendRefusal,
     fullControl: options.fullControl === true,
+    supportsCodexPersistentEffort: options.supportsCodexPersistentEffort,
     onReady: () => markReady(),
     onResult: (message) => {
       if (!isRecord(message) || typeof message.id !== 'number') return;

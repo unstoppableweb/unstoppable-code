@@ -16,6 +16,7 @@ import {
   CustomizeEntryWorksWith,
   Button,
   CapabilityDetailLayout,
+  ComponentSection,
   CustomizePublisher,
   CustomizeRowSplitButton,
   CustomizeEntryLogo,
@@ -111,6 +112,18 @@ function LayoutPartsPage(): JSX.Element {
           </DetailFact>
         ),
       }}
+      accounts={
+        <ComponentSection
+          title="Accounts"
+          action={
+            <Button variant="secondary" size="compact" onClick={noop}>
+              Add account
+            </Button>
+          }
+        >
+          <p className="text-s fg-secondary">work@example.com, Connected.</p>
+        </ComponentSection>
+      }
       worksWith={
         <PluginWorksWith
           rows={[
@@ -462,7 +475,7 @@ const LAB_AUTOMATION: UnifiedPluginEntry = {
   origin: 'installed-standalone',
   name: 'Morning triage',
   description: 'Scheduled · Ask App Advisor to sort new issues',
-  typeLabel: 'Automation',
+  typeLabel: 'Workflow',
   sourceLabel: 'Local',
   ref: { type: 'automation', activityId: 'lab' },
 };
@@ -778,10 +791,10 @@ export function CustomizeDetailPagesSpecimen(): JSX.Element {
               <WorkflowPage />
             </DetailEntityTypeProvider>
           </SpecimenCell>
-          <SpecimenCell label="Automation, local (update, toggle error)" wide>
+          <SpecimenCell label="Workflow, local (update, toggle error)" wide>
             <LocalAutomationPage />
           </SpecimenCell>
-          <SpecimenCell label="Automation, shared" wide>
+          <SpecimenCell label="Workflow, shared" wide>
             <SharedAutomationPage />
           </SpecimenCell>
           <SpecimenCell label="Model preset, local" wide>

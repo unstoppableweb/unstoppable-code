@@ -1,3 +1,4 @@
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
 import type { ChildPipelineAuthorization } from './child-pipeline-resolver';
 import {
@@ -109,6 +110,7 @@ export interface RunJobOptions {
   initiationSource?: UsageInitiationSource;
   initiator?: PipelineExecutionInitiator;
   agentOrigin?: PipelineAgentChatAddress;
+  botModeOrigins?: StoredBotModeOrigins;
   executionContext?: string;
   childPipelineAuthorizations?: readonly ChildPipelineAuthorization[];
   allowUnverifiedForegroundChildren?: boolean;
@@ -618,6 +620,7 @@ async function executeJobAttempt(
         initiationSource: options.initiationSource,
         initiator: options.initiator,
         agentOrigin: options.agentOrigin,
+        botModeOrigins: options.botModeOrigins,
         ...(options.childPipelineAuthorizations === undefined
           ? {}
           : {

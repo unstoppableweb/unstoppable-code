@@ -248,7 +248,14 @@ const WEB_SETTINGS_HOST: SettingsUiHost = {
   useDownloadFile: useWebDownloadFile,
   // The server still gates Cloud chats' API keys section on its own flag.
   providerApiKeys: true,
+  // The web app and its server deploy together, so the server always keeps
+  // gateway lists (`ai-gateway-list-v1`).
+  useMultipleAiGateways: useWebMultipleAiGateways,
 };
+
+function useWebMultipleAiGateways(): boolean {
+  return true;
+}
 
 export function WebSettingsHostProvider({
   children,

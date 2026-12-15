@@ -808,8 +808,6 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   claudeModsDisabled: boolean;
   /** User-authored approval rules that apply across every workspace ("global" scope). */
   globalApprovalRules: ApprovalRule[];
-  /** Whether the user has dismissed the one-time upgrade notice introducing the tool-approval system. */
-  approvalsUpgradeNoticeDismissed: boolean;
   /**
    * Onboarding tips the user dismissed, with when (CAN-4904). A tip listed
    * here stays hidden until "Show tips again" in Settings clears the record.

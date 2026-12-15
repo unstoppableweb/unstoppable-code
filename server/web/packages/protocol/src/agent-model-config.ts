@@ -1,5 +1,9 @@
 import { isCodexSpeed, type CodexSpeed } from './automations';
-import { isThinkingLevel, type ThinkingLevel } from './thinking';
+import {
+  isThinkingLevel,
+  type StandardThinkingLevel,
+  type ThinkingLevel,
+} from './thinking';
 
 /** What a person chooses; resolved per model and route at thread start. */
 export type CodexContextWindowSetting =
@@ -55,8 +59,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+export type StandardAgentModelConfig = AgentModelConfig & {
+  thinkingLevel?: StandardThinkingLevel;
+};
 export function normalizeAgentModelConfig(
   value: unknown,
+): StandardAgentModelConfig | undefined;
+export function normalizeAgentModelConfig(
+  value: unknown,
+  context: 'chat',
+): AgentModelConfig | undefined;
+export function normalizeAgentModelConfig(
+  value: unknown,
+  context?: 'chat',
 ): AgentModelConfig | undefined {
   if (!isRecord(value)) {
     return undefined;
@@ -65,7 +80,8 @@ export function normalizeAgentModelConfig(
   const config: AgentModelConfig = {};
   if (
     typeof value.thinkingLevel === 'string' &&
-    isThinkingLevel(value.thinkingLevel)
+    (isThinkingLevel(value.thinkingLevel) ||
+      (context === 'chat' && value.thinkingLevel === 'persistent'))
   ) {
     config.thinkingLevel = value.thinkingLevel;
   }

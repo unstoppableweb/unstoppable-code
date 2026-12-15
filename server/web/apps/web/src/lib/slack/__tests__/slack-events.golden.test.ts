@@ -1247,6 +1247,24 @@ describe('thread follow-ups', () => {
     expect(handled().every((line) => line.level === 'info')).toBe(true);
   });
 
+  it('CAN-10212: a reply that mentions the bot twice records one row and publishes one job; its `message` copy and a retry add nothing', async () => {
+    const twice = `<@${BOT_USER}> first ask\n<@${BOT_USER}> second ask`;
+    const asMention = mention(
+      { ts: REPLY_TS, thread_ts: ROOT_TS, text: twice },
+      { event_id: 'Ev0PV52K23' },
+    );
+    await send(slackRequest(asMention));
+    await send(slackRequest(threadReply({ text: twice })));
+    await send(slackRequest(asMention));
+    expect(events.rows).toHaveLength(1);
+    expect(jobs).toHaveLength(1);
+    expect(handled().map((line) => line.outcome)).toEqual([
+      'published',
+      'ignored:mentions_bot',
+      'duplicate',
+    ]);
+  });
+
   it('drops a thread reply that mentions the bot; the same message as app_mention is recorded once', async () => {
     await send(slackRequest(threadReply({ text: `<@${BOT_USER}> ${TEXT}` })));
     expect(routeReads).toEqual([]);

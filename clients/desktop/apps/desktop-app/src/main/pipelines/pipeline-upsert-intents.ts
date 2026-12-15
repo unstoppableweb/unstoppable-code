@@ -14,7 +14,10 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { CorePipelineDefinitionReplayControls } from '@canopy/core-runtime/node/pipeline';
+import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
 import {
   isPreferencesEnablementChainUnbroken,
   type ExpectedEnablementGeneration,
@@ -22,6 +25,7 @@ import {
 } from '@canopy/core-runtime/node/preferences';
 import {
   inspectStoredPipelineDocument,
+  readStoredPipelineDocument,
   removeUnlistedStoredPipelineDocument,
   restoreStoredPipelineDocumentBytesIfRevision,
   type StoredPipelineDocumentState,
@@ -32,6 +36,7 @@ import {
   serializeWorkspaceContext,
 } from '@canopy/protocol/workspace-context';
 import { peekDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
+import type * as Dispatch from '../canopy-runtime/pipeline-definition-dispatch';
 import {
   createDirectoryDurably,
   syncDirectory,
@@ -130,16 +135,26 @@ export interface PipelineUpsertIntentStoreDependencies {
   readonly dataDir: () => string;
   readonly storage: () => WorkflowSealedStorage;
   readonly inspectDocument: (id: string) => StoredPipelineDocumentState;
+  /**
+   * `idempotencyKey` keys the write where the daemon holds the definitions
+   * (CAN-7524), so a retried recovery is answered with what the first wrote.
+   */
   readonly restoreDocumentBytes: (
     id: string,
     expectedRevision: number,
     expectedInterruptedSha256: string,
     previousBytes: string,
-  ) => StoredPipelineWriteResult<{ readonly restored: boolean }>;
+    idempotencyKey: string,
+  ) =>
+    | StoredPipelineWriteResult<{ readonly restored: boolean }>
+    | Promise<StoredPipelineWriteResult<{ readonly restored: boolean }>>;
   readonly removeUnlistedDocument: (
     id: string,
     expectedSha256: string,
-  ) => StoredPipelineWriteResult<{ readonly removed: boolean }>;
+    idempotencyKey: string,
+  ) =>
+    | StoredPipelineWriteResult<{ readonly removed: boolean }>
+    | Promise<StoredPipelineWriteResult<{ readonly removed: boolean }>>;
   readonly confirmOwner: (
     pipelineId: string,
     owner: string,
@@ -293,7 +308,64 @@ export interface PipelineUpsertIntentStore {
   } | null>;
 }
 
+// The dispatch imports this module, so its helpers load on first use.
+const dispatch = (): Promise<typeof Dispatch> =>
+  import('../canopy-runtime/pipeline-definition-dispatch');
+
+/**
+ * Where the daemon holds the definitions (CAN-7524), an interrupted edit's
+ * previous bytes go back through it: a keyed upsert at the base revision, sent
+ * only while the stored document is still the interrupted one. The revision
+ * moves on by one, unlike the store's in-place restore. Any other state
+ * restores nothing, as in process; a refusal keeps the intent.
+ */
+async function restoreDocumentBytesThroughDaemon(
+  id: string,
+  expectedRevision: number,
+  expectedInterruptedSha256: string,
+  previousBytes: string,
+  idempotencyKey: string,
+): Promise<StoredPipelineWriteResult<{ readonly restored: boolean }>> {
+  const read = readStoredPipelineDocument(id);
+  if (read.kind === 'unreadable')
+    return { ok: false, reason: 'io', message: read.message };
+  if (
+    read.kind !== 'found' ||
+    read.source !== 'user' ||
+    (read.entry.revision ?? 0) !== expectedRevision ||
+    read.rawContent === previousBytes ||
+    sha256HexOf(read.rawContent) !== expectedInterruptedSha256
+  )
+    return { ok: true, value: { restored: false } };
+  const written = await (
+    await dispatch()
+  ).restoreRecoveredPipelineDefinition(
+    id,
+    {
+      name: read.entry.name,
+      description: read.entry.description,
+      icon: read.entry.icon,
+      rawContent: previousBytes,
+    },
+    expectedRevision,
+    idempotencyKey,
+  );
+  return written.ok ? { ok: true, value: { restored: true } } : written;
+}
+
+/** The recovery's keyed write, one per intent and step (CAN-7524). */
+function recoveryWriteKey(
+  callerKey: string,
+  step: 'restore' | 'unlisted',
+): string {
+  return sha256HexOf(`pipeline-upsert-intent-recovery:${step}:${callerKey}`);
+}
+
 function defaultDependencies(): PipelineUpsertIntentStoreDependencies {
+  const daemonOwned = isDaemonPipelineDefinitionOwner(
+    hostOperatingSystem(),
+    STORAGE_OWNERSHIP,
+  );
   return {
     intentsDir: () => getPipelineUpsertIntentsDir(),
     dataDir: () => getDataDir(),
@@ -304,22 +376,44 @@ function defaultDependencies(): PipelineUpsertIntentStoreDependencies {
       expectedRevision,
       interruptedSha,
       previousBytes,
+      idempotencyKey,
     ) =>
-      restoreStoredPipelineDocumentBytesIfRevision(
-        id,
-        expectedRevision,
-        interruptedSha,
-        previousBytes,
-      ),
-    removeUnlistedDocument: (id, expectedSha) =>
-      removeUnlistedStoredPipelineDocument(id, expectedSha),
+      daemonOwned
+        ? restoreDocumentBytesThroughDaemon(
+            id,
+            expectedRevision,
+            interruptedSha,
+            previousBytes,
+            idempotencyKey,
+          )
+        : restoreStoredPipelineDocumentBytesIfRevision(
+            id,
+            expectedRevision,
+            interruptedSha,
+            previousBytes,
+          ),
+    removeUnlistedDocument: (id, expectedSha, idempotencyKey) =>
+      daemonOwned
+        ? dispatch().then((loaded) =>
+            loaded.removeRecoveredUnlistedDefinition(
+              id,
+              expectedSha,
+              idempotencyKey,
+            ),
+          )
+        : removeUnlistedStoredPipelineDocument(id, expectedSha),
     confirmOwner: (id, owner) =>
       confirmCommittedUserPipelineOwnerDurable(id, owner),
     readPreferencesSnapshot: () => readPreferencesEnablementSnapshot(),
     applyEnabledIfUnbroken: (id, enabled, expected) =>
       recordPipelineEnabledIfUnbroken(id, enabled, expected),
+    // Main keeps no durable receipts where the daemon holds the definitions
+    // (CAN-7524), so a recovered receipt can't be published there: the
+    // intent stays, unresolved, rather than recording one that is lost.
     replays: () =>
-      peekDesktopCanopyRuntime()?.pipelineDefinitionReplays ?? null,
+      daemonOwned
+        ? null
+        : (peekDesktopCanopyRuntime()?.pipelineDefinitionReplays ?? null),
     registry: () => getWorkflowChatRegistry(),
   };
 }
@@ -772,11 +866,12 @@ export function createPipelineUpsertIntentStore(
     ) {
       let restoredPreviousBytes = false;
       if (intent.previousBytes !== null) {
-        const restored = deps.restoreDocumentBytes(
+        const restored = await deps.restoreDocumentBytes(
           intent.definitionId,
           intent.baseRevision,
           intent.contentSha256,
           intent.previousBytes,
+          recoveryWriteKey(callerKey, 'restore'),
         );
         if (!restored.ok) {
           return {
@@ -803,9 +898,10 @@ export function createPipelineUpsertIntentStore(
     }
 
     if (intent.kind === 'create' && stored.kind === 'unlisted') {
-      const removed = deps.removeUnlistedDocument(
+      const removed = await deps.removeUnlistedDocument(
         intent.definitionId,
         intent.contentSha256,
+        recoveryWriteKey(callerKey, 'unlisted'),
       );
       if (!removed.ok) {
         return {
@@ -921,7 +1017,13 @@ export function createPipelineUpsertIntentStore(
     const outcomes: PipelineUpsertRecoveryOutcome[] = [];
     for (const key of keys) {
       const outcome = await recoverIntent(key);
-      if (outcome !== null) outcomes.push(outcome);
+      if (outcome === null) continue;
+      if (outcome.kind === 'unresolved')
+        logMainProcessWarn(
+          '[pipelines] Workflow save intent kept for the next recovery',
+          { callerKey: outcome.callerKey, reason: outcome.reason },
+        );
+      outcomes.push(outcome);
     }
     return outcomes;
   }

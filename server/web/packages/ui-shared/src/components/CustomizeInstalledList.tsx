@@ -1,18 +1,17 @@
 import { Fragment, type JSX, type KeyboardEvent, type ReactNode } from 'react';
-import type { UnifiedPluginEntry } from '../lib/unified-plugin-entry';
 import {
   CUSTOMIZE_ROW_GRID_CLASS,
   gridRowNeighbor,
 } from '../lib/customize-grid';
 import { Button } from '../primitives/Button';
 
-export interface CustomizeInstalledListProps {
+export interface CustomizeInstalledListProps<Entry extends { id: string }> {
   readonly sectionId: string;
-  readonly entries: readonly UnifiedPluginEntry[];
+  readonly entries: readonly Entry[];
   /** Collapsed preview size; omitted shows every entry. */
   readonly previewLimit?: number;
   readonly onShowAll?: () => void;
-  readonly renderRow: (entry: UnifiedPluginEntry) => ReactNode;
+  readonly renderRow: (entry: Entry) => ReactNode;
 }
 
 function moveFocus(event: KeyboardEvent<HTMLUListElement>): void {
@@ -31,13 +30,13 @@ function moveFocus(event: KeyboardEvent<HTMLUListElement>): void {
 }
 
 /** Rows of one headed section, with an optional Show all preview. */
-export function CustomizeInstalledList({
+export function CustomizeInstalledList<Entry extends { id: string }>({
   sectionId,
   entries,
   previewLimit,
   onShowAll,
   renderRow,
-}: CustomizeInstalledListProps): JSX.Element {
+}: CustomizeInstalledListProps<Entry>): JSX.Element {
   const collapsed =
     previewLimit !== undefined &&
     onShowAll !== undefined &&

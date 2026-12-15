@@ -17,8 +17,6 @@ import { Prisma } from '../../../generated/client';
 import { getActiveAiGatewayModelCatalog } from '@/lib/ai-gateway-models/catalog-service';
 import { creditsFromUsd } from '@/lib/billing/ledger-service';
 import { debitWithOrgFallback } from '@/lib/billing/debit-with-org-fallback';
-import { debitAndMaybeAutoTopUp } from '@/lib/billing/debit-with-auto-top-up';
-import type { LedgerOwner } from '@/lib/billing/ledger-types';
 import {
   NATIVE_CAPABLE_MODELS,
   NATIVE_ONLY_MODELS,
@@ -865,40 +863,6 @@ async function prepareRoutingEvaluation(input: {
     metadata: fullMetadata,
   });
   return { credits, metadata: fullMetadata };
-}
-
-/** Credits billed for one routing evaluation, at the live Auto rate. */
-export function modelRoutingEvaluationCredits(costUsd: number): Prisma.Decimal {
-  return new Prisma.Decimal(creditsFromUsd(costUsd)).toDecimalPlaces(6);
-}
-
-/**
- * Debit one routing evaluation made outside a live turn (a routing backtest).
- * Same pricing, ledger reason, and receipt metadata shape as live Auto, tagged
- * with `usage: 'model_routing_backtest'`. Idempotent on `usageRequestId`, so a
- * resumed backtest replaying the same turn is never charged twice.
- */
-export async function debitModelRoutingBacktestEvaluation(input: {
-  owner: LedgerOwner;
-  usageRequestId: string;
-  costUsd: number;
-  metadata: Record<string, unknown>;
-}): Promise<Prisma.Decimal> {
-  const credits = modelRoutingEvaluationCredits(input.costUsd);
-  if (credits.lte(0)) return credits;
-  await debitAndMaybeAutoTopUp({
-    owner: input.owner,
-    amountCredits: credits,
-    reason: 'llm_proxy_usage',
-    usageRequestId: input.usageRequestId,
-    metadata: {
-      ...input.metadata,
-      reason: 'jev_model_routing',
-      usage: 'model_routing_backtest',
-      gatewayCostUsd: input.costUsd,
-    },
-  });
-  return credits;
 }
 
 async function settlePreparedRoutingEvaluation(input: {

@@ -107,7 +107,7 @@ function describeOrigin(activity: ScheduledActivity): string {
       case 'public':
         return 'Added from a public link';
       case 'shared':
-        return 'Added from a shared automation';
+        return 'Added from a shared workflow';
     }
   }
   return activity.remote ? 'Shared by you' : 'Local';
@@ -208,7 +208,7 @@ export function AutomationCatalogDetail({
           title="Update available."
           data-testid="automation-catalog-update-available"
         >
-          The automation this copy came from has changed. Updating keeps your
+          The workflow this copy came from has changed. Updating keeps your
           project and inputs.
         </Notice>
       )}
@@ -334,7 +334,7 @@ function AutomationToggle({
       .catch((failure: unknown) => {
         onError(
           toAppError(failure)?.detail.message.trim() ||
-            `Couldn't turn ${next ? 'on' : 'off'} this automation`,
+            `Couldn't turn ${next ? 'on' : 'off'} this workflow`,
         );
       })
       .finally(() => setBusy(false));
@@ -350,11 +350,11 @@ function AutomationToggle({
     <CustomizeRowSplitButton
       // The page's title names it; its labels keep the automation's own
       // name out of session replay.
-      entryName="this automation"
+      entryName="this workflow"
       idPrefix={`automation-detail-${activity.id}`}
       action={{
         ...split,
-        accessibleName: `This automation is ${activity.enabled ? 'on' : 'off'}`,
+        accessibleName: `This workflow is ${activity.enabled ? 'on' : 'off'}`,
       }}
       items={[]}
       testId="automation-detail-toggle-menu"
@@ -496,7 +496,7 @@ function sourceContentsNotice(
       </Button>
     </span>
   ) : (
-    <DelayedLoadingPlaceholder slowNote="Still loading automation…">
+    <DelayedLoadingPlaceholder slowNote="Still loading workflow…">
       <CenteredLoadingSpinner spacing="section" />
     </DelayedLoadingPlaceholder>
   );
@@ -881,7 +881,7 @@ export function SharedAutomationMarketplaceDetail({
       <Notice
         errorSource="shared-automation-load"
         intent="destructive"
-        title="Couldn't load this automation."
+        title="Couldn't load this workflow."
         data-testid="automation-source-error"
         actions={
           <NoticeButton onClick={() => setReloadKey((value) => value + 1)}>
@@ -895,7 +895,7 @@ export function SharedAutomationMarketplaceDetail({
   }
   if (!detail) {
     return (
-      <DelayedLoadingPlaceholder slowNote="Still loading automation…">
+      <DelayedLoadingPlaceholder slowNote="Still loading workflow…">
         <SharedAutomationDetailSkeleton />
       </DelayedLoadingPlaceholder>
     );
@@ -1066,7 +1066,7 @@ export function CuratedAutomationMarketplaceDetail({
       <Notice
         errorSource="curated-automation-load"
         intent="destructive"
-        title="Couldn't load this automation."
+        title="Couldn't load this workflow."
         data-testid="automation-source-error"
         actions={<NoticeButton onClick={onRetry}>Try again</NoticeButton>}
       >
@@ -1076,7 +1076,7 @@ export function CuratedAutomationMarketplaceDetail({
   }
   if (!detail || loading) {
     return (
-      <DelayedLoadingPlaceholder slowNote="Still loading automation…">
+      <DelayedLoadingPlaceholder slowNote="Still loading workflow…">
         <CuratedAutomationDetailSkeleton name={name} />
       </DelayedLoadingPlaceholder>
     );
@@ -1121,7 +1121,7 @@ export function CuratedAutomationMarketplaceDetail({
           title="Update available."
           data-testid="automation-catalog-update-available"
         >
-          This automation has changed since you added it. Updating keeps your
+          This workflow has changed since you added it. Updating keeps your
           project and inputs.
         </Notice>
       )}

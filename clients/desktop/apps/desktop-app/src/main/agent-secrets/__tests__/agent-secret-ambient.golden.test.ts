@@ -46,6 +46,11 @@ import {
   type ChatSecretScope,
 } from '../chat-secret-store';
 import {
+  RESERVED_AMBIENT_SECRET_NAMES,
+  RESERVED_AMBIENT_SECRET_PREFIXES,
+  isAmbientSecretName as isDaemonAmbientSecretName,
+} from '@canopy/core-runtime/node/agent/secrets';
+import {
   ambientSecretEnvStatus,
   ambientSecretModeChanged,
   isAmbientSecretName,
@@ -972,5 +977,38 @@ describePosix("other chats can't read a chat's ambient secrets", () => {
       `Read(/${ambientDir}/**)`,
       `Edit(/${ambientDir}/**)`,
     ]);
+  });
+});
+
+// CAN-9909 G0-1: core-daemon's turn-start facts read which held names main
+// exports ambiently from its own copy of these rules; it must match main's.
+describe('the daemon copy of the ambient name rules', () => {
+  it('decides every reserved, prefixed and ordinary name as main does', () => {
+    const names = [
+      ...RESERVED_AMBIENT_SECRET_NAMES,
+      ...RESERVED_AMBIENT_SECRET_PREFIXES.flatMap((prefix) => [
+        prefix,
+        `${prefix}API_KEY`,
+        prefix.slice(0, -1),
+      ]),
+      'STRIPE_SECRET_KEY',
+      'GITHUB_TOKEN',
+      'AWS_SECRET_ACCESS_KEY',
+      'PATHX',
+      'XPATH',
+      'HOME_DIR',
+      'LD_PRELOAD_X',
+      'NODE_OPTIONS_X',
+      '_',
+      'A',
+    ];
+    for (const name of names)
+      expect([name, isDaemonAmbientSecretName(name)]).toEqual([
+        name,
+        isAmbientSecretName(name),
+      ]);
+    // Every reserved name and prefix main refuses, the copy refuses too.
+    for (const name of RESERVED_AMBIENT_SECRET_NAMES)
+      expect(isAmbientSecretName(name)).toBe(false);
   });
 });

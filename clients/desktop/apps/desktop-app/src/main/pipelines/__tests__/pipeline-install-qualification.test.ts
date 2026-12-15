@@ -1,11 +1,3 @@
-import type * as LegacyPipelineDefinitionStorage from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage';
-jest.mock('@canopy/core-runtime/storage', () =>
-  jest
-    .requireActual<
-      typeof LegacyPipelineDefinitionStorage
-    >('@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage')
-    .createLegacyPipelineDefinitionStorageMock(),
-);
 import {
   chmod,
   lstat,
@@ -24,12 +16,12 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { resetResolvedCanopyDataDirCache } from '@canopy/execution-engine/canopy-paths';
 import * as pipelinePaths from '@canopy/execution-engine/pipelines/config-paths';
 import {
   getStoredPipeline,
   getStoredPipelineText,
   listStoredPipelines,
-  saveStoredPipeline,
 } from '@canopy/execution-engine/pipelines/store';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { hashPipelinePackageYaml } from '@canopy/desktop-shared/node';
@@ -37,11 +29,25 @@ import type { InstallReceipt } from '@canopy/execution-engine/lib/resource-conte
 import type { PipelinePackageInstallRecordV1 } from '@canopy/execution-engine/types/pipeline';
 
 let mockRoot = '';
+/**
+ * The data root for the preference paths, which main's preferences port
+ * resolves while the imports below still load (os-notifications claims its
+ * outbox at import), before `mockRoot` is initialized. That claim only
+ * resolves the path in memory, so an empty root then is harmless.
+ */
+function mockPreferencesRoot(): string {
+  try {
+    return mockRoot;
+  } catch {
+    return '';
+  }
+}
 jest.mock('../../lib/paths', () => ({
-  getDataDir: (): string => mockRoot,
-  getPreferencesFilePath: (): string => join(mockRoot, 'preferences.json'),
+  getDataDir: (): string => mockPreferencesRoot(),
+  getPreferencesFilePath: (): string =>
+    join(mockPreferencesRoot(), 'preferences.json'),
   getClientPreferencesFilePath: (): string =>
-    join(mockRoot, 'client-preferences.json'),
+    join(mockPreferencesRoot(), 'client-preferences.json'),
   getPipelineInstallIntentsDir: (): string => `${mockRoot}/intents`,
   getPipelinePackageInstallStorePath: (): string => `${mockRoot}/installs.json`,
   getPipelineAssetsDir: (id: string): string =>
@@ -76,6 +82,10 @@ import {
   recoverInterruptedPipelineInstalls,
   type PipelineInstallIntent,
 } from '../pipeline-install-intents';
+import {
+  daemonDefinitionStore,
+  registerDaemonStoreDefinitionRoute,
+} from './fixtures/daemon-store-definition-route';
 
 const ACCOUNT = 'account-1';
 const REMOTE = 'remote-1';
@@ -86,8 +96,9 @@ function yaml(name: string): string {
   return `name: ${name}\non: dispatch\njobs:\n  run:\n    steps:\n      - run: echo ${name}\n`;
 }
 
+/** An install's definition write, which the daemon commits (CAN-7524). */
 function save(id: string, text: string, create: boolean): void {
-  const saved = saveStoredPipeline(
+  const saved = daemonDefinitionStore(mockRoot).saveStoredPipeline(
     {
       id,
       name: 'Installed',
@@ -276,10 +287,20 @@ function installSteps(
   ];
 }
 
+// The daemon owns the definitions (CAN-7524): a rollback's restores and
+// removals go out on main's route, here to a daemon in this process over
+// each case's data root.
+const processEnvironment = { ...process.env };
+beforeAll(() => {
+  registerDaemonStoreDefinitionRoute();
+});
+
 describe('pipeline install crash qualification (CAN-5633)', () => {
   beforeEach(async () => {
     jest.clearAllMocks();
     mockRoot = await mkdtemp(join(tmpdir(), 'pipeline-install-intents-'));
+    process.env.CANOPY_DATA_DIR = mockRoot;
+    resetResolvedCanopyDataDirCache();
     jest
       .spyOn(pipelinePaths, 'getUserPipelinesDir')
       .mockReturnValue(join(mockRoot, 'pipelines'));
@@ -290,6 +311,8 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
 
   afterEach(async () => {
     jest.restoreAllMocks();
+    process.env = { ...processEnvironment };
+    resetResolvedCanopyDataDirCache();
     await rm(mockRoot, { recursive: true, force: true });
   });
 
@@ -2507,6 +2530,21 @@ describe('Pipeline execution IPC migration (CAN-9910)', () => {
   });
 
   afterAll(async () => {
+    // Each suite loads main's pipeline handler graph in its own isolated
+    // module registry (about 470 MB of heap). The handlers, the module
+    // bindings below and the mocks' calls and implementations keep that
+    // registry alive for the rest of the file, so drop them before the next
+    // suite loads its own copy; keeping both pushed the platform contracts
+    // worker past its heap on CI (CAN-10174). The suite below re-arms every
+    // mock it uses in its own beforeEach.
+    mockHandlers.clear();
+    jest.resetAllMocks();
+    hostPlatform = undefined as never;
+    CanopyOperationError = undefined as never;
+    markUnreachable = undefined as never;
+    registerExecutionHandlers = undefined as never;
+    PIPELINE_CHANNELS = undefined as never;
+    realPipelineRoute = undefined as never;
     jest.dontMock('../../ipc/register');
     jest.dontMock('../../lib/daemon-pipeline-execution-route');
     jest.dontMock('@canopy/execution-engine/node/pipelines/executor');
@@ -2710,6 +2748,20 @@ describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', 
   });
 
   afterAll(async () => {
+    // Drop every reference into this fixture's isolated module registry so
+    // the worker can collect it (see the release in the suite above).
+    advisorHandlers.clear();
+    jest.resetAllMocks();
+    hostPlatform = undefined as never;
+    CanopyOperationError = undefined as never;
+    markUnreachable = undefined as never;
+    registerExecutionHandlers = undefined as never;
+    PIPELINE_CHANNELS = undefined as never;
+    DAEMON_PIPELINE_EXECUTION_PLATFORMS = undefined as never;
+    writePipelineAdvisorSnapshot = undefined as never;
+    getPipelineAdvisorSnapshotPath = undefined as never;
+    RENDERER_RELAY_GRANTS = undefined as never;
+    RELAY_DEFINITIONS = undefined as never;
     jest.dontMock('../../ipc/register');
     jest.dontMock('../pipeline-advisor-store');
     jest.dontMock('@canopy/execution-engine/node/pipelines/executor');

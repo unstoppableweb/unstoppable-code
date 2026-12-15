@@ -85,6 +85,11 @@ export const LiveShareHostShareSchema = z.strictObject({
    * A share recorded without one (an earlier build) is never hosted.
    */
   ownerAccountId: z.string().min(1).max(256).optional(),
+  /**
+   * Per grant, the email the owner entered for it (CAN-10119): the name a
+   * viewer's comments carry, chosen by the owner, never by the viewer.
+   */
+  viewerLabels: z.record(z.uuid(), z.string().min(1).max(256)).optional(),
   createdAt: isoInstant,
 });
 export type LiveShareHostShare = z.output<typeof LiveShareHostShareSchema>;
@@ -135,6 +140,12 @@ export const LiveShareHostViewerParamsSchema = z.strictObject({
   shareId: z.uuid(),
   viewerId: z.uuid(),
 });
+
+export const LiveShareHostViewerPutParamsSchema =
+  LiveShareHostViewerParamsSchema.extend({
+    /** The email the owner entered; the name the viewer's comments carry. */
+    label: z.string().trim().min(1).max(256).optional(),
+  });
 
 export const LiveShareHostFileRootSchema = z.strictObject({
   fileRootId,
@@ -317,7 +328,7 @@ export const CORE_LIVE_SHARE_HOST_INSTRUCTION_DEFINITIONS =
       placement: 'core-only',
       idempotency: 'inherent',
       requiredGrants: ['core.liveShareHost.owner'],
-      params: LiveShareHostViewerParamsSchema,
+      params: LiveShareHostViewerPutParamsSchema,
       result: LiveShareHostShareSchema,
       error: inherentOperationErrorSchema([
         LIVE_SHARE_HOST_ERROR_CODES.viewerLimit,

@@ -63,3 +63,44 @@ export async function withPipelineEnablementCommit(
   await commits.run(slot, run);
   return slot.committed;
 }
+
+/** Preferences a routed setEnabled committed, by its owner key, for its sender. */
+const routedCommits = new Map<string, PreferencesData>();
+const ROUTED_COMMITS_MAX = 64;
+
+/**
+ * Records an enabled state the daemon raised as the owner's effect of a
+ * routed setEnabled (CAN-7524). The effect arrives on its own owner request,
+ * outside the call that sent the write, so the preferences it committed are
+ * kept under the write's owner key until that call takes them.
+ */
+export async function recordRoutedPipelineEnabled(
+  ownerKey: string | undefined,
+  definitionId: string,
+  enabled: boolean,
+): Promise<void> {
+  const committed = await updatePreferencesFile((preferences) => {
+    const ids = new Set(preferences.disabledPipelineIds);
+    if (enabled) ids.delete(definitionId);
+    else ids.add(definitionId);
+    return { disabledPipelineIds: Array.from(ids) };
+  });
+  if (ownerKey === undefined) return;
+  routedCommits.delete(ownerKey);
+  routedCommits.set(ownerKey, committed);
+  for (const key of routedCommits.keys()) {
+    if (routedCommits.size <= ROUTED_COMMITS_MAX) break;
+    routedCommits.delete(key);
+  }
+}
+
+/**
+ * Inside {@link withPipelineEnablementCommit}, answers with the preferences
+ * the routed setEnabled sent under `ownerKey` committed, if its effect ran.
+ */
+export function adoptRoutedPipelineEnablement(ownerKey: string): void {
+  const committed = routedCommits.get(ownerKey);
+  routedCommits.delete(ownerKey);
+  const slot = commits.getStore();
+  if (slot && committed) slot.committed = committed;
+}

@@ -257,6 +257,8 @@ function moveBot(id: string, organizationId: number | null | undefined) {
           ],
   );
 }
+/** The fake `suggested_bot_hides` rows (CAN-9818): member|org|Bot. */
+let suggestedBotHides = new Set<string>();
 /** The members whose role a write read under a row lock, in order. */
 let roleLocks: number[] = [];
 /** A member whose demotion committed before the write's role lock. */
@@ -293,6 +295,7 @@ function memoryStore(): CapabilitySetupStore {
       shareVersion: 1,
     },
   ];
+  suggestedBotHides = new Set();
   roleLocks = [];
   demotedBeforeRoleLock = null;
   departedMember = null;
@@ -440,6 +443,21 @@ function memoryStore(): CapabilitySetupStore {
       };
       return { ok: true, revision: defaults.revision };
     },
+    // A member's hides (CAN-9818): one row per member, organization and Bot
+    // however often it is set, as the unique key keeps it; an id no Bot has
+    // sets nothing. A deleted Bot's hides go with it (cascade).
+    suggestedBotHides: async (userId, organizationId, botIds) =>
+      botIds.filter(
+        (botId) =>
+          suggestedBotHides.has(`${userId}|${organizationId}|${botId}`) &&
+          orgBots.some((record) => record.id === botId),
+      ),
+    setSuggestedBotHide: async (userId, organizationId, botId, hidden) => {
+      const key = `${userId}|${organizationId}|${botId}`;
+      if (!hidden) suggestedBotHides.delete(key);
+      else if (orgBots.some((record) => record.id === botId))
+        suggestedBotHides.add(key);
+    },
     // One statement decides access and visibility (rule K): only a caller
     // who is a member when the Bots are read, and for candidates an owner or
     // admin, sees any; a ref matches only at its share version (rule S).
@@ -524,7 +542,8 @@ type Name =
   | 'core.catalog.organizationDefaults.get'
   | 'core.catalog.organizationDefaults.update'
   | 'core.catalog.projectSetup.get'
-  | 'core.catalog.projectSetup.update';
+  | 'core.catalog.projectSetup.update'
+  | 'core.catalog.suggestedBots.hide';
 
 async function handle(name: Name, userId: number, params: unknown) {
   const operation = WEB_CORE_CAPABILITY_SETUP_HANDLERS[name];
@@ -1701,6 +1720,113 @@ describe('suggested Bots (CAN-9817)', () => {
   });
 });
 
+describe('hiding a suggested Bot (CAN-9818)', () => {
+  const bot = (botId: string, shareVersion = 1) => ({
+    kind: 'suggestedBot' as const,
+    botId,
+    shareVersion,
+  });
+  const hide = (botId: string, name: string, hidden = true) =>
+    handle('core.catalog.suggestedBots.hide', MEMBER, {
+      organizationId: ORG.externalId,
+      botId,
+      hidden,
+      _meta: meta(key(name)),
+    });
+  // Idempotency keys outlive a test's store, so each run's keys are new.
+  let run = 0;
+  const key = (name: string) => `${name}-${run}`;
+  const hiddenFor = async (userId: number) =>
+    (await defaultsGet(userId, { organizationId: ORG.externalId }))
+      .suggestedBots?.hiddenBotIds;
+  beforeEach(async () => {
+    run += 1;
+    await defaultsUpdate(OWNER, {
+      organizationId: ORG.externalId,
+      expectedRevision: 0,
+      items: [],
+      suggestedBots: [bot(DESIGN_BOT), bot(TRIAGE_BOT)],
+      _meta: meta(key('suggest')),
+    });
+  });
+
+  it('keeps a member’s hide for that member only, through the organization’s updates and a new approval (rules H, R)', async () => {
+    expect(await hiddenFor(MEMBER)).toBeUndefined();
+    expect(await hide(DESIGN_BOT.toUpperCase(), 'h1')).toEqual({
+      organizationId: ORG.externalId,
+      botId: DESIGN_BOT,
+      hidden: true,
+    });
+    // The same key replays; another key keeps one hide.
+    await hide(DESIGN_BOT, 'h1');
+    await hide(DESIGN_BOT, 'h2');
+    expect(await hiddenFor(MEMBER)).toEqual([DESIGN_BOT]);
+    // Items stay whole: an admin's card still lists the hidden Bot.
+    expect(
+      (
+        await defaultsGet(ADMIN, { organizationId: ORG.externalId })
+      ).suggestedBots?.items.map(
+        (item) => CapabilitySetupSuggestedBotItemSchema.parse(item).ref.botId,
+      ),
+    ).toEqual([DESIGN_BOT, TRIAGE_BOT]);
+    expect(await hiddenFor(ADMIN)).toBeUndefined();
+    // The organization updates the Bot, then shares it again and approves it
+    // at the new share version: still hidden.
+    orgBots = orgBots.map((record) =>
+      record.id === DESIGN_BOT
+        ? { ...record, contentHash: 'd'.repeat(64) }
+        : record,
+    );
+    moveBot(DESIGN_BOT, null);
+    moveBot(DESIGN_BOT, ORG.id);
+    expect(await hiddenFor(MEMBER)).toBeUndefined();
+    await defaultsUpdate(OWNER, {
+      organizationId: ORG.externalId,
+      expectedRevision: 1,
+      items: [],
+      suggestedBots: [bot(DESIGN_BOT, 3), bot(TRIAGE_BOT)],
+      _meta: meta(key('again')),
+    });
+    expect(await hiddenFor(MEMBER)).toEqual([DESIGN_BOT]);
+    // Clearing always succeeds and shows it again.
+    await hide(DESIGN_BOT, 'show', false);
+    expect(await hiddenFor(MEMBER)).toBeUndefined();
+  });
+
+  it('refuses a Bot not suggested to the caller, and a non-member, without repeating the request (rule W)', async () => {
+    for (const [userId, botId] of [
+      [MEMBER, TEAM_BOT],
+      [MEMBER, '00000000-0000-4000-8000-00000000e0ff'],
+      [STRANGER, DESIGN_BOT],
+    ] as const) {
+      const refused = await refusal('core.catalog.suggestedBots.hide', userId, {
+        organizationId: ORG.externalId,
+        botId,
+        hidden: true,
+        _meta: meta(key(`bad-${userId}-${botId}`)),
+      });
+      expect(refused).toMatchObject({ kind: 'not_found' });
+      expect(JSON.stringify(refused)).not.toContain(botId);
+    }
+    expect(suggestedBotHides.size).toBe(0);
+  });
+
+  it('serves only hides of Bots suggested now (rule R)', async () => {
+    await hide(TRIAGE_BOT, 'h');
+    // The organization stops suggesting it: the hide is not served.
+    await defaultsUpdate(OWNER, {
+      organizationId: ORG.externalId,
+      expectedRevision: 1,
+      items: [],
+      suggestedBots: [bot(DESIGN_BOT)],
+      _meta: meta(key('fewer')),
+    });
+    const read = await defaultsGet(MEMBER, { organizationId: ORG.externalId });
+    expect(read.suggestedBots?.hiddenBotIds).toBeUndefined();
+    expect(JSON.stringify(read)).not.toContain(TRIAGE_BOT);
+  });
+});
+
 describe('organization defaults (CAN-6237)', () => {
   it('members read, admins write, others are not told it exists', async () => {
     const read = await defaultsGet(MEMBER, {
@@ -2143,6 +2269,69 @@ describe('project setup (CAN-6236, CAN-6238)', () => {
         _meta: meta('w3'),
       }),
     ).toMatchObject({ code: 'core.catalog.capabilitySetup.invalidItem' });
+    // CAN-10044: the protocol reads a pinned marketplace plugin, but a
+    // project's setup stores none, since released desktops read the setup
+    // with a schema that refuses one. Refused in either list and in any
+    // order (the item key ignores the pin), without echoing it.
+    const commit = 'ab'.repeat(20);
+    const pinned = {
+      ...RECOMMENDED,
+      ref: { ...RECOMMENDED.ref, revision: commit },
+    };
+    for (const [key, change] of [
+      ['pin-added', { added: [pinned] }],
+      ['pin-removed', { removed: [pinned] }],
+      ['pin-second', { added: [RECOMMENDED, pinned] }],
+    ] as const) {
+      const refused = await refusal('core.catalog.projectSetup.update', ADMIN, {
+        ...params,
+        expectedRevision: 1,
+        ...change,
+        _meta: meta(key),
+      });
+      expect(refused).toMatchObject({
+        code: 'core.catalog.capabilitySetup.invalidItem',
+        message: 'A project’s setup can’t pin a plugin to a commit.',
+      });
+      expect(JSON.stringify(refused)).not.toContain(commit);
+    }
+    const kept = await setupGet(ADMIN, { projectId: PROJECT });
+    expect(kept.revision).toBe(1);
+    expect(JSON.stringify(kept)).not.toContain(commit);
+    // A pin on a ref that can't carry one is refused by the params schema,
+    // before the service.
+    expect(
+      await refusal('core.catalog.projectSetup.update', ADMIN, {
+        ...params,
+        expectedRevision: 1,
+        added: [
+          {
+            ...RECOMMENDED,
+            ref: {
+              ...RECOMMENDED.ref,
+              marketplace: { type: 'builtin', id: 'app' },
+              revision: commit,
+            },
+          },
+        ],
+        _meta: meta('pin-builtin'),
+      }),
+    ).toEqual(
+      expect.not.objectContaining({
+        code: 'core.catalog.capabilitySetup.invalidItem',
+      }),
+    );
+    // The same plugin unpinned still saves.
+    expect(
+      (
+        await setupUpdate(ADMIN, {
+          ...params,
+          expectedRevision: 1,
+          added: [RECOMMENDED],
+          _meta: meta('unpinned'),
+        })
+      ).revision,
+    ).toBe(2);
   });
 });
 

@@ -45,7 +45,7 @@ inputs:
     description: JSON array of shareable plugin references to turn on. Optional.
     required: false
   plugin_selections:
-    description: JSON object of local plugin selections to turn on, as a chat automation stores them. Optional; fails with plugin_collection_id.
+    description: JSON object of local plugin selections to turn on, as a chat schedule stores them. Optional; fails with plugin_collection_id.
     required: false
   plugin_collection_id:
     description: A plugin collection from the workflow's plugin_collections to turn on. The chat resolves the collection's own collections. Optional; fails with plugin_selections.
@@ -54,13 +54,13 @@ inputs:
     description: canopy, claude-code or auto, for a new chat only. Optional; fails with chat_id.
     required: false
   text_references:
-    description: JSON array of file and plugin references that point into the message text, as an automation prompt stores them. Optional.
+    description: JSON array of file and plugin references that point into the message text, as a scheduled prompt stores them. Optional.
     required: false
   attachments:
     description: JSON array of file paths inside the step's working folder to attach. Needs chat_id. Optional.
     required: false
   attachment_paths:
-    description: JSON array of absolute paths of files in the task's attachments folder to attach, as a chat automation stores them. Needs chat_id; fails with attachments. Optional.
+    description: JSON array of absolute paths of files in the task's attachments folder to attach, as a chat schedule stores them. Needs chat_id; fails with attachments. Optional.
     required: false
   attachment_prompt_contexts:
     description: JSON array of attachment prompt contexts for the attached files. Needs chat_id. Optional.
@@ -75,7 +75,7 @@ inputs:
     description: "'true' to send text and text_references exactly as written, without evaluating expressions in them. Needs text. Optional."
     required: false
   replace_empty_chat:
-    description: "'true' to replace the task's only chat with the new one while it is still empty, so the task keeps one chat. Applies in runs an automation started, for a new chat only; other runs ignore it. Optional."
+    description: "'true' to replace the task's only chat with the new one while it is still empty, so the task keeps one chat. Applies in runs a schedule started, for a new chat only; other runs ignore it. Optional."
     required: false
   new_chat:
     description: "'true' to always create a new chat instead of reusing the task's empty chat, which may be someone's draft. New chats only; refused with chat_id. Optional."

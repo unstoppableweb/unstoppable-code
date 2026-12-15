@@ -213,6 +213,7 @@ import {
   catalogMarketplaceInputs,
   catalogPublicEntries,
   mergeCatalogMarketplaces,
+  pluginListingNames,
   marketplaceMcpRows,
   mergeCuratedPlugins,
   remoteControlMarketplaceInput,
@@ -354,6 +355,7 @@ import { remoteControlMarketplaceDetailPath } from './marketplace-detail-breadcr
 import { useWorkspaceContextOrganizations } from '@/components/WorkspaceContextOrganizationsProvider';
 import { useMarketplaceSourcesAccess } from '@canopy/ui-app/marketplace-sources';
 import { installWebCustomizeTelemetry } from '@/lib/customize-telemetry';
+import { useWebMcpSignInPlacementDriver } from './use-mcp-sign-in-placement';
 
 // Customize analytics (CAN-6806); no visible effect.
 installWebCustomizeTelemetry();
@@ -725,12 +727,15 @@ export function buildMarketplaceEntries(input: {
   /** The cloud's public catalogs; empty when the server supplied none. */
   cloudMarketplaces: readonly SystemMarketplaceCatalog[];
   cloudCuratedPlugins: readonly CuratedPluginEntry[];
+  /** The listing each installed plugin was added from (`pluginListingNames`). */
+  pluginListingNames?: ReadonlyMap<string, string>;
   appName: string;
   pipelineRunUnavailable: ReadonlyMap<string, string>;
 }): UnifiedPluginEntry[] {
   const marketplaces = mergeCatalogMarketplaces(
     input.marketplaces.map(remoteControlMarketplaceInput),
     catalogMarketplaceInputs(input.cloudMarketplaces),
+    input.pluginListingNames,
   );
   return buildUnifiedPluginEntries({
     viewerId: input.viewerId,
@@ -1234,6 +1239,11 @@ export function UnifiedMarketplace({
     connection: AccountMcpConnection;
     scope: string;
   } | null>(null);
+  // A sign-in's "All projects" choice claims once its account connects,
+  // whichever connector is open (CAN-8552).
+  useWebMcpSignInPlacementDriver(
+    cloudMcp && cloudMcp.phase !== 'loading' ? cloudMcp.connections : null,
+  );
   const cloudPhase = cloudMcp?.phase ?? null;
   const [cloudFirstReadDone, setCloudFirstReadDone] = useState(false);
   if (cloudPhase !== null && cloudPhase !== 'loading' && !cloudFirstReadDone)
@@ -1309,6 +1319,16 @@ export function UnifiedMarketplace({
     computer.connection === 'live' && installedStatus.state.kind === 'ready'
       ? installedStatus.state.snapshot
       : null;
+  // The status that belongs to the rows shown: live once they are proved to
+  // be this computer's, otherwise the one synced with them (CAN-10033).
+  const listingNames = useMemo(
+    () =>
+      pluginListingNames(
+        (matchedInstallId !== null ? liveSnapshot : null) ??
+          inventory?.installedItems,
+      ),
+    [matchedInstallId, liveSnapshot, inventory?.installedItems],
+  );
   // A request for the computer can still return the account fallback.
   // Reconcile its live receipts with cached rows only when they're proven.
   const overlayRows = matchedInstallId !== null ? syncedDesktop.rows : null;
@@ -1349,6 +1369,7 @@ export function UnifiedMarketplace({
         mcpServers: desktopMcpRows,
         cloudMarketplaces,
         cloudCuratedPlugins,
+        pluginListingNames: listingNames,
         curatedMcpServers,
         accountConnections,
         customizeAllSearch,
@@ -1389,6 +1410,7 @@ export function UnifiedMarketplace({
       publicEntries,
       cloudMarketplaces,
       cloudCuratedPlugins,
+      listingNames,
       accountConnections,
       customizeAllSearch,
       sessionOverlay,
@@ -1732,19 +1754,29 @@ export function UnifiedMarketplace({
         ? {
             onUninstall: (
               target: InstalledItemUninstallTarget,
+              companions,
             ): ReturnType<typeof dispatchMarketplaceUninstall> =>
               dispatchMarketplaceUninstall(
                 authorizedTargets,
                 currentTargets.current,
                 () => setStatusError(null),
                 target,
+                companions,
               ),
             removalScope: computerScope,
           }
         : {}),
       statusScope: actionScope,
+      // The row's confirmation lists the linked copies it removes from this
+      // snapshot, as the desktop does (CAN-9864).
+      snapshot: installedStatus.state,
+      onWarning: (message: string): void => {
+        toasts.add({ type: 'warning', message });
+      },
     };
   }, [
+    installedStatus.state,
+    toasts,
     entryStatusStates,
     statusPendingKeys,
     recoverInstalledStatus,
@@ -1941,28 +1973,31 @@ export function UnifiedMarketplace({
       const connection = cloudMcp?.connections.find(
         (row): boolean => row.id === connectionId,
       );
-      if (
-        !cloudMcp?.canConnect ||
-        cloudMcp.phase !== 'ready' ||
-        !connection ||
-        connection.enabled === false ||
-        connection.status !== 'REAUTH_REQUIRED'
-      )
-        return;
+      if (!connection) return;
       const curated = curatedMcpServers.find(
         (server): boolean => server.key === connection.serverKey,
       );
-      if (
-        connection.kind === 'CURATED' &&
-        (!curated || curatedMcpDesktopOnly(curated))
-      )
+      const target =
+        cloudMcp?.canConnect &&
+        cloudMcp.phase === 'ready' &&
+        connection.enabled !== false &&
+        connection.status === 'REAUTH_REQUIRED' &&
+        (connection.kind !== 'CURATED' ||
+          (curated && !curatedMcpDesktopOnly(curated)))
+          ? needsYouSignInTargets.find(
+              (candidate): boolean =>
+                candidate.serverKey === connection.serverKey &&
+                candidate.configId === connection.configId,
+            )
+          : undefined;
+      if (!target) {
+        // Pending, disconnected, or the server asks for a sign-in this list
+        // doesn't show yet: open the account, whose own controls log in, and
+        // re-read it so they match the server.
+        openNeedsYouAccount(connection.serverKey, connectionId);
+        void cloudMcp?.refreshConnections();
         return;
-      const target = needsYouSignInTargets.find(
-        (candidate): boolean =>
-          candidate.serverKey === connection.serverKey &&
-          candidate.configId === connection.configId,
-      );
-      if (!target) return;
+      }
       setNeedsYouSignInAccount({
         scope: mcpScope,
         connectionId,

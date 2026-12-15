@@ -4,6 +4,7 @@
 // external app error that touches nothing and records the branch git shows,
 // so confirming again names it and archives.
 import type * as IdentityTestHost from '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-test-commit-log-host';
+import type * as AutomationDaemon from '../../__tests__/helpers/automation-daemon';
 import type * as IndexWorkerRunner from '../../chat-search/index-worker-runner';
 jest.mock('node:worker_threads', () =>
   jest
@@ -63,6 +64,17 @@ jest.mock('../project-worktree-runtime', () => ({
   ...jest.requireActual<object>('../project-worktree-runtime'),
   startProjectWorktreePostCreateSetup: (): Promise<void> => Promise.resolve(),
 }));
+// The automations store the busy check reads is served in process (CAN-9910).
+jest.mock('../daemon-automation-store-route', () =>
+  jest.requireActual<typeof AutomationDaemon>(
+    '../../__tests__/helpers/automation-daemon',
+  ),
+);
+jest.mock('../daemon-automation-run-route', () =>
+  jest.requireActual<typeof AutomationDaemon>(
+    '../../__tests__/helpers/automation-daemon',
+  ),
+);
 
 import { execFileSync } from 'node:child_process';
 import {
@@ -2534,7 +2546,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           'worktree-delete pipeline-cleanup done',
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete sidecar-cleanup done',
-          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat state done',
           'worktree-delete sidecar:chat search index done',
           'worktree-delete sidecar:worktree summary done',
           'worktree-delete sidecar:entry cost done',
@@ -2563,9 +2575,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         answer: {
           resolved: {
             success: true,
-            warnings: [
-              'Failed to remove chat state for this worktree: path not found',
-            ],
+            warnings: [],
           },
         },
         left: {
@@ -2586,7 +2596,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           'worktree-delete pipeline-cleanup done',
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete sidecar-cleanup done',
-          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat state done',
           'worktree-delete sidecar:chat search index done',
           'worktree-delete sidecar:worktree summary done',
           'worktree-delete sidecar:entry cost done',
@@ -2615,9 +2625,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         answer: {
           resolved: {
             success: true,
-            warnings: [
-              'Failed to remove chat state for this worktree: path not found',
-            ],
+            warnings: [],
           },
         },
         left: {
@@ -2637,7 +2645,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           'worktree-archive pipeline-cleanup done',
           'worktree-archive turn-diff-cleanup done',
           'worktree-archive sidecar-cleanup done',
-          'worktree-archive sidecar:chat state failed',
+          'worktree-archive sidecar:chat state done',
           'worktree-archive sidecar:chat search index done',
           'worktree-archive sidecar:worktree summary done',
           'worktree-archive sidecar:entry cost done',
@@ -4192,7 +4200,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete sidecar-cleanup done',
-          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat state done',
           'worktree-delete sidecar:chat search index done',
           'worktree-delete sidecar:worktree summary done',
           'worktree-delete sidecar:entry cost done',
@@ -4222,9 +4230,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         answer: {
           resolved: {
             success: true,
-            warnings: [
-              'Failed to remove chat state for this worktree: path not found',
-            ],
+            warnings: [],
           },
         },
         left: [
@@ -4268,7 +4274,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete sidecar-cleanup done',
-          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat state done',
           'worktree-delete sidecar:chat search index done',
           'worktree-delete sidecar:worktree summary done',
           'worktree-delete sidecar:entry cost done',
@@ -4298,9 +4304,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         answer: {
           resolved: {
             success: true,
-            warnings: [
-              'Failed to remove chat state for this worktree: path not found',
-            ],
+            warnings: [],
           },
         },
         left: [
@@ -4343,7 +4347,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete sidecar-cleanup done',
-          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat state done',
           'worktree-delete sidecar:chat search index done',
           'worktree-delete sidecar:worktree summary done',
           'worktree-delete sidecar:entry cost done',
@@ -4373,9 +4377,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         answer: {
           resolved: {
             success: true,
-            warnings: [
-              'Failed to remove chat state for this worktree: path not found',
-            ],
+            warnings: [],
           },
         },
         left: [
@@ -4424,7 +4426,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete sidecar-cleanup done',
-          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat state done',
           'worktree-delete sidecar:chat search index done',
           'worktree-delete sidecar:worktree summary done',
           'worktree-delete sidecar:entry cost done',
@@ -4454,9 +4456,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         answer: {
           resolved: {
             success: true,
-            warnings: [
-              'Failed to remove chat state for this worktree: path not found',
-            ],
+            warnings: [],
           },
         },
         left: [
@@ -4507,7 +4507,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete sidecar-cleanup done',
-          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat state done',
           'worktree-delete sidecar:chat search index done',
           'worktree-delete sidecar:worktree summary done',
           'worktree-delete sidecar:entry cost done',
@@ -4537,9 +4537,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         answer: {
           resolved: {
             success: true,
-            warnings: [
-              'Failed to remove chat state for this worktree: path not found',
-            ],
+            warnings: [],
           },
         },
         left: [
@@ -4581,7 +4579,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete sidecar-cleanup done',
-          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat state done',
           'worktree-delete sidecar:chat search index done',
           'worktree-delete sidecar:worktree summary done',
           'worktree-delete sidecar:entry cost done',
@@ -4611,9 +4609,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         answer: {
           resolved: {
             success: true,
-            warnings: [
-              'Failed to remove chat state for this worktree: path not found',
-            ],
+            warnings: [],
           },
         },
         left: [
@@ -4655,7 +4651,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete turn-diff-cleanup done',
           'worktree-delete sidecar-cleanup done',
-          'worktree-delete sidecar:chat state failed',
+          'worktree-delete sidecar:chat state done',
           'worktree-delete sidecar:chat search index done',
           'worktree-delete sidecar:worktree summary done',
           'worktree-delete sidecar:entry cost done',
@@ -4685,9 +4681,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         answer: {
           resolved: {
             success: true,
-            warnings: [
-              'Failed to remove chat state for this worktree: path not found',
-            ],
+            warnings: [],
           },
         },
         left: [

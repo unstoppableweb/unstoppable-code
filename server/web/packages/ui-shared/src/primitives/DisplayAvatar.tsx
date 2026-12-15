@@ -67,8 +67,8 @@ export interface DisplayAvatarProps {
   readonly className?: string;
   readonly testId?: string;
   /**
-   * Who the avatar depicts: a person is a circle, a group (a team, an
-   * organization, a project) a rounded square. A person's photo or initials
+   * Who the avatar depicts: a person is a circle, a group (a team or an
+   * organization) a rounded square. A person's photo or initials
    * are personal identity, so session replay records a same-size box; a
    * group's are recorded unless `replayBlocked` says otherwise.
    */

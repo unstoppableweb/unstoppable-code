@@ -556,7 +556,7 @@ export interface PlatformSupervisionServices {
 export interface PlatformOwnedChild {
   /** The actual root PID, for correlation only; never authority to signal. */
   readonly pid: number;
-  /** Linux-only optional read end of the daemon root's stderr pipe. */
+  /** Darwin and Linux: optional read end of the daemon root's stderr pipe. */
   readonly stderr?: Readable;
   /** Resolves when root exit is observed; termination may still be pending. */
   readonly exited: Promise<{
@@ -588,7 +588,7 @@ export interface PlatformOwnedChildServices {
      * only handle the child inherits (CAN-5771).
      */
     readonly stdin?: string;
-    /** Linux-only, capability-gated; other hosts retain their existing stdio. */
+    /** Darwin and Linux, capability-gated; Windows keeps its existing stdio. */
     readonly captureStderr?: boolean;
   }): Promise<PlatformOwnedChild>;
 }

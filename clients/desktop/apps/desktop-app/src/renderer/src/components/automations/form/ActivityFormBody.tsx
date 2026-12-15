@@ -1477,13 +1477,13 @@ export function ActivityFormBody({
                   <code className="font-mono">
                     {`${AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_VAR_NAMES[0] ?? 'IDEMPOTENCY_KEY'}=value`}
                   </code>{' '}
-                  on its own stdout line; automations will be skipped if a
-                  recent run used the same key. Scope defaults to this
-                  automation only; print{' '}
+                  on its own stdout line; workflows will be skipped if a recent
+                  run used the same key. Scope defaults to this workflow only;
+                  print{' '}
                   <code className="font-mono">
                     {`${AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_VAR_NAMES[0] ?? 'IDEMPOTENCY_SCOPE'}=global`}
                   </code>{' '}
-                  to compare against all automations. Idempotency lines are
+                  to compare against all workflows. Idempotency lines are
                   stripped from prompt output.
                 </p>
                 <div className="flex items-start gap-2">
@@ -1867,8 +1867,8 @@ export function ActivityFormBody({
                   />
                   {!formReadOnly && isWorktreeSessionPrompt && (
                     <p className="text-2xs fg-secondary">
-                      Settings changed here apply to this chat when the
-                      automation runs. Unchanged settings follow the chat.
+                      Settings changed here apply to this chat when the workflow
+                      runs. Unchanged settings follow the chat.
                     </p>
                   )}
                   {!formReadOnly &&

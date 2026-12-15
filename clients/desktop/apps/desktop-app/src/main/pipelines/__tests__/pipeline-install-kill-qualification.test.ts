@@ -1,17 +1,10 @@
-import type * as LegacyPipelineDefinitionStorage from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage';
-jest.mock('@canopy/core-runtime/storage', () =>
-  jest
-    .requireActual<
-      typeof LegacyPipelineDefinitionStorage
-    >('@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage')
-    .createLegacyPipelineDefinitionStorageMock(),
-);
 import { spawn } from 'node:child_process';
 import {
   cpSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   utimesSync,
 } from 'node:fs';
@@ -19,10 +12,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { hashPipelinePackageYaml } from '@canopy/desktop-shared/node';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
-import {
-  getStoredPipelineText,
-  saveStoredPipeline,
-} from '@canopy/execution-engine/pipelines/store';
+import { getStoredPipelineText } from '@canopy/execution-engine/pipelines/store';
 import { createResourceInstallReceiptsStore } from '../../lib/resource-install-receipts';
 import { recoverInterruptedPipelineInstalls } from '../pipeline-install-intents';
 import {
@@ -36,6 +26,10 @@ import {
   killFixtureRecord,
   type KillBoundary,
 } from './fixtures/pipeline-install-kill-process';
+import {
+  daemonDefinitionStore,
+  registerDaemonStoreDefinitionRoute,
+} from './fixtures/daemon-store-definition-route';
 
 /*
  * CAN-5678: the install intent store (CAN-5633) on every desktop OS, Windows
@@ -77,7 +71,9 @@ function runChild(
 ): Promise<ChildResult> {
   const child = spawn(
     process.execPath,
-    ['--require', 'tsx/cjs', FIXTURE, scenario, String(killAt)],
+    // tsx's full loader: the install path loads the definition dispatch
+    // with import(), which the CommonJS-only hook can't resolve (CAN-9910).
+    ['--import', 'tsx', FIXTURE, scenario, String(killAt)],
     {
       cwd: REPOSITORY_ROOT,
       env: { ...process.env, CANOPY_DATA_DIR: dataDir },
@@ -168,8 +164,18 @@ async function forEachBoundary(
 let roots: string[] = [];
 const previousDataDir = process.env.CANOPY_DATA_DIR;
 
+// The daemon owns the definitions (CAN-7524): a start's rollback goes out on
+// main's route, here to a daemon in this process over each case's data root.
+beforeAll(() => {
+  registerDaemonStoreDefinitionRoute();
+});
+
 function newRoot(): string {
-  const root = mkdtempSync(join(tmpdir(), 'pipeline-install-kill-'));
+  // The writer resolves the data root (CAN-7524); resolve it here too, or a
+  // symlinked tmpdir (macOS /var -> /private/var) puts the locks outside it.
+  const root = realpathSync(
+    mkdtempSync(join(tmpdir(), 'pipeline-install-kill-')),
+  );
   roots.push(root);
   return root;
 }
@@ -279,7 +285,7 @@ function intentRecords(dataDir: string): string[] {
 async function seedBefore(dataDir: string): Promise<void> {
   useDataDir(dataDir);
   const text = KILL_FIXTURE_TEXT.before;
-  const saved = saveStoredPipeline(
+  const saved = daemonDefinitionStore().saveStoredPipeline(
     {
       id: KILL_FIXTURE.definitionId,
       name: 'Before',

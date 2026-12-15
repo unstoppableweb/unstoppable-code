@@ -1,9 +1,8 @@
 import { useCallback, useId, type JSX, type MouseEvent } from 'react';
 import { CheckIcon, CopyIcon } from '../icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
-import type { ButtonSize } from '../primitives/Button';
+import { Button, type ButtonSize } from '../primitives/Button';
 import { CopyButton } from '../primitives/CopyButton';
-import { NoticeButton } from '../primitives/Notice';
 import { useCopyToClipboard } from '../primitives/copy-to-clipboard';
 
 /** How long the `Copied` confirmation stays before the label returns. */
@@ -11,8 +10,8 @@ export const COPY_LINK_CONFIRMATION_MS = 2000;
 
 /**
  * Where the control sits. `button` is the quiet ghost button of a dialog
- * footer; `notice` is the standard notice/toast action (`NoticeButton`), for
- * surfaces where Copy link sits beside other notice actions such as Open.
+ * footer; `notice` is the toast action (the 28px `Button`), for surfaces
+ * where Copy link sits beside other toast actions such as Open.
  */
 export type CopyLinkButtonVariant = 'button' | 'notice';
 
@@ -45,7 +44,7 @@ export interface CopyLinkButtonProps {
 }
 
 /**
- * Copy link as a notice action: the same `NoticeButton` a toast's other
+ * Copy link as a toast action: the same 28px `Button` a toast's other
  * actions use, with the copy glyph swapping to a check while `Copied` shows.
  */
 function NoticeCopyLinkButton({
@@ -72,12 +71,17 @@ function NoticeCopyLinkButton({
     [copy, url],
   );
 
-  const glyph = copied ? <CheckIcon size="sm" /> : <CopyIcon size="sm" />;
+  const glyph = copied ? (
+    <CheckIcon size="sm" aria-hidden="true" />
+  ) : (
+    <CopyIcon size="sm" aria-hidden="true" />
+  );
 
   return (
     <>
-      <NoticeButton
-        icon={glyph}
+      <Button
+        size="sm"
+        leadingIcon
         data-testid={dataTestId}
         onClick={handleClick}
         {...(ariaLabel !== undefined && !copied
@@ -85,8 +89,9 @@ function NoticeCopyLinkButton({
           : {})}
         {...(className !== undefined ? { className } : {})}
       >
+        {glyph}
         {copied ? 'Copied' : 'Copy link'}
-      </NoticeButton>
+      </Button>
       {ariaLabel !== undefined && (
         <span id={labelId} className={`sr-only ${REPLAY_BLOCK_CLASS}`}>
           {ariaLabel}

@@ -10,6 +10,7 @@ import { queueAfterTransactionHook } from '@better-auth/core/context';
 import { createAuthMiddleware, getOAuthState } from 'better-auth/api';
 import { logAuthApiError, recordAuthEndpointPath } from './auth/api-error-log';
 import { signupAttributionPlugin } from './auth/signup-attribution-plugin';
+import { desktopSignInCallbackBindingPlugin } from './desktop-auth/callback-binding-plugin';
 import {
   guardedAuthAdapter,
   validatePendingCredentialOAuthLink,
@@ -60,7 +61,7 @@ import {
   buildSocialProviders,
 } from './auth/social-providers';
 import { createWebSignInOAuthPlugin } from './web-signin/plugin';
-import { claimPendingSharedContainerInvitesBestEffort } from './shared-containers/pending-invite-service';
+import { claimPendingLiveShareInvitesBestEffort } from './live-share/live-share-service';
 
 // `auth.$context` is typed for this exact configuration, which is not
 // assignable to Better Auth's base `AuthContext` (`OAuthTokenContext`). Plugin
@@ -218,7 +219,8 @@ const sharedAuthOptions = {
             return;
           }
           await handleSignupAccountCreated(account, signupState);
-          await claimPendingSharedContainerInvitesBestEffort(account.userId);
+          // Live share invites to an address this account has verified.
+          await claimPendingLiveShareInvitesBestEffort(account.userId);
         },
       },
       update: {
@@ -226,7 +228,6 @@ const sharedAuthOptions = {
           plaintextOAuthTokenWrite(account, context),
         after: async (account, context): Promise<void> => {
           await captureGithubVerifiedEmails(account, context);
-          await claimPendingSharedContainerInvitesBestEffort(account.userId);
         },
       },
     },
@@ -295,6 +296,7 @@ const sharedAuthOptions = {
   },
   plugins: [
     signupAttributionPlugin,
+    desktopSignInCallbackBindingPlugin,
     emailAuthOtpPlugin(),
     credentialTwoFactorPlugin(),
     // Enables `Authorization: Bearer <token>` auth alongside cookie sessions,

@@ -107,6 +107,14 @@ import { listWorkEntryIds } from '../lib/cowork-work-entries';
 import { discoverExternalProjects } from '../external-projects/discovery';
 import { importExternalProjects } from '../external-projects/import';
 import { readCodexReconstructionSeed } from '@canopy/core-runtime/node/agent/providers/codex';
+import { BRAND } from '@canopy/brand/current';
+import { getBrandOwnedDataDirRoots } from '@canopy/execution-engine/canopy-paths';
+import { brandOwnedDataRoots } from '@canopy/core-runtime/node/external-projects/excluded-roots';
+import { registerExternalProjectHandlers } from '../ipc/external-projects';
+import { readProviderPresenceByProvider } from '../external-projects/invite';
+import * as presenceAccess from '../canopy-runtime/electron-daemon-external-provider-presence-access';
+import { createDaemonExternalProviderPresenceModule } from '../../../../core-daemon/src/external-provider-presence';
+import { desktopSharedWorkspaceConfigNormalizer } from '../../../../core-daemon/src/canopy-json-source';
 import { closeChatSearchService } from '../chat-search/service';
 import { disposeElectronDaemonConnections } from '../canopy-runtime/electron-daemon-access';
 import { CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE } from '@canopy/core-runtime/node/workspace/lifecycle-commands';
@@ -1658,6 +1666,195 @@ test('external import registers a Git folder without a manifest and a plain fold
   } finally {
     if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = savedCodexHome;
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+function writeClaudeTranscript(
+  claudeDir: string,
+  id: string,
+  cwd: string,
+): void {
+  const dir = join(claudeDir, 'projects', cwd.replace(/[^A-Za-z0-9-]/g, '-'));
+  mkdirSync(dir, { recursive: true });
+  const record = {
+    type: 'user',
+    cwd,
+    sessionId: id,
+    entrypoint: 'cli',
+    timestamp: '2026-11-03T10:00:00.000Z',
+    message: { role: 'user', content: 'Plan the release' },
+  };
+  writeFileSync(join(dir, `${id}.jsonl`), `${JSON.stringify(record)}\n`);
+}
+
+// CAN-9912 L6: external-projects:provider-presence (and the invite's probe)
+// is answered by core-daemon's core.workspace.externalProviderPresence.get,
+// which excludes the Cowork folders main's import attached by reading the
+// same W5 records. Main reads no provider store, also on an outage.
+test('CAN-9912 L6: provider presence comes from core-daemon over the W5 records main wrote and excludes an attached Cowork folder; an outage reads nothing in main', async () => {
+  // Outside the OS temp roots (excluded outside E2E) and not spelled after a
+  // brand data directory: Claude's lossy project slug would read a
+  // `~/.canopy-…` sibling as inside `~/.canopy` and hide every case.
+  const cacheRoot = join(homedir(), '.cache');
+  mkdirSync(cacheRoot, { recursive: true });
+  const fixture = realpathSync(
+    mkdtempSync(join(cacheRoot, 'external-presence-capture-')),
+  );
+  const names = [
+    'CODEX_HOME',
+    'CLAUDE_CONFIG_DIR',
+    'T3CODE_HOME',
+    'XDG_DATA_HOME',
+    'OPENCODE_DB',
+  ] as const;
+  const saved = names.map((name) => process.env[name]);
+  const QUERY = 'core.workspace.externalProviderPresence.get';
+  const queries: { name: string; params: unknown }[] = [];
+  const actual = presenceAccess.readExternalProviderPresenceInDaemon;
+  type Client = presenceAccess.ExternalProviderPresenceClient;
+  let connect: () => Promise<Client>;
+  let latched = false;
+  const route = jest
+    .spyOn(presenceAccess, 'readExternalProviderPresenceInDaemon')
+    .mockImplementation(() =>
+      actual({ client: () => connect(), isLatched: () => latched }),
+    );
+  // A fresh daemon module per answer, so its five-minute memo hides nothing.
+  const daemon: presenceAccess.ExternalProviderPresenceClient = {
+    manifest: { has: (_kind, name) => name === QUERY },
+    query: ((name: string, params: unknown) => {
+      queries.push({ name, params });
+      const module = createDaemonExternalProviderPresenceModule({
+        dataRoot: dataDir,
+        secureDataRoot: join(dataDir, 'secure-storage'),
+        brandId: BRAND.id,
+        environment: process.env,
+        normalizer: desktopSharedWorkspaceConfigNormalizer,
+      });
+      return Promise.resolve(
+        module.handlers.queries[name](params, {
+          signal: new AbortController().signal,
+        } as unknown as CanopyHandlerContext),
+      );
+    }) as presenceAccess.ExternalProviderPresenceClient['query'],
+  };
+  connect = (): Promise<Client> => Promise.resolve(daemon);
+  try {
+    const codexHome = join(fixture, 'codex');
+    const claudeDir = join(fixture, 'claude');
+    process.env.CODEX_HOME = codexHome;
+    process.env.CLAUDE_CONFIG_DIR = claudeDir;
+    process.env.T3CODE_HOME = join(fixture, 't3');
+    process.env.XDG_DATA_HOME = join(fixture, 'xdg');
+    delete process.env.OPENCODE_DB;
+    registerExternalProjectHandlers();
+    // Attach a plain folder as a Cowork project through main's real import.
+    const notes = join(fixture, 'notes');
+    mkdirSync(notes);
+    writeRollout(codexHome, '01a16b49-4d4b-7460-aee8-869cae2029b1', notes);
+    const scan = await discoverExternalProjects({ providers: ['codex'] });
+    const candidate = scan.candidates.find((c) => c.rootPath === notes);
+    const { results } = await importExternalProjects({
+      scanId: scan.scanId,
+      selections: [{ candidateId: candidate?.id ?? notes, importChats: false }],
+    });
+    expect(results).toMatchObject([
+      { status: 'imported', workspaceType: 'cowork' },
+    ]);
+    // Both providers hold evidence only inside the attached Cowork folder.
+    writeClaudeTranscript(
+      claudeDir,
+      '7b1c2d3e-0000-4000-8000-000000000001',
+      notes,
+    );
+    const none = {
+      providerStoresPresent: false,
+      providers: {
+        claude: false,
+        codex: false,
+        t3code: false,
+        opencode: false,
+      },
+    };
+    await expect(
+      ipc(IPC_CHANNELS.externalProjectsProviderPresence),
+    ).resolves.toEqual(none);
+    expect(queries).toEqual([{ name: QUERY, params: {} }]);
+
+    // A native Claude session elsewhere is evidence; a Codex thread this
+    // brand started there is not.
+    const other = join(fixture, 'other-project');
+    mkdirSync(other);
+    writeClaudeTranscript(
+      claudeDir,
+      '7b1c2d3e-0000-4000-8000-000000000002',
+      other,
+    );
+    const own = writeRollout(
+      codexHome,
+      '01a16b49-4d4b-7460-aee8-869cae2029b2',
+      other,
+    );
+    writeFileSync(
+      own,
+      readFileSync(own, 'utf8').replace(
+        '"payload":{"id"',
+        `"payload":{"originator":"${BRAND.id}","id"`,
+      ),
+    );
+    const claudeOnly = {
+      providerStoresPresent: true,
+      providers: { ...none.providers, claude: true },
+    };
+    await expect(
+      ipc(IPC_CHANNELS.externalProjectsProviderPresence),
+    ).resolves.toEqual(claudeOnly);
+    // The invite's probe asks the same daemon query.
+    await expect(readProviderPresenceByProvider()).resolves.toEqual(
+      claudeOnly.providers,
+    );
+    expect(queries).toHaveLength(3);
+    expect(route).toHaveBeenCalledTimes(3);
+
+    // An unreachable or unadvertising daemon: no evidence, nothing read here.
+    connect = (): Promise<Client> =>
+      Promise.reject(new Error('daemon unreachable'));
+    await expect(
+      ipc(IPC_CHANNELS.externalProjectsProviderPresence),
+    ).resolves.toEqual(none);
+    connect = (): Promise<Client> =>
+      Promise.resolve({ ...daemon, manifest: { has: () => false } });
+    await expect(
+      ipc(IPC_CHANNELS.externalProjectsProviderPresence),
+    ).resolves.toEqual(none);
+    // A latched daemon is not even asked.
+    connect = (): Promise<Client> => Promise.resolve(daemon);
+    latched = true;
+    await expect(
+      ipc(IPC_CHANNELS.externalProjectsProviderPresence),
+    ).resolves.toEqual(none);
+    expect(queries).toHaveLength(3);
+
+    // The daemon names the same brand-owned roots main excludes.
+    expect(brandOwnedDataRoots(homedir(), BRAND).sort()).toEqual(
+      getBrandOwnedDataDirRoots().sort(),
+    );
+    // Neither presence entry point in main can reach the store probe.
+    for (const file of [
+      '../external-projects/invite.ts',
+      '../ipc/external-projects.ts',
+    ])
+      expect(readFileSync(join(__dirname, file), 'utf8')).not.toMatch(
+        /detectProviderStorePresence|external-projects\/provider-presence/,
+      );
+  } finally {
+    route.mockRestore();
+    names.forEach((name, index) => {
+      const value = saved[index];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    });
     rmSync(fixture, { recursive: true, force: true });
   }
 });

@@ -32,7 +32,10 @@ import {
   ChatScopeRootResolverConflictError,
   installChatScopeRootResolver,
 } from '@canopy/core-runtime/node/chat/storage/chat-scope-file-codec';
-import { readChatArchiveIndexFromPaths } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import {
+  readChatArchiveIndexFromPaths,
+  readChatArchivedEntryOfDirectory,
+} from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import { ChildStreamUnsupportedFormatError } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-backend';
 import { chatStorageDirectoryOfLegacyPaths } from '@canopy/core-runtime/node/chat/storage/chat-storage-read';
 import { ChatTranscriptIntegrityError } from '@canopy/core-runtime/node/chat/storage/chat-transcript-log';
@@ -86,6 +89,14 @@ export { DelegationHostPortsConflictError, installDelegationHostPorts };
 // CAN-9199 S31a: the messaging module's retired-scope refusal reaches the
 // moved store only through this installer, like every daemon chat module.
 export { retiredChatScopeReason } from '@canopy/core-runtime/node/chat/storage/retired-chat-scope-guard';
+// CAN-9909 8-C D2: the launch module's attempt ledger reaches the moved
+// store the same way.
+export {
+  ChatTurnLaunchAttemptsSaturatedError,
+  ChatTurnLaunchAttemptsView,
+  type ChatTurnLaunchAttemptRecord,
+  type ChatTurnRunOutcome,
+} from '@canopy/core-runtime/node/chat/storage/chat-turn-launch-attempts';
 
 const RESTORE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -468,6 +479,13 @@ export function guardDaemonChatBotStorage(
 
 /** Reads delegation record metadata through the daemon's delegation host-port boundary. */
 export const readDaemonDelegationRecordMetadata = readMetadataOfRecord;
+
+/**
+ * Reads one archived chat's committed V2 entry from its own storage directory
+ * through the daemon's storage boundary. Undefined when the directory is not
+ * V2-authoritative or holds no archived entry for the chat.
+ */
+export const readDaemonArchivedChatEntry = readChatArchivedEntryOfDirectory;
 
 /** Classifies moved-storage errors through the host's storage boundary. */
 export function isChatTranscriptInvalidStateError(error: unknown): boolean {

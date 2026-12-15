@@ -735,7 +735,7 @@ async function runManaged(
     if ((await readChatLifecycle(context, target, input)) !== 'archived') {
       return { ok: false, error: inProgress(input.taskId) };
     }
-    return finish(input, target, context, claimToken);
+    return await finish(input, target, context, claimToken);
   } catch (error) {
     if (error instanceof CloudWriteClaimLostError) {
       return { ok: false, error: inProgress(input.taskId) };

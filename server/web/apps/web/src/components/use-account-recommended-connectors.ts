@@ -13,6 +13,8 @@ import {
 } from 'react';
 import { usePathname } from 'next/navigation';
 import type { RecommendedConnectorsClient } from '@canopy/app-core/client';
+import { releaseRecommendedConnectorsCache } from '@canopy/ui-app/capability';
+import { MARKETPLACE_PUBLIC_PATH } from '@canopy/protocol/marketplace';
 import {
   createWebCoreRecommendedConnectorsClient,
   webCoreServesRecommendedConnectors,
@@ -28,7 +30,17 @@ export interface RecommendedConnectorsSession {
 const unavailable = (): null => null;
 
 /**
- * The connection this hook opens on `/portal/plugins/mcp`, for the page's
+ * Where Customize lists recommendations: the MCP servers tab's Needs you and,
+ * since CAN-9875, All's "Recommended by" section.
+ */
+const RECOMMENDATIONS_ROUTES: ReadonlySet<string> = new Set([
+  MARKETPLACE_PUBLIC_PATH,
+  '/portal/plugins/mcp',
+]);
+
+/**
+ * The connection this hook opens on Customize's All and MCP servers tabs
+ * (`RECOMMENDATIONS_ROUTES`), for the page's
  * other web core reads and writes (CAN-6924), so nothing opens a second one.
  * Null while it opens; undefined where none opens (REST).
  */
@@ -111,7 +123,7 @@ export function useAccountRecommendedConnectors(
   );
   // A new account or auth generation still closes the connection at once.
   const enabled =
-    session !== undefined && (pathname === '/portal/plugins/mcp' || writing);
+    session !== undefined && (RECOMMENDATIONS_ROUTES.has(pathname) || writing);
   const connection = useWebCoreConnection({
     enabled,
     accountKey: session?.accountKey,
@@ -198,6 +210,8 @@ export function useAccountRecommendedConnectors(
     current.lease.activate();
     return (): void => {
       current.lease.release();
+      // The next port starts its own cache; this one's listeners go with it.
+      releaseRecommendedConnectorsCache(current.port);
     };
   }, [current]);
   return {

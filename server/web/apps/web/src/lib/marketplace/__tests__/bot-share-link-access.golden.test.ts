@@ -1,7 +1,9 @@
 /**
  * CAN-9526: a Bot share link that no longer exists is not found for
- * everyone. A Bot link is the Bot's id for every audience, and revoking a
- * public link deletes its snapshot. Only a live team or organization Bot asks
+ * everyone. A team or organization Bot's link is the Bot's id; a public
+ * Bot's link is its share row's id, new on each publish (CAN-9780), and
+ * revoking a public link deletes its snapshot, so its link never opens
+ * again and the Bot's id never opens the public snapshot. Only a live team or organization Bot asks
  * a guest to sign in or a signed-in account without Remote Control access to
  * connect; a revoked public link, a private Bot or an unknown id answers
  * not-found to a guest, an unentitled account and an entitled one alike.
@@ -11,6 +13,10 @@
  * navigation without running it again, so the resolver can't rely on it.
  * Without the two-factor proof the visitor is sent to `/two-factor`, as the
  * layout sends them, and no Bot field is read.
+ *
+ * CAN-10052: the Bot page left `(protected)` for its compact landing. Its
+ * route runs the same gates itself, so a guest on a team link is still sent
+ * to sign in and an account that can't read the Bot still gets a 404.
  */
 jest.mock('server-only', () => ({}));
 
@@ -52,20 +58,28 @@ jest.mock('@/lib/plans/plan-web-session', () => ({
   getCanopyApiUserForWebSession: () =>
     Promise.resolve({ email: 'b@example.com', isAnonymous: false }),
 }));
-jest.mock('next/headers', () => ({ headers: async () => new Headers() }));
+let mockRequestHeaders = new Headers();
+jest.mock('next/headers', () => ({ headers: async () => mockRequestHeaders }));
 
 // The protected-route gate's own reads: an ACTIVE account whose two-factor
 // proof is present unless a test says otherwise.
 let mockTwoFactorSatisfied = true;
+const mockActiveUser = {
+  id: 'user-b',
+  email: 'b@example.com',
+  isAnonymous: false,
+  status: 'ACTIVE',
+};
+let mockSessionUser: typeof mockActiveUser | null = mockActiveUser;
 jest.mock('@/lib/account/auth-gate-service', () => ({
-  getFreshSessionUser: () =>
-    Promise.resolve({
-      id: 'user-b',
-      email: 'b@example.com',
-      isAnonymous: false,
-      status: 'ACTIVE',
-    }),
+  getFreshSessionUser: () => Promise.resolve(mockSessionUser),
   hasSatisfiedTwoFactorGate: () => mockTwoFactorSatisfied,
+}));
+// The route page's principal: the request's session, as the plugins layout
+// reads it.
+let mockPrincipal: RemoteControlPluginsPrincipal = { kind: 'guest' };
+jest.mock('@/app/(protected)/portal/plugins/plugins-access', () => ({
+  resolvePortalPluginsPrincipal: () => Promise.resolve(mockPrincipal),
 }));
 jest.mock('@/lib/feature-flags/signed-out-composer', () => ({
   isSignedOutComposerEnabledForAnonymous: () => Promise.resolve(false),
@@ -87,12 +101,18 @@ import type { RemoteControlPluginsPrincipal } from '@/app/(protected)/portal/plu
 import type * as BotService from '@/lib/bots/bot-service';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { prisma } from '@/lib/prisma';
+import { isUuid } from '@/lib/uuid';
 import {
+  botSharePath,
   SHARED_BOT_DOCUMENT_VERSION,
+  SHARED_BOT_READER_VERSION,
   serializeSharedBotForHash,
   type SharedBotDocument,
 } from '@canopy/protocol/bots';
 import { resolveMarketplaceShare } from '../marketplace-detail';
+import { marketplaceSharePath } from '../marketplace-params';
+import { marketplaceRedirects } from '../marketplace-redirects';
+import { isPublicMarketplacePath } from '@/lib/routes/public-routes';
 
 const BOT_ID = '11111111-2222-4333-8444-555555555555';
 const guest: RemoteControlPluginsPrincipal = { kind: 'guest' };
@@ -123,6 +143,8 @@ function account(
 beforeEach(() => {
   mockBots = [];
   mockTwoFactorSatisfied = true;
+  mockSessionUser = mockActiveUser;
+  mockRequestHeaders = new Headers();
   // The public snapshot lookup misses unless a test publishes one.
   mockGetPublicBotShare.mockReset().mockResolvedValue(null);
   mockGetSharedBot
@@ -158,7 +180,6 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
   const service = jest.requireActual<typeof BotService>(
     '@/lib/bots/bot-service',
   );
-  const SHARE_ROW_ID = '33333333-3333-4333-8333-333333333333';
   const T0 = new Date('2026-12-07T09:00:00.000Z');
   const document: SharedBotDocument = {
     version: SHARED_BOT_DOCUMENT_VERSION,
@@ -237,17 +258,19 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
       },
     },
     customBotPublicShare: {
+      // As production: `create` carries the new link id; an update of a
+      // live row keeps its id.
       upsert: ({
         create,
+        update,
       }: {
-        create: Omit<PublicShareRow, 'externalId' | 'createdAt' | 'updatedAt'>;
+        create: Omit<PublicShareRow, 'createdAt' | 'updatedAt'>;
+        update: Partial<PublicShareRow>;
       }) => {
-        shareRow = {
-          ...create,
-          externalId: SHARE_ROW_ID,
-          createdAt: T0,
-          updatedAt: T0,
-        };
+        shareRow =
+          shareRow === null
+            ? { ...create, createdAt: T0, updatedAt: T0 }
+            : { ...shareRow, ...update };
         return Promise.resolve(shareRow);
       },
       deleteMany: ({ where }: { where: { botId: number } }) => {
@@ -265,16 +288,20 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
         }),
     },
   };
-  // getPublicBotShare's lookups: by the share row's id or by the Bot's id.
+  // The share table as it answers a lookup: by the share row's id, by its
+  // Bot's id, or both.
+  let shareReads = 0;
   const findPublicShare = ({
     where,
   }: {
     where: { externalId?: string; bot: { externalId?: string } };
   }) => {
+    shareReads += 1;
     const row = shareRow;
     const matches =
       row !== null &&
-      (where.externalId === row.externalId || where.bot.externalId === BOT_ID);
+      (where.externalId === undefined || where.externalId === row.externalId) &&
+      (where.bot.externalId === undefined || where.bot.externalId === BOT_ID);
     return Promise.resolve(
       matches
         ? {
@@ -287,6 +314,7 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
         : null,
     );
   };
+  let link = '';
 
   beforeEach(async () => {
     botUpdatedAt = T0;
@@ -296,19 +324,102 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
       $transaction: (run: (client: typeof tx) => Promise<unknown>) => run(tx),
       customBotPublicShare: { findFirst: findPublicShare },
     });
+    Object.assign(prisma.customBot, { findUnique: tx.customBot.findUnique });
     mockGetPublicBotShare.mockImplementation(service.getPublicBotShare);
-    await service.publishBotPublicShare(owner, BOT_ID);
+    const published = await service.publishBotPublicShare(owner, BOT_ID);
+    link = published.publicShare.externalId;
   });
 
-  test('opens the published snapshot until it is revoked', async () => {
+  test('opens the published snapshot by its link id until it is revoked', async () => {
+    expect(link).not.toBe(BOT_ID);
+    expect(isUuid(link)).toBe(true);
     await expect(
-      resolveMarketplaceShare('bot', BOT_ID, 'canopy', guest),
+      resolveMarketplaceShare('bot', link.toUpperCase(), 'canopy', guest),
     ).resolves.toMatchObject({
       source: 'public',
       kind: 'bot',
-      itemId: BOT_ID,
+      // The page's canonical link is the link, never the Bot.
+      itemId: link,
+      // Counters key on the Bot.
       data: { externalId: BOT_ID, contentHash: HASH },
     });
+  });
+
+  test('renders for a signed-out visitor through its route, outside (protected) (CAN-10052)', async () => {
+    mockSessionUser = null;
+    mockPrincipal = guest;
+    mockRequestHeaders = new Headers({
+      'x-canopy-pathname': `/portal/bots/${link}`,
+    });
+    const { default: Page } = await import('@/app/portal/bots/[botId]/page');
+    // No sign-in redirect: the public Bot renders, its Add asks a guest to
+    // log in, and Add opens the link it came from (CAN-9780).
+    await expect(
+      Page({ params: Promise.resolve({ botId: link }) }),
+    ).resolves.toMatchObject({
+      props: {
+        children: {
+          props: {
+            isGuest: true,
+            children: { props: { externalId: link, audience: 'PUBLIC' } },
+          },
+        },
+      },
+    });
+  });
+
+  test("never opens the public snapshot by the Bot's own id", async () => {
+    await expect(
+      resolveMarketplaceShare('bot', BOT_ID, 'canopy', guest),
+    ).resolves.toEqual({ source: 'not-found' });
+  });
+
+  test('publish, revoke and publish again gives a new link; the old one stays not found', async () => {
+    const first = link;
+    await service.revokeBotPublicShare(owner, BOT_ID);
+    const again = await service.publishBotPublicShare(owner, BOT_ID);
+    const second = again.publicShare.externalId;
+    expect(second).not.toBe(first);
+    expect(again.publicShare.sharePath).toBe(`/portal/bots/${second}`);
+    for (const id of [first, BOT_ID])
+      await expect(
+        resolveMarketplaceShare('bot', id, 'canopy', guest),
+      ).resolves.toEqual({ source: 'not-found' });
+    await expect(
+      resolveMarketplaceShare('bot', second, 'canopy', guest),
+    ).resolves.toMatchObject({ source: 'public', itemId: second });
+  });
+
+  test('an update of a live link keeps its link', async () => {
+    const again = await service.publishBotPublicShare(owner, BOT_ID);
+    expect(again.publicShare.externalId).toBe(link);
+  });
+
+  test("the owner's read gives the link's path, not the Bot's", async () => {
+    const detail = await service.getSharedBot(
+      owner,
+      BOT_ID,
+      SHARED_BOT_READER_VERSION,
+    );
+    expect(detail.publicShare).toMatchObject({
+      externalId: link,
+      sharePath: `/portal/bots/${link}`,
+    });
+  });
+
+  test('an unknown or malformed id reads nothing that tells it apart', async () => {
+    await expect(
+      service.getPublicBotShare(
+        '44444444-4444-4444-8444-444444444444',
+        SHARED_BOT_READER_VERSION,
+      ),
+    ).resolves.toBeNull();
+    shareReads = 0;
+    // Not a link id at all: refused before any read.
+    await expect(
+      service.getPublicBotShare(`${link}' OR 1=1`, SHARED_BOT_READER_VERSION),
+    ).resolves.toBeNull();
+    expect(shareReads).toBe(0);
   });
 
   test.each([
@@ -317,6 +428,9 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
     ['a signed-in account with access', account(true)],
   ])('is not found for %s once revoked', async (_who, principal) => {
     await service.revokeBotPublicShare(owner, BOT_ID);
+    await expect(
+      resolveMarketplaceShare('bot', link, 'canopy', principal),
+    ).resolves.toEqual({ source: 'not-found' });
     expect(shareRow).toBeNull();
     // The Bot itself stays: only its public-share row is gone.
     await expect(
@@ -383,9 +497,79 @@ describe('a live TEAM Bot opened by a signed-in account with access', () => {
     await expect(outcome).rejects.toBeInstanceOf(RedirectSignal);
     await expect(outcome).rejects.toMatchObject({
       location: `/two-factor?${new URLSearchParams({
-        callbackURL: `/portal/plugins/bots/${BOT_ID}`,
+        callbackURL: `/portal/bots/${BOT_ID}`,
       }).toString()}`,
     });
     expect(mockGetSharedBot).not.toHaveBeenCalled();
+  });
+});
+
+describe('the Bot page route, outside (protected) (CAN-10052)', () => {
+  const path = `/portal/bots/${BOT_ID}`;
+  const openPage = async (): Promise<unknown> => {
+    const { default: Page } = await import('@/app/portal/bots/[botId]/page');
+    return Page({ params: Promise.resolve({ botId: BOT_ID }) });
+  };
+  beforeEach(() => {
+    mockBots = [{ externalId: BOT_ID, ownerType: 'TEAM' }];
+    mockRequestHeaders = new Headers({ 'x-canopy-pathname': path });
+  });
+
+  test('sends a signed-out guest on a team link to sign in and come back', async () => {
+    mockSessionUser = null;
+    mockPrincipal = guest;
+    const outcome = openPage();
+    await expect(outcome).rejects.toBeInstanceOf(RedirectSignal);
+    await expect(outcome).rejects.toMatchObject({
+      location: expect.stringMatching(/^\/login\?/),
+    });
+    await expect(outcome).rejects.toMatchObject({
+      location: expect.stringContaining(BOT_ID),
+    });
+    expect(mockGetSharedBot).not.toHaveBeenCalled();
+  });
+
+  test('is not found for a signed-in account that cannot read the Bot', async () => {
+    mockPrincipal = account(true);
+    // The member read answers 404: this account has no access.
+    await expect(openPage()).rejects.toMatchObject({
+      digest: expect.stringContaining('404'),
+    });
+    expect(mockGetSharedBot).toHaveBeenCalled();
+  });
+});
+
+describe('the short Bot link, /portal/bots/<id> (CAN-10095)', () => {
+  test('every builder gives the short form', () => {
+    expect(botSharePath(BOT_ID)).toBe(`/portal/bots/${BOT_ID}`);
+    expect(marketplaceSharePath('bot', BOT_ID)).toBe(`/portal/bots/${BOT_ID}`);
+  });
+
+  test('the old path redirects permanently to it, one segment only', () => {
+    const rules = marketplaceRedirects().filter((rule) =>
+      rule.source.startsWith('/portal/plugins/bots'),
+    );
+    // Next keeps the query string on a redirect, and the destination takes
+    // nothing from input but the one id segment under a fixed prefix.
+    expect(rules).toEqual([
+      {
+        source: '/portal/plugins/bots/:id',
+        destination: '/portal/bots/:id',
+        statusCode: 308,
+      },
+    ]);
+    expect(
+      marketplaceRedirects().some((rule) =>
+        rule.source.startsWith('/portal/bots'),
+      ),
+    ).toBe(false);
+  });
+
+  test('a guest reaches both shapes without a sign-in bounce, and nothing deeper', () => {
+    for (const prefix of ['/portal/bots', '/portal/plugins/bots']) {
+      expect(isPublicMarketplacePath(`${prefix}/${BOT_ID}?ref=x`)).toBe(true);
+      expect(isPublicMarketplacePath(`${prefix}/${BOT_ID}/more`)).toBe(false);
+    }
+    expect(isPublicMarketplacePath('/portal/bots')).toBe(false);
   });
 });

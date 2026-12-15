@@ -595,6 +595,8 @@ export class AntigravityProvider implements AgentProvider {
         {
           sessionKey: key,
           ...scope,
+          // Workspace chats only (checked above), as its route declares.
+          chatTurn: true,
           provider: 'antigravity',
           workspaceRoot: opts.cwd,
           mode: approvalMode,

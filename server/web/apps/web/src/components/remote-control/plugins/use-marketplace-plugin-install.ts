@@ -222,6 +222,8 @@ export function useMarketplacePluginInstall(
   const pluginName = target?.pluginName.toLowerCase() ?? null;
   const snapshot =
     status.state.kind === 'ready' ? status.state.snapshot : undefined;
+  // A plugin can be listed under one name and installed under another; the
+  // computer reports the listing it was added from (CAN-9996).
   const installed =
     snapshot === undefined
       ? undefined
@@ -229,7 +231,9 @@ export function useMarketplacePluginInstall(
           (item) =>
             item.target.kind === 'plugin' &&
             item.target.marketplaceId === marketplaceId &&
-            item.target.pluginName.toLowerCase() === pluginName,
+            [item.target.pluginName, item.listingName].some(
+              (name) => name?.toLowerCase() === pluginName,
+            ),
         );
   const installation =
     installed === undefined

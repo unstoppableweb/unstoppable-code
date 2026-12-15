@@ -5,18 +5,34 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type JSX,
 } from 'react';
 import {
-  McpWorkspaceDefaultsSection,
-  type McpWorkspaceDefaultsChoice,
+  McpAccountProjectsSection,
+  type McpAccountProjectsWriter,
 } from '@canopy/ui-app';
 import {
   hasMcpServerRef,
+  mcpAccountProjectsInScope,
+  mcpAccountProjectsScopeLabel,
+  mcpAccountScopeClaimRequest,
+  mcpAccountScopeReleaseRequest,
+  useMcpSignInPlacements,
+  type McpAccountProjectInput,
+  type McpAccountProjectsScopeRead,
   type McpServerSelectionRef,
 } from '@canopy/ui-app/capability';
+import {
+  readScopeProjects,
+  webCoreRequest,
+  webMcpSignInPlacements,
+} from '@/lib/remote-control/mcp-sign-in-placement';
+import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
+import { useWorkspaceContextOrganizations } from '@/components/workspace-context-organizations-context';
+import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
 import { CHAT_SHELL_SESSION_ID } from '@/components/chat/chat-session-key';
 import { readPersistedRemoteControlTarget } from '@/components/remote-control/remote-control-selection-persistence';
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
@@ -26,16 +42,20 @@ import {
   cloudWorkspaceLocalId,
 } from '@/lib/cloud-client/cloud-snapshot';
 import {
-  disableMcpServerInCloudWorkspace,
-  enableMcpServerInCloudWorkspace,
   fetchCloudWorkspaceDefaults,
   onlineWebCore,
+  saveCloudWorkspaceDefaultsAt,
   type CloudWorkspaceDefaults,
 } from '@/lib/cloud-client/cloud-workspace-defaults';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 import { useMcpRouteWebCore } from '@/components/use-account-recommended-connectors';
 
 const NO_OTHER_ACCOUNTS: readonly string[] = [];
+const EMPTY_SELECTIONS: RemoteControlChatTabPluginSelections = {
+  collectionIds: [],
+  skillRefs: [],
+  pluginRefs: [],
+};
 
 /** A cloud project a signed-in MCP server can be added to. */
 export interface McpWorkspaceTarget {
@@ -158,8 +178,13 @@ export function useMarketplaceWorkspaces(
 interface CloudMcpWorkspaceDefaultsProps {
   readonly workspaces: readonly McpWorkspaceTarget[];
   readonly serverRef: McpServerSelectionRef;
-  /** Signed in: offer adding it. Otherwise the section only shows projects that already have it. */
+  /** Signed out, the section shows only while a project already has it. */
   readonly signedIn: boolean;
+  /**
+   * The account connection being placed; "All projects" is offered only for
+   * one, signed in (CAN-8553).
+   */
+  readonly connectionId?: string | null;
   /**
    * The person's other accounts of this connector, by configuration: adding
    * this one to a project drops them there (CAN-6229).
@@ -167,114 +192,165 @@ interface CloudMcpWorkspaceDefaultsProps {
   readonly otherAccountConfigIds?: readonly string[];
 }
 
+type CloudProjectInput =
+  McpAccountProjectInput<RemoteControlChatTabPluginSelections>;
+
 /**
  * Where a signed-in account server is on by default across the user's cloud
- * projects, with Add and Remove. Each project's stored defaults are read when
- * this mounts, so the panel never shows a stale answer from an earlier visit.
+ * projects, in the shared Projects editor (CAN-8553). Each project's stored
+ * defaults and their revision are read when this mounts and after each save,
+ * so the panel never shows a stale answer from an earlier visit, and a save
+ * is refused for a project changed since its read.
  */
 export function CloudMcpWorkspaceDefaults({
   workspaces,
   serverRef,
   signedIn,
+  connectionId = null,
   otherAccountConfigIds = NO_OTHER_ACCOUNTS,
 }: CloudMcpWorkspaceDefaultsProps): JSX.Element | null {
   const { serverId, configId } = serverRef;
+  const { organizations, workspaceContext } =
+    useWorkspaceContextOrganizations();
+  const scopeKey = serializeWorkspaceContext(workspaceContext);
+  const readsScope = signedIn && connectionId !== null;
   // Keyed on identities, not the array: the rail republishes its snapshot on
   // every live update, and each read here is a request per project.
-  const requestKey = [
-    serverId,
-    configId,
-    ...workspaces.map((workspace) => workspace.externalId),
-  ].join('\n');
+  const requestKey = workspaces
+    .map((workspace) => workspace.externalId)
+    .join('\n');
+  const [generation, setGeneration] = useState(0);
   const [result, setResult] = useState<{
     key: string;
-    enabled: Readonly<Record<string, boolean | undefined>>;
+    reads: Readonly<Record<string, CloudWorkspaceDefaults | null>>;
+    scope: McpAccountProjectsScopeRead | null;
   } | null>(null);
-  // `/portal/plugins/mcp`'s connection (CAN-6924); REST on other routes.
+  // Customize's recommendations connection (CAN-6924); REST elsewhere.
   const webCore = useMcpRouteWebCore();
+  // A sign-in's claim of this connector landed: read again (CAN-8552).
+  const placed = useMcpSignInPlacements(webMcpSignInPlacements)
+    .filter(
+      (record) =>
+        record.serverKey === serverId &&
+        typeof record.state !== 'string' &&
+        record.state.outcome === 'placed',
+    )
+    .map((record) => record.attemptId)
+    .join(',');
+  const readKey = `${requestKey}\n${String(generation)}\n${readsScope ? scopeKey : ''}\n${placed}`;
   useEffect(() => {
     // The route's connection is opening: read once, over it.
     if (webCore === null) return;
-    const [keyServerId = '', keyConfigId = '', ...externalIds] =
-      requestKey.split('\n');
-    const ref = { serverId: keyServerId, configId: keyConfigId };
+    const externalIds = requestKey.split('\n').filter((id) => id !== '');
     let cancelled = false;
     const live = onlineWebCore(webCore ?? null);
-    void Promise.all(
-      externalIds.map(
-        async (externalId): Promise<[string, boolean | undefined]> => {
-          const defaults = await readProjectDefaults(externalId, await live);
-          return [
+    void Promise.all([
+      Promise.all(
+        externalIds.map(
+          async (
             externalId,
-            defaults === null
-              ? undefined
-              : hasMcpServerRef(defaults.defaultPluginSelections, ref),
-          ];
-        },
+          ): Promise<[string, CloudWorkspaceDefaults | null]> => [
+            externalId,
+            await readProjectDefaults(externalId, await live),
+          ],
+        ),
       ),
-    ).then((entries) => {
+      readsScope
+        ? live.then((connection) =>
+            readScopeProjects(connection, serverId, scopeKey),
+          )
+        : null,
+    ]).then(([entries, scope]) => {
       if (!cancelled)
-        setResult({ key: requestKey, enabled: Object.fromEntries(entries) });
+        setResult({ key: readKey, reads: Object.fromEntries(entries), scope });
     });
     return (): void => {
       cancelled = true;
     };
-  }, [requestKey, webCore]);
-  const loading = result?.key !== requestKey;
-  const choices = useMemo(
-    (): McpWorkspaceDefaultsChoice[] =>
-      workspaces.map((workspace) => ({
-        id: workspace.externalId,
-        name: workspace.name,
-        enabled: loading ? undefined : result?.enabled[workspace.externalId],
-      })),
-    [loading, result, workspaces],
+  }, [readKey, readsScope, requestKey, scopeKey, serverId, webCore]);
+  const loading = result?.key !== readKey;
+  // The last read stays on screen while the next one runs.
+  const projects = useMemo(
+    (): CloudProjectInput[] =>
+      result === null
+        ? []
+        : workspaces.map((workspace): CloudProjectInput => {
+            const read = result.reads[workspace.externalId] ?? null;
+            return {
+              id: workspace.externalId,
+              name: workspace.name,
+              defaults:
+                read === null || read.defaultPluginSelectionsUnreadable
+                  ? null
+                  : (read.defaultPluginSelections ?? EMPTY_SELECTIONS),
+              revision: read?.defaultPluginSelectionsRevision ?? null,
+              storedFill: undefined,
+              sharedChat: false,
+            };
+          }),
+    [result, workspaces],
   );
-  const markEnabled = useCallback(
-    (externalId: string, enabled: boolean): void =>
-      setResult((current) =>
-        current === null
-          ? current
-          : {
-              ...current,
-              enabled: { ...current.enabled, [externalId]: enabled },
-            },
-      ),
+  const shown = useMemo(
+    () => mcpAccountProjectsInScope(projects, result?.scope ?? null),
+    [projects, result],
+  );
+  const target = useMemo(
+    () => ({
+      ref: { serverId, configId },
+      connectionId,
+      otherAccountConfigIds,
+    }),
+    [configId, connectionId, otherAccountConfigIds, serverId],
+  );
+  const writer = useMemo(
+    (): McpAccountProjectsWriter<RemoteControlChatTabPluginSelections> => ({
+      writeDefaults: (externalId, defaults, revision) =>
+        saveCloudWorkspaceDefaultsAt(
+          externalId,
+          defaults,
+          revision,
+          webCore ?? null,
+        ),
+      claim: (effect) =>
+        webCoreRequest(
+          webCore ?? null,
+          mcpAccountScopeClaimRequest(effect, true),
+        ),
+      release: (claimId) =>
+        webCoreRequest(
+          webCore ?? null,
+          mcpAccountScopeReleaseRequest(serverId, scopeKey, claimId),
+        ),
+    }),
+    [scopeKey, serverId, webCore],
+  );
+  // A save's reread resolves once its read is shown.
+  const rereads = useRef<(() => void)[]>([]);
+  useEffect(() => {
+    if (loading) return;
+    for (const done of rereads.current.splice(0)) done();
+  }, [loading]);
+  const reread = useCallback(
+    (): Promise<void> =>
+      new Promise((resolve) => {
+        rereads.current.push(resolve);
+        setGeneration((current) => current + 1);
+      }),
     [],
   );
-  const onAdd = useCallback(
-    async (externalId: string): Promise<void> => {
-      await enableMcpServerInCloudWorkspace(
-        externalId,
-        { serverId, configId },
-        otherAccountConfigIds,
-        webCore ?? null,
-      );
-      markEnabled(externalId, true);
-    },
-    [configId, markEnabled, otherAccountConfigIds, serverId, webCore],
-  );
-  const onRemove = useCallback(
-    async (externalId: string): Promise<void> => {
-      await disableMcpServerInCloudWorkspace(
-        externalId,
-        { serverId, configId },
-        webCore ?? null,
-      );
-      markEnabled(externalId, false);
-    },
-    [configId, markEnabled, serverId, webCore],
-  );
-  const inAnyProject = choices.some(
-    (choice): boolean => choice.enabled === true,
+  const inAnyProject = projects.some((project) =>
+    hasMcpServerRef(project.defaults, serverRef),
   );
   if (!signedIn && !inAnyProject) return null;
   return (
-    <McpWorkspaceDefaultsSection
-      workspaces={choices}
+    <McpAccountProjectsSection
+      target={target}
+      projects={shown.projects}
+      scope={shown.scope}
+      scopeLabel={mcpAccountProjectsScopeLabel(scopeKey, organizations)}
       loading={loading}
-      onAdd={onAdd}
-      onRemove={onRemove}
+      writer={writer}
+      onSaved={reread}
       testId="remote-control-mcp-panel-projects"
     />
   );

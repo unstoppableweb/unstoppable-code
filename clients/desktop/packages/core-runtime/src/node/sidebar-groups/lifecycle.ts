@@ -1,4 +1,7 @@
 import {
+  CoreSidebarGroupAssignResultSchema,
+  type CoreSidebarGroupAssignParams,
+  type CoreSidebarGroupAssignResult,
   CoreSidebarGroupCreateResultSchema,
   type CoreSidebarGroupCreateParams,
   type CoreSidebarGroupCreateResult,
@@ -28,6 +31,7 @@ export type SidebarGroupRefusal =
   | 'groupNotFound'
   | 'itemNotGroupable'
   | 'invalidAnchor'
+  | 'groupNameRequired'
   | 'groupLimitReached';
 
 /**
@@ -100,6 +104,11 @@ const REFUSALS: Record<
     code: 'core.sidebar.invalidAnchor',
     retry: { kind: 'after_refresh', resource: 'core.sidebar' },
   },
+  groupNameRequired: {
+    kind: 'failed_precondition',
+    code: 'core.sidebar.groupNameRequired',
+    retry: NEVER,
+  },
   groupLimitReached: {
     kind: 'failed_precondition',
     code: 'core.sidebar.groupLimitReached',
@@ -141,6 +150,26 @@ function attempt<T>(
       throw error;
     }
   };
+}
+
+// Assignment is daemon-only. Do not add a sixth desktop dispatcher handler.
+export function createSidebarGroupAssignHandler(
+  assign: (params: CoreSidebarGroupAssignParams) => Promise<unknown>,
+): (
+  params: CoreSidebarGroupAssignParams,
+  context: CanopyHandlerContext,
+) => Promise<CoreSidebarGroupAssignResult> {
+  const replay = new CoreKeyedReplay<CoreSidebarGroupAssignResult>(
+    'core.sidebar',
+  );
+  return (params, context) =>
+    replay.run(
+      context,
+      params,
+      attempt(async () =>
+        CoreSidebarGroupAssignResultSchema.parse(await assign(params)),
+      ),
+    );
 }
 
 export function createSidebarGroupLifecycleHandlers(

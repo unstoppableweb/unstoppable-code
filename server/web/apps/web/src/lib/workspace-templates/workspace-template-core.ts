@@ -14,6 +14,8 @@
  */
 import { createHash } from 'node:crypto';
 import {
+  SHARED_WORKSPACE_TEMPLATE_READER_VERSION,
+  SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER,
   serializeSharedWorkspaceTemplateForHash,
   type SharedWorkspaceTemplateDocument,
 } from '@canopy/protocol';
@@ -50,4 +52,17 @@ export function hashWorkspaceTemplateDocument(
   return createHash('sha256')
     .update(serializeSharedWorkspaceTemplateForHash(document), 'utf8')
     .digest('hex');
+}
+
+/**
+ * The template reader version a request reads (CAN-10044): a plain decimal
+ * of at least 1, capped at this build's version. Anything else is 1, a
+ * reader that doesn't read plugin pins.
+ */
+export function workspaceTemplateReaderVersion(request: Request): number {
+  const value = request.headers.get(
+    SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER,
+  );
+  if (value === null || !/^[1-9][0-9]{0,8}$/.test(value)) return 1;
+  return Math.min(Number(value), SHARED_WORKSPACE_TEMPLATE_READER_VERSION);
 }

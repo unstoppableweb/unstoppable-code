@@ -172,9 +172,6 @@ export const ORG_TRANSCRIPT_EXPORT_STATUSES = [
   'failed',
   'expired',
 ] as const;
-export const OrgTranscriptExportStatusSchema = z.enum(
-  ORG_TRANSCRIPT_EXPORT_STATUSES,
-);
 
 export const ORG_TRANSCRIPT_EXPORT_FAILURE_REASONS = [
   'unreadable',

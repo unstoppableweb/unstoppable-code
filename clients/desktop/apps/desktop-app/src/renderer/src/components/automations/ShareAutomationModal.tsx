@@ -172,10 +172,10 @@ const automationLinks = createShareLinkResolver(
 // What a recipient keeps after an audience change removes their access
 // (CAN-8296). A scope change in the cloud can't reach their devices.
 const NARROWED_ACCESS_NOTE =
-  "People who lost access can't install this automation or get updates from this share. Copies they already installed aren't removed, but runs that depend on shared content still require access to that content.";
+  "People who lost access can't install this workflow or get updates from this share. Copies they already installed aren't removed, but runs that depend on shared content still require access to that content.";
 const SHARE_RELOAD_MESSAGE =
-  'Close and reopen this panel to review the shared automation before changing who has access.';
-const SHARE_MISSING_MESSAGE = 'This shared automation was not found.';
+  'Close and reopen this panel to review the shared workflow before changing who has access.';
+const SHARE_MISSING_MESSAGE = 'This shared workflow was not found.';
 const INSTALLED_ANALYSIS_EXPIRES_AT = '9999-12-31T23:59:59.999Z';
 const DESCRIPTION_TOO_LONG_ERROR =
   'Description is too long. Shorten it to 4 KiB or less.';
@@ -201,9 +201,9 @@ const MODEL_PRESET_SHARE_BLOCK_MESSAGES: Partial<
   Record<AutomationShareBlockReason, string>
 > = {
   agent_model_required:
-    'Choose a model for this preset before sharing the automation.',
+    'Choose a model for this preset before sharing the workflow.',
   local_agent_unavailable:
-    'This automation uses a local-only or unavailable model preset. Choose a shared or organization model preset and a model before sharing.',
+    'This workflow uses a local-only or unavailable model preset. Choose a shared or organization model preset and a model before sharing.',
 };
 
 const TARGET_RESOLUTION_REASONS = new Set([
@@ -366,7 +366,7 @@ export function ShareAutomationModal({
           setAgentError(
             error instanceof Error
               ? modelPresetErrorMessage(error.message)
-              : "Couldn't check the shared model preset. Refresh it in Model presets before sharing this automation.",
+              : "Couldn't check the shared model preset. Refresh it in Model presets before sharing this workflow.",
           );
       })
       .finally(() => {
@@ -1064,8 +1064,8 @@ export function ShareAutomationModal({
             },
             publicLinkFailed: true,
             message: current
-              ? 'The automation was saved, but the public link is not available here.'
-              : 'The automation was saved, but the current audience and public link could not be verified.',
+              ? 'The workflow was saved, but the public link is not available here.'
+              : 'The workflow was saved, but the current audience and public link could not be verified.',
           };
         }
       } else if (detail.shareScope !== 'private' || detail.publicShare) {
@@ -1097,7 +1097,7 @@ export function ShareAutomationModal({
                 audience: 'private',
               },
               message:
-                'The automation was saved, but the current audience and link could not be verified.',
+                'The workflow was saved, but the current audience and link could not be verified.',
             };
           }
           detail = current;
@@ -1213,7 +1213,7 @@ export function ShareAutomationModal({
       if (remoteId && (reviewed?.id !== remoteId || !reviewed.contentHash))
         throw new Error(SHARE_RELOAD_MESSAGE);
       if (!buildResult.ok) {
-        throw new Error('This automation cannot be shared yet.');
+        throw new Error('This workflow cannot be shared yet.');
       }
       if (
         !input.update &&
@@ -1262,7 +1262,7 @@ export function ShareAutomationModal({
             rebind.pin === undefined ||
             rebind.pin === null)
         )
-          throw new Error('The automation’s workflow could not be read.');
+          throw new Error('The schedule’s workflow could not be read.');
         const committed = unwrapShareOperationResult(
           await api.commitCapabilityPackage(
             rebind?.packageRef !== undefined &&
@@ -1315,7 +1315,7 @@ export function ShareAutomationModal({
           throw new Error(
             rebuilt.reasons.includes('pipeline_dependencies_stale')
               ? AUTOMATION_SHARE_BLOCK_MESSAGES.pipeline_dependencies_stale
-              : 'The packaged automation could not be prepared.',
+              : 'The packaged workflow could not be prepared.',
           );
         }
         outgoing = rebuilt.document;
@@ -1500,7 +1500,7 @@ export function ShareAutomationModal({
       {buildResult.detail && <p>{buildResult.detail}</p>}
     </div>
   ) : waitingOnData ? (
-    'Checking this automation…'
+    'Checking this workflow…'
   ) : undefined;
   const workflowVersion =
     sharedPipelineInstallPin?.pipelineContentHash.slice(0, 7) ??
@@ -1517,7 +1517,7 @@ export function ShareAutomationModal({
               value={description}
               onChange={(event) => setDescription(event.target.value)}
               rows={3}
-              placeholder="Describe what this automation does."
+              placeholder="Describe what this workflow does."
               data-testid="share-automation-description"
             />
           )}
@@ -1589,7 +1589,7 @@ export function ShareAutomationModal({
               intent="neutral"
               data-testid="share-automation-included-notices"
             >
-              <p>Included with this automation:</p>
+              <p>Included with this workflow:</p>
               <ul className="list-disc pl-5">
                 <li>
                   {AUTOMATION_SHARE_NOTICE_MESSAGES.pipeline_definition_bundled}

@@ -27,7 +27,7 @@ export function AutomationConditionSetup({
     <Stack gap="section" data-testid="automation-condition-setup">
       <FormField
         label="If command"
-        description="A shell command that runs first. The automation continues only when it exits with 0."
+        description="A shell command that runs first. The workflow continues only when it exits with 0."
       >
         {(control) => (
           <TextArea

@@ -1,5 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import {
+  removeInstalledDefinition,
+  restoreInstalledDefinition,
+  writeInstalledDefinition,
+} from './installed-definition-writes';
+import { noteRoutedRemoteImportRead } from './installed-definition-writes';
 import { workflowInstallEvent } from './workflow-install-provenance';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -24,7 +30,10 @@ import {
 } from '@canopy/core-runtime/node/pipeline';
 import {
   CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+  PIPELINE_DEFINITION_LIST_MAX_LIMIT,
   type CanopyWorkspaceScope,
+  type PipelineDefinition,
+  type PipelineDefinitionSummary,
 } from '@canopy/protocol/canopy-core';
 import {
   buildSharedPipelineId,
@@ -129,6 +138,10 @@ import {
   pipelineResourceContextEnabled,
 } from './resource-lanes';
 import { noteDefinitionRemoved } from './removed-definitions';
+import {
+  getDesktopPipelineDefinitionRoute,
+  type DaemonPipelineDefinitionRoute,
+} from '../canopy-runtime/daemon-pipeline-definition-route';
 
 function isoTimestamp(value: string | undefined): string | null {
   const time = value ? Date.parse(value) : Number.NaN;
@@ -158,7 +171,7 @@ function infoEntry(
   };
 }
 
-function storedOwner(definitionId: string): string | null {
+export function storedOwner(definitionId: string): string | null {
   if (!isPipelineLocalMetadataReadable()) {
     // Without organization contexts every definition is Personal and its
     // saved owner is never read, so an unreadable store hides nothing.
@@ -197,8 +210,11 @@ async function assertOwnerContext(assert: () => Promise<void>): Promise<void> {
 }
 
 /** The local store, with each user definition's saved owner and context. */
-function storedPort(): PipelineDefinitionSourcePort {
-  const store = createStoredPipelineDefinitionPort({ owner: storedOwner });
+function storedPort(
+  store: PipelineDefinitionSourcePort = createStoredPipelineDefinitionPort({
+    owner: storedOwner,
+  }),
+): PipelineDefinitionSourcePort {
   return {
     sources: store.sources,
     list: async (
@@ -503,7 +519,7 @@ async function boundedProjectCheckout(
   return checkout;
 }
 
-function projectPort(): PipelineDefinitionSourcePort {
+export function projectPort(): PipelineDefinitionSourcePort {
   return {
     sources: ['project'],
     // A checkout that cannot be read never hides the local stores.
@@ -535,7 +551,7 @@ function projectPort(): PipelineDefinitionSourcePort {
   };
 }
 
-function curatedPort(): PipelineDefinitionSourcePort {
+export function curatedPort(): PipelineDefinitionSourcePort {
   return {
     sources: ['curated'],
     optional: true,
@@ -619,16 +635,23 @@ function remoteSourceError(error: unknown): PipelineDefinitionSourceError {
   );
 }
 
+// A routed import's install sends what main read here to the daemon in
+// `prepared` (CAN-7524), so each read is recorded as it is made.
 function remoteKeepingMessages(
   remote: PipelineDefinitionRemote,
 ): PipelineDefinitionRemote {
+  noteRoutedRemoteImportRead({ remoteVersion: remote.remoteVersion });
   return {
     document: remote.document,
     remoteVersion: remote.remoteVersion,
     ...(remote.installTarget
       ? {
           installTarget: () =>
-            (remote.installTarget?.() ?? Promise.resolve(null)).catch(
+            (remote.installTarget?.() ?? Promise.resolve(null)).then(
+              (installTarget) => {
+                noteRoutedRemoteImportRead({ installTarget });
+                return installTarget;
+              },
               (error: unknown) => {
                 throw remoteSourceError(error);
               },
@@ -638,7 +661,12 @@ function remoteKeepingMessages(
     ...(remote.packageManifest
       ? {
           packageManifest: () =>
-            (remote.packageManifest?.() ?? Promise.resolve(undefined)).catch(
+            (remote.packageManifest?.() ?? Promise.resolve(undefined)).then(
+              (packageManifest) => {
+                if (packageManifest)
+                  noteRoutedRemoteImportRead({ packageManifest });
+                return packageManifest;
+              },
               (error: unknown) => {
                 throw remoteSourceError(error);
               },
@@ -776,6 +804,7 @@ export async function installSharedPipeline(
   const intent = await beginPipelineInstallIntent('shared');
   let savedDefinition = false;
   let savedId = id;
+  let writtenRevision: number | undefined;
   let undoReceipt: (() => Promise<void>) | undefined;
   let undoPrecommitOwner: (() => void) | undefined;
   try {
@@ -801,8 +830,9 @@ export async function installSharedPipeline(
       undoPrecommitOwner = precommitOwner.restore;
     }
     savedDefinition = write.replaces;
-    const result = localPipelines.savePipeline(
+    const result = await writeInstalledDefinition(
       {
+        expectedRevision: previous?.data?.info.revision,
         id,
         name: write.name,
         description: write.description,
@@ -816,6 +846,7 @@ export async function installSharedPipeline(
       throw new Error(result.error ?? 'Failed to save the workflow');
     savedDefinition = true;
     savedId = result.data.id;
+    writtenRevision = result.data.revision;
     if (result.data.id !== id)
       throw new Error('Pipeline create identity mismatch');
     await recordSharedPipelineInstall(
@@ -887,19 +918,27 @@ export async function installSharedPipeline(
       );
     const failures = [errorMessage(error)];
     try {
-      if (savedDefinition) {
+      // Only at the revision this install wrote: a write that never landed
+      // is left to the intent's own undo, and a later edit is never undone.
+      if (savedDefinition && writtenRevision !== undefined) {
         if (previous?.data && previousRaw?.data) {
-          const restored = localPipelines.savePipeline({
-            ...previous.data.info,
-            content: previous.data.content,
-            rawContent: previousRaw.data,
-          });
-          if (!restored.success)
-            throw new Error(restored.error ?? 'Failed to restore workflow');
+          const restored = await restoreInstalledDefinition(
+            id,
+            {
+              name: previous.data.info.name,
+              description: previous.data.info.description,
+              icon: previous.data.info.icon,
+              rawContent: previousRaw.data,
+            },
+            writtenRevision,
+          );
+          if (!restored.ok) throw new Error(restored.message);
         } else {
-          const removed = localPipelines.deletePipeline(savedId);
-          if (!removed.success)
-            throw new Error(removed.error ?? 'Failed to roll back workflow');
+          const removed = await removeInstalledDefinition(
+            savedId,
+            writtenRevision,
+          );
+          if (!removed.ok) throw new Error(removed.message);
           undoPrecommitOwner?.();
           undoPrecommitOwner = undefined;
         }
@@ -997,7 +1036,7 @@ function presentSharedPipeline(
   return definitionId;
 }
 
-function sharedPort(): PipelineDefinitionSourcePort {
+export function sharedPort(): PipelineDefinitionSourcePort {
   return {
     sources: ['shared'],
     optional: true,
@@ -1102,6 +1141,7 @@ function sharedPort(): PipelineDefinitionSourcePort {
       } catch (error) {
         throw remoteSourceError(error);
       }
+      noteRoutedRemoteImportRead({ remoteVersion: detail.contentHash });
       return {
         document: {
           source: 'shared',
@@ -1791,6 +1831,8 @@ export function desktopPipelineDefinitionWriter(): PipelineDefinitionWritePort {
     clearRemoteLinks: (remoteId, context): Promise<number> =>
       store.clearRemoteLinks(remoteId, context),
     remoteLinks: (signal) => store.remoteLinks(signal),
+    remoteLinkedDefinitions: (remoteId, context) =>
+      store.remoteLinkedDefinitions(remoteId, context),
   };
 }
 
@@ -1798,10 +1840,105 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** A daemon-served definition as a source entry, with the owner the app keeps. */
+function daemonEntry(
+  summary: PipelineDefinitionSummary,
+): PipelineDefinitionSourceEntry {
+  return {
+    source: summary.source,
+    definitionId: summary.definitionId,
+    name: summary.name,
+    description: summary.description,
+    icon: summary.icon,
+    readonly: summary.readonly,
+    revision: summary.revision,
+    // The daemon serves no owner: it is the app's own row (N1 b).
+    owner: summary.source === 'user' ? storedOwner(summary.definitionId) : null,
+    createdAt: summary.createdAt,
+    updatedAt: summary.updatedAt,
+    triggerTypes: summary.triggerTypes,
+    executionScopes: summary.executionScopes,
+    ...(summary.checksum ? { checksum: summary.checksum } : {}),
+  };
+}
+
+/**
+ * The user and bundled definitions the daemon serves once it owns them
+ * (CAN-7524), read over its route: the app opens no store of its own.
+ */
+function daemonStoredPort(
+  route: Pick<DaemonPipelineDefinitionRoute, 'list' | 'get'>,
+): PipelineDefinitionSourcePort {
+  const sources = ['bundled', 'user'] as const;
+  return {
+    sources,
+    list: async (
+      context,
+    ): Promise<readonly PipelineDefinitionSourceEntry[]> => {
+      const entries: PipelineDefinitionSourceEntry[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await route.list(
+          {
+            scope: {},
+            sources: context.sources.filter((source) =>
+              (sources as readonly string[]).includes(source),
+            ),
+            limit: PIPELINE_DEFINITION_LIST_MAX_LIMIT,
+            ...(cursor === undefined ? {} : { cursor }),
+          },
+          { signal: context.signal },
+        );
+        entries.push(...page.items.map(daemonEntry));
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor !== undefined);
+      return entries;
+    },
+    read: async (
+      source,
+      definitionId,
+      context,
+    ): Promise<PipelineDefinitionSourceDocument | null> => {
+      let definition: PipelineDefinition;
+      try {
+        ({ definition } = await route.get(
+          { definitionId, scope: {} },
+          { signal: context.signal },
+        ));
+      } catch (error) {
+        if (isCanopyNotFound(error)) return null;
+        throw error;
+      }
+      if (definition.source !== source) return null;
+      return {
+        ...daemonEntry(definition),
+        format: definition.format,
+        text: definition.document,
+      };
+    },
+  };
+}
+
+function isCanopyNotFound(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  const payload: unknown = Reflect.get(error, 'payload');
+  if (payload === null || typeof payload !== 'object') return false;
+  const code: unknown = Reflect.get(payload, 'code');
+  return code === 'core.pipeline.definitionNotFound';
+}
+
 export function createDesktopPipelineDefinitionService(): PipelineDefinitionService {
+  const route = getDesktopPipelineDefinitionRoute();
   return createPipelineDefinitionService({
-    ports: [storedPort(), projectPort(), curatedPort(), sharedPort()],
+    ports: [
+      route ? storedPort(daemonStoredPort(route)) : storedPort(),
+      projectPort(),
+      curatedPort(),
+      sharedPort(),
+    ],
     remotes: [publicShareRemoteReader(), packagedPipelineRemoteReader()],
+    // The route owns writes when it serves; the writer handles the in-process
+    // fallback when it doesn't, so it is always built.
     writer: desktopPipelineDefinitionWriter(),
     setDefinitionEnabled: recordPipelineEnabled,
     disabledDefinitionIds: async () =>

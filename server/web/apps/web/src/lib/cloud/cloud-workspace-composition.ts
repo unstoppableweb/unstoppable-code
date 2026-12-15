@@ -854,6 +854,7 @@ const PROJECT_SELECT = {
   defaultAgentInstructions: true,
   defaultPluginSelections: true,
   defaultPluginSelectionsRevision: true,
+  mcpScopeFills: true,
   defaultModelDefinitionId: true,
   egressAllowedHosts: true,
   hostModeEnabled: true,
@@ -1101,6 +1102,8 @@ async function chooseOrReserve(
         source.defaultPluginSelectionsRevision,
         1,
       ),
+      // Which of those defaults "All projects" added (CAN-7661).
+      mcpScopeFills: jsonColumn(source.mcpScopeFills),
       defaultModelDefinitionId: source.defaultModelDefinitionId,
       egressAllowedHosts: source.egressAllowedHosts,
       hostModeEnabled: source.hostModeEnabled,

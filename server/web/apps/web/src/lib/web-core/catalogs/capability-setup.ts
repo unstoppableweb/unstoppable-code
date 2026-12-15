@@ -119,6 +119,7 @@ const ORGANIZATION_DEFAULTS_GET = 'core.catalog.organizationDefaults.get';
 const ORGANIZATION_DEFAULTS_UPDATE = 'core.catalog.organizationDefaults.update';
 const PROJECT_SETUP_GET = 'core.catalog.projectSetup.get';
 const PROJECT_SETUP_UPDATE = 'core.catalog.projectSetup.update';
+const SUGGESTED_BOTS_HIDE = 'core.catalog.suggestedBots.hide';
 
 const organizationDefaultsUpdateDefinition =
   CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS[
@@ -126,6 +127,8 @@ const organizationDefaultsUpdateDefinition =
   ];
 const projectSetupUpdateDefinition =
   CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS[PROJECT_SETUP_UPDATE];
+const suggestedBotsHideDefinition =
+  CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS[SUGGESTED_BOTS_HIDE];
 
 export const WEB_CORE_CAPABILITY_SETUP_HANDLERS: Readonly<
   Record<string, WebCoreDomainOperation>
@@ -171,6 +174,25 @@ export const WEB_CORE_CAPABILITY_SETUP_HANDLERS: Readonly<
               ),
           ),
         ),
+      ),
+    signedIn,
+  ),
+  // A member's own Hide of a suggested Bot (CAN-9818). It opens nothing
+  // beyond what the defaults read above serves, so it has the same gate.
+  [SUGGESTED_BOTS_HIDE]: defineWebCoreOperation(
+    SUGGESTED_BOTS_HIDE,
+    suggestedBotsHideDefinition,
+    ({ session, params }) =>
+      keyedWrite(
+        session,
+        {
+          name: SUGGESTED_BOTS_HIDE,
+          result: suggestedBotsHideDefinition.result,
+        },
+        params._meta.idempotencyKey,
+        params,
+        (store, setup) =>
+          setup.hideSuggestedBot(store, userId(session), params),
       ),
     signedIn,
   ),

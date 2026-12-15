@@ -104,7 +104,7 @@ export async function listAutomationRunsInDaemon(
       }
       throw new CanopyOperationError({
         kind: 'unavailable',
-        message: 'The background service is unavailable for automation runs.',
+        message: 'The background service is unavailable for workflow runs.',
         retry: { kind: 'same_request', delayMs: 250 },
       });
     }
@@ -119,7 +119,7 @@ export async function listAutomationRunsInDaemon(
         {
           kind: 'capability_unavailable',
           message:
-            'Automation run reads are unavailable to this desktop session.',
+            'Workflow run reads are unavailable to this desktop session.',
           retry: { kind: 'never' },
         },
         error,

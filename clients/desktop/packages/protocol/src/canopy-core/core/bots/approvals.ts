@@ -16,6 +16,13 @@ export const BOT_APPROVAL_LIMITS = Object.freeze({
   callBytes: 16 * 1024,
   /** A request waits this long; a grant lives this long from its answer. */
   ttlMs: 24 * 60 * 60 * 1000,
+  /** Closed rows are kept this long (7 days). */
+  closedRetentionMs: 7 * 24 * 60 * 60 * 1000,
+  /**
+   * At most this many closed rows older than a day are kept, the newest by
+   * closing time; the Bot mode nudge (CAN-10160) reads past them as cut.
+   */
+  closedKept: 200,
 });
 
 /** UTF-8 size of a stored call, as written to the file. */

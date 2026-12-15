@@ -207,8 +207,8 @@ function ownsTab(
  *
  * `page` is a whole page opened over the app (Settings, project settings, a
  * run or skill detail): the card fills the window inside a margin of scrim,
- * keeps the dialog radius and header, and traps focus by default, so Escape,
- * focus and motion match every other dialog. It overrides `maxWidth` and the
+ * keeps the dialog radius and header, so Escape, focus and motion match
+ * every other dialog. It overrides `maxWidth` and the
  * default `maxHeight`; a body with its own panes passes
  * `scrollableBody={false}`.
  */
@@ -364,15 +364,13 @@ interface DialogModalBaseProps {
    */
   placement?: DialogPlacement;
   /**
-   * Move focus into the dialog on mount and keep it there while open, then
-   * restore it on close.
+   * Move focus into the dialog on mount, keep Tab and Shift+Tab inside it
+   * while open, and restore focus on close. On by default, as the card is
+   * `aria-modal="true"` and the design rules have dialogs trap focus.
    *
-   * OPT-IN, defaulting to off (on for `variant="page"`). The card has always carried `aria-modal="true"`
-   * while doing no focus management at all, so opening one left focus wherever
-   * it was — on `<body>` if the activating control unmounted — and Tab walked
-   * the page behind an overlay that claims to be modal. Every consumer would
-   * benefit, but flipping the default would change focus behavior for ~120
-   * existing call sites at once; callers adopt it deliberately instead.
+   * Pass `false` only for a surface that is not really modal (a specimen
+   * drawn inline in a frame), and say why beside it. Don't toggle it while
+   * the dialog is mounted: turning it off restores focus at once.
    *
    * Restoration is conditional: if something else has claimed focus by the
    * time this unmounts (a surface reopening behind the dialog, say), that
@@ -380,9 +378,11 @@ interface DialogModalBaseProps {
    */
   trapFocus?: boolean;
   /**
-   * First focus target when `trapFocus` is set. Defaults to the first
-   * focusable descendant, which is the header close button. A descendant
-   * marked `data-dialog-initial-focus` takes priority when this ref is omitted.
+   * First focus target when `trapFocus` is on. Defaults to the first
+   * focusable descendant, which is usually the header close button. A
+   * descendant marked `data-dialog-initial-focus` takes priority when this
+   * ref is omitted, then a control that focused itself while mounting (React
+   * `autoFocus`). With nothing focusable, the card takes focus.
    *
    * Read through a latest-ref internally, so an inline conditional
    * (`enabled ? aRef : bRef`) is safe and will not rebuild the trap.
@@ -395,7 +395,7 @@ interface DialogModalBaseProps {
    */
   keepTouchKeyboardClosed?: boolean;
   /**
-   * What takes focus first when `trapFocus` is set (default: `'control'`, the
+   * What takes focus first when `trapFocus` is on (default: `'control'`, the
    * `initialFocusRef` target or first focusable descendant).
    *
    * `'dialog'` focuses the card itself. Use it for a dialog that can open
@@ -612,18 +612,34 @@ export function useModalFocusTrap(
       const marked = card.querySelector<HTMLElement>(
         DIALOG_INITIAL_FOCUS_TARGET_SELECTOR,
       );
+      // A control that focused itself while mounting (React `autoFocus`, or
+      // a child's own layout effect) did so before this effect ran. Keep it
+      // rather than moving focus to the header's Close button. Read
+      // `activeElement`, not `:focus`, which matches nothing while the
+      // window is in the background.
+      const active = doc.activeElement;
+      const focusedOnMount =
+        active !== null &&
+        active !== card &&
+        card.contains(active) &&
+        isRestorable(active, doc, ownerDocument)
+          ? active
+          : null;
       const preferred =
         named !== null && named !== undefined && focusables.includes(named)
           ? named
           : marked !== null && focusables.includes(marked)
             ? marked
-            : focusables[0];
+            : (focusedOnMount ?? focusables[0]);
       const initial = focusCardRef.current
         ? card
         : keepTouchKeyboardClosedRef.current
           ? openingFocusTarget(preferred, focusables)
           : preferred;
-      initial?.focus();
+      // With no control to focus, a DialogModal card (focusable while it
+      // traps) takes focus itself, so keys stop reaching the opener behind
+      // the scrim.
+      (initial ?? card).focus();
     }
 
     // Capture phase so the dialog claims Tab before anything underneath it.
@@ -976,7 +992,7 @@ export function DialogModal({
   const generatedTitleId = useId();
   const id = titleId ?? generatedTitleId;
   const pageShape = variant === 'page';
-  const trapFocus = trapFocusProp ?? pageShape;
+  const trapFocus = trapFocusProp ?? true;
   const confirmShape = variant === 'confirm' || variant === 'confirm-wide';
   const borderClass = headerBorder && !confirmShape ? 'border-b' : '';
   // Both insets put the header and footer at 24px; only `section` pads the body.
@@ -1011,7 +1027,9 @@ export function DialogModal({
   // 14px body under it. A page keeps the page heading.
   const titleClass = pageShape
     ? 'text-lg font-semibold fg-primary'
-    : 'text-m font-medium fg-primary';
+    : confirmShape
+      ? 'text-m font-medium text-balance fg-primary'
+      : 'text-m font-medium fg-primary';
   // The subtitle supports the title, so it steps under the body's 14px.
   const subtitleClass = pageShape
     ? 'text-s fg-secondary'
@@ -1156,8 +1174,8 @@ export function DialogModal({
         aria-describedby={ariaDescribedBy}
         data-testid={dataTestId}
         data-dialog-card=""
-        tabIndex={focusCard ? -1 : undefined}
-        className={`electron-no-drag w-full ${widthClass} ${heightClass} flex flex-col overflow-hidden ${radiusClass} bg-card shadow-xl ${animated ? 'transition-[scale] duration-250 ease-drawer motion-safe:starting:scale-96' : ''} ${focusCard ? 'outline-none' : ''} ${className}`}
+        tabIndex={trapFocus ? -1 : undefined}
+        className={`electron-no-drag w-full ${widthClass} ${heightClass} flex flex-col overflow-hidden ${radiusClass} bg-card shadow-xl ${animated ? 'transition-[scale] duration-250 ease-drawer motion-safe:starting:scale-96' : ''} ${trapFocus ? 'outline-none' : ''} ${className}`}
         style={{ maxHeight: resolvedMaxHeight, height, minHeight }}
         onClick={(e) => e.stopPropagation()}
       >

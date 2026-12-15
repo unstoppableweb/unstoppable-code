@@ -10,6 +10,7 @@ import {
 } from 'react';
 import type { SharedArtifactsClient } from '@canopy/app-core';
 import type { SharedArtifact } from '@canopy/protocol/canopy-core';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   MAX_SHARED_ARTIFACT_TITLE_LENGTH,
   sharedArtifactSharePath,
@@ -20,6 +21,7 @@ import { RefreshIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   SharePanel,
   SHARE_PANEL_COPY,
+  personalWorkContext,
   useShareAccessOptions,
   type ShareAccessChoice,
   type ShareAccessKind,
@@ -27,6 +29,7 @@ import {
   type SharePanelMenuItem,
   type SharePanelStopSharing,
 } from '../sharing';
+import { useResourceContext } from '../capability/ResourceContext';
 import { RepublishPublicArtifactConfirmDialog } from './RepublishPublicArtifactConfirmDialog';
 import {
   applySharedArtifactAccess,
@@ -65,6 +68,10 @@ export const SHARED_ARTIFACT_PANEL_COPY = {
     "Your org doesn't allow public links. Ask an Owner or Admin.",
   publicNotAllowed: SHARED_ARTIFACT_COPY.publicLinkNotAllowed,
   publicNotPermitted: "You can't make this artifact public.",
+  // The work is Personal while an organization is selected (CAN-8225 work
+  // context), so switching organizations wouldn't change it.
+  personalWork:
+    "This is from your Personal work, so it can't be shared with a team or organization.",
   // A create can answer an artifact without its link when the publisher
   // replays an earlier lost create of the same source (CAN-8225).
   publicLinkNotOn: "The public link didn't turn on. Try again.",
@@ -291,6 +298,12 @@ export interface SharedArtifactSharePanelProps {
    * for Personal work (CAN-8225, `sharedArtifactWorkOrganizationId`).
    */
   readonly publicLinkOrganizationId?: string | null;
+  /**
+   * The context that owns the work the share started from, when the host
+   * knows it; the selected navigation context otherwise. The audiences follow
+   * it, as the public link's owner does.
+   */
+  readonly workContext?: WorkspaceContext;
   readonly anchorRef?: RefObject<HTMLElement | null>;
   readonly ownerDocument?: Document;
 }
@@ -317,6 +330,7 @@ export function SharedArtifactSharePanel({
   onClose,
   notice = null,
   publicLinkOrganizationId = null,
+  workContext,
   anchorRef,
   ownerDocument,
 }: SharedArtifactSharePanelProps): JSX.Element {
@@ -344,23 +358,38 @@ export function SharedArtifactSharePanel({
     [isDraft, kind],
   );
 
+  // The audiences follow the context that owns the work, the same one
+  // `sharedArtifactWorkOrganizationId` gives the public link's owner.
+  const { context: navigationContext, personalOrganizationId } =
+    useResourceContext();
+  const context = workContext ?? navigationContext;
+  // Personal work while an organization is selected: switching can't help.
+  const personalWorkInOrganization =
+    personalWorkContext(context, personalOrganizationId)?.kind === 'personal' &&
+    personalWorkContext(navigationContext, personalOrganizationId)?.kind ===
+      'organization';
+
   const unavailable = useMemo((): ShareAccessUnavailable => {
     const reasons: { team?: string; organization?: string; public?: string } =
       {};
     if (artifact !== null && !artifact.permissions.canChangeAudience) {
       reasons.team = SHARED_ARTIFACT_COPY.audienceLockedHint;
       reasons.organization = SHARED_ARTIFACT_COPY.audienceLockedHint;
+    } else if (personalWorkInOrganization) {
+      reasons.team = SHARED_ARTIFACT_PANEL_COPY.personalWork;
+      reasons.organization = SHARED_ARTIFACT_PANEL_COPY.personalWork;
     }
     const publicReason = publicUnavailable(artifact);
     if (publicReason !== undefined) reasons.public = publicReason;
     return reasons;
-  }, [artifact]);
+  }, [artifact, personalWorkInOrganization]);
 
   const options = useShareAccessOptions({
     enabled: !readOnly,
     offered: ARTIFACT_ACCESS,
     current: access,
     unavailable,
+    ...(context === undefined ? {} : { context }),
     loadAccount: share.loadAccount,
     ...(share.subscribeAccountChanged === undefined
       ? {}

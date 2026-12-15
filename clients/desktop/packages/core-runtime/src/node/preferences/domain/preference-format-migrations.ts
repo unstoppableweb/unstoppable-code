@@ -4,7 +4,10 @@ import {
   type PreferencesData,
 } from '@canopy/protocol/preferences';
 import type { ChatModel } from '@canopy/protocol/chat-models';
-import { isThinkingLevel, type ThinkingLevel } from '@canopy/protocol/thinking';
+import {
+  isThinkingLevel,
+  type StandardThinkingLevel,
+} from '@canopy/protocol/thinking';
 import type { PreferencesLoadError as PreferencesLoadErrorDetails } from '../codec';
 import {
   createDefaultSidebarNavLayout,
@@ -259,14 +262,7 @@ export function createPreferenceFormatMigrations(ports: {
     // defaults shipped, every existing profile behaved as unrestricted; this
     // one-time compatibility migration preserves that posture even when an
     // intermediate release already serialized newly introduced Ask/Auto values.
-    //
-    // Re-arm the one-time disclosure notice whenever that replacement actually
-    // changes something. This migration overwrites a posture the user may have
-    // chosen deliberately, and a profile old enough to still need it has almost
-    // certainly dismissed the earlier notice already — so without the re-arm the
-    // escalation would ship with no disclosure at all. When the posture was
-    // already Full Access there is nothing to disclose or write, so the user's
-    // dismissal and the file are left alone.
+    // When the posture is already Full Access there is nothing to write.
     await store.update((latest) =>
       latest.approvalDefaults.worktree === 'full-access' &&
       latest.approvalDefaults.cowork === 'full-access' &&
@@ -278,7 +274,6 @@ export function createPreferenceFormatMigrations(ports: {
               cowork: 'full-access',
               appAdvisor: 'full-access',
             },
-            approvalsUpgradeNoticeDismissed: false,
           },
     );
     await ledger.markRun(APPROVAL_DEFAULTS_FULL_ACCESS_MIGRATION_KEY);
@@ -621,7 +616,7 @@ export function createPreferenceFormatMigrations(ports: {
    */
   function localMemoryModelFromSummary(
     snapshot: LocalMemoryModelMigrationSnapshot,
-  ): { model: ChatModel; thinkingLevel?: ThinkingLevel } | null {
+  ): { model: ChatModel; thinkingLevel?: StandardThinkingLevel } | null {
     const summaryModel = normalizePersistableModelSelection(
       snapshot.summaryModel,
     );

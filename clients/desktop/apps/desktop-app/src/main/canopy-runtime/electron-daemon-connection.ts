@@ -20,6 +20,7 @@ import {
 import { stableStringify } from '@canopy/protocol/plans';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import { electronMainClientLane } from './electron-daemon-client-ids';
+import { noteSecurityPolicyBlock } from './security-policy-block';
 
 type Connection = CanopyLeaseClient & CanopyAuthorityConnection;
 
@@ -253,6 +254,7 @@ export const LATCHING_UNREACHABLE_REASONS: ReadonlySet<BackgroundServiceUnreacha
     'start_failed',
     'endpoint_repair_required',
     'data_folder_shared',
+    'security_policy_blocked',
     'connect_timeout',
     'host_unavailable',
     'reconnect_failed',
@@ -266,6 +268,8 @@ export const DIAGNOSED_UNREACHABLE_REASONS: ReadonlySet<BackgroundServiceUnreach
   new Set<BackgroundServiceUnreachableReason>([
     'endpoint_repair_required',
     'data_folder_shared',
+    // Only IT can lift it; a Try again after they do proves it.
+    'security_policy_blocked',
   ]);
 
 /**
@@ -328,6 +332,11 @@ function attachFailureReason(
   if (canopyDaemonRefusal(error) === 'endpoint_repair_required')
     return 'endpoint_repair_required';
   if (canopyPathSharedWithAnotherAccount(error)) return 'data_folder_shared';
+  // Not a pure check: a block keeps its evidence for Copy details for IT and
+  // tells listeners, which note its confidence and start the tool probe
+  // before this failure's `unreachable` event. After the shared-folder check,
+  // whose repair comes first.
+  if (noteSecurityPolicyBlock(error)) return 'security_policy_blocked';
   if (!(error instanceof CanopyClientError)) return 'start_failed';
   return error.payload.kind === 'deadline_exceeded'
     ? 'connect_timeout'
@@ -424,6 +433,18 @@ const ROUTED_OPTIONS: ReadonlySet<string | symbol> = new Set([
 
 /** A session handed out this recently is closed to make room only last. */
 const HANDOFF_GRACE_MS = 1_000;
+
+/** Read-only key a route handle's client answers with the client it wraps. */
+const ROUTE_CLIENT_SOURCE = Symbol('electron-daemon-route-client-source');
+
+/**
+ * The connection client behind a shared route's fenced client (CAN-10106):
+ * the one it was fenced from, never the session's current one, so a handle
+ * from a replaced connection stays stale. Any other client is its own.
+ */
+export function routeClientSource<T extends object>(client: T): T {
+  return (Reflect.get(client, ROUTE_CLIENT_SOURCE) as T | undefined) ?? client;
+}
 
 /** The two shared sessions every reviewed Electron main route rides. */
 export type ElectronMainSharedLane = 'shared' | 'shared-events';
@@ -1610,6 +1631,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     /** Every method ends with the route; `close` detaches only this route. */
     const fenceHandler = (signal?: AbortSignal): ProxyHandler<object> => ({
       get(inner, key): unknown {
+        if (key === ROUTE_CLIENT_SOURCE) return inner;
         if (key === 'signal' && signal) return signal;
         const value: unknown = Reflect.get(inner, key, inner);
         if (key === 'connection' && typeof value === 'object' && value !== null)

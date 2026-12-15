@@ -83,7 +83,11 @@ export const WEB_CORE_INTEGRATION_CREDENTIAL_OPERATIONS = {
     'core.integration.credential.set',
     { ...SET, params: SET.params.extend(WEB_CORE_KEYED_META) },
     async ({ session, params }) => {
-      if (!(await servesCredential(session, params.credentialKind)))
+      // Create-if-absent is the daemon's GitHub PAT seed; this store only replaces.
+      if (
+        params.ifAbsent ||
+        !(await servesCredential(session, params.credentialKind))
+      )
         unavailable();
       // The receipt digests a keyed MAC of the key, never the key or a plain
       // hash of it (CAN-4411).

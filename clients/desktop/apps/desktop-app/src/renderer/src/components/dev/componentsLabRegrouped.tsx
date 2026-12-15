@@ -357,7 +357,7 @@ export const REGROUPED_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'workflow-parts',
     name: 'Workflow source, last run and target',
     group: 'Unified',
-    note: 'A workflow’s source label, its last-run text, and the target fields of an automation.',
+    note: 'A workflow’s source label, its last-run text, and the target fields of a schedule.',
     source: `${SRC}/{EntrySourceLabel,WorkflowLastRunText,AutomationPipelineTargetFields}.tsx`,
     prs: [],
     View: WorkflowPartsSpecimen,

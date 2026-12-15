@@ -108,7 +108,10 @@ export function configuredBotStartSelection(
 ): { model: ChatModel; thinkingLevel: ThinkingLevel } {
   const orchestrator = {
     model: defaults?.appAdvisorModel ?? DEFAULT_APP_ADVISOR_MODEL,
-    thinkingLevel: defaults?.appAdvisorThinkingLevel ?? 'high',
+    thinkingLevel:
+      defaults?.appAdvisorThinkingLevel === 'persistent'
+        ? 'high'
+        : (defaults?.appAdvisorThinkingLevel ?? 'high'),
   };
   const botsEnabled = isLabsExperimentEnabled(
     useLabsExperimentsStore.getState().snapshot,
@@ -1156,9 +1159,5 @@ export function resolveProviderDefaults(
   const byProvider = isCoworkChatTarget(projectId)
     ? modelDefaults.chatModelByProvider
     : modelDefaults.worktreeModelByProvider;
-  if (provider === 'ollama' || provider === 'antigravity') {
-    return byProvider[provider] ?? {};
-  }
-  const selection = provider === 'codex' ? byProvider.codex : byProvider.claude;
-  return { model: selection.model, thinkingLevel: selection.thinkingLevel };
+  return byProvider[provider] ?? {};
 }

@@ -286,12 +286,21 @@ export async function prepareDesktopWorkspaceTemplateRefs(
     // Someone else's refs choose the marketplace, and its manifest the
     // address, so the strict source rule applies (CAN-9924): also, some
     // callers are reachable over Remote Control. `sourceUrl` is the row's own.
-    installPlugin: (marketplaceId, pluginName, sourceUrl, revision) =>
-      installPluginForPrincipal(
-        { marketplaceId, pluginName, sourceUrl, remote: true, revision },
-        installPlugin,
-        () => Promise.resolve(sourceUrl),
-      ),
+    installPlugin: async (marketplaceId, pluginName, sourceUrl, revision) => {
+      const { installImportedPlugin } = await import('./plugin-import-install');
+      const request = {
+        marketplaceId,
+        pluginName,
+        sourceUrl,
+        remote: true,
+        revision,
+      };
+      return installImportedPlugin(request, () =>
+        installPluginForPrincipal(request, installPlugin, () =>
+          Promise.resolve(sourceUrl),
+        ),
+      );
+    },
     installSkills: installSkillsReporting,
     recordShared: recordSharedPluginRefs,
   },

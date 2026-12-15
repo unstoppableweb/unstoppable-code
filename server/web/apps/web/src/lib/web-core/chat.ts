@@ -92,7 +92,11 @@ import {
   type OwnedChat,
 } from '@/lib/cloud/cloud-service';
 import { readCoreMessageModel } from '@/lib/cloud/core-wire';
-import { CloudLifecycleConflictError } from '@/lib/cloud/cloud-errors';
+import {
+  CloudLifecycleConflictError,
+  CloudWorkspaceDefaultsConflictError,
+  WORKSPACE_DEFAULTS_CONFLICT_CODES,
+} from '@/lib/cloud/cloud-errors';
 import { stopDelegatesOfRetiredChat } from '@/lib/cloud/cloud-managed-delegation';
 import {
   terminalChatSessionStatus,
@@ -1240,6 +1244,7 @@ function acceptedFacts(
                 capabilitySelections: accepted.capabilitySelections,
                 inheritedCapabilitySelections:
                   accepted.inheritedCapabilitySelections,
+                capabilityDefaultsRevision: accepted.capabilityDefaultsRevision,
                 capabilityUnavailable: accepted.capabilityUnavailable,
                 capabilityPruned: accepted.capabilityPruned,
                 warnings: accepted.warnings ?? [],
@@ -1263,6 +1268,8 @@ export async function sendWebCoreChatMessage(
     readonly agentSender?: CloudTurnSender;
     /** A trusted caller's withdrawal of the send (a cloud run's step). */
     readonly signal?: AbortSignal;
+    /** A scheduled run's step sends it (CAN-10104). */
+    readonly unattended?: boolean;
   } = {},
 ): Promise<WebCoreChatSent> {
   // A send pressed under another account never reaches this session's chat,
@@ -1347,6 +1354,7 @@ export async function sendWebCoreChatMessage(
           ...(trusted.agentSender === undefined
             ? {}
             : { agentSender: trusted.agentSender }),
+          ...(trusted.unattended === true ? { unattended: true } : {}),
         },
         sendOptions(session, trusted.signal),
       );
@@ -1379,6 +1387,7 @@ export async function sendWebCoreChatMessage(
         ...(trusted.agentSender === undefined
           ? {}
           : { agentSender: trusted.agentSender }),
+        ...(trusted.unattended === true ? { unattended: true } : {}),
       },
       sendOptions(session, trusted.signal),
     );
@@ -2032,6 +2041,9 @@ const queueUpdate = defineWebCoreOperation(
       });
     if (mutation.inputMode !== undefined)
       throw unservedFields(['mutation.inputMode']);
+    // Host attachments ride only the desktop's binding to its own core.
+    if (mutation.attachments !== undefined)
+      throw unservedFields(['mutation.attachments']);
     return queueCommand(
       session,
       'core.chat.queue.entry.update',
@@ -2706,7 +2718,12 @@ const remove = defineWebCoreOperation(
 );
 
 const SET_MODEL_FIELDS = new Set(['type', 'tabId', 'model', 'providerType']);
-const PATCH_FIELDS = new Set(['type', 'tabId', 'patch']);
+const PATCH_FIELDS = new Set([
+  'type',
+  'tabId',
+  'patch',
+  'basedOnDefaultsRevision',
+]);
 const SETTINGS = new Set([
   'customTitle',
   'modelSelectionMode',
@@ -2724,6 +2741,7 @@ async function swapCapabilities(
   session: WebCoreSession,
   chat: CloudChatAccess['chat'],
   selections: unknown,
+  basedOnDefaultsRevision: string | undefined,
 ): Promise<z.output<typeof UPDATE_CAPABILITIES>> {
   const parsed = parsePluginSelectionsInput(selections);
   if (!parsed.ok) throw refuse('invalid_argument', parsed.error);
@@ -2737,6 +2755,7 @@ async function swapCapabilities(
         session.request,
         session.user,
       ),
+    basedOnDefaultsRevision,
   );
   if (result.kind === 'producer-response')
     throw await fromResponse(result.response, true);
@@ -2749,6 +2768,17 @@ async function swapCapabilities(
       code: 'core.chat.revisionConflict',
       retry: AFTER_SNAPSHOT,
     });
+  if (result.kind === 'defaults-changed') {
+    // The route's code rides as cloudCode, as the PUT's 409 carries it.
+    const refusal = new CloudWorkspaceDefaultsConflictError(
+      WORKSPACE_DEFAULTS_CONFLICT_CODES.changed,
+    );
+    throw refuse('conflict', refusal.message, {
+      code: 'core.chat.revisionConflict',
+      details: { cloudCode: refusal.code },
+      retry: AFTER_SNAPSHOT,
+    });
+  }
   // As the route serializes it.
   return UPDATE_CAPABILITIES.parse(
     JSON.parse(JSON.stringify(hotSwapAnswer(result))),
@@ -2853,6 +2883,7 @@ const update = defineWebCoreOperation(
           session,
           chat,
           patch.pluginSelections,
+          action.basedOnDefaultsRevision,
         );
     } catch (error) {
       return translated(error, true, sendRouteError, true);

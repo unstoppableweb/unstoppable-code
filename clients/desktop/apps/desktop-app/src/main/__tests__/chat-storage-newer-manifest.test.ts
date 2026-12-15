@@ -29,6 +29,7 @@ import { undoSplitChatsAndPlansMigration } from '../lib/split-temporary-workspac
 import { removePlanExploreChat } from '../lib/plan-explore-cleanup';
 import * as liveCleanup from '../lib/worktree-live-cleanup';
 import { ChatSearchService } from '../chat-search/service';
+import { registerChatSearchDaemonWriterSuite } from './chat-search-daemon-writer-suite';
 import {
   resolveChatTabsFilePath,
   resolveChatArchivesFilePath,
@@ -3814,12 +3815,23 @@ describe('CAN-9199 S39 chat:read-archive', () => {
       linkedPersonalWorkspaceIds: ['linked', '', '../unsafe'],
       chatIds: ['chat-1', '../unsafe'],
     };
-    query.mockResolvedValueOnce({ entries: [] }).mockResolvedValueOnce({
-      hits: [],
-      results: [],
-      nextCursor: null,
-      indexRevision: 4,
-    });
+    // CAN-9199 B2 (Ruling 13:52 Q1 = B): under the daemon route the daemon
+    // is the index's only writer, so both IPC channels read only the daemon.
+    query
+      .mockResolvedValueOnce({ entries: rows })
+      .mockResolvedValueOnce({
+        hits: [],
+        results: [],
+        nextCursor: null,
+        indexRevision: 4,
+      })
+      .mockResolvedValueOnce({ entries: rows })
+      .mockResolvedValueOnce({
+        hits: [],
+        results: hits,
+        nextCursor: null,
+        indexRevision: 5,
+      });
     await expect(
       registeredHandler(IPC_CHANNELS.chatSearchCatalog)(event, hints),
     ).resolves.toEqual({ entries: rows });
@@ -3859,8 +3871,16 @@ describe('CAN-9199 S39 chat:read-archive', () => {
         query: 'global',
       }),
     ).resolves.toEqual({ results: hits });
-    expect(localCatalog).toHaveBeenCalledTimes(2);
-    expect(localQuery).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[2].slice(0, 2)).toEqual([
+      'core.search.catalog',
+      { scope, linkedPersonalWorkspaceIds: [] },
+    ]);
+    expect(query.mock.calls[3].slice(0, 2)).toEqual([
+      'core.search.query',
+      expect.objectContaining({ scope, query: 'global' }),
+    ]);
+    expect(localCatalog).not.toHaveBeenCalled();
+    expect(localQuery).not.toHaveBeenCalled();
     const { routeCoreSearchQueries } =
       await import('../canopy-runtime/daemon-search-route');
     const routed = routeCoreSearchQueries(
@@ -3891,7 +3911,8 @@ describe('CAN-9199 S39 chat:read-archive', () => {
         },
       ),
     ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    expect(query).toHaveBeenCalledTimes(2);
+    // Both catalogs and both palette queries went to the daemon (B2).
+    expect(query).toHaveBeenCalledTimes(4);
   });
 
   it('Batch 1 loads archive summaries through the selected host after verifying the workspace', async () => {
@@ -4636,3 +4657,6 @@ describe('CAN-9199 S37 shared standalone history archive read', () => {
     });
   });
 });
+
+// CAN-9199 B2: core-daemon is the only chat search index writer.
+registerChatSearchDaemonWriterSuite();

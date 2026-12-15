@@ -4,16 +4,11 @@ import type {
   TurnOutcomeCounts,
   TurnOutcomeStepDetail,
 } from '@canopy/protocol/remote-control/shell';
-import { StopIcon } from '../../icons';
-import { ShieldIcon, WarningIcon } from '../../icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { StepTenseProvider, useChatAppName } from '../chat-look';
 import { getToolDisplayInfo } from './tool-display';
 import { summarizeToolOutcome } from './tool-outcome-summary';
-import {
-  TURN_OUTCOME_ORDER,
-  TURN_OUTCOME_UNKNOWN_IMPACT,
-} from './turn-outcome-label';
+import { TURN_OUTCOME_ORDER } from './turn-outcome-label';
 
 /** How many steps the tooltip lists before "+N more". */
 export const TURN_OUTCOME_TOOLTIP_LIMIT = 5;
@@ -31,19 +26,19 @@ export function orderTurnOutcomeSteps(
 }
 
 /**
- * What an errored step did to the turn's result. Nothing a step records says
- * whether the agent recovered (a later retry, another approach), so the
- * tooltip says so plainly rather than implying the result is fine (CAN-5355).
+ * Marks an errored step a later call of the same kind succeeded after, the
+ * per-step form of the header's "2 failed, 1 recovered" (CAN-8937). An
+ * unmarked error says nothing more: whether it mattered is not known.
  */
-export { TURN_OUTCOME_UNKNOWN_IMPACT } from './turn-outcome-label';
+export const TURN_OUTCOME_RECOVERED_LABEL = 'Recovered';
 
 /**
  * The count-only sentences for a turn whose rows are not loaded: "1 step was
- * blocked", "2 steps failed" and its unknown effect on the result,
- * "1 step was interrupted".
+ * blocked", "2 steps failed, 1 recovered", "1 step was interrupted".
  */
 export function formatTurnOutcomeSentences(
   outcomes: TurnOutcomeCounts | undefined,
+  recoveredFailed = 0,
 ): string[] {
   const sentences: string[] = [];
   if (outcomes && outcomes.blocked > 0) {
@@ -54,11 +49,17 @@ export function formatTurnOutcomeSentences(
     );
   }
   if (outcomes && outcomes.failed > 0) {
-    sentences.push(
+    const failed =
       outcomes.failed === 1
         ? '1 step failed'
-        : `${outcomes.failed} steps failed`,
-      TURN_OUTCOME_UNKNOWN_IMPACT,
+        : `${outcomes.failed} steps failed`;
+    const recovered = Math.min(recoveredFailed, outcomes.failed);
+    sentences.push(
+      recovered <= 0
+        ? failed
+        : recovered === outcomes.failed
+          ? `${failed}, ${outcomes.failed === 1 ? 'recovered' : 'all recovered'}`
+          : `${failed}, ${recovered} recovered`,
     );
   }
   if (outcomes && outcomes.interrupted > 0) {
@@ -73,6 +74,8 @@ export function formatTurnOutcomeSentences(
 
 export interface TurnOutcomeTooltipProps {
   outcomes?: TurnOutcomeCounts;
+  /** How many of the errors a later call recovered, for the count sentences. */
+  recoveredFailed?: number;
   /** The outcome steps from loaded rows; empty or omitted shows counts only. */
   steps?: readonly TurnOutcomeStepDetail[];
   /** Jump to one step. Without it, entries are plain rows. */
@@ -88,46 +91,38 @@ function TurnOutcomeTooltipEntry({
 }): JSX.Element {
   const { label } = getToolDisplayInfo(step.toolName, step.input);
   const brandAppName = useChatAppName();
-  const interrupted = step.outcome === 'interrupted';
+  // The shared Tooltip's title and description pair, left-aligned for a
+  // list: what the step did, then why it stopped. No glyph or color; the
+  // reason names the outcome, and "Recovered" marks an error a later call
+  // of the same kind got past.
   const body = (
-    <>
-      <span
-        className={`flex h-4 flex-shrink-0 items-center [&_svg]:size-3.5 ${
-          interrupted ? 'fg-secondary' : 'fg-warning-strong'
-        }`}
-        aria-hidden="true"
-      >
-        {step.outcome === 'blocked' ? (
-          <ShieldIcon />
-        ) : interrupted ? (
-          <StopIcon />
-        ) : (
-          <WarningIcon />
-        )}
-      </span>
-      <span className="flex min-w-0 flex-col">
+    <span className="flex min-w-0 flex-1 flex-col">
+      <span className="flex min-w-0 items-baseline gap-2">
         <span
-          className={`truncate fg-primary ${REPLAY_BLOCK_CLASS}`}
+          className={`min-w-0 flex-1 truncate text-2xs font-medium leading-tight ${REPLAY_BLOCK_CLASS}`}
           data-turn-outcome-step-label=""
         >
           {/* Keep the step label stable; the reason below names its outcome. */}
           <StepTenseProvider value={step.outcome}>{label}</StepTenseProvider>
         </span>
-        <span
-          className={`line-clamp-2 break-words fg-tertiary ${REPLAY_BLOCK_CLASS}`}
-          data-turn-outcome-step-reason=""
-        >
-          {summarizeToolOutcome(step, brandAppName)}
-        </span>
-        {step.outcome === 'failed' && (
-          <span className="fg-tertiary" data-turn-outcome-step-impact="">
-            {TURN_OUTCOME_UNKNOWN_IMPACT}
+        {step.recovered === true && (
+          <span
+            className="flex-shrink-0 text-3xs leading-tight fg-tertiary"
+            data-turn-outcome-step-recovered=""
+          >
+            {TURN_OUTCOME_RECOVERED_LABEL}
           </span>
         )}
       </span>
-    </>
+      <span
+        className={`mt-0.5 line-clamp-2 break-words text-3xs leading-snug fg-secondary ${REPLAY_BLOCK_CLASS}`}
+        data-turn-outcome-step-reason=""
+      >
+        {summarizeToolOutcome(step, brandAppName)}
+      </span>
+    </span>
   );
-  const rowClass = 'flex w-full items-start gap-1.5 rounded-sm px-1 py-0.5';
+  const rowClass = 'flex w-full items-start rounded-sm px-1.5 py-1';
   if (!onSelectStep) {
     return (
       <div className={rowClass} data-turn-outcome-step={step.toolUseId}>
@@ -149,7 +144,8 @@ function TurnOutcomeTooltipEntry({
 
 /**
  * The outcome control's tooltip: each blocked, errored or interrupted step's
- * label and a one-line reason (an errored one adds its effect on the result), in that order, up to {@link TURN_OUTCOME_TOOLTIP_LIMIT}
+ * label and a one-line reason (a recovered error says so), in that order, up
+ * to {@link TURN_OUTCOME_TOOLTIP_LIMIT}
  * then "+N more". A turn whose rows aren't loaded (a paged desktop turn)
  * has counts but no steps, so it says the counts in a sentence instead.
  *
@@ -160,15 +156,21 @@ function TurnOutcomeTooltipEntry({
  */
 export function TurnOutcomeTooltip({
   outcomes,
+  recoveredFailed,
   steps,
   onSelectStep,
 }: TurnOutcomeTooltipProps): JSX.Element {
   if (!steps || steps.length === 0) {
     return (
-      <div className="flex flex-col gap-0.5" data-testid="turn-outcome-tooltip">
-        {formatTurnOutcomeSentences(outcomes).map((sentence) => (
-          <p key={sentence}>{sentence}</p>
-        ))}
+      <div
+        className="flex flex-col gap-0.5 px-1.5 py-1 text-2xs leading-tight"
+        data-testid="turn-outcome-tooltip"
+      >
+        {formatTurnOutcomeSentences(outcomes, recoveredFailed).map(
+          (sentence) => (
+            <p key={sentence}>{sentence}</p>
+          ),
+        )}
       </div>
     );
   }
@@ -182,8 +184,8 @@ export function TurnOutcomeTooltip({
     (outcomes?.interrupted ?? 0);
   const more = Math.max(counted, ordered.length) - shown.length;
   return (
-    <div className="flex flex-col gap-0.5" data-testid="turn-outcome-tooltip">
-      <ul className="flex flex-col gap-0.5">
+    <div className="flex flex-col" data-testid="turn-outcome-tooltip">
+      <ul className="flex flex-col">
         {shown.map((step) => (
           <li key={step.toolUseId}>
             <TurnOutcomeTooltipEntry step={step} onSelectStep={onSelectStep} />
@@ -191,7 +193,10 @@ export function TurnOutcomeTooltip({
         ))}
       </ul>
       {more > 0 && (
-        <p className="px-1 fg-tertiary" data-turn-outcome-more={more}>
+        <p
+          className="px-1.5 py-1 text-3xs leading-tight fg-tertiary"
+          data-turn-outcome-more={more}
+        >
           +{more} more
         </p>
       )}

@@ -24,7 +24,12 @@ import {
   DeviceRelayDeviceInfoSchema,
   DeviceRelayTokenClaimsSchema,
   encodeDeviceRelayDataFrame,
+  DEVICE_RELAY_FEATURE_LIVE_SHARE,
+  DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES,
+  decodeDeviceRelayLiveShareDataFrame,
+  encodeDeviceRelayLiveShareDataFrame,
   type DeviceRelayDeviceInfo,
+  type DeviceRelayLiveShareGrant,
 } from '@canopy/protocol/device-relay';
 import { WebSocket, type ClientOptions } from 'ws';
 
@@ -37,6 +42,7 @@ import {
   type DeviceRelayServerOptions,
 } from '../server';
 import {
+  createLiveShareTestToken,
   createMemoryLogger,
   createTestDevice,
   createTestToken,
@@ -2225,4 +2231,461 @@ describe('device relay revoked tokens', () => {
       await new Promise<void>((resolve) => web.close(() => resolve()));
     }
   }, 40_000);
+});
+
+// CAN-10166: live share is the relay's one cross-account route. A viewer's
+// socket, opened with a token minted for one grant, reaches only the host
+// device that grant names, and only while that host advertises live share.
+describe('live share viewers', () => {
+  const SECRET = 'r'.repeat(40);
+  const DEVICE_URL =
+    'https://web.example.test/api/internal/device-relay/revocations';
+  const GRANT_URL =
+    'https://web.example.test/api/internal/device-relay/live-share-revocations';
+  const GRANT = '11111111-2222-4333-8444-555555555555';
+  const OTHER_GRANT = '11111111-2222-4333-8444-666666666666';
+
+  /** The web app's two revocation lists; the test adds grant entries. */
+  function revocationLists(): {
+    revokeGrant(grantId: string, revokedAt?: number): void;
+    fetch: typeof fetch;
+  } {
+    const grants: { grantId: string; revokedAt: number }[] = [];
+    return {
+      revokeGrant(grantId, revokedAt = Date.now()) {
+        grants.push({ grantId, revokedAt });
+      },
+      fetch: (input, init) => {
+        const url = new URL(
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+        );
+        expect(new Headers(init?.headers).get('authorization')).toBe(
+          `Bearer ${SECRET}`,
+        );
+        const path = `${url.origin}${url.pathname}`;
+        if (path === DEVICE_URL)
+          return Promise.resolve(
+            Response.json({ revocations: [], nextAfter: null }),
+          );
+        if (path === GRANT_URL)
+          return Promise.resolve(
+            Response.json({ revocations: grants, nextAfter: null }),
+          );
+        return Promise.reject(new Error(`unexpected pull ${path}`));
+      },
+    };
+  }
+
+  async function startLiveShareRelay(
+    lists = revocationLists(),
+    overrides: Partial<DeviceRelayServerOptions> = {},
+  ): ReturnType<typeof startRelay> {
+    return startRelay({
+      liveShareEnabled: true,
+      revocations: {
+        url: DEVICE_URL,
+        secret: SECRET,
+        fetch: lists.fetch,
+        intervalMs: 50,
+      },
+      ...overrides,
+    });
+  }
+
+  /** An owner's device that serves live-share viewers. */
+  async function connectHost(
+    port: number,
+    userId: string,
+    device: DeviceRelayDeviceInfo,
+    features: string[] = [DEVICE_RELAY_FEATURE_LIVE_SHARE],
+  ): ReturnType<typeof RelayTestClient.connect> {
+    const client = await open(port, {
+      token: createTestToken(userId, device.deviceId, { kind: 'desktop' }),
+    });
+    client.sendHello({ ...device, kind: 'desktop' }, features);
+    return { client, ready: await client.next('ready') };
+  }
+
+  async function connectViewer(
+    port: number,
+    userId: string,
+    device: DeviceRelayDeviceInfo,
+    grant: DeviceRelayLiveShareGrant,
+  ): ReturnType<typeof RelayTestClient.connect> {
+    const client = await open(port, {
+      token: createLiveShareTestToken(userId, device.deviceId, grant),
+    });
+    client.sendHello({ ...device, kind: 'desktop' });
+    return { client, ready: await client.next('ready') };
+  }
+
+  it('refuses live-share tokens while its kill switch is off, and needs the revocation pull to turn on', async () => {
+    const host = createTestDevice('Host');
+    const viewer = createTestDevice('Viewer');
+    const token = createLiveShareTestToken('viewer-1', viewer.deviceId, {
+      grantId: GRANT,
+      hostUserId: 'owner-1',
+      hostDeviceId: host.deviceId,
+    });
+    const off = await startRelay();
+    expect(await upgradeStatus(off.port, { token })).toBe(401);
+    // Ordinary tokens are unaffected.
+    expect(
+      await upgradeStatus(off.port, {
+        token: createTestToken('viewer-1', viewer.deviceId),
+      }),
+    ).toBe(101);
+
+    await expect(
+      createDeviceRelayServer({
+        port: 0,
+        host: '127.0.0.1',
+        tokenSecret: TEST_TOKEN_SECRET,
+        logger: createMemoryLogger(),
+        liveShareEnabled: true,
+      }).then((server) => {
+        servers.push(server);
+        return server;
+      }),
+    ).rejects.toThrow(/revocation/);
+
+    const on = await startLiveShareRelay();
+    expect(await upgradeStatus(on.port, { token })).toBe(101);
+    // An owner never needs a live-share token for their own device.
+    expect(
+      await upgradeStatus(on.port, {
+        token: createLiveShareTestToken('owner-1', viewer.deviceId, {
+          grantId: GRANT,
+          hostUserId: 'owner-1',
+          hostDeviceId: host.deviceId,
+        }),
+      }),
+    ).toBe(401);
+  });
+
+  it('routes a viewer only to the host device its grant names, never to the owner’s other devices, the viewer’s own devices or anyone else', async () => {
+    const relay = await startLiveShareRelay();
+    const hostDevice = createTestDevice('Owner host');
+    const ownerLaptop = createTestDevice('Owner laptop');
+    const viewerDevice = createTestDevice('Viewer desktop');
+    const viewerPhone = createTestDevice('Viewer other desktop');
+    const strangerDevice = createTestDevice('Stranger');
+
+    const host = await connectHost(relay.port, 'owner-1', hostDevice);
+    // The owner's other device also serves live share; the grant doesn't name it.
+    const laptop = await connectHost(relay.port, 'owner-1', ownerLaptop);
+    const own = await connect(relay.port, 'viewer-1', viewerPhone);
+    const stranger = await connect(relay.port, 'stranger-1', strangerDevice);
+    const grant = {
+      grantId: GRANT,
+      hostUserId: 'owner-1',
+      hostDeviceId: hostDevice.deviceId,
+    };
+    const viewer = await connectViewer(
+      relay.port,
+      'viewer-1',
+      viewerDevice,
+      grant,
+    );
+
+    // The viewer sees exactly the named host.
+    expect(viewer.ready.peers.map((peer) => peer.deviceId)).toEqual([
+      hostDevice.deviceId,
+    ]);
+    expect(viewer.ready.features).toContain(DEVICE_RELAY_FEATURE_LIVE_SHARE);
+    // The host is told who connected, as the relay verified it.
+    const online = await host.client.next('live-share.peer.online');
+    expect(online).toMatchObject({
+      grantId: GRANT,
+      userId: 'viewer-1',
+      peer: { deviceId: viewerDevice.deviceId },
+    });
+
+    // Viewer to host: re-framed with the grant and the viewer's device.
+    viewer.client.sendBinary(
+      encodeDeviceRelayDataFrame(hostDevice.deviceId, payloadOf(64, 3)),
+    );
+    const atHost = decodeDeviceRelayLiveShareDataFrame(
+      await host.client.nextBinary(),
+    );
+    expect(atHost).toEqual({
+      grantId: GRANT,
+      deviceId: viewerDevice.deviceId,
+      payload: new Uint8Array(payloadOf(64, 3)),
+    });
+
+    // Host to viewer: delivered as an ordinary frame from the host.
+    host.client.sendBinary(
+      encodeDeviceRelayLiveShareDataFrame(
+        GRANT,
+        viewerDevice.deviceId,
+        payloadOf(32, 9),
+      ),
+    );
+    expect(
+      decodeDeviceRelayDataFrame(await viewer.client.nextBinary()),
+    ).toEqual({
+      deviceId: hostDevice.deviceId,
+      payload: new Uint8Array(payloadOf(32, 9)),
+    });
+
+    // The viewer cannot reach anyone else: the owner's other device, its own
+    // account's device, or another account.
+    for (const target of [ownerLaptop, viewerPhone, strangerDevice]) {
+      viewer.client.sendBinary(
+        encodeDeviceRelayDataFrame(target.deviceId, payloadOf(32)),
+      );
+      expect(await viewer.client.next('undeliverable')).toEqual({
+        type: 'undeliverable',
+        deviceId: target.deviceId,
+      });
+    }
+    // Nobody else can reach the viewer: not the owner's other device (even
+    // with a live-share frame), not its own account, not a stranger.
+    laptop.client.sendBinary(
+      encodeDeviceRelayLiveShareDataFrame(
+        GRANT,
+        viewerDevice.deviceId,
+        payloadOf(32),
+      ),
+    );
+    expect(await laptop.client.next('live-share.undeliverable')).toEqual({
+      type: 'live-share.undeliverable',
+      grantId: GRANT,
+      deviceId: viewerDevice.deviceId,
+    });
+    for (const sender of [own, stranger]) {
+      sender.client.sendBinary(
+        encodeDeviceRelayDataFrame(viewerDevice.deviceId, payloadOf(32)),
+      );
+      expect(await sender.client.next('undeliverable')).toEqual({
+        type: 'undeliverable',
+        deviceId: viewerDevice.deviceId,
+      });
+    }
+    // A live-share frame naming another grant or device is not delivered.
+    host.client.sendBinary(
+      encodeDeviceRelayLiveShareDataFrame(
+        OTHER_GRANT,
+        viewerDevice.deviceId,
+        payloadOf(32),
+      ),
+    );
+    expect(await host.client.next('live-share.undeliverable')).toMatchObject({
+      grantId: OTHER_GRANT,
+    });
+    // A viewer frame too large to re-frame for the host is refused.
+    viewer.client.sendBinary(
+      encodeDeviceRelayDataFrame(
+        hostDevice.deviceId,
+        payloadOf(DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES + 1),
+      ),
+    );
+    expect(await viewer.client.next('error')).toMatchObject({
+      code: 'invalid_message',
+    });
+
+    // The viewer socket is invisible to everyone but the host.
+    await delay(50);
+    expect(laptop.client.pending('live-share.peer.online')).toEqual([]);
+    for (const other of [laptop, own, stranger]) {
+      expect(
+        other.client
+          .pending('peer.online')
+          .some((notice) => notice.peer.deviceId === viewerDevice.deviceId),
+      ).toBe(false);
+    }
+    expect(own.client.pendingBinaryCount()).toBe(0);
+    expect(stranger.client.pendingBinaryCount()).toBe(0);
+    expect(laptop.client.pendingBinaryCount()).toBe(0);
+
+    // Same-account routing is unchanged.
+    laptop.client.sendBinary(
+      encodeDeviceRelayDataFrame(hostDevice.deviceId, payloadOf(32, 5)),
+    );
+    expect(decodeDeviceRelayDataFrame(await host.client.nextBinary())).toEqual({
+      deviceId: ownerLaptop.deviceId,
+      payload: new Uint8Array(payloadOf(32, 5)),
+    });
+
+    // The host going away is presence for the viewer, not a disconnect.
+    await host.client.close();
+    expect(await viewer.client.next('peer.offline')).toEqual({
+      type: 'peer.offline',
+      deviceId: hostDevice.deviceId,
+    });
+  });
+
+  it('never shows a live-share peer to a host that has not advertised support', async () => {
+    const relay = await startLiveShareRelay();
+    const hostDevice = createTestDevice('Older host');
+    const viewerDevice = createTestDevice('Viewer');
+    // An older desktop: no features in hello.
+    const host = await connectHost(relay.port, 'owner-1', hostDevice, []);
+    const viewer = await connectViewer(relay.port, 'viewer-1', viewerDevice, {
+      grantId: GRANT,
+      hostUserId: 'owner-1',
+      hostDeviceId: hostDevice.deviceId,
+    });
+    expect(viewer.ready.peers).toEqual([]);
+    viewer.client.sendBinary(
+      encodeDeviceRelayDataFrame(hostDevice.deviceId, payloadOf(32)),
+    );
+    expect(await viewer.client.next('undeliverable')).toMatchObject({
+      deviceId: hostDevice.deviceId,
+    });
+    // A live-share frame from a host that never advertised is malformed.
+    host.client.sendBinary(
+      encodeDeviceRelayLiveShareDataFrame(
+        GRANT,
+        viewerDevice.deviceId,
+        payloadOf(32),
+      ),
+    );
+    expect(await host.client.next('error')).toMatchObject({
+      code: 'invalid_message',
+    });
+    await delay(50);
+    expect(host.client.pending('live-share.peer.online')).toEqual([]);
+    expect(host.client.pendingBinaryCount()).toBe(0);
+
+    // Once it advertises, each side learns of the other.
+    host.client.sendJson({
+      type: 'device.update',
+      device: { ...hostDevice, kind: 'desktop' },
+      features: [DEVICE_RELAY_FEATURE_LIVE_SHARE],
+    });
+    expect(await host.client.next('live-share.peer.online')).toMatchObject({
+      grantId: GRANT,
+      userId: 'viewer-1',
+    });
+    expect(await viewer.client.next('peer.online')).toMatchObject({
+      peer: { deviceId: hostDevice.deviceId },
+    });
+
+    // Hosts are desktops: a phone that advertises live share serves no one.
+    const phoneDevice = {
+      ...createTestDevice('Owner phone'),
+      kind: 'mobile' as const,
+    };
+    const phone = await open(relay.port, {
+      token: createTestToken('owner-1', phoneDevice.deviceId, {
+        kind: 'mobile',
+      }),
+    });
+    phone.sendHello(phoneDevice, [DEVICE_RELAY_FEATURE_LIVE_SHARE]);
+    await phone.next('ready');
+    const phoneViewer = await connectViewer(
+      relay.port,
+      'viewer-2',
+      createTestDevice('Phone viewer'),
+      {
+        grantId: OTHER_GRANT,
+        hostUserId: 'owner-1',
+        hostDeviceId: phoneDevice.deviceId,
+      },
+    );
+    expect(phoneViewer.ready.peers).toEqual([]);
+    await delay(50);
+    expect(phone.pending('live-share.peer.online')).toEqual([]);
+  });
+
+  it('lets one grant hold only a few viewer sockets, so it cannot take every place on the host', async () => {
+    const relay = await startLiveShareRelay();
+    const hostDevice = createTestDevice('Host');
+    await connectHost(relay.port, 'owner-1', hostDevice);
+    const grant = {
+      grantId: GRANT,
+      hostUserId: 'owner-1',
+      hostDeviceId: hostDevice.deviceId,
+    };
+    for (let index = 0; index < 4; index += 1) {
+      await connectViewer(
+        relay.port,
+        'viewer-1',
+        createTestDevice(`Viewer ${index}`),
+        grant,
+      );
+    }
+    const extra = createTestDevice('One too many');
+    const client = await open(relay.port, {
+      token: createLiveShareTestToken('viewer-1', extra.deviceId, grant),
+    });
+    client.sendHello({ ...extra, kind: 'desktop' });
+    expect(await client.closed).toMatchObject({
+      code: DEVICE_RELAY_CLOSE_CODES.tooManyDevices,
+    });
+    // Another grant on the same host still gets a place.
+    const other = await connectViewer(
+      relay.port,
+      'viewer-2',
+      createTestDevice('Other viewer'),
+      { ...grant, grantId: OTHER_GRANT },
+    );
+    expect(other.ready.peers.map((peer) => peer.deviceId)).toEqual([
+      hostDevice.deviceId,
+    ]);
+  });
+
+  it('closes a revoked grant’s sockets promptly and refuses its earlier tokens, leaving other grants and the viewer’s own devices connected', async () => {
+    const lists = revocationLists();
+    const relay = await startLiveShareRelay(lists);
+    const hostDevice = createTestDevice('Host');
+    const viewerDevice = createTestDevice('Viewer');
+    const viewerOther = createTestDevice('Viewer other');
+    const host = await connectHost(relay.port, 'owner-1', hostDevice);
+    const grant = {
+      grantId: GRANT,
+      hostUserId: 'owner-1',
+      hostDeviceId: hostDevice.deviceId,
+    };
+    const other = {
+      grantId: OTHER_GRANT,
+      hostUserId: 'owner-1',
+      hostDeviceId: hostDevice.deviceId,
+    };
+    const viewer = await connectViewer(
+      relay.port,
+      'viewer-1',
+      viewerDevice,
+      grant,
+    );
+    const second = await connectViewer(
+      relay.port,
+      'viewer-2',
+      viewerOther,
+      other,
+    );
+    const own = await connect(relay.port, 'viewer-1', createTestDevice('Own'));
+    await host.client.next('live-share.peer.online');
+    await host.client.next('live-share.peer.online');
+    const earlier = createLiveShareTestToken(
+      'viewer-1',
+      viewerDevice.deviceId,
+      grant,
+    );
+
+    lists.revokeGrant(GRANT);
+    expect(await viewer.client.closed).toMatchObject({
+      code: DEVICE_RELAY_CLOSE_CODES.unauthorized,
+    });
+    expect(await host.client.next('live-share.peer.offline')).toEqual({
+      type: 'live-share.peer.offline',
+      grantId: GRANT,
+      deviceId: viewerDevice.deviceId,
+    });
+    expect(await upgradeStatus(relay.port, { token: earlier })).toBe(401);
+    // The other grant and the viewer's own device keep working.
+    second.client.sendBinary(
+      encodeDeviceRelayDataFrame(hostDevice.deviceId, payloadOf(32, 4)),
+    );
+    expect(
+      decodeDeviceRelayLiveShareDataFrame(await host.client.nextBinary()),
+    ).toMatchObject({ grantId: OTHER_GRANT });
+    expect(own.client.socket.readyState).toBe(WebSocket.OPEN);
+  });
 });

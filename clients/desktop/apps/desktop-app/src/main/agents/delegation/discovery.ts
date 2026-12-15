@@ -184,7 +184,7 @@ export async function discoverManagedDelegationModels(
           capabilities,
           supportedThinkingLevels:
             configuredModel.supportedThinkingLevels.filter(
-              (level) => level !== 'ultra',
+              (level) => level !== 'ultra' && level !== 'persistent',
             ),
           disabledReason: 'This model is disabled.',
         };
@@ -215,7 +215,7 @@ export async function discoverManagedDelegationModels(
           capabilities,
           supportedThinkingLevels:
             model?.supportedThinkingLevels.filter(
-              (level) => level !== 'ultra',
+              (level) => level !== 'ultra' && level !== 'persistent',
             ) ?? [],
         };
         const disabled = (reason: string): DelegationModelChoice => ({

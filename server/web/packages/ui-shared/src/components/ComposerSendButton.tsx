@@ -1,9 +1,10 @@
 import { ControlButton } from '../primitives/Button';
-import type { JSX } from 'react';
+import type { JSX, KeyboardEvent } from 'react';
 import { ArrowUp, StopFilledIcon } from '../icons/AppIcons';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
 import { TerminalRunButton } from './TerminalComposerMode';
-import { Tooltip } from '../primitives/Tooltip';
+import { Tooltip, type TooltipShortcutRow } from '../primitives/Tooltip';
+import { matchesShortcut } from '../lib/shortcuts';
 import {
   COMPOSER_STOPPING_LABEL,
   COMPOSER_STOPPING_WAITING_FOR_WAKE_LABEL,
@@ -15,7 +16,9 @@ export type { ComposerSendButtonTapTarget } from '../primitives/control-button-s
  * The composer's trailing action, by priority:
  * 1. Terminal mode: run the command (works while streaming too; the command
  *    runs in a new PTY and bypasses the chat queue).
- * 2. Streaming: stop the turn. Typing still queues a follow-up via Enter.
+ * 2. Streaming: stop the turn. Once something is typed the host may show
+ *    send instead, naming what Enter does (queue or steer) and any other
+ *    key; Esc still stops.
  * 3. Idle: send.
  * A pending model change disables stop and send and shows a spinner, as a
  * stop already sent does until its turn ends.
@@ -66,6 +69,15 @@ export type ComposerSendButtonProps =
       pending: boolean;
       /** Why sending is blocked, shown in the tooltip. */
       blockedReason?: string;
+      /** What Enter does, for the tooltip. Defaults to Send. */
+      actionLabel?: string;
+      /** Other keys and what they send, each a row under Enter's. */
+      moreShortcuts?: readonly TooltipShortcutRow[];
+      /**
+       * ⌘↵ (Ctrl Enter) on the focused button: sends the other way, as the
+       * editor does, so the key its tooltip shows works here too.
+       */
+      onSendOtherWay?: () => void;
       dataTestId?: string;
       tapTarget?: ComposerSendButtonTapTarget;
     };
@@ -100,17 +112,40 @@ export function ComposerSendButton(
   if (props.kind === 'stop')
     return <ComposerStopButton {...props} tapTarget={tapTarget} />;
 
-  const { onSend, disabled, pending, blockedReason, dataTestId } = props;
+  const {
+    onSend,
+    disabled,
+    pending,
+    blockedReason,
+    actionLabel = 'Send',
+    moreShortcuts,
+    onSendOtherWay,
+    dataTestId,
+  } = props;
   return (
     // Ready to send, the tooltip names the action and its key; blocked or
     // pending, it says why instead, so a disabled send explains itself.
     <Tooltip
-      label={blockedReason ?? (pending ? 'Updating model' : 'Send')}
-      {...(blockedReason || pending ? {} : { shortcut: '↵' })}
+      label={blockedReason ?? (pending ? 'Updating model' : actionLabel)}
+      {...(blockedReason || pending
+        ? {}
+        : {
+            shortcut: '↵',
+            ...(moreShortcuts ? { moreShortcuts } : {}),
+          })}
     >
       <ControlButton
         type="button"
         onClick={onSend}
+        {...(onSendOtherWay
+          ? {
+              onKeyDown: (event: KeyboardEvent<HTMLButtonElement>): void => {
+                if (!matchesShortcut(event, 'send-message-other-way')) return;
+                event.preventDefault();
+                onSendOtherWay();
+              },
+            }
+          : {})}
         disabled={disabled || pending}
         presentation="composer-send"
         appearance={{ tapTarget }}

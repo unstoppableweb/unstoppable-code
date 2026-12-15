@@ -793,6 +793,41 @@ export async function deleteSharedPipeline(remoteId: string): Promise<void> {
   retireDeletedWorkflowChatScopesInBackground({ kind: 'shared', remoteId });
 }
 
+/**
+ * What the workflow service answers, with a 404, for a share that doesn't
+ * exist or that the caller can't see (`apps/web` `pipeline-service.ts`).
+ */
+const SHARED_WORKFLOW_NOT_FOUND = 'Workflow not found';
+
+/**
+ * Deletes a share that may already be gone (CAN-9910): a delete whose
+ * earlier attempt removed the share in the cloud, but not its local link,
+ * finds it missing, and the caller goes on to clear the link rather than
+ * stranding it. Any other failure is thrown, as from
+ * {@link deleteSharedPipeline}.
+ */
+export async function deleteSharedPipelineIfPresent(
+  remoteId: string,
+  remove: (remoteId: string) => Promise<void> = deleteSharedPipeline,
+): Promise<'deleted' | 'gone'> {
+  try {
+    await remove(remoteId);
+    return 'deleted';
+  } catch (error) {
+    // Only the workflow service's own not-found: a 404 from anything else
+    // on the way, such as an unknown brand route, leaves the link alone.
+    if (
+      error instanceof CanopyCloudClientError &&
+      error.code === 'http-error' &&
+      error.status === 404 &&
+      // The client error reads `HTTP <status>: <the server's message>`.
+      error.message === `HTTP 404: ${SHARED_WORKFLOW_NOT_FOUND}`
+    )
+      return 'gone';
+    throw error;
+  }
+}
+
 export async function publishPipelinePublicShare(
   remoteId: string,
 ): Promise<SharedPipelinePublicShareInfo> {

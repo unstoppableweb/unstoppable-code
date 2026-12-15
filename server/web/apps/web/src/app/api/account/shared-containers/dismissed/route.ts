@@ -1,28 +1,19 @@
+/**
+ * Whole-workspace sharing is retired (CAN-10121). Every method here answers
+ * 410 `shared_container_retired`, with no auth and no database read.
+ */
 import { accountRoute } from '@/lib/observability/api-route';
-import type { ListDismissedSharedContainersResponse } from '@canopy/protocol/shared-containers';
-import { listDismissedWithMe } from '@/lib/shared-containers/container-service';
-import { parseSharedContainerList } from '@/lib/shared-containers/shared-container-errors';
-import {
-  authenticateSharedContainerAccount,
-  sharedContainerErrorResponse,
-} from '@/lib/shared-containers/route-auth';
+import { sharedContainerRetiredResponse } from '@/lib/shared-containers/retired';
 
-export const GET = accountRoute(
+const handle = accountRoute(
   'shared-containers/dismissed',
-  async (request: Request) => {
-    const user = await authenticateSharedContainerAccount(request);
-    if (user instanceof Response) return user;
-    try {
-      const { organizationId, ...pageOptions } =
-        parseSharedContainerList(request);
-      const page = await listDismissedWithMe(user, organizationId, pageOptions);
-      const body: ListDismissedSharedContainersResponse = {
-        containers: page.items,
-        nextCursor: page.nextCursor,
-      };
-      return Response.json(body);
-    } catch (error) {
-      return sharedContainerErrorResponse(error);
-    }
-  },
+  async (): Promise<Response> => sharedContainerRetiredResponse(),
 );
+
+export const GET = handle;
+export const POST = handle;
+export const PUT = handle;
+export const PATCH = handle;
+export const DELETE = handle;
+export const HEAD = handle;
+export const OPTIONS = handle;

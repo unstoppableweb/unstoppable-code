@@ -36,6 +36,7 @@ export {
 } from './daemon-handoff';
 export {
   CANOPY_DAEMON_REFUSALS,
+  CANOPY_LAUNCH_WIN32_ERRORS,
   canopyDaemonRefusal,
   canopyDaemonRefusalError,
   canopyEndpointRepairRequiredError,
@@ -43,6 +44,7 @@ export {
   canopyPathSharedWithAnotherAccount,
   type CanopyDaemonRefusal,
   type CanopyLaunchDetails,
+  type CanopyLaunchWin32Error,
 } from './daemon-refusal';
 export type { CanopyClientEndpoint } from './endpoint';
 export {

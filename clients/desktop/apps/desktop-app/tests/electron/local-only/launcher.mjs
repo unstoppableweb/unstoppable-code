@@ -131,7 +131,6 @@ function seedFirstRunState(dataDir, { freshFirstRun = false } = {}) {
         legalConsentAcceptedAt: '2026-07-06T00:00:00.000Z',
         legalConsentTosVersion: '2026-07-06',
         mcpProxyPort,
-        approvalsUpgradeNoticeDismissed: true,
         onboardingTipsDismissed: {
           workflows: at,
           'worktree-chat': at,

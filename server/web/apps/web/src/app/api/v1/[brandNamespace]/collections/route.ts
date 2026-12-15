@@ -63,6 +63,8 @@ export const POST = v1Route(
       return Response.json(
         await createSharedCollection(authResult.user, await request.text(), {
           clientPackageVersion: readPipelinePackageClientVersion(request),
+          // CAN-10044 rule C3: the desktop's reviewed plugin pins.
+          keepPluginPins: true,
         }),
         { status: 201 },
       );

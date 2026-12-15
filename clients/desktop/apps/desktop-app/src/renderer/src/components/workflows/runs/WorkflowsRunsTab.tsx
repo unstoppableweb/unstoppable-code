@@ -127,8 +127,7 @@ export function WorkflowsRunsTab({
       />
       {feed.loadMoreFailed && (
         <Notice intent="attention" data-testid="workflows-runs-load-more-error">
-          Some older automation runs could not be loaded. Load more to try
-          again.
+          Some older workflow runs could not be loaded. Load more to try again.
         </Notice>
       )}
       {rowActions.dialogs}

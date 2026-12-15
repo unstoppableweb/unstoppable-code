@@ -1,6 +1,11 @@
 export { createIpcCanopyClient } from './client';
 // A paired chat's plan approval in the desktop main window (CAN-8569).
-export { createChatRecoveryHandlers } from './chat-recovery';
+export {
+  createChatRecoveryHandlers,
+  // The desktop composer's gateway failure notice reads the same event
+  // (CAN-9268).
+  decodeGatewayTurnFailure,
+} from './chat-recovery';
 export type {
   IpcCanopyClient,
   IpcCanopyClientPorts,

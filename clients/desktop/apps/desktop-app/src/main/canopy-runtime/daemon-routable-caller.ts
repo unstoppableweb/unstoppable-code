@@ -248,6 +248,7 @@ export function isMainQueueTurnReader(
 export type DaemonRoutedChatRead =
   | 'core.chat.snapshot.get'
   | 'core.chat.list'
+  | 'core.chat.transcript.search'
   | 'core.chat.transcript.page'
   | 'core.chat.transcript.blocks.page'
   | 'core.chat.content.read'
@@ -285,6 +286,8 @@ const MAIN_CHAT_CONSUMER_READS: ReadonlyMap<
 const MAIN_TOOL_CHAT_READS: ReadonlySet<DaemonRoutedChatRead> = new Set([
   'core.chat.snapshot.get',
   'core.chat.list',
+  // CAN-9913 (Mike Q4, Ruling 15:41 Dec 15): search too, like the window.
+  'core.chat.transcript.search',
   'core.chat.transcript.page',
   'core.chat.transcript.blocks.page',
   'core.chat.content.read',

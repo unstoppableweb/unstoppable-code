@@ -4,7 +4,7 @@ import type { DesktopEnvironmentRuntime } from '../agent-actions/desktop-environ
 
 export const AUTOMATION_TURN_SCHEDULE_ERROR = {
   code: 'unsupported_action',
-  message: 'An automation run cannot create or change schedules.',
+  message: 'A workflow run cannot create or change schedules.',
 } as const;
 
 export async function refusesAutomationTurnScheduleMutation(

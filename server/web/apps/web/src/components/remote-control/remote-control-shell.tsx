@@ -1,6 +1,7 @@
 'use client';
 
 import { RemoteControlMobileTopBar } from './remote-control-mobile-top-bar';
+import { WebSlackConnectionSlotProvider } from './web-slack-connection-slot';
 
 import { applyNewTaskModelHarness } from '@/lib/remote-control/new-task-model-setup';
 import { AutoDeleteAttentionPanel } from '@canopy/ui-app/auto-delete-attention';
@@ -185,8 +186,12 @@ import {
 import {
   deriveBotsSection,
   findActiveCustomBot,
+  useBotArchive,
+  useBotArchiveRequest,
+  useBotsSidebarActions,
   useSharedBotsSnapshot,
 } from '@canopy/app-state/bots';
+import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
   BotsListPage,
   BotsSidebarSection,
@@ -199,6 +204,7 @@ import {
   type BotContextProject,
 } from './remote-control-bot-chat';
 import { useBotsLabsEnabled } from '@/components/bots/bots-labs';
+import { useWebSuggestedBots } from '@/components/bots/use-web-suggested-bots';
 import { LifecycleJournalQuarantineHost } from '@canopy/ui-app/lifecycle-journal';
 import {
   ProjectDeletionDiscardHost,
@@ -480,6 +486,8 @@ interface RemoteControlShellProps {
    * Activity read from one computer are never shown for another (CAN-7433).
    */
   remoteAuthorityId?: string | null;
+  /** The viewer's external id; the computer's account is named by it too. */
+  viewerUserId?: string;
   /** The direct computer's Usage panel quota controls (CAN-7433). */
   providerUsageHost?: DirectProviderUsageControls;
   visibleStatus: RemoteControlConnectionStatus;
@@ -1084,6 +1092,14 @@ function writePendingCreate(
 }
 
 /**
+ * The web shows settings for a custom Bot that is not archiving, from its
+ * page (CAN-10099). The default Bot's settings have no web view.
+ */
+function canOpenWebBotSettings(bot: BotRecord): boolean {
+  return bot.kind === 'custom' && bot.archive === undefined;
+}
+
+/**
  * Re-exported from the shared module so existing imports (and the focused
  * unit tests) keep their path; the implementation now also serves the
  * `/portal/plugins/*` shell's rail.
@@ -1134,6 +1150,7 @@ function RemoteControlShellContent({
   hydrating = false,
   sessionCapabilities,
   remoteAuthorityId = null,
+  viewerUserId,
   providerUsageHost,
   scriptActions = null,
   onSendCommand,
@@ -1537,6 +1554,11 @@ function RemoteControlShellContent({
   // The Bot the Bots list scrolls to and highlights, and the section's
   // collapsed state for this tab (desktop keeps its own).
   const [botsListFocusId, setBotsListFocusId] = useState<string | null>(null);
+  // A sidebar row's Archive (BOTS-56): the Bot whose confirmation the Bots
+  // list opens, as desktop's does (CAN-10099).
+  const [botsListArchiveId, setBotsListArchiveId] = useState<string | null>(
+    null,
+  );
   // The custom Bot whose page covers the center while `centerOverlay` is
   // 'bot'.
   const [shownBotId, setShownBotId] = useState<string | null>(null);
@@ -5415,9 +5437,78 @@ function RemoteControlShellContent({
   const botsSnapshot = useSharedBotsSnapshot();
   const botsSectionVisible =
     botsLabsEnabled && deriveBotsSection(botsSnapshot) !== null;
+  // The organization's suggested Bots this person hasn't added on the paired
+  // computer, in the same rows as on desktop (CAN-9877).
+  const router = useRouter();
+  const shownOrganization = workspaceContextOrganizations.workspaceContext;
+  const openPath = useCallback(
+    (path: string): void => router.push(path),
+    [router],
+  );
+  const suggestedBots = useWebSuggestedBots({
+    enabled: botsSectionVisible,
+    bots: canopyClient.bots,
+    accountId: viewerUserId,
+    organization:
+      shownOrganization.kind === 'organization'
+        ? (workspaceContextOrganizations.organizations.find(
+            (listed) => listed.id === shownOrganization.organizationId,
+          ) ?? null)
+        : null,
+    webCore,
+    openPath,
+  });
   if (centerOverlay === 'bots-list' && !botsSectionVisible)
     setCenterOverlay(null);
   const botsListVisible = !archivedOpen && centerOverlay === 'bots-list';
+  // A row's Archive request lives only while the Bots list is the overlay;
+  // leaving it drops the request, so a later visit opens no stale confirm.
+  if (botsListArchiveId !== null && centerOverlay !== 'bots-list')
+    setBotsListArchiveId(null);
+  // The computer's Archive and Unarchive (CAN-8299) over Remote Control. The
+  // controls live here, not in the list, so an archive keeps its progress
+  // when the list closes and reopens.
+  const botsClient =
+    canopyClient.capabilities.bots === true ? canopyClient.bots : undefined;
+  const botsArchive = useBotArchive(botsClient, botsSnapshot);
+  // Another computer: drop a confirmation asked of the last one.
+  const { close: closeBotArchive } = botsArchive;
+  useEffect(() => {
+    closeBotArchive();
+  }, [remoteAuthorityId, closeBotArchive]);
+  // A confirmation left open when the list hides doesn't come back with it;
+  // a running archive keeps its progress (`close` ignores it).
+  useEffect(() => {
+    if (!botsListVisible) closeBotArchive();
+  }, [botsListVisible, closeBotArchive]);
+  const clearBotsListArchiveRequest = useCallback(
+    (): void => setBotsListArchiveId(null),
+    [],
+  );
+  useBotArchiveRequest(
+    botsArchive,
+    botsSnapshot,
+    botsListVisible ? botsListArchiveId : null,
+    clearBotsListArchiveRequest,
+  );
+  // The row's Archive opens the Bots list on the Bot and asks there, as on
+  // desktop. Pin to top, Pin to project and Hide have no Remote Control
+  // route yet, so the client leaves `servesPlacement` unset and the rows
+  // offer none of them.
+  const closeSidebarDrawer = sidebarDrawer.close;
+  const archiveBotFromRow = useCallback(
+    (bot: BotRecord): void => {
+      closeSidebarDrawer();
+      onCloseArchived?.();
+      setBotsListFocusId(bot.botId);
+      setBotsListArchiveId(bot.botId);
+      setCenterOverlay('bots-list');
+    },
+    [closeSidebarDrawer, onCloseArchived],
+  );
+  const botsSidebarActions = useBotsSidebarActions(botsClient, botsSnapshot, {
+    onArchive: archiveBotFromRow,
+  });
   // A custom Bot's page closes when Bots turn off or the Bot is archived or
   // deleted, as the Bots list does.
   const shownBot =
@@ -5426,10 +5517,12 @@ function RemoteControlShellContent({
       : null;
   if (centerOverlay === 'bot' && shownBot === null) setCenterOverlay(null);
   const shownBotVisible = !archivedOpen && shownBot !== null;
-  // Its settings close with the Bot's page.
+  // Its settings close with the Bot's page. Keyed on the page's Bot, not its
+  // visibility: a row's Settings opened from the Archived view lands before
+  // the Archived view's URL closes it.
   if (
     botSettingsBotId !== null &&
-    (!shownBotVisible || shownBot.botId !== botSettingsBotId)
+    (shownBot === null || shownBot.botId !== botSettingsBotId)
   )
     setBotSettingsBotId(null);
   // A directly controlled computer serves a custom Bot's chats through its
@@ -6151,8 +6244,9 @@ function RemoteControlShellContent({
     onError: reportPendingProjectError,
   });
 
-  // The shared Bots section (CAN-8318), read-only: the web does not mount
-  // the shared Archive controls (CAN-8299) yet, so its rows have no menus. The default Bot's row opens the
+  // The shared Bots section (CAN-8318). A custom Bot's row offers what the
+  // computer serves over Remote Control (CAN-10099): Settings, read-only as
+  // the Bot page's gear, and Archive in its menu. The default Bot's row opens the
   // App Advisor overlay as the Orchestrator row did. Any other Bot's row
   // opens that Bot's page (BOTS-09): its own glyph and name in the top bar,
   // as on desktop, over its Primary chat when the computer serves it
@@ -6199,6 +6293,19 @@ function RemoteControlShellContent({
     onCloseArchived?.();
     setAppAdvisorOpen((open) => !open);
   };
+  // A row's Settings opens the Bot's page with its settings, as desktop's
+  // opens the Bot docked with them. An open page stays as it is: no toggle,
+  // no remount of its chat.
+  const openBotSettings = (botId: string): void => {
+    sidebarDrawer.close();
+    onCloseArchived?.();
+    if (!(centerOverlay === 'bot' && shownBotId === botId)) {
+      setShownBotId(botId);
+      setShownBotOpening((current) => ({ nonce: current.nonce + 1 }));
+      setCenterOverlay('bot');
+    }
+    setBotSettingsBotId(botId);
+  };
   const botsSidebarSection = botsSectionVisible ? (
     <BotsSidebarSection
       snapshot={botsSnapshot}
@@ -6213,7 +6320,11 @@ function RemoteControlShellContent({
       }
       onOpenBot={handleOpenBot}
       onOpenBotsList={(): void => openBotsList(null)}
+      actions={botsSidebarActions}
+      onOpenBotSettings={openBotSettings}
+      canOpenBotSettings={canOpenWebBotSettings}
       touch={isMobile}
+      {...(suggestedBots === undefined ? {} : { suggestions: suggestedBots })}
     />
   ) : null;
 
@@ -6760,6 +6871,7 @@ function RemoteControlShellContent({
               botId === APP_ADVISOR_BOT_ID || botChatsServed
             }
             focusBotId={botsListFocusId}
+            archive={botsArchive}
           />
         </div>
       )}
@@ -6791,12 +6903,18 @@ function RemoteControlShellContent({
         />
       )}
       {shownBotVisible && botSettingsBotId === shownBot.botId ? (
-        <ReadOnlyBotSettingsDialog
-          snapshot={botsSnapshot}
-          botId={shownBot.botId}
-          projects={botsListProjects}
-          onClose={(): void => setBotSettingsBotId(null)}
-        />
+        <WebSlackConnectionSlotProvider
+          key={draftOwnerKey ?? sessionId}
+          accountKey={draftOwnerKey ?? sessionId}
+          deviceId={syncedInventoryRelayDeviceId ?? null}
+        >
+          <ReadOnlyBotSettingsDialog
+            snapshot={botsSnapshot}
+            botId={shownBot.botId}
+            projects={botsListProjects}
+            onClose={(): void => setBotSettingsBotId(null)}
+          />
+        </WebSlackConnectionSlotProvider>
       ) : null}
       {appAdvisorOverlayVisible && !appAdvisorAvailable && (
         <RemoteControlAppAdvisorConnectPrompt
@@ -6852,11 +6970,16 @@ function RemoteControlShellContent({
         </DialogModal>
       )}
       {appAdvisorOverlayVisible && appAdvisorSettingsOpen ? (
-        <RemoteControlAppAdvisorSettingsModal
+        <WebSlackConnectionSlotProvider
           key={draftOwnerKey ?? sessionId}
-          onClose={(): void => setAppAdvisorSettingsOpen(false)}
-          onLoad={handleLoadAppAdvisorSettings}
-        />
+          accountKey={draftOwnerKey ?? sessionId}
+          deviceId={syncedInventoryRelayDeviceId ?? null}
+        >
+          <RemoteControlAppAdvisorSettingsModal
+            onClose={(): void => setAppAdvisorSettingsOpen(false)}
+            onLoad={handleLoadAppAdvisorSettings}
+          />
+        </WebSlackConnectionSlotProvider>
       ) : null}
     </div>
   );

@@ -34,6 +34,12 @@ import {
   CanopyOperationError,
   canopyPermissionDeniedError,
 } from '../../runtime/errors';
+import {
+  evaluateStorageWrite,
+  STORAGE_OWNERSHIP,
+  type StorageHostPlatform,
+  type StorageOwnershipRow,
+} from '../../storage';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import {
   PipelineDefinitionCommittedDrift,
@@ -41,9 +47,38 @@ import {
   PipelineDefinitionResumableWrite,
   type PipelineDefinitionCreateReplay,
   type PipelineDefinitionOwnerReplay,
+  type PipelineDefinitionWriteCaller,
   type PipelineDefinitionPendingEnablement,
   type PipelineDefinitionService,
 } from './definitions';
+
+export const DAEMON_PIPELINE_DEFINITION_PLATFORMS: Readonly<
+  Record<string, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  // Windows spawns get the owner credential since CAN-5771 D19 (#13001), so
+  // the owner session that import and the receipt ops need exists there too.
+  win32: true,
+};
+
+/**
+ * Whether these rows let the daemon write the pipeline definitions on
+ * `platform`, the caller's own host's (CAN-7524). Kept beside the platform
+ * table, apart from the daemon's composition, so Electron main and the CLI
+ * ask it without loading the daemon's definitions host (CAN-9910).
+ */
+export function isDaemonPipelineDefinitionOwner(
+  platform: StorageHostPlatform,
+  ownership: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
+): boolean {
+  return evaluateStorageWrite(
+    'pipeline_definitions',
+    'daemon',
+    ownership,
+    platform,
+  ).allowed;
+}
 
 export interface CorePipelineDefinitionHandlers {
   queries: {
@@ -328,7 +363,7 @@ interface Replay<T> {
   /** The in-flight promise; omitted once a receipt settles so replays revalidate. */
   readonly result?: Promise<T>;
   /** The step a retry finishes. */
-  readonly resume?: () => Promise<T>;
+  readonly resume?: (signal: AbortSignal) => Promise<T>;
   /** What survives a restart: the write's intent, then its receipt. */
   readonly receipt?: PipelineDefinitionReplayReceipt;
   /** Whether the host has stored this entry's receipt. */
@@ -342,11 +377,12 @@ interface ReplayHandling<T, P extends object = object> {
     receipt: PipelineDefinitionReplayReceipt,
     signal: AbortSignal,
     params: P,
+    context: CanopyHandlerContext,
   ) => Promise<T>;
   /** The step a retry finishes when the write committed before failing. */
   readonly resumeOf?: (error: unknown) =>
     | {
-        resume: () => Promise<T>;
+        resume: (signal: AbortSignal) => Promise<T>;
         receipt: PipelineDefinitionReplayReceipt;
       }
     | undefined;
@@ -441,7 +477,7 @@ function sameReceipt(
 
 function upsertResumeOf(error: unknown):
   | {
-      resume: () => Promise<PipelineDefinitionUpsertResult>;
+      resume: (signal: AbortSignal) => Promise<PipelineDefinitionUpsertResult>;
       receipt: PipelineDefinitionReplayReceipt;
     }
   | undefined {
@@ -465,8 +501,8 @@ function upsertResumeOf(error: unknown):
           ...(checksum === undefined ? {} : { checksum }),
         };
   return {
-    resume: async (): Promise<PipelineDefinitionUpsertResult> => ({
-      definition: await cause.resume(),
+    resume: async (signal): Promise<PipelineDefinitionUpsertResult> => ({
+      definition: await cause.resume(signal),
     }),
     // Only a request that set the enabled state leaves one to record, and
     // not once a newer enabled state has been recorded since its attempt,
@@ -496,7 +532,7 @@ function upsertCommittedReceiptOf(
 
 function importResumeOf(error: unknown):
   | {
-      resume: () => Promise<PipelineDefinitionImportResult>;
+      resume: (signal: AbortSignal) => Promise<PipelineDefinitionImportResult>;
       receipt: PipelineDefinitionReplayReceipt;
     }
   | undefined {
@@ -533,8 +569,8 @@ function importResumeOf(error: unknown):
           remoteVersion,
         };
   return {
-    resume: async (): Promise<PipelineDefinitionImportResult> => ({
-      definition: await cause.resume(),
+    resume: async (signal): Promise<PipelineDefinitionImportResult> => ({
+      definition: await cause.resume(signal),
       remoteDefinitionId: sourceDefinitionId,
       remoteVersion,
     }),
@@ -1301,9 +1337,9 @@ function createReplayLedger(
         context.signal.throwIfAborted();
         const stored = previous?.receipt;
         const result = previous?.resume
-          ? previous.resume()
+          ? previous.resume(context.signal)
           : stored
-            ? handling.restore(stored, context.signal, params)
+            ? handling.restore(stored, context.signal, params, context)
             : run();
         // A receipt already stored stays in every snapshot while this runs.
         const pending: Replay<T> = previous?.receipt
@@ -1605,12 +1641,28 @@ function ownerReplay(context: CanopyHandlerContext): {
       };
 }
 
+/**
+ * The CLI writes with no owner subscribed, as it does in process (CAN-7524,
+ * option B); every other caller needs the owner to answer. The client is
+ * named so the owner marks only its own clients' writes.
+ */
+function writeCaller(
+  context: CanopyHandlerContext,
+): PipelineDefinitionWriteCaller {
+  return {
+    clientInstanceId: context.caller.clientInstanceId,
+    ...(context.caller.interfaceKind === 'cli' && { ownerOptional: true }),
+  };
+}
+
 /** A definition a receipt names, unless a later write has moved it on. */
 async function restoreDefinition(
   host: CorePipelineDefinitionHost,
   receipt: PipelineDefinitionReplayReceipt,
   signal: AbortSignal,
   scope: CanopyWorkspaceScope = {},
+  /** The resent write's owner key, which a resumed enabled state is sent under. */
+  replay?: { readonly ownerKey?: string },
 ): Promise<PipelineDefinition> {
   if (receipt.kind !== 'definition' && receipt.kind !== 'enablement')
     throw receiptMismatch();
@@ -1618,7 +1670,7 @@ async function restoreDefinition(
   if (receipt.checksum === undefined) throw receiptMismatch();
   const service = await host.load();
   if (receipt.kind === 'enablement') {
-    await service.resumeEnablement(receipt, signal, scope);
+    await service.resumeEnablement(receipt, replay, signal, scope);
   }
   const definition = await service.get(receipt.definitionId, scope, signal);
   // A later write, content edit, or enablement change leaves a different state
@@ -1837,8 +1889,14 @@ export function createCorePipelineDefinitionHandlers(
     { readonly scope: CanopyWorkspaceScope }
   >('core.pipeline.definition.upsert', {
     receiptOf: ({ definition }) => definitionReceipt(definition),
-    restore: async (receipt, signal, params) => ({
-      definition: await restoreDefinition(host, receipt, signal, params.scope),
+    restore: async (receipt, signal, params, context) => ({
+      definition: await restoreDefinition(
+        host,
+        receipt,
+        signal,
+        params.scope,
+        ownerReplay(context),
+      ),
     }),
     resumeOf: upsertResumeOf,
     committedReceiptOf: upsertCommittedReceiptOf,
@@ -2008,7 +2066,12 @@ export function createCorePipelineDefinitionHandlers(
             return {
               definition: await (
                 await host.load()
-              ).upsert(params, context.signal, upsertReplay(params, context)),
+              ).upsert(
+                params,
+                context.signal,
+                upsertReplay(params, context),
+                writeCaller(context),
+              ),
             };
           },
           upsertIntent(host, params),
@@ -2021,7 +2084,13 @@ export function createCorePipelineDefinitionHandlers(
         replayDelete(
           context,
           params,
-          async () => (await host.load()).delete(params, context.signal),
+          async () =>
+            (await host.load()).delete(
+              params,
+              context.signal,
+              writeCaller(context),
+              ownerReplay(context),
+            ),
           deleteIntent(host, params),
         ),
       'core.pipeline.definition.duplicate': (
@@ -2034,20 +2103,36 @@ export function createCorePipelineDefinitionHandlers(
             params,
             context.signal,
             createReplay('core.pipeline.definition.duplicate', context),
+            writeCaller(context),
           );
         }),
-      'core.pipeline.definition.import': (
+      'core.pipeline.definition.import': async (
         params,
         context,
-      ): Promise<PipelineDefinitionImportResult> =>
-        replayImport(context, params, async () => {
+      ): Promise<PipelineDefinitionImportResult> => {
+        const result = await replayImport(context, params, async () => {
           assertServingAuthority(host, params.targetScope.authorityId);
           return (await host.load()).import(
             params,
             context.signal,
             ownerReplay(context),
+            writeCaller(context),
           );
-        }),
+        });
+        if (!params.prepared) return result;
+        const key =
+          params.ownerReceipt?.key ??
+          pipelineDefinitionReplayKey(
+            context.caller,
+            context.metadata.idempotencyKey,
+          );
+        return {
+          ...result,
+          receiptStored:
+            host.replays !== undefined &&
+            ledger.isReceiptStored('core.pipeline.definition.import', key),
+        };
+      },
       'core.pipeline.definition.receipt.unpin': async (
         params,
         { caller },
@@ -2081,7 +2166,9 @@ export function createCorePipelineDefinitionHandlers(
         context,
       ): Promise<PipelineDefinitionSetEnabledResult> =>
         replaySetEnabled(context, params, async () => {
-          const result = await (await host.load()).setEnabled(params);
+          const result = await (
+            await host.load()
+          ).setEnabled(params, context.signal, ownerReplay(context));
           // Stored with this write's own receipt.
           ledger.supersedeEnablement(params.definitionId);
           return result;
@@ -2098,7 +2185,7 @@ export function createCorePipelineDefinitionHandlers(
             return {
               definition: await (
                 await host.load()
-              ).setRemoteLink(params, context.signal),
+              ).setRemoteLink(params, context.signal, writeCaller(context)),
             };
           },
           remoteSetIntent(host, params),
@@ -2112,7 +2199,11 @@ export function createCorePipelineDefinitionHandlers(
           params,
           async () => {
             assertServingAuthority(host, params.scope.authorityId);
-            return (await host.load()).clearRemoteLinks(params, context.signal);
+            return (await host.load()).clearRemoteLinks(
+              params,
+              context.signal,
+              writeCaller(context),
+            );
           },
           remoteClearIntent(host, params),
         ),

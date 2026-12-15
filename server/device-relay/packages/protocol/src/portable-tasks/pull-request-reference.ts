@@ -82,7 +82,7 @@ function decodePathSegment(value: string): string | null {
   }
 }
 
-function normalizeRepositoryParts(
+export function normalizeRepositoryParts(
   owner: string,
   repository: string,
 ): string | null {
@@ -120,7 +120,9 @@ export function normalizeGitHubRepositoryIdentity(
 }
 
 /** Normalize an owner/repository slug or a canonical GitHub repository URL. */
-function normalizeGitHubRepositoryReference(value: unknown): string | null {
+export function normalizeGitHubRepositoryReference(
+  value: unknown,
+): string | null {
   if (
     typeof value !== 'string' ||
     value.length === 0 ||

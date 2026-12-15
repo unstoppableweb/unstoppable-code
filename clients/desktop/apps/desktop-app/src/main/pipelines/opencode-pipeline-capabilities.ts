@@ -282,6 +282,8 @@ export async function prepareOpenCodePipelineCapabilities(
           !disposed
             ? currentApproval().check(check, display)
             : Promise.resolve({ decision: 'deny' }),
+        // Pipelines never carry a Bot chat (CAN-10173).
+        botModeToolRefusal: (): null => null,
       },
       capabilityRoots: [capabilityRoot, ...selectedHooks.capabilityRoots],
       capabilityContext: {

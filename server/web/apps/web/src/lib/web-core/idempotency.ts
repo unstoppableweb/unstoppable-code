@@ -116,6 +116,53 @@ export async function withTransactionalIdempotency<Result extends ZodType>(
   );
 }
 
+/** Stores the answer inside the transaction that commits its effect. */
+export type WebCoreCommitHook<Outcome> = (
+  tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
+  outcome: Outcome,
+) => Promise<void>;
+
+/**
+ * `withIdempotency` for an effect that commits in its own transaction, as
+ * the MCP tool receipts settle: `run` calls the hook inside that
+ * transaction with the answer it settles, so the outcome is stored exactly
+ * when the effect commits, and a failed store rolls the effect back. An
+ * answer whose hook never ran committed nothing: its claim is released, so
+ * a no-op stores no record and a retry runs again.
+ */
+export async function withCommitHookIdempotency<Result extends ZodType>(
+  session: Pick<WebCoreSession, 'principalId'>,
+  operation: { readonly name: string; readonly result: Result },
+  key: string,
+  params: unknown,
+  run: (
+    onCommit: WebCoreCommitHook<z.output<Result>>,
+  ) => Promise<z.output<Result>>,
+  claimTtlMs = CLAIM_TTL_MS,
+): Promise<z.output<Result>> {
+  return claimed(
+    session,
+    operation,
+    key,
+    params,
+    async (claimId) => {
+      let outcome: z.output<Result>;
+      try {
+        outcome = await run(async (tx, committed) => {
+          if ((await storeOutcome(tx, claimId, committed)) === 0)
+            throw outcomeLost();
+        });
+      } finally {
+        // Pending-only: a committed outcome stays and replays, even when the
+        // answer after the commit is lost.
+        await release(claimId);
+      }
+      return outcome;
+    },
+    claimTtlMs,
+  );
+}
+
 function release(claimId: number): Promise<unknown> {
   // Only a pending claim: a transaction whose COMMIT answer was lost may have
   // stored its outcome, which must still replay. A claim that fails to

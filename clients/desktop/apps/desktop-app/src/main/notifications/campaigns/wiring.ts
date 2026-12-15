@@ -23,10 +23,9 @@ import {
 } from './journey-state';
 import { resolveCampaignVariantKey } from './variant-resolver';
 import type { ActivationNotificationPreferences } from './scheduler';
-import { fetchServedCampaignConfig } from './served-config-fetch';
 import {
-  loadCachedServedCampaigns,
-  refreshServedCampaigns,
+  followServedCampaigns,
+  stopFollowingServedCampaigns,
 } from './served-config-sync';
 import {
   drainActivationEvaluations,
@@ -125,6 +124,8 @@ function buildDeps(
 }
 
 let unsubscribeRemoteControlState: (() => void) | null = null;
+/** How long journey start waits for the daemon's cached campaign document. */
+const SERVED_CONFIG_WAIT_MS = 3_000;
 
 export async function initializeActivationJourney(
   options: ActivationJourneyWiringOptions,
@@ -143,23 +144,16 @@ export async function initializeActivationJourney(
     }
   });
 
-  // Served config, applied before the first evaluation so a scheduled campaign
-  // uses hub timing rather than compiled timing on this launch. The cached
-  // document is applied first and synchronously enough to matter: a launch
-  // with no network keeps the last served config instead of silently
-  // reverting to the compiled table.
-  await loadCachedServedCampaigns();
-  // The refresh is deliberately NOT awaited. A slow or unreachable endpoint
-  // must not delay journey start -- the cached (or compiled) table is already
-  // usable, and a newly fetched document applies on the next evaluation.
-  void refreshServedCampaigns(fetchServedCampaignConfig)
-    .then((applied) => {
-      if (applied) requestActivationRecompute();
-    })
-    // `applyDocument` runs outside `refreshServedCampaigns`'s try, so a throw
-    // there would otherwise surface as `main_unhandled_rejection` instead of
-    // the intended silent fallback.
-    .catch(() => undefined);
+  // Served config (core-daemon, CAN-9905), applied before the first
+  // evaluation so a scheduled campaign uses hub timing rather than compiled
+  // timing on this launch: the daemon answers with its cached document and
+  // fetches a newer one in the background, which applies on the next
+  // evaluation. A daemon slower than the bound never delays journey start;
+  // its answer still applies when it comes.
+  await Promise.race([
+    followServedCampaigns(requestActivationRecompute),
+    new Promise<void>((resolve) => setTimeout(resolve, SERVED_CONFIG_WAIT_MS)),
+  ]);
 
   setCampaignClickObserver((campaignId) => {
     void latchCampaignClicked(campaignId, new Date().toISOString());
@@ -197,6 +191,7 @@ export async function initializeActivationJourney(
 export async function shutdownActivationJourney(): Promise<void> {
   unsubscribeRemoteControlState?.();
   unsubscribeRemoteControlState = null;
+  stopFollowingServedCampaigns();
   stopActivationJourney();
   // Order matters: an evaluation in flight may still be between
   // `showNotification()` and `latchCampaignSent()`, so drain it before the

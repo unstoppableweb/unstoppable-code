@@ -69,6 +69,7 @@ import {
   CANOPY_QUERY_DEFINITIONS,
   CANOPY_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_REPO_RULES_QUERIES,
+  CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS,
   CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
   WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
@@ -168,7 +169,7 @@ import {
   daemonTranscriptPage,
   daemonTranscriptBlocks,
 } from './daemon-chat-view';
-import { isDaemonRoutableWindowCaller } from './daemon-routable-caller';
+import { isDaemonRoutableChatReader } from './daemon-routable-caller';
 import {
   createCoreChatStateAdapter,
   createDaemonChatStatePort,
@@ -256,11 +257,7 @@ import { registerDesktopDaemonWorkspaceTypeConvertRoute } from './electron-daemo
 import { registerDesktopDaemonWorkspaceRepoRulesRoute } from './electron-daemon-repo-rules-access';
 import { registerDesktopDaemonWorktreeSettingsRoute } from './electron-daemon-worktree-settings-access';
 import type { CoreReadSnapshotLimits } from '@canopy/core-runtime/node/workspace/core-workspace-read-snapshots';
-import {
-  createCoreLedgerInstructionHandlers,
-  createCoreLedgerQueryHandlers,
-  getDesktopLedgerService,
-} from '../ledger/core-ledger-adapter';
+import { createDesktopLedgerAdapter } from '../ledger/core-ledger-adapter';
 import { createCoreCostAdapter } from './core-cost-adapter';
 import { createCoreLiveShareTranscriptAdapter } from './core-live-share-transcript-adapter';
 import { getDesktopCanopyRuntime } from './desktop-runtime-access';
@@ -344,7 +341,13 @@ import {
   type SharedMultiRepoHost,
   type SharedMultiRepoCoordinator,
 } from '@canopy/core-runtime/node/workspace/org-shared-multi-repo';
-import { createCorePipelineDefinitionAdapter } from './core-pipeline-definition-adapter';
+import { createRoutedCorePipelineDefinitionAdapter } from './core-pipeline-definition-adapter';
+import { localPipelineDefinitionAdapter } from './local-pipeline-definition-adapter';
+import {
+  createDesktopDaemonPipelineDefinitionRoute,
+  getDesktopPipelineDefinitionRoute,
+} from './daemon-pipeline-definition-route';
+import { setDefaultPipelineDefinitionRouteProvider } from './pipeline-definition-dispatch';
 import { pipelineExecutionReadQueries } from '../lib/daemon-pipeline-execution-route';
 import { createCoreScriptDefinitionsAdapter } from './core-script-definitions-adapter';
 import { createCoreWorkspaceMetadataAdapter } from './core-workspace-metadata-adapter';
@@ -385,8 +388,8 @@ import {
   type PipelineHostRequestBroker,
   pipelineHostCoreCaller,
   settlePipelineHostRequests,
-  type CorePipelineDefinitionHost,
   type CorePipelineDefinitionReplayControls,
+  DAEMON_PIPELINE_DEFINITION_PLATFORMS,
 } from '@canopy/core-runtime/node/pipeline';
 import type { CoreScriptDefinitionsHost } from '@canopy/core-runtime/node/script/core-script-definitions';
 import {
@@ -414,11 +417,12 @@ import './daemon-cloud-account-cutover';
 import './daemon-pipeline-reads-cutover';
 import './daemon-pipelines-cutover';
 import { CoreScriptRuns } from '@canopy/core-runtime/node/script/execution';
+import { InitiatedWorkEngine } from '@canopy/core-runtime/node/initiated-work';
 import {
-  HookChatClaims,
-  HookQueue,
-  InitiatedWorkEngine,
-} from '@canopy/core-runtime/node/initiated-work';
+  createDaemonHookQueueRoute,
+  type DesktopHookChatClaims,
+  type DesktopHookQueue,
+} from './daemon-hook-queue-route';
 import {
   logMainProcessDebug,
   logMainProcessWarn,
@@ -429,7 +433,6 @@ import {
 } from '../deferred-tools/reload-host';
 import { setDeferredToolReloads } from '../deferred-tools/reload-coordinator';
 import { emitChatTurnWait } from '../agent-runs/turn-runs';
-import { createHookQueuePayloadStore } from '../lib/hook-queue-store';
 import { PipelineTransientRetries } from '../pipelines/transient-error-retry-scheduler';
 import type { CostService } from '../cost-index/service';
 import {
@@ -495,6 +498,7 @@ import type {
   FilesystemFileWriteIo,
 } from '@canopy/core-runtime/node';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type {
   FileTreeMutationRequest,
   FileTreeMutationResponse,
@@ -780,8 +784,6 @@ export interface CreateDesktopRuntimeOptions {
   workspaceItems?: Partial<CoreWorkspaceItemHandlerOptions>;
   /** Host port for `core.initiatedWork.source.*`; defaults to the desktop hook files. */
   hookSourceHost?: CoreHookSourceHost<HookAction>;
-  /** Host port for `core.pipeline.definition.*`; defaults to the desktop sources. */
-  pipelineDefinitionHost?: CorePipelineDefinitionHost;
   sharedMultiRepoHost?: SharedMultiRepoHost;
   /** Host port for `core.script.definition.*`; defaults to the desktop sources. */
   scriptDefinitionsHost?: CoreScriptDefinitionsHost;
@@ -1225,9 +1227,10 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   readonly initiatedWork: InitiatedWorkEngine;
   /** A pipeline's automatic transient retries (CAN-4175), started from main. */
   readonly pipelineTransientRetries: PipelineTransientRetries;
-  readonly hookChatClaims: HookChatClaims;
-  /** Queued hook chats and pipelines (CAN-5081). */
-  readonly hookQueue: HookQueue;
+  /** Hook chat start claims, on core-daemon (CAN-9909 H2 A). */
+  readonly hookChatClaims: DesktopHookChatClaims;
+  /** Queued hook chats and pipelines (CAN-5081), on core-daemon (H2 A). */
+  readonly hookQueue: DesktopHookQueue;
   /**
    * Pipeline runs (CAN-4140): each run is a core operation whose start and
    * cancel are dispatched to the local worker.
@@ -1832,7 +1835,6 @@ export function createDesktopRuntime(
       },
     };
 
-  const ledgerService = getDesktopLedgerService();
   const chatCommandKeys = new ChatCommandKeyFingerprints();
   const commandAdapter = createCoreChatCommandAdapter(
     getChatStateCommandPort,
@@ -1920,10 +1922,8 @@ export function createDesktopRuntime(
     createCoreChatInputDeliveryAdapter(guardedChatPort, chatCommandKeys),
     runWithWorkflowScopeAccess,
   );
-  const ledgerAdapter: DesktopDomainAdapter = {
-    queries: createCoreLedgerQueryHandlers(ledgerService),
-    instructions: createCoreLedgerInstructionHandlers(ledgerService),
-  };
+  // CAN-9905 LG-3a: the Ledger service runs on core-daemon.
+  const ledgerAdapter: DesktopDomainAdapter = createDesktopLedgerAdapter();
   // CAN-10120: live-share viewers' chat reads (main-op ratchet exception).
   const liveShareTranscriptAdapter = createCoreLiveShareTranscriptAdapter(
     getDesktopCanopyRuntime,
@@ -2042,9 +2042,26 @@ export function createDesktopRuntime(
         ).desktopSharedMultiRepoHost.load(),
     },
   );
-  const pipelineDefinitionAdapter = createCorePipelineDefinitionAdapter(
-    options.pipelineDefinitionHost,
+  // The daemon holds the definitions on macOS, Linux and Windows (CAN-9910),
+  // so every shipped host routes them there with no in-process fallback. Only
+  // a test setup that switches the route off serves the in-process adapter.
+  const daemonDefinitionRoute = DAEMON_PIPELINE_DEFINITION_PLATFORMS[
+    hostPlatformOperatingSystem()
+  ]
+    ? createDesktopDaemonPipelineDefinitionRoute()
+    : null;
+  setDefaultPipelineDefinitionRouteProvider(
+    daemonDefinitionRoute ? getDesktopPipelineDefinitionRoute : null,
   );
+  // Main reads the sources only it can (curated, shared, project) and
+  // prepares remote imports; the daemon makes every write.
+  const pipelineDefinitionAdapter =
+    (daemonDefinitionRoute ? null : localPipelineDefinitionAdapter()) ??
+    createRoutedCorePipelineDefinitionAdapter({
+      route:
+        daemonDefinitionRoute ?? createDesktopDaemonPipelineDefinitionRoute(),
+      writeRoute: getDesktopPipelineDefinitionRoute,
+    });
   const workerPipelineAdapter =
     options.workerPipelineAdapter ?? createWorkerPipelineAdapter();
   const pipelineHostRequests = workerPipelineAdapter.hostRequests;
@@ -2136,21 +2153,9 @@ export function createDesktopRuntime(
     options.feedbackAdapter ?? createCoreFeedbackAdapter();
   const operationAdapter =
     options.operationAdapter ?? requireDaemonOperationAdapter();
-  let catalogDispatcher: DesktopCanopyDispatcher | null = null;
   const catalogAdapter = createCoreCatalogAdapter({
     operations: operationAdapter.service,
     host: options.catalogHost,
-    dispatchWorkspacePluginsUpdate: (params, caller) =>
-      catalogDispatcher
-        ? catalogDispatcher.instruction(
-            'core.workspace.plugins.update',
-            params,
-            {
-              caller,
-              metadata: { idempotencyKey: params._meta.idempotencyKey },
-            },
-          )
-        : Promise.reject(canopyUnavailableError()),
   });
   const routedOperationReads = options.operationAdapter
     ? null
@@ -2328,6 +2333,14 @@ export function createDesktopRuntime(
     ...(options.adapters ?? []),
   ];
   const coworkFolderAdapter = createCoworkFolderAdapter();
+  const daemonOnlyReferencePreview = (): never => {
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message:
+        'GitHub reference previews are served by the background service.',
+      retry: { kind: 'never' },
+    });
+  };
   const queries: Partial<CanopyDispatcherHandlerMap<DesktopQueryDefinitions>> =
     {
       ...builtInHandlers,
@@ -2348,6 +2361,11 @@ export function createDesktopRuntime(
       'core.workspace.cowork.folder.check':
         coworkFolderAdapter['core.workspace.cowork.folder.check'],
       ...liveShareTranscriptAdapter.queries,
+      // CAN-9912: GitHub reference previews are the daemon's alone; Electron
+      // main forwards reference-preview:* to it and reads none in process.
+      'core.pullRequest.referencePreview.scope': daemonOnlyReferencePreview,
+      'core.pullRequest.referencePreview.origin': daemonOnlyReferencePreview,
+      'core.pullRequest.referencePreview.read': daemonOnlyReferencePreview,
     };
   const instructions: Partial<
     CanopyDispatcherInstructionHandlerMap<DesktopInstructionDefinitions>
@@ -2575,6 +2593,11 @@ export function createDesktopRuntime(
         'core.workspace.repoRules',
         CORE_WORKSPACE_REPO_RULES_QUERIES,
         CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
+      ),
+      // Served by the daemon only (CAN-9912): GitHub reference previews.
+      owned(
+        'core.pullRequest.referencePreview',
+        CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS,
       ),
       ownedAdapter('core.pipeline', pipelineDefinitionAdapter),
       owned('core.pipeline.execution.reads', pipelineExecutionReadQueries),
@@ -2811,14 +2834,19 @@ export function createDesktopRuntime(
     },
   });
   const pipelineTransientRetries = new PipelineTransientRetries(initiatedWork);
-  const hookChatClaims = new HookChatClaims({
-    operations: operationAdapter.service,
-  });
-  const hookQueue = new HookQueue({
-    operations: operationAdapter.service,
-    payloads: createHookQueuePayloadStore(),
-    // The pipeline owner imports desktop runtime services. Defer that cycle.
-    cancelPipeline: async (operationId, queueId): Promise<boolean> =>
+  // The daemon owns the queue files and the three child kinds; main keeps
+  // the launch of queued work. The owner modules import desktop runtime
+  // services, so they load on first use.
+  const hookQueueRoute = createDaemonHookQueueRoute({
+    client: async () =>
+      (await import('./electron-daemon-owner')).getDaemonPipelineOwnerClient(),
+    base: async (projectId, worktreeId) =>
+      (await import('../lib/resolve-worktree')).resolveWorktreeCwd(
+        projectId,
+        worktreeId,
+      ),
+    getOperation: (operationId) => operationAdapter.service.get(operationId),
+    cancelQueuedPipeline: async (operationId, queueId): Promise<boolean> =>
       (
         await import('../pipelines/daemon-pipeline-owner')
       ).cancelQueuedPipelineInDaemon(operationId, queueId),
@@ -2826,6 +2854,8 @@ export function createDesktopRuntime(
       logMainProcessWarn(`[hook-queue] ${context} failed`, error);
     },
   });
+  const hookChatClaims = hookQueueRoute.claims;
+  const hookQueue = hookQueueRoute.queue;
   const pipelineRuns = new CorePipelineRuns({
     operations: operationAdapter.service,
     localWorker,
@@ -3012,7 +3042,10 @@ export function createDesktopRuntime(
   }> => {
     if (chatStateReadRoute() === 'daemon') {
       if (
-        !isDaemonRoutableWindowCaller(queryOptions.caller) ||
+        !isDaemonRoutableChatReader(
+          'core.chat.snapshot.get',
+          queryOptions.caller,
+        ) ||
         params.chatId !== undefined
       )
         throw new CanopyOperationError({
@@ -3708,6 +3741,7 @@ export function createDesktopRuntime(
       clearTimeout(closeTimer);
       await runtime.shutdown('desktop');
       // Unfinished work stays recorded; the next launch reconciles it.
+      hookQueueRoute.close();
       operationAdapter.close();
     },
     queryChatStateForLegacyIpc: refuseOnceShuttingDown(
@@ -3921,7 +3955,12 @@ export function createDesktopRuntime(
         legacyResult: TranscriptPage;
       }> => {
         if (chatStateReadRoute() === 'daemon') {
-          if (!isDaemonRoutableWindowCaller(queryOptions.caller))
+          if (
+            !isDaemonRoutableChatReader(
+              'core.chat.transcript.page',
+              queryOptions.caller,
+            )
+          )
             throw new CanopyOperationError({
               kind: 'capability_unavailable',
               message:
@@ -3959,7 +3998,12 @@ export function createDesktopRuntime(
         legacyResult: ChatTranscriptBlocksPage;
       }> => {
         if (chatStateReadRoute() === 'daemon') {
-          if (!isDaemonRoutableWindowCaller(queryOptions.caller))
+          if (
+            !isDaemonRoutableChatReader(
+              'core.chat.transcript.blocks.page',
+              queryOptions.caller,
+            )
+          )
             throw new CanopyOperationError({
               kind: 'capability_unavailable',
               message:
@@ -4004,7 +4048,12 @@ export function createDesktopRuntime(
         legacyResult: ChatTranscriptSearchResult;
       }> => {
         if (chatStateReadRoute() === 'daemon') {
-          if (!isDaemonRoutableWindowCaller(queryOptions.caller))
+          if (
+            !isDaemonRoutableChatReader(
+              'core.chat.transcript.search',
+              queryOptions.caller,
+            )
+          )
             throw new CanopyOperationError({
               kind: 'capability_unavailable',
               message:
@@ -4071,7 +4120,6 @@ export function createDesktopRuntime(
     );
   }
   setDeferredToolReloads(deferredToolReloads);
-  catalogDispatcher = desktopDispatcher;
   lifecycleEffects.dispatcher = desktopDispatcher;
   activeDesktopRuntime = desktopDispatcher;
   const releaseLocalGitMutationDispatcher =

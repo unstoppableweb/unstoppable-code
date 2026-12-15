@@ -5,6 +5,8 @@ import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { MobileTopBarButton, Surface } from '@canopy/ui-shared/components';
 import { AppAdvisorIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { OrchestratorGlyph } from './OrchestratorGlyph';
+import { useOrchestratorName } from './OrchestratorName';
 
 /**
  * A custom Bot's own glyph and name in place of the Orchestrator's (BOTS-09,
@@ -27,6 +29,8 @@ export interface OrchestratorTopBarProps {
   readonly testIdPrefix: string;
   /** Omitted for the Orchestrator itself. */
   readonly identity?: OrchestratorTopBarIdentity;
+  /** After the title: the Bot's mode badge in the window bar (CAN-10158). */
+  readonly titleAccessory?: ReactNode;
 }
 
 /** One title bar for the Orchestrator; native actions are injected by its host. */
@@ -39,12 +43,21 @@ export function OrchestratorTopBar({
   onClose,
   testIdPrefix: prefix,
   identity,
+  titleAccessory,
 }: OrchestratorTopBarProps): JSX.Element {
   const icon = identity?.glyph ?? (
-    <AppAdvisorIcon size="sm" className="shrink-0 fg-secondary" />
+    <OrchestratorGlyph
+      size="xs"
+      fallback={<AppAdvisorIcon size="sm" className="shrink-0 fg-secondary" />}
+    />
   );
-  const title = identity?.name ?? ORCHESTRATOR_LABEL;
-  const titleMask = identity === undefined ? '' : ` ${REPLAY_MASK_CLASS}`;
+  const orchestratorName = useOrchestratorName();
+  const title = identity?.name ?? orchestratorName;
+  // A Bot's name, or a name the person gave the Orchestrator, is their text.
+  const titleMask =
+    identity === undefined && orchestratorName === ORCHESTRATOR_LABEL
+      ? ''
+      : ` ${REPLAY_MASK_CLASS}`;
   if (presentation === 'window') {
     return (
       <div className="flex min-h-10.75 shrink-0">
@@ -68,6 +81,7 @@ export function OrchestratorTopBar({
             >
               {title}
             </span>
+            {titleAccessory}
           </div>
           <div className="electron-drag flex shrink-0 items-center gap-2 pr-2.25">
             {actions}
@@ -97,13 +111,17 @@ export function OrchestratorTopBar({
           {title}
         </span>
         {mobile && (
-          <MobileTopBarButton
-            onClick={onClose}
-            aria-label={`Close ${title}`}
-            data-testid={`${prefix}-close`}
-          >
-            <span aria-hidden="true">✕</span>
-          </MobileTopBarButton>
+          // The button shows only a mark; the mask hides its accessible name,
+          // which holds a Bot's name.
+          <span className={`contents${titleMask}`}>
+            <MobileTopBarButton
+              onClick={onClose}
+              aria-label={`Close ${title}`}
+              data-testid={`${prefix}-close`}
+            >
+              <span aria-hidden="true">✕</span>
+            </MobileTopBarButton>
+          </span>
         )}
         {actions}
       </Surface>

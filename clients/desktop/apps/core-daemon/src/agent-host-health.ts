@@ -22,6 +22,15 @@ export type DaemonChatSearchComposition =
 export const DAEMON_CHAT_SEARCH_COMPOSITION: DaemonChatSearchComposition =
   'composed';
 
+/**
+ * How this build's daemon chat host composes turn launch attempts (CAN-9909
+ * 8-C D5a): `composed` once the composed agent host builds them, so the
+ * ownership census can see the agent host row flip lands on composed attempts.
+ */
+export const DAEMON_CHAT_TURN_ATTEMPTS_COMPOSITION:
+  | 'not_composed'
+  | 'composed' = 'composed';
+
 /*
  * Whether the daemon serves chat state is not a literal here: the ownership
  * census derives it from `DAEMON_CHAT_HOST_SERVED` (`chat-host.ts`) and

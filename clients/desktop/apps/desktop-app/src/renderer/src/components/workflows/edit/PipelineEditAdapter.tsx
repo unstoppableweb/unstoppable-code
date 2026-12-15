@@ -1009,7 +1009,7 @@ export function PipelineEditAdapter({
           ...(scheduleApproval.automationPackage
             ? {
                 blockedReason:
-                  'Its schedules run it with a package installed with the automation, which an approval doesn’t cover yet. Ask its publisher for a version with a Manual trigger, then reinstall it.',
+                  'Its schedules run it with a package installed with the schedule, which an approval doesn’t cover yet. Ask its publisher for a version with a Manual trigger, then reinstall it.',
               }
             : session.isDirty ||
                 (info?.revision ?? 0) !== scheduleApproval.revision

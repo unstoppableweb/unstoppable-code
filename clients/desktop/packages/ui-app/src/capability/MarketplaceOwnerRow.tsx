@@ -302,7 +302,6 @@ function OwnerRow({
       {removing && (
         <RemovePublicLinkConfirmDialog
           testIdPrefix="shared-by-you"
-          trapFocus
           restoreFocusRef={trigger}
           busy={busy}
           onCancel={() => {

@@ -41,6 +41,7 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['.app-advisor-home-migration-state', 'app_managed_home_migration_state'],
   ['.pipeline-editor-home-migration-state', 'app_managed_home_migration_state'],
   ['app-advisor-watchers.json', 'app_advisor_watchers'],
+  ['automations.json', 'automations'],
   ['app-advisor-watchers-canonical.json', 'app_advisor_watchers_canonical'],
   // core-daemon's PID files (CAN-9909): process-pid-files.ts alone writes them.
   ['claude-process-pids.json', 'claude_process_pids'],
@@ -48,7 +49,12 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['cowork-migration.json', 'cowork_migration_map'],
   ['cowork-migration.last-good.json', 'cowork_migration_map'],
   ['data-dir-adopted.json', 'data_dir_adoption_marker'],
+  // The PR watcher's refresh ledger (CAN-9912): core-daemon's store alone.
+  ['github-refresh-ledger.json', 'github_refresh_ledger'],
   ['invocable-inventory-cache.json', 'invocable_inventory_cache'],
+  // CAN-9905 S2: core-daemon's notification stores (core-runtime writers).
+  ['notification-campaigns.json', 'served_campaign_config'],
+  ['space-notification-policy', 'space_notification_policy'],
   ['preferences.json', 'preferences'],
   ['preferences.json.usage-data-denied.json', 'preferences'],
   ['preferences.last-good.json', 'preferences'],
@@ -87,9 +93,18 @@ const COWORK_MIGRATION_DAMAGED = /^cowork-migration\.damaged-.+\.json$/;
 const PIPELINE_PREFERENCES_DAMAGED =
   /^pipeline-plugin-preferences\.json\.damaged-.+$/;
 const PREFERENCE_OUTBOX_DAMAGED = /^preference-outbox\.json\.damaged-.+$/;
-/** The PID files' writer's temporary files (`.<file>.<id>.tmp`, CAN-9909). */
-const PROCESS_PID_TEMP_FILE =
-  /^\.(claude-process-pids|codex-app-server-pids)\.json\..+\.tmp$/;
+/**
+ * Temporary files (`.<file>.<id>.tmp`) of the PID files' writer (CAN-9909)
+ * and the refresh ledger store (CAN-9912).
+ */
+const DATA_ROOT_TEMP_FILE =
+  /^\.(claude-process-pids|codex-app-server-pids|github-refresh-ledger)\.json\..+\.tmp$/;
+const DATA_ROOT_TEMP_ROWS: Readonly<Record<string, AdmittedStorageNamespace>> =
+  {
+    'claude-process-pids': 'claude_process_pids',
+    'codex-app-server-pids': 'codex_app_server_pids',
+    'github-refresh-ledger': 'github_refresh_ledger',
+  };
 const PIPELINE_DEFINITION_FILE =
   /^(?:index\.json|index\.json\.damaged-\d+|[a-z0-9_-]+\.yaml)$/;
 const PROJECT_SHARE_LINKS_FILE = '.project-share-links.json';
@@ -214,6 +229,23 @@ function mcpRow(
   return undefined;
 }
 
+/** `<data>/automation-runs/{}.jsonl`, one archive per activity (CAN-9910). */
+function isAutomationRunsPath(
+  target: string,
+  dataRoot: string | null,
+): boolean {
+  const parts = (
+    dataRoot === null ? fold(target) : relative(fold(dataRoot), fold(target))
+  ).split(sep);
+  const name = parts[parts.length - 1] ?? '';
+  return (
+    (dataRoot === null || parts.length === 2) &&
+    parts[parts.length - 2] === 'automation-runs' &&
+    name.endsWith('.jsonl') &&
+    name.length > '.jsonl'.length
+  );
+}
+
 // The local Collection store (CAN-9911 T02): configs, the index, its
 // damaged or newer copies and the store's own temporary files.
 const COLLECTION_CONFIG_FILE = /^\.?collection-.+\.json(?:-.+\.tmp)?$/;
@@ -321,14 +353,9 @@ function isNativeArtifactPath(
   );
 }
 
-function processPidTempFile(
-  name: string,
-): AdmittedStorageNamespace | undefined {
-  const match = PROCESS_PID_TEMP_FILE.exec(name);
-  if (!match) return undefined;
-  return match[1] === 'claude-process-pids'
-    ? 'claude_process_pids'
-    : 'codex_app_server_pids';
+function dataRootTempFile(name: string): AdmittedStorageNamespace | undefined {
+  const match = DATA_ROOT_TEMP_FILE.exec(name);
+  return match?.[1] === undefined ? undefined : DATA_ROOT_TEMP_ROWS[match[1]];
 }
 
 function dataRootFile(name: string): AdmittedStorageNamespace | undefined {
@@ -348,7 +375,7 @@ function dataRootFile(name: string): AdmittedStorageNamespace | undefined {
                 ? 'pipeline_plugin_preferences'
                 : PREFERENCE_OUTBOX_DAMAGED.test(name)
                   ? 'preference_outbox'
-                  : processPidTempFile(name))
+                  : dataRootTempFile(name))
   );
 }
 
@@ -425,6 +452,58 @@ function isLiveShareHostGrantsPath(
     : parent === fold(resolve(dataRoot, 'live-share'));
 }
 
+// The diagnostics log folders (CAN-9905 S1): core-daemon's diagnostics log
+// alone appends, prunes and purges them and their `{}.jsonl` day files.
+const DIAGNOSTICS_FOLDERS: ReadonlyMap<string, AdmittedStorageNamespace> =
+  new Map([
+    ['app-events', 'observability_app_events'],
+    ['session-events', 'observability_session_events'],
+  ]);
+
+/**
+ * `<data>/agent-observability/diagnostics/{app-events,session-events}` and
+ * their `{}.jsonl` day files; a `null` root: under any data folder.
+ */
+function diagnosticsLogRow(
+  target: string,
+  dataRoot: string | null,
+): AdmittedStorageNamespace | undefined {
+  const name = basename(target).toLowerCase();
+  const folder = DIAGNOSTICS_FOLDERS.has(name)
+    ? target
+    : name.endsWith('.jsonl')
+      ? dirname(target)
+      : undefined;
+  if (folder === undefined) return undefined;
+  const row = DIAGNOSTICS_FOLDERS.get(basename(folder).toLowerCase());
+  if (row === undefined) return undefined;
+  const parent = fold(dirname(folder));
+  return (
+    dataRoot === null
+      ? basename(parent) === 'diagnostics' &&
+        basename(dirname(parent)) === 'agent-observability'
+      : parent === fold(resolve(dataRoot, 'agent-observability', 'diagnostics'))
+  )
+    ? row
+    : undefined;
+}
+
+/**
+ * A chat's live share comments, `<data>/live-share/comments/<digest>.json`
+ * (CAN-10119): the daemon's comment store alone writes them.
+ */
+function isLiveShareCommentsPath(
+  target: string,
+  dataRoot: string | null,
+): boolean {
+  if (!basename(target).toLowerCase().endsWith('.json')) return false;
+  const parent = fold(dirname(target));
+  return dataRoot === null
+    ? basename(parent) === 'comments' &&
+        basename(dirname(parent)) === 'live-share'
+    : parent === fold(resolve(dataRoot, 'live-share', 'comments'));
+}
+
 function isAppAdvisorFile(
   target: string,
   dataRoot: string | null,
@@ -438,6 +517,34 @@ function isAppAdvisorFile(
     : parent === fold(resolve(dataRoot, 'app-workspaces', 'app-advisor'));
 }
 
+// The Labs store files (CAN-9905): core-runtime's Labs store alone writes them.
+const LABS_FILES: ReadonlyMap<string, [string, AdmittedStorageNamespace]> =
+  new Map([
+    ['choices.json', ['labs-experiments', 'labs_experiment_choices']],
+    ['pending-sync.json', ['labs-experiments', 'labs_experiment_pending_sync']],
+    [
+      'labs-experiments-cache.json',
+      ['feature-flags', 'labs_experiment_availability_cache'],
+    ],
+  ]);
+
+/** `<data>/{labs-experiments,feature-flags}/<file>`; a `null` root: any parent. */
+function labsFileRow(
+  target: string,
+  dataRoot: string | null,
+): AdmittedStorageNamespace | undefined {
+  const [folder, row] = LABS_FILES.get(basename(target).toLowerCase()) ?? [];
+  if (folder === undefined) return undefined;
+  const parent = fold(dirname(target));
+  return (
+    dataRoot === null
+      ? basename(parent) === folder
+      : parent === fold(resolve(dataRoot, folder))
+  )
+    ? row
+    : undefined;
+}
+
 /** Whether `targetPath` has a curated row's file name; no data root needed. */
 export function isAdmittedStorageCandidate(targetPath: string): boolean {
   const target = resolve(targetPath);
@@ -445,13 +552,17 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
   return (
     mcpRow(target, null) !== undefined ||
     collectionsRow(target, null) !== undefined ||
+    isAutomationRunsPath(target, null) ||
     codeReviewRow(target, null) !== undefined ||
     terminalRecordsRoot(target) !== undefined ||
     isSlackConversationsPath(target, null) ||
     isMessagingConversationsPath(target, null) ||
     isRepoShadowAcceptancePath(target, null) ||
+    labsFileRow(target, null) !== undefined ||
     ledgerRow(target, null) !== undefined ||
     isLiveShareHostGrantsPath(target, null) ||
+    diagnosticsLogRow(target, null) !== undefined ||
+    isLiveShareCommentsPath(target, null) ||
     dataRootFile(name) !== undefined ||
     isPluginCachePath(target, null) ||
     WORKSPACE_FILES.has(name) ||
@@ -501,6 +612,7 @@ function fileRowForPath(
   if (mcp !== undefined) return mcp;
   const collections = collectionsRow(target, dataRoot);
   if (collections !== undefined) return collections;
+  if (isAutomationRunsPath(target, dataRoot)) return 'automation_runs';
   const review = codeReviewRow(target, dataRoot);
   if (review !== undefined) return review;
   const record = terminalRecordRow(target, dataRoot, resolvePath);
@@ -512,10 +624,15 @@ function fileRowForPath(
   if (isPluginCachePath(target, dataRoot)) return 'plugin_cache';
   if (isRepoShadowAcceptancePath(target, dataRoot))
     return 'repo_shadow_acceptance';
+  const labs = labsFileRow(target, dataRoot);
+  if (labs !== undefined) return labs;
   const ledger = ledgerRow(target, dataRoot);
   if (ledger !== undefined) return ledger;
   if (isLiveShareHostGrantsPath(target, dataRoot))
     return 'live_share_host_grants';
+  const diagnostics = diagnosticsLogRow(target, dataRoot);
+  if (diagnostics !== undefined) return diagnostics;
+  if (isLiveShareCommentsPath(target, dataRoot)) return 'live_share_comments';
   const secureRoot =
     secureDataRoot === undefined && dataRoot === null ? null : secureDataRoot;
   if (isNativeArtifactPath(target, dataRoot))
@@ -606,13 +723,16 @@ export function admittedStorageRowForSyncWrite(
     row !== 'bot_memory' &&
     row !== 'collections_root' &&
     row !== 'collections_index' &&
-    row !== 'collection_configs'
+    row !== 'collection_configs' &&
+    row !== 'automations' &&
+    row !== 'automation_runs'
   )
     return row;
   if (row === undefined && terminalRecordsRoot(targetPath) === undefined)
     return row;
   // Do not extend legacy shape-only refusals to user files named like the new
-  // terminal rows, a `bots/<name>/memory` folder, or a `collections` folder,
+  // terminal rows, a `bots/<name>/memory` folder, a `collections` folder, or
+  // an `automations.json` or `automation-runs/*.jsonl` (CAN-9910) file,
   // which a user's checkout may well contain: those rows bind to the
   // registered data root. Before canopy-paths registers a root, preserve their
   // prior unfenced behavior; the writer still validates explicit owner claims.

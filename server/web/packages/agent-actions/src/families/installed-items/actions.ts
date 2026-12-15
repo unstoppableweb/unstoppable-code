@@ -32,7 +32,10 @@ export const installedItemActionSchema = z.discriminatedUnion('type', [
   }).extend({
     type: z.literal('installed_items.set_status'),
   }),
+  // The agent never picks copies: a plugin's uninstall removes the linked
+  // copies main lists in its approval prompt, and only those (CAN-9864).
   UninstallInstalledItemRequestSchema.omit({
+    companions: true,
     context: true,
     expectedAccountEpoch: true,
     expectedWorkspaceRevision: true,

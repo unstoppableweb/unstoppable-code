@@ -2,6 +2,7 @@
 import {
   DeviceRelayTokenRequestSchema,
   deviceKindOrDefault,
+  type DeviceRelayLiveShareGrant,
   type DeviceRelayTokenErrorCode,
 } from '@canopy/protocol/device-relay';
 import {
@@ -15,6 +16,7 @@ import {
   readDesktopMintTimeMs,
 } from '@/lib/device-relay/revocations';
 import { mintDeviceRelayToken } from '@/lib/device-relay/token';
+import { liveShareGrantForMint } from '@/lib/live-share/live-share-relay';
 import { checkRemoteControlAdmissionEntitlement } from '@/lib/remote-control-entitlement';
 import { getCurrentSessionUser } from '@/lib/session-user';
 import { isRemoteControlRequestOriginTrusted } from '@/lib/device-relay/request-origin';
@@ -64,8 +66,15 @@ export const POST = v1Route(
         'invalid_request',
         'Invalid device token request.',
       );
-    const { installId, ...tokenRequest } = parsed.data;
+    const { installId, liveShare, ...tokenRequest } = parsed.data;
     const kind = deviceKindOrDefault(tokenRequest);
+    // Live share viewers are desktop only (CAN-10118, D23).
+    if (liveShare !== undefined && kind !== 'desktop')
+      return errorResponse(
+        400,
+        'invalid_request',
+        'Invalid device token request.',
+      );
     let userId: string;
     // Only a desktop request records its install ID; browser and mobile
     // requests ignore the field.
@@ -149,10 +158,39 @@ export const POST = v1Route(
     // so the relay compares a token's mint time with a revocation on one clock.
     // A desktop key's time is read after rechecking the key, ordered against
     // its revoke, so a key revoked with its device can't mint past the cutoff.
-    const now =
+    const readMintTime = (): Promise<number | null | 'busy'> =>
       desktopUserId !== null && desktopApiKeyId !== null
-        ? await readDesktopMintTimeMs(desktopUserId, desktopApiKeyId)
-        : await readDatabaseTimeMs();
+        ? readDesktopMintTimeMs(desktopUserId, desktopApiKeyId)
+        : readDatabaseTimeMs();
+    // A live-share token (CAN-10166) is minted only for the caller's own
+    // live grant; liveShareGrantForMint reads the mint time before its last
+    // grant check, so a grant removed meanwhile revokes the token.
+    let now: number | null | 'busy';
+    let liveGrant: DeviceRelayLiveShareGrant | undefined;
+    if (liveShare === undefined) {
+      now = await readMintTime();
+    } else {
+      const live =
+        desktopUserId === null
+          ? null
+          : await liveShareGrantForMint(
+              desktopUserId,
+              liveShare.grantId,
+              readMintTime,
+            );
+      if (live === null)
+        return errorResponse(
+          403,
+          'live_share_unavailable',
+          'This live share is not available.',
+        );
+      if ('refused' in live) {
+        now = live.refused;
+      } else {
+        now = live.now;
+        liveGrant = live.liveShare;
+      }
+    }
     if (now === null)
       return errorResponse(401, 'unauthorized', 'This key was revoked.');
     if (now === 'busy')
@@ -161,18 +199,28 @@ export const POST = v1Route(
         'busy',
         'Too many relay token requests for this account. Try again shortly.',
       );
-    const minted = mintDeviceRelayToken({
-      userId,
-      ...tokenRequest,
-      config,
-      now,
-    });
+    const minted =
+      liveGrant === undefined
+        ? mintDeviceRelayToken({ userId, ...tokenRequest, config, now })
+        : mintDeviceRelayToken({
+            userId,
+            deviceId: tokenRequest.deviceId,
+            liveShare: liveGrant,
+            config,
+            now,
+          });
     // CAN-7214: join this install to its relay device for catalog presence.
     // Awaited so the mapping exists before the desktop connects; it never
     // throws, so it cannot fail the mint (losing presence beats losing the
     // relay connection). No separate timeout: authentication above already
     // depends on the same database.
-    if (desktopUserId !== null && installId !== undefined)
+    // A live-share mint names the viewer's device for one grant, not the
+    // install's own relay device, so it never rebinds the install.
+    if (
+      desktopUserId !== null &&
+      installId !== undefined &&
+      liveGrant === undefined
+    )
       await rememberRelayInstall(
         desktopUserId,
         installId,

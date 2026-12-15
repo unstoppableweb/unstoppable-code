@@ -1,3 +1,5 @@
+import type { PlatformOperatingSystem } from '../platform/platform-services';
+
 export const LEGACY_STORAGE_WRITERS = [
   'electron_main',
   'desktop_cli',
@@ -20,6 +22,14 @@ export type StorageTransitionOwner =
 export type StorageBackupPolicy = 'none' | 'required_before_flip';
 export type StorageBackupShape = 'namespace_backup' | 'owner_flip';
 export type StorageSchemaVersion = number | 'none';
+export const STORAGE_PLATFORMS = ['darwin', 'linux', 'win32'] as const;
+export type StoragePlatform = (typeof STORAGE_PLATFORMS)[number];
+/**
+ * The evaluating host's own OS, from its PlatformServices or core-platform's
+ * `hostOperatingSystem()`, never a caller's claim; `null` when unsupported
+ * (CAN-7524). Only a row with `legacyPlatforms` reads it.
+ */
+export type StorageHostPlatform = PlatformOperatingSystem | null;
 
 export interface StorageOwnershipRow<Id extends string = string> {
   readonly id: Id;
@@ -36,6 +46,18 @@ export interface StorageOwnershipRow<Id extends string = string> {
    * and, for writes through the shared writer, `evaluateAdmittedWriter`.
    */
   readonly admittedWriters?: readonly string[];
+  /**
+   * Platforms where a daemon-owned row is still written as a legacy one, by
+   * its `currentWriters` and never the daemon, so each platform has one
+   * writer (CAN-7524).
+   */
+  readonly legacyPlatforms?: readonly StoragePlatform[];
+  /**
+   * On `legacyPlatforms`, the only source modules that may write the row, in
+   * place of `admittedWriters`, so each platform admits one writer
+   * (CAN-7524).
+   */
+  readonly legacyWriters?: readonly string[];
 }
 
 export type StorageWriteRefusalReason =
@@ -46,6 +68,7 @@ export type StorageWriteRefusalReason =
   | 'offline'
   | 'unlisted_writer'
   | 'unadmitted_writer'
+  | 'platform_required'
   | 'invalid_row';
 
 export type StorageWriteDecision =
@@ -78,22 +101,62 @@ function refuse(reason: StorageWriteRefusalReason): StorageWriteDecision {
 }
 
 /**
+ * Who owns the row on `platform`. A row with `legacyPlatforms` is decided
+ * only with the host's platform: without one it is `platform_required`, so
+ * nothing guesses; `null` decides it as written, for the daemon.
+ */
+function decidedOwner(
+  row: StorageOwnershipRow,
+  platform: StorageHostPlatform | undefined,
+): StorageTransitionOwner | 'platform_required' {
+  if (row.transitionOwner !== 'daemon' || !row.legacyPlatforms)
+    return row.transitionOwner;
+  if (platform === undefined) return 'platform_required';
+  return platform !== null && row.legacyPlatforms.includes(platform)
+    ? 'legacy'
+    : 'daemon';
+}
+
+const reportedPlatformSites = new Set<string>();
+
+/** Reports a call site that left out the platform, once per site. */
+function reportPlatformRequired(namespaceId: string): void {
+  const frames = (new Error().stack ?? '').split('\n').slice(1);
+  const site =
+    frames.find((frame) => !frame.includes('writer-authority'))?.trim() ??
+    'unknown';
+  if (reportedPlatformSites.has(site)) return;
+  reportedPlatformSites.add(site);
+  if (typeof process !== 'undefined')
+    process.emitWarning(
+      `Storage write to ${namespaceId} refused: platform_required (${site})`,
+      { code: 'CANOPY_STORAGE_PLATFORM_REQUIRED' },
+    );
+}
+
+/**
  * Decides a write from the supplied ownership rows alone; the caller names
  * its principal explicitly. Unknown namespaces and principals fail closed.
  * `offline` refuses every writer, the daemon included, until a maintenance
- * lock principal exists; revisit when that authority lands.
+ * lock principal exists; revisit when that authority lands. A daemon row is
+ * decided as a legacy one on its `legacyPlatforms`, by the host `platform`
+ * the caller passes; without one it is refused as `platform_required`.
  */
 export function evaluateStorageWrite<Id extends string>(
   namespaceId: NoInfer<Id>,
   writer: StorageWriterPrincipal,
   rows: readonly StorageOwnershipRow<Id>[],
+  platform?: StorageHostPlatform,
 ): StorageWriteDecision {
   if (!PRINCIPALS.has(writer)) return refuse('invalid_writer');
   const matches = rows.filter((row) => row.id === namespaceId);
   const row = matches[0];
   if (row === undefined) return refuse('unknown_namespace');
   if (matches.length > 1) return refuse('ambiguous_namespace');
-  switch (row.transitionOwner) {
+  switch (decidedOwner(row, platform)) {
+    case 'platform_required':
+      reportPlatformRequired(namespaceId);
+      return refuse('platform_required');
     case 'daemon':
       return writer === 'daemon' ? ALLOWED : refuse('daemon_owned');
     case 'offline':
@@ -112,8 +175,9 @@ export function assertStorageWriteAllowed<Id extends string>(
   namespaceId: NoInfer<Id>,
   writer: StorageWriterPrincipal,
   rows: readonly StorageOwnershipRow<Id>[],
+  platform?: StorageHostPlatform,
 ): void {
-  const decision = evaluateStorageWrite(namespaceId, writer, rows);
+  const decision = evaluateStorageWrite(namespaceId, writer, rows, platform);
   if (!decision.allowed)
     throw new StorageWriteRefusedError(namespaceId, writer, decision.reason);
 }
@@ -128,10 +192,19 @@ export function evaluateAdmittedWriter<Id extends string>(
   writer: StorageWriterPrincipal,
   module: string | undefined,
   rows: readonly StorageOwnershipRow<Id>[],
+  platform?: StorageHostPlatform,
 ): StorageWriteDecision {
-  const decision = evaluateStorageWrite(namespaceId, writer, rows);
+  const decision = evaluateStorageWrite(namespaceId, writer, rows, platform);
   if (!decision.allowed) return decision;
-  const admitted = rows.find((row) => row.id === namespaceId)?.admittedWriters;
+  const row = rows.find((candidate) => candidate.id === namespaceId);
+  // Only a daemon row still legacy on this platform swaps in its legacy
+  // writers; every other row keeps its admitted writers.
+  const admitted =
+    row !== undefined &&
+    row.transitionOwner === 'daemon' &&
+    decidedOwner(row, platform) === 'legacy'
+      ? (row.legacyWriters ?? [])
+      : row?.admittedWriters;
   if (admitted === undefined) return ALLOWED;
   return module !== undefined && admitted.includes(module)
     ? ALLOWED
@@ -143,8 +216,15 @@ export function assertAdmittedWriter<Id extends string>(
   writer: StorageWriterPrincipal,
   module: string | undefined,
   rows: readonly StorageOwnershipRow<Id>[],
+  platform?: StorageHostPlatform,
 ): void {
-  const decision = evaluateAdmittedWriter(namespaceId, writer, module, rows);
+  const decision = evaluateAdmittedWriter(
+    namespaceId,
+    writer,
+    module,
+    rows,
+    platform,
+  );
   if (!decision.allowed)
     throw new StorageWriteRefusedError(
       namespaceId,

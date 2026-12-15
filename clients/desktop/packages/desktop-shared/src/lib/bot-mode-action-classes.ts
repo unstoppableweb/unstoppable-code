@@ -12,6 +12,7 @@
 import { appAdvisorActionDisposition } from './app-advisor-action-dispositions';
 import type { AppAdvisorToolKey } from './app-advisor-tools';
 import type { AppAdvisorAction } from '../types';
+import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
 
 export const BOT_ACTION_CLASS_IDS = Object.freeze([
   'read',
@@ -378,6 +379,25 @@ export const BOT_ACTION_READ_OVERRIDE_REASONS: Readonly<
   'browser.wait_for': BROWSER_NAVIGATION_REASON,
 });
 
+/**
+ * Every type the disposition table marks a read that a Bot mode still
+ * decides as another class, with its class and why. These types have no row
+ * in `BOT_ACTION_CLASSES`; the census refuses a type here that isn't a read.
+ */
+export const BOT_ACTION_READ_DISPOSITION_CLASSES: Readonly<
+  Record<
+    string,
+    { readonly actionClass: BotActionClass; readonly reason: string }
+  >
+> = Object.freeze({
+  'pipeline.execution_chain': Object.freeze({
+    actionClass: EXTERNAL,
+    // CAN-10162 R8.
+    reason:
+      'Starts a plan_ready run of another workflow, as pipeline.run does.',
+  }),
+});
+
 type WorktreeGitAction = Extract<
   AppAdvisorAction,
   { type: 'worktree.run_git_action' }
@@ -516,6 +536,11 @@ function classifyDispatchedAction(
   const row = ownValue(BOT_ACTION_CLASSES, action.type);
   if (row === BY_ARGUMENT) return classifyByArgument(action);
   if (row !== undefined) return row;
+  const readDisposition = ownValue(
+    BOT_ACTION_READ_DISPOSITION_CLASSES,
+    action.type,
+  );
+  if (readDisposition !== undefined) return readDisposition.actionClass;
   return (disposition.kind === 'core' || disposition.kind === 'legacy') &&
     disposition.access === 'read'
     ? READ
@@ -547,4 +572,47 @@ export function classifyBotAction(
       : BOT_PLAN_CLASSES.untrusted;
   if (toolClass !== 'by-action') return toolClass;
   return parsedAction ? classifyDispatchedAction(parsedAction) : 'unclassified';
+}
+
+/**
+ * CAN-10162 R5: the class of each host action a workflow step can run, by
+ * id. A send's target chat is capped again by the turn it starts there; a
+ * reply wait only reads. An id this table doesn't name is `unclassified`.
+ */
+export const BOT_PIPELINE_HOST_STEP_CLASSES: Readonly<
+  Record<string, BotActionClass>
+> = Object.freeze({
+  'send-agent-message': LOCAL,
+  'create-worktree': LOCAL,
+  'move-to-group': LOCAL,
+  'create-project-entry': LOCAL,
+  'create-bot-entry': LOCAL,
+  'github-publish-review': 'send-message',
+  'wait-for-agent-reply': READ,
+});
+
+/**
+ * The closed step table (CAN-10162 R5): the class one step of a workflow
+ * run Bots started runs as. An inline `run` and an action that runs a
+ * process run arbitrary commands (`shell`). A composite or workflow action
+ * only dispatches steps that are each classed again, so it is `read`. A
+ * host action is classed by id. Any other kind is `unclassified`.
+ */
+export function classifyBotPipelineStep(
+  step: WorkerPipelineBotModeStep,
+): BotActionClassification {
+  switch (step.kind) {
+    case 'run':
+    case 'process':
+      return SHELL;
+    case 'composite':
+    case 'pipeline':
+      return READ;
+    case 'host':
+      return (
+        ownValue(BOT_PIPELINE_HOST_STEP_CLASSES, step.action) ?? 'unclassified'
+      );
+    default:
+      return 'unclassified';
+  }
 }

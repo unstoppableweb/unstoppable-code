@@ -10,6 +10,7 @@ import {
 } from '@canopy/protocol/sidebar';
 import { worktreeSavedReferences } from '../w5/worktree-storage-keys';
 import { isErrnoException } from '../type-guards';
+import { withBotRegistryFileLock } from '../bots/registry-store';
 
 /** Defined by the desktop and daemon builds; absent elsewhere, so read through `typeof`. */
 declare const __CANOPY_E2E__: boolean | undefined;
@@ -56,6 +57,31 @@ function writeFileAtomically(
 // reconciles against the complete current registry inventory.
 const envelopes = new Map<string, { text: string; value: unknown }>();
 
+// Main and core-daemon both write the sidecar (CAN-9912, Ruling 14:12 Q2 A):
+// the text this process's writer last read or wrote (`null`: absent), which
+// the file must still hold, under the lock, when it writes.
+const writerReads = new Map<string, string | null>();
+
+/** The sidecar's cross-process lockfile `.<file>.lock`, as the Bot stores'. */
+export function withSidebarItemGroupsLock<T>(
+  workspaceId: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  return withBotRegistryFileLock(
+    getSidebarItemGroupsFilePath(workspaceId),
+    work,
+  );
+}
+
+async function currentText(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, 'utf8');
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 const pendingChanges = new Set<string>();
 const changeListeners = new Set<(workspaceId: string) => void>();
 
@@ -73,14 +99,17 @@ export async function restoreSidebarItemGroupsEnvelope(
   envelope: unknown,
 ): Promise<void> {
   const path = getSidebarItemGroupsFilePath(workspaceId);
-  // External writers may have installed newer data since the prewrite.
-  await readSidebarItemGroups(workspaceId, sidebarGroupInventory([]));
-  if (envelope === undefined) await rm(path, { force: true });
-  else
-    await writeFileAtomically(path, JSON.stringify(envelope, null, 2), {
-      encoding: 'utf8',
-    });
+  await withSidebarItemGroupsLock(workspaceId, async () => {
+    // External writers may have installed newer data since the prewrite.
+    await readSidebarItemGroups(workspaceId, sidebarGroupInventory([]));
+    if (envelope === undefined) await rm(path, { force: true });
+    else
+      await writeFileAtomically(path, JSON.stringify(envelope, null, 2), {
+        encoding: 'utf8',
+      });
+  });
   envelopes.delete(path);
+  writerReads.delete(path);
   pendingChanges.delete(workspaceId);
 }
 
@@ -91,6 +120,14 @@ export function onSidebarItemGroupsChanged(
   return (): void => {
     changeListeners.delete(listener);
   };
+}
+
+/** A sidecar another process may have written (the daemon's reconcile): publish it. */
+export function publishSidebarItemGroupsChangedElsewhere(
+  workspaceId: string,
+): void {
+  pendingChanges.add(workspaceId);
+  publishSidebarItemGroupsChanged(workspaceId);
 }
 
 /** Publish pending workspace invalidation, not a correlated command receipt. */
@@ -133,10 +170,12 @@ export async function readSidebarItemGroupsEnvelope(
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') {
       envelopes.delete(path);
+      if (!options?.readOnly) writerReads.set(path, null);
       return undefined;
     }
     throw error;
   }
+  if (!options?.readOnly) writerReads.set(path, text);
   const cached = envelopes.get(path);
   if (cached?.text === text) return cached.value;
   let value: unknown;
@@ -154,6 +193,7 @@ export async function readSidebarItemGroupsEnvelope(
       damagedCopiesOf(path, '.corrupt-', { uniqueTail: true }),
     );
     envelopes.delete(path);
+    writerReads.set(path, null);
     host().warn('sidebar_item_groups_unreadable');
     return undefined;
   }
@@ -194,6 +234,8 @@ export interface SidebarItemGroupsWriteOptions {
    * before each install retry; throwing abandons the write.
    */
   beforeInstall?: () => void;
+  /** The caller already holds {@link withSidebarItemGroupsLock}. */
+  locked?: boolean;
 }
 
 export async function writeSidebarItemGroups(
@@ -202,10 +244,30 @@ export async function writeSidebarItemGroups(
   inventory: SidebarGroupInventory,
   options?: SidebarItemGroupsWriteOptions,
 ): Promise<void> {
+  const path = getSidebarItemGroupsFilePath(workspaceId);
+  // What this process decided from, taken before waiting for the lock.
+  const decidedFrom = writerReads.get(path);
+  const write = async (): Promise<void> => {
+    // The other process wrote since this one read: refuse, never overwrite.
+    if (decidedFrom !== undefined && (await currentText(path)) !== decidedFrom)
+      throw new Error('Sidebar groups changed in another process. Try again.');
+    await writeLocked(workspaceId, path, groups, inventory, options);
+  };
+  return options?.locked
+    ? write()
+    : withSidebarItemGroupsLock(workspaceId, write);
+}
+
+async function writeLocked(
+  workspaceId: string,
+  path: string,
+  groups: readonly SidebarItemGroup[],
+  inventory: SidebarGroupInventory,
+  options?: SidebarItemGroupsWriteOptions,
+): Promise<void> {
   // Refuse to overwrite future data, including data installed externally since
   // the preceding read. Transient I/O failures also abort the mutation.
   await readSidebarItemGroups(workspaceId, inventory);
-  const path = getSidebarItemGroupsFilePath(workspaceId);
   const value = {
     version: 1,
     groups: normalizeSidebarItemGroups(
@@ -227,6 +289,7 @@ export async function writeSidebarItemGroups(
     }),
   });
   envelopes.set(path, { text, value });
+  writerReads.set(path, text);
   pendingChanges.add(workspaceId);
 }
 

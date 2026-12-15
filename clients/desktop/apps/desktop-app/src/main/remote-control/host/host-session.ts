@@ -1,3 +1,8 @@
+import { requestsCodexPersistentEffort } from '@canopy/protocol/remote-control';
+import {
+  LEGACY_PERSISTENT_EFFORT_REFUSAL,
+  legacyPersistentEffortProjection,
+} from './persistent-effort-compatibility';
 import { WORKFLOW_WEBHOOK_COMPUTER_CHANNELS } from '@canopy/protocol/workflow-webhooks';
 import { assertLegacyWorktreeBaseRequest } from '../worktree-base-capability';
 import {
@@ -40,9 +45,14 @@ import {
   type ControllerBotMemoryReads,
 } from './controller-bot-memory';
 import {
+  orchestratorHelloGlyph,
   projectControllerBotIdentity,
   type ControllerBotIdentityRead,
 } from './controller-bot-identity';
+import {
+  projectPhoneChatPush,
+  projectPhoneChatReply,
+} from './phone-chat-reply-budget';
 import {
   remoteLiveTaskPush,
   remoteLiveTaskResult,
@@ -264,8 +274,8 @@ export interface HostSessionOptions {
   orchestratorName?: () => string | undefined;
   /**
    * A chat's Bot as the Bots registry last read it, for a phone's
-   * `chat:get-state` (display only); undefined with Bots off or for an
-   * unknown Bot. Absent in tests.
+   * `chat:get-state` (display only) and the Orchestrator's avatar in its
+   * hello; undefined with Bots off or for an unknown Bot. Absent in tests.
    */
   chatBotIdentity?: ControllerBotIdentityRead;
   /**
@@ -522,6 +532,7 @@ export class RemoteHostSession {
   private exactWorktreeBaseBranch = false;
   /** The controller parses `reason` in a secret-request.settle result. */
   private secretSettleReason = false;
+  private codexPersistentEffort = false;
   /** The controller reads `refusedSend` in a send's result (CAN-8169). */
   private sendRefusal = false;
   /** The controller sent a valid hello, whatever its protocol. */
@@ -600,6 +611,10 @@ export class RemoteHostSession {
    */
   get isOneWindow(): boolean {
     return this.oneWindow;
+  }
+
+  get supportsCodexPersistentEffort(): boolean {
+    return this.codexPersistentEffort;
   }
 
   /** Whether the controller reads `refusedSend` in a send's result. */
@@ -905,9 +920,13 @@ export class RemoteHostSession {
     );
     if (Array.isArray(hostOnly)) projectedArgs = hostOnly;
     // A live task's text stays on this computer too (CAN-9640).
-    const urlArgs = remoteLiveTaskPush(
+    const urlArgs = projectPhoneChatPush(
       channel,
-      projectControllerPush(channel, projectedArgs),
+      this.options.kind,
+      remoteLiveTaskPush(
+        channel,
+        projectControllerPush(channel, projectedArgs),
+      ),
     );
     // A browser's sign-in text may be held back or split (its scrubber).
     const signInPushes =
@@ -935,11 +954,16 @@ export class RemoteHostSession {
       this.options.kind === 'browser'
         ? projectBrowserPush(channel, urlArgs)
         : urlArgs;
-    const wireArgs =
+    const accountArgs =
       this.options.kind !== 'desktop' &&
       channel === IPC_CHANNELS.accountProxyChanged
         ? controllerArgs.map(projectControllerAccountProxyStatus)
         : controllerArgs;
+    const wireArgs = this.codexPersistentEffort
+      ? accountArgs
+      : accountArgs.map((arg) =>
+          legacyPersistentEffortProjection(channel, arg),
+        );
     const sent = this.rpc.notify(
       REMOTE_EVENTS.push,
       surface === undefined
@@ -1166,6 +1190,10 @@ export class RemoteHostSession {
         if (refusal !== undefined)
           throw new RemoteControllerRefusedError(refusal);
         this.gateInvokeExpiry(expiry);
+        if (this.refusesPersistentEffort(channel, args[0]))
+          throw new RemoteControllerRefusedError(
+            LEGACY_PERSISTENT_EFFORT_REFUSAL,
+          );
         if (this.servesHostedChat(channel)) {
           return this.dispatchHostedChat(channel, args[0]);
         }
@@ -1257,13 +1285,19 @@ export class RemoteHostSession {
             this.options.session.grant,
           ),
         );
-        // A phone's display-only Bot identity for the chat.
-        const textless = projectControllerBotIdentity(
+        // A phone's display-only Bot identity for the chat, and its chat
+        // reads within what it reads at once (CAN-10193).
+        const textless = projectPhoneChatReply(
           channel,
           this.options.kind,
           args,
-          remoteLiveTaskResult(channel, urlResult),
-          this.options.chatBotIdentity,
+          projectControllerBotIdentity(
+            channel,
+            this.options.kind,
+            args,
+            remoteLiveTaskResult(channel, urlResult),
+            this.options.chatBotIdentity,
+          ),
         );
         const projected =
           this.options.kind === 'browser'
@@ -1335,7 +1369,9 @@ export class RemoteHostSession {
         return this.options.kind !== 'desktop' &&
           channel === IPC_CHANNELS.accountProxyStatus
           ? projectControllerAccountProxyStatus(result)
-          : result;
+          : this.codexPersistentEffort
+            ? result
+            : legacyPersistentEffortProjection(channel, result);
       }
       case REMOTE_METHODS.pairRevoke: {
         const revoke = this.options.revokeOwnPairing;
@@ -1761,6 +1797,12 @@ export class RemoteHostSession {
       throw new RemoteControllerRefusedError(decision.reason);
     }
     this.oneWindow = decision.oneWindow;
+    // A re-hello cannot change the policy of bridges already in this session.
+    if (!this.greeted)
+      this.codexPersistentEffort =
+        decision.outcome === 'compatible' &&
+        (this.options.kind === 'desktop' || this.options.kind === 'browser') &&
+        parsed.data.codexPersistentEffort === true;
     this.greeted = true;
     // Before the early return, so a re-hello the host is incompatible with
     // leaves no earlier expiry negotiation behind.
@@ -1801,6 +1843,8 @@ export class RemoteHostSession {
     this.compatible = true;
     if (this.exactWorktreeBaseBranch && hello.features)
       hello.features.exactWorktreeBaseBranch = true;
+    if (this.codexPersistentEffort && hello.features)
+      hello.features.codexPersistentEffort = true;
     // This build serves Bot targets to desktop and browser controllers
     // (CAN-7400): the registry read, and Orchestrator operations addressed to
     // a Bot's project, which the same host-side Bot admission as a local
@@ -1840,12 +1884,18 @@ export class RemoteHostSession {
       voiceCallServed()
     )
       hello.features.voiceCall = true;
-    // A phone names the Orchestrator as the person named it here
-    // (CAN-10102); browsers and desktops read it from the Bot registry.
+    // A phone names the Orchestrator and draws its avatar as the person
+    // set them here (CAN-10102, CAN-10020); browsers and desktops read them
+    // from the Bot registry.
     if (this.options.kind === 'mobile') {
       const orchestratorName = this.readOrchestratorName();
       if (orchestratorName !== undefined)
         hello.orchestratorName = orchestratorName;
+      const orchestratorGlyph = orchestratorHelloGlyph(
+        this.options.chatBotIdentity,
+      );
+      if (orchestratorGlyph !== undefined)
+        hello.orchestratorGlyph = orchestratorGlyph;
     }
     this.webPreviewNegotiated = this.offersWebPreview(parsed.data);
     if (this.webPreviewNegotiated && hello.features) {
@@ -1903,6 +1953,14 @@ export class RemoteHostSession {
     const delivered = await bridge.invoke(channel, [...sent]);
     this.urlWritebacks.record(surface, channel, sent, delivered, load);
     return delivered;
+  }
+
+  private refusesPersistentEffort(channel: string, payload: unknown): boolean {
+    // The chat host, not the relay, resolves inherited routes and prompt text.
+    return (
+      !this.codexPersistentEffort &&
+      requestsCodexPersistentEffort(channel, payload, { classifyPrompt: false })
+    );
   }
 
   private servesHostedChat(channel: string): boolean {
@@ -2121,6 +2179,7 @@ export class RemoteHostSession {
     if (!this.oneWindowAllowsSend(channel, args)) return;
     if (!this.allowsInvoke(channel, args)) return;
     if (controllerInvokeRefusal(channel, args) !== undefined) return;
+    if (this.refusesPersistentEffort(channel, args[0])) return;
     if (this.servesHostedChat(channel)) {
       this.dispatchHostedChat(channel, args[0]).catch(() => undefined);
       return;

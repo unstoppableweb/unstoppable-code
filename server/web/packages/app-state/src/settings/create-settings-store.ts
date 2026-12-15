@@ -216,6 +216,7 @@ function organizationDetailOf(
     case 'account.digest':
     case 'account.notifications':
     case 'account.integrations':
+    case 'account.git':
     case 'account.model-providers':
     case 'account.cloud-chats':
     case 'account.ai-gateway':

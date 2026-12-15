@@ -2,7 +2,10 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type { query as claudeQuery } from '@anthropic-ai/claude-agent-sdk';
 import type { WorkerAgentTurnRunParams } from '@canopy/protocol/canopy-core';
-import type { ChatTabsFile } from '@canopy/desktop-shared/types';
+import type {
+  AgentProviderAuthStatus,
+  ChatTabsFile,
+} from '@canopy/desktop-shared/types';
 import type * as DesktopSharedTypesModule from '@canopy/desktop-shared/types';
 import type { ChildToolLiveness } from '@canopy/agent-transcript';
 import type * as AiCreditsRoutingModule from '../agents/ai-credits-routing';
@@ -38,6 +41,20 @@ import type {
   AgentSession,
   AgentSessionOptions,
 } from '@canopy/core-runtime/node/agent/session';
+import type * as AuthOwnerModule from '@canopy/core-runtime/node/agent/provider-auth';
+import type * as LoginModule from '../auth/codex-login';
+import type * as ProviderAuthStateModule from '../auth/provider-auth-state';
+import type * as DaemonProviderAuthRouteModule from '../auth/daemon-provider-auth-route';
+import type * as ClaudeTerminalAuthModule from '../integration/claude-terminal-auth';
+import type * as ObservabilityServiceModule from '../observability/service';
+import type {
+  CoreProviderAuthEventsItem,
+  CoreProviderAuthObserveParams,
+  CoreProviderAuthObserveResult,
+  CoreProviderAuthProviderState,
+  CoreProviderAuthSnapshot,
+  CoreProviderAuthStatus,
+} from '@canopy/protocol/canopy-core';
 
 // Retained Claude and Ollama (Claude harness) turn behavior on the local
 // worker (CAN-4116): sessions are constructed only through the worker-owned
@@ -209,10 +226,20 @@ jest.mock('../mcp/http-proxy-service', () => ({
 }));
 // AI credits routing and the moved Claude session read the gateway proxy from
 // core-runtime; main's re-export answers with the same spy.
+const mockAccountRequest = jest.fn<Promise<unknown>, []>().mockResolvedValue({
+  account: null,
+  requiresOpenaiAuth: true,
+});
+jest.mock('../codex/runtime-service', () => ({
+  getCodexRuntimeService: jest.fn(() => ({
+    admin: jest.fn(() => ({ request: mockAccountRequest })),
+  })),
+}));
 jest.mock('@canopy/core-runtime/node/agent/providers/codex', () => ({
   ...jest.requireActual<Record<string, unknown>>(
     '@canopy/core-runtime/node/agent/providers/codex',
   ),
+  parseGetAccountResponsePayload: (value: unknown): unknown => value,
   getCodexGatewayProxyService: jest.fn(() => ({
     registerRoute: jest.fn(() =>
       Promise.resolve({ routeId: 'route-id', baseUrl: 'http://127.0.0.1' }),
@@ -285,7 +312,9 @@ jest.mock('../services/attention-tracker', () => ({
     clear: jest.fn(),
   }),
 }));
+const mockRevokeGrant = jest.fn(() => Promise.resolve());
 jest.mock('../lib/usage-limited-chats-registry', () => ({
+  revokeCodexAuthenticationGrant: (): Promise<void> => mockRevokeGrant(),
   recordUsageLimitedChat: jest.fn(() => Promise.resolve()),
 }));
 jest.mock('../services/chat-state-service', () => ({
@@ -318,11 +347,43 @@ jest.mock('../auth/provider-auth-state', () => {
   return {
     isProviderNativelyAuthenticated,
     isProviderNativelyAuthenticatedForRouting: isProviderNativelyAuthenticated,
+    verifiedCodexAccountStatus: jest.fn(),
+    commitVerifiedCodexAccount: jest.fn(),
     // Native auth is available unless a sign-in proved otherwise (CAN-9909
     // routing reads it while projecting a Claude worktree launch).
     peekProviderNativeAuthAvailability: (): Record<string, boolean> => ({}),
   };
 });
+// CAN-9909 A3: the provider auth owner on core-daemon, scripted per test.
+const mockProviderAuthRoute = {
+  select: jest.fn(() => true),
+  observe: jest.fn<
+    Promise<CoreProviderAuthObserveResult>,
+    [CoreProviderAuthObserveParams]
+  >(),
+  read: jest.fn<Promise<CoreProviderAuthSnapshot>, []>(),
+  follow: jest.fn<
+    () => void,
+    Parameters<
+      typeof DaemonProviderAuthRouteModule.followProviderAuthEventsOnDaemon
+    >
+  >(),
+};
+jest.mock('../auth/daemon-provider-auth-route', () => ({
+  ProviderAuthOwnerUnavailableError: class ProviderAuthOwnerUnavailableError extends Error {},
+  selectDaemonProviderAuth: (): boolean => mockProviderAuthRoute.select(),
+  observeProviderAuthOnDaemon: (
+    params: CoreProviderAuthObserveParams,
+  ): Promise<CoreProviderAuthObserveResult> =>
+    mockProviderAuthRoute.observe(params),
+  readProviderAuthStateOnDaemon: (): Promise<CoreProviderAuthSnapshot> =>
+    mockProviderAuthRoute.read(),
+  followProviderAuthEventsOnDaemon: (
+    handlers: Parameters<
+      typeof DaemonProviderAuthRouteModule.followProviderAuthEventsOnDaemon
+    >[0],
+  ): (() => void) => mockProviderAuthRoute.follow(handlers),
+}));
 jest.mock('../agents/ai-credits-routing', () => ({
   ...jest.requireActual<typeof AiCreditsRoutingModule>(
     '../agents/ai-credits-routing',
@@ -1761,6 +1822,7 @@ describe('CAN-9135 approvals, questions and secrets on the agent broker port', (
       projectId: 'ws',
       worktreeId: 'wt',
       chatId: 'chat',
+      chatTurn: true,
       provider: 'fixture' as unknown as BrokerApprovalSessionInput['provider'],
       workspaceRoot: '/worktrees/ws',
       mode: 'ask',
@@ -2731,5 +2793,1387 @@ describe('CAN-9909 8a-6 credential-free launch', () => {
         { prompt: promptWithAttachment },
       ),
     ).toEqual({ ok: false, reason: 'attachment' });
+  });
+});
+
+describe('CAN-9909 A3 main follows the provider auth owner', () => {
+  const auth = jest.requireActual<typeof ProviderAuthStateModule>(
+    '../auth/provider-auth-state',
+  );
+  const sessionPort = jest.requireActual<typeof AgentSessionModule>(
+    '@canopy/core-runtime/node/agent/session',
+  );
+  const invalidate = jest.fn(() => Promise.resolve());
+  let owner:
+    | Parameters<
+        typeof DaemonProviderAuthRouteModule.followProviderAuthEventsOnDaemon
+      >[0]
+    | undefined;
+  const following = (): NonNullable<typeof owner> => {
+    if (!owner) throw new Error('main is not following the owner');
+    return owner;
+  };
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 5; i += 1)
+      await new Promise((resolve) => setImmediate(resolve));
+  };
+  const signedIn = (email: string): CoreProviderAuthStatus => ({
+    authenticated: true,
+    accountLabel: email,
+    detail: null,
+    error: null,
+    accountEmail: email,
+    accountKind: 'subscription',
+  });
+  const signedOut: CoreProviderAuthStatus = {
+    authenticated: false,
+    accountLabel: null,
+    detail: null,
+    error: 'Not signed in.',
+  };
+  const cached = (
+    status: CoreProviderAuthStatus,
+  ): Partial<CoreProviderAuthProviderState> => ({
+    cache: { status, checkedAtMs: Date.now() },
+  });
+  const confirmed = (
+    email: string,
+  ): Partial<CoreProviderAuthProviderState> => ({
+    ...cached(signedIn(email)),
+    lastConfirmedStatus: signedIn(email),
+    confirmedFingerprint: `fp:${email}`,
+    lastSignIn: {
+      status: signedIn(email),
+      fingerprint: `fp:${email}`,
+      connectSource: 'at_startup',
+    },
+  });
+  const snapshot = (
+    revision: number,
+    providers: {
+      claude?: Partial<CoreProviderAuthProviderState>;
+      codex?: Partial<CoreProviderAuthProviderState>;
+    } = {},
+  ): CoreProviderAuthSnapshot => {
+    const state = (
+      over: Partial<CoreProviderAuthProviderState> = {},
+    ): CoreProviderAuthProviderState => ({
+      cache: null,
+      lastConfirmedStatus: null,
+      confirmedFingerprint: null,
+      pendingFingerprint: null,
+      unknownSessionBaseline: false,
+      indeterminateBaselineAtMs: null,
+      lastSignIn: null,
+      ...over,
+    });
+    return {
+      epoch: 'epoch-1',
+      revision,
+      providers: {
+        claude: state(providers.claude),
+        codex: state(providers.codex),
+      },
+    };
+  };
+  /** Main (re)attaches to the owner's stream and reads this state. */
+  const attach = async (state: CoreProviderAuthSnapshot): Promise<void> => {
+    mockProviderAuthRoute.read.mockResolvedValueOnce(state);
+    following().onAttached();
+    await settle();
+  };
+  const heard: Array<[string, string, string]> = [];
+
+  beforeEach(() => {
+    jest.useRealTimers();
+    auth.resetProviderAuthStateForTests();
+    heard.length = 0;
+    owner = undefined;
+    invalidate.mockClear();
+    mockProviderAuthRoute.select.mockReset().mockReturnValue(true);
+    mockProviderAuthRoute.observe.mockReset();
+    mockProviderAuthRoute.read.mockReset();
+    mockProviderAuthRoute.follow.mockReset().mockImplementation((handlers) => {
+      owner = handlers;
+      return (): void => undefined;
+    });
+    sessionPort.resetAgentSessionRuntimeForTests();
+    sessionPort.configureAgentSessionRuntime({
+      invalidateProviderAuthSessions: invalidate,
+    } as unknown as Parameters<
+      typeof AgentSessionModule.configureAgentSessionRuntime
+    >[0]);
+    auth.subscribeConfirmedProviderAuth((event) => {
+      heard.push([event.provider, event.fingerprint, event.connectSource]);
+    });
+  });
+  afterEach(() => {
+    auth.resetProviderAuthStateForTests();
+    sessionPort.resetAgentSessionRuntimeForTests();
+  });
+
+  it('retires the old account a resync passed over while an observation was in flight', async () => {
+    await attach(snapshot(1, { codex: confirmed('a') }));
+    let reply: ((result: CoreProviderAuthObserveResult) => void) | undefined;
+    mockProviderAuthRoute.observe.mockReturnValueOnce(
+      new Promise((resolve) => {
+        reply = resolve;
+      }),
+    );
+    const commit = auth.commitVerifiedCodexAccount(signedIn('b'));
+    // The stream drops; meanwhile the owner confirms B.
+    following().onDetached();
+    await attach(snapshot(3, { codex: confirmed('b') }));
+    reply?.({
+      status: signedIn('b'),
+      snapshot: snapshot(4, { codex: confirmed('b') }),
+      transition: {
+        provider: 'codex',
+        reason: 'managed-login',
+        outcome: 'explicit',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    await commit;
+    await settle();
+    expect(invalidate.mock.calls).toEqual([
+      [
+        'codex',
+        'daemon-resync',
+        { activeTurnPolicy: 'preserve', preservePreparingTurns: true },
+      ],
+    ]);
+    expect(heard).toEqual([
+      ['codex', 'fp:a', 'at_startup'],
+      ['codex', 'fp:b', 'external_change'],
+    ]);
+  });
+
+  it('applies a first confirmed sign-in a resync skipped past', async () => {
+    await attach(snapshot(1, { claude: { unknownSessionBaseline: true } }));
+    following().onDetached();
+    await attach(snapshot(3, { claude: confirmed('a') }));
+    expect(invalidate.mock.calls).toEqual([
+      [
+        'claude',
+        'daemon-resync',
+        { activeTurnPolicy: 'preserve', preservePreparingTurns: true },
+      ],
+    ]);
+    expect(heard).toEqual([['claude', 'fp:a', 'at_startup']]);
+  });
+
+  it('never serves a cached sign-out the owner did not see replaced by a sign-in', async () => {
+    await attach(snapshot(1, { codex: cached(signedOut) }));
+    expect(auth.peekProviderNativeAuthAvailability().codex).toBe(false);
+    mockProviderAuthRoute.observe.mockRejectedValueOnce(
+      new Error('owner refused'),
+    );
+    await auth.commitVerifiedCodexAccount(signedIn('b'));
+    // Another provider's revision puts main back in sync with the owner.
+    following().onItem({
+      snapshot: snapshot(2, { codex: cached(signedOut) }),
+      transition: {
+        provider: 'claude',
+        reason: 'probe',
+        outcome: 'unknown',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    await settle();
+    expect(auth.peekProviderNativeAuthAvailability().codex).toBeUndefined();
+    expect(
+      auth.peekFreshProviderNativeAuthAvailability().codex,
+    ).toBeUndefined();
+    // The owner recording the sign-in settles it.
+    mockProviderAuthRoute.observe.mockResolvedValueOnce({
+      status: signedIn('b'),
+      snapshot: snapshot(3, { codex: confirmed('b') }),
+      transition: {
+        provider: 'codex',
+        reason: 'managed-login',
+        outcome: 'first',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    await auth.commitVerifiedCodexAccount(signedIn('b'));
+    expect(auth.peekProviderNativeAuthAvailability().codex).toBe(true);
+  });
+
+  it('never reports a cached sign-out once the auth owner is lost', async () => {
+    await attach(snapshot(1, { claude: cached(signedOut) }));
+    expect(auth.peekProviderNativeAuthAvailability().claude).toBe(false);
+    mockProviderAuthRoute.select.mockReturnValue(false);
+    expect(auth.peekProviderNativeAuthAvailability().claude).toBeUndefined();
+    expect(
+      auth.peekFreshProviderNativeAuthAvailability().claude,
+    ).toBeUndefined();
+  });
+
+  /** An observation whose reply the test sends when it chooses. */
+  const heldReply = (): {
+    send: (result: CoreProviderAuthObserveResult) => void;
+  } => {
+    let send: ((result: CoreProviderAuthObserveResult) => void) | undefined;
+    mockProviderAuthRoute.observe.mockReturnValueOnce(
+      new Promise((resolve) => {
+        send = resolve;
+      }),
+    );
+    return {
+      send: (result): void => {
+        if (!send) throw new Error('the observation was never sent');
+        send(result);
+      },
+    };
+  };
+  const inEpoch = (
+    epoch: string,
+    state: CoreProviderAuthSnapshot,
+  ): CoreProviderAuthSnapshot => ({ ...state, epoch });
+  const signedOutConfirmed: Partial<CoreProviderAuthProviderState> = {
+    ...cached(signedOut),
+    lastConfirmedStatus: signedOut,
+    confirmedFingerprint: 'unauthenticated',
+  };
+  const signedInVia = (
+    email: string,
+    connectSource: 'at_startup' | 'in_app' | 'external_change',
+  ): Partial<CoreProviderAuthProviderState> => ({
+    ...confirmed(email),
+    lastSignIn: {
+      status: signedIn(email),
+      fingerprint: `fp:${email}`,
+      connectSource,
+    },
+  });
+  const otherProviderItem = (
+    snap: CoreProviderAuthSnapshot,
+  ): CoreProviderAuthEventsItem => ({
+    snapshot: snap,
+    transition: {
+      provider: 'claude',
+      reason: 'probe',
+      outcome: 'unknown',
+      invalidate: null,
+      signIn: null,
+    },
+  });
+
+  it('a reply or read sent before a failed sign-in write never makes a cached sign-out trusted again', async () => {
+    await attach(snapshot(2, { codex: cached(signedOut) }));
+    // A read and a managed commit go out before the sign-in write fails.
+    let readReply: ((state: CoreProviderAuthSnapshot) => void) | undefined;
+    mockProviderAuthRoute.read.mockReturnValueOnce(
+      new Promise((resolve) => {
+        readReply = resolve;
+      }),
+    );
+    following().onAttached();
+    const early = heldReply();
+    const earlyCommit = auth.commitVerifiedCodexAccount(signedIn('a'));
+    mockProviderAuthRoute.observe.mockRejectedValueOnce(
+      new Error('owner refused'),
+    );
+    await auth.commitVerifiedCodexAccount(signedIn('b'));
+    following().onItem(
+      otherProviderItem(snapshot(3, { codex: cached(signedOut) })),
+    );
+    await settle();
+    // The older read lands late, stale, showing a sign-in.
+    readReply?.(snapshot(1, { codex: confirmed('a') }));
+    await settle();
+    expect(auth.peekProviderNativeAuthAvailability().codex).toBeUndefined();
+    // The older commit's reply lands, then the owner shows signed out again.
+    early.send({
+      status: signedIn('a'),
+      snapshot: snapshot(4, { codex: confirmed('a') }),
+      transition: {
+        provider: 'codex',
+        reason: 'managed-login',
+        outcome: 'first',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    await earlyCommit;
+    following().onItem(
+      otherProviderItem(snapshot(5, { codex: cached(signedOut) })),
+    );
+    await settle();
+    expect(auth.peekProviderNativeAuthAvailability().codex).toBeUndefined();
+    expect(
+      auth.peekFreshProviderNativeAuthAvailability().codex,
+    ).toBeUndefined();
+  });
+
+  it('never trusts a held sign-out while the old sessions are still being retired', async () => {
+    await attach(snapshot(1, { codex: signedOutConfirmed }));
+    mockProviderAuthRoute.observe.mockRejectedValueOnce(
+      new Error('owner refused'),
+    );
+    await auth.commitVerifiedCodexAccount(signedIn('b'));
+    let retired: (() => void) | undefined;
+    invalidate.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        retired = resolve;
+      }),
+    );
+    mockProviderAuthRoute.observe.mockResolvedValueOnce({
+      status: signedIn('b'),
+      snapshot: snapshot(2, { codex: signedInVia('b', 'in_app') }),
+      transition: {
+        provider: 'codex',
+        reason: 'managed-login',
+        outcome: 'passive',
+        invalidate: 'preserve',
+        signIn: null,
+      },
+    });
+    const commit = auth.commitVerifiedCodexAccount(signedIn('b'));
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(auth.peekProviderNativeAuthAvailability().codex).toBeUndefined();
+    expect(
+      auth.peekFreshProviderNativeAuthAvailability().codex,
+    ).toBeUndefined();
+    retired?.();
+    await commit;
+    await settle();
+    expect(auth.peekProviderNativeAuthAvailability().codex).toBe(true);
+  });
+
+  it('retires the old account when a deferred first confirmation of a new one only notifies', async () => {
+    await attach(snapshot(1, { codex: confirmed('a') }));
+    const pending = heldReply();
+    const commit = auth.commitVerifiedCodexAccount(signedIn('b'));
+    // The owner restarts empty while the commit is in flight.
+    following().onDetached();
+    await attach(inEpoch('epoch-2', snapshot(1)));
+    pending.send({
+      status: signedIn('b'),
+      snapshot: inEpoch(
+        'epoch-2',
+        snapshot(2, { codex: signedInVia('b', 'in_app') }),
+      ),
+      transition: {
+        provider: 'codex',
+        reason: 'managed-login',
+        outcome: 'first',
+        invalidate: null,
+        signIn: {
+          status: signedIn('b'),
+          fingerprint: 'fp:b',
+          connectSource: 'in_app',
+        },
+      },
+    });
+    await commit;
+    await settle();
+    expect(invalidate.mock.calls).toEqual([
+      [
+        'codex',
+        'daemon-resync',
+        { activeTurnPolicy: 'preserve', preservePreparingTurns: true },
+      ],
+    ]);
+    expect(heard).toEqual([
+      ['codex', 'fp:a', 'at_startup'],
+      ['codex', 'fp:b', 'in_app'],
+    ]);
+  });
+
+  it('a confirmed sign-out across a revision gap retires the sessions once', async () => {
+    await attach(snapshot(1, { codex: confirmed('a') }));
+    const pending = heldReply();
+    const commit = auth.commitVerifiedCodexAccount(signedIn('a'));
+    const signOut: CoreProviderAuthEventsItem = {
+      snapshot: snapshot(3, { codex: signedOutConfirmed }),
+      transition: {
+        provider: 'codex',
+        reason: 'probe',
+        outcome: 'passive',
+        invalidate: 'preserve',
+        signIn: null,
+      },
+    };
+    pending.send({ status: signedOut, ...signOut });
+    following().onItem(signOut);
+    await commit;
+    await settle();
+    expect(invalidate.mock.calls).toEqual([
+      [
+        'codex',
+        'probe',
+        { activeTurnPolicy: 'preserve', preservePreparingTurns: true },
+      ],
+    ]);
+  });
+
+  it('carries an unknown session baseline across an owner restart read during an observation', async () => {
+    await attach(snapshot(1, { codex: { unknownSessionBaseline: true } }));
+    const pending = heldReply();
+    const commit = auth.commitVerifiedCodexAccount(signedIn('b'));
+    following().onDetached();
+    await attach(inEpoch('epoch-2', snapshot(1)));
+    mockProviderAuthRoute.observe.mockResolvedValue({
+      status: null,
+      snapshot: inEpoch(
+        'epoch-2',
+        snapshot(3, { codex: { unknownSessionBaseline: true } }),
+      ),
+      transition: {
+        provider: 'codex',
+        reason: 'baseline-unrecorded',
+        outcome: 'recorded',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    pending.send({
+      status: null,
+      snapshot: inEpoch('epoch-2', snapshot(2)),
+      transition: {
+        provider: 'codex',
+        reason: 'managed-login',
+        outcome: 'unknown',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    await commit;
+    await settle();
+    expect(mockProviderAuthRoute.observe).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'codex', kind: 'baseline_failed' }),
+    );
+  });
+
+  it('a baseline report flushed during a deferred resync still retires the session it was for', async () => {
+    await attach(snapshot(1));
+    // A session starts while the owner can't record its baseline.
+    mockProviderAuthRoute.select.mockReturnValue(false);
+    await expect(
+      auth.ensureProviderAuthBaselineForSession('codex', 'session'),
+    ).resolves.toBe(false);
+    mockProviderAuthRoute.select.mockReturnValue(true);
+    const pending = heldReply();
+    const commit = auth.commitVerifiedCodexAccount(signedIn('b'));
+    mockProviderAuthRoute.observe.mockResolvedValueOnce({
+      status: null,
+      snapshot: snapshot(4, { codex: confirmed('b') }),
+      transition: {
+        provider: 'codex',
+        reason: 'baseline-unrecorded',
+        outcome: 'recorded',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    following().onDetached();
+    await attach(snapshot(3, { codex: confirmed('b') }));
+    pending.send({
+      status: signedIn('b'),
+      snapshot: snapshot(5, { codex: confirmed('b') }),
+      transition: {
+        provider: 'codex',
+        reason: 'managed-login',
+        outcome: 'explicit',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    await commit;
+    await settle();
+    expect(invalidate.mock.calls).toEqual([
+      [
+        'codex',
+        'daemon-resync',
+        { activeTurnPolicy: 'preserve', preservePreparingTurns: true },
+      ],
+    ]);
+  });
+
+  it('keeps the old account visible until a deferred resync retires it, and keeps the in-app source', async () => {
+    await attach(snapshot(1, { codex: confirmed('a') }));
+    const pending = heldReply();
+    const commit = auth.commitVerifiedCodexAccount(signedIn('b'));
+    following().onDetached();
+    await attach(snapshot(3, { codex: signedInVia('b', 'in_app') }));
+    expect(auth.peekProviderAccountIdentity('codex')?.accountEmail).toBe('a');
+    pending.send({
+      status: signedIn('b'),
+      snapshot: snapshot(4, { codex: signedInVia('b', 'in_app') }),
+      transition: {
+        provider: 'codex',
+        reason: 'managed-login',
+        outcome: 'explicit',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    await commit;
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(auth.peekProviderAccountIdentity('codex')?.accountEmail).toBe('b');
+    expect(heard).toEqual([
+      ['codex', 'fp:a', 'at_startup'],
+      ['codex', 'fp:b', 'in_app'],
+    ]);
+  });
+
+  const machine = (): AuthOwnerModule.ProviderAuthStateMachine =>
+    jest
+      .requireActual<
+        typeof AuthOwnerModule
+      >('@canopy/core-runtime/node/agent/provider-auth')
+      .createProviderAuthStateMachine({ epoch: 'epoch-1' });
+  const observe = (
+    state: ReturnType<typeof machine>,
+    email: string,
+    managed = false,
+  ): CoreProviderAuthObserveResult =>
+    state.observe({
+      provider: 'codex',
+      kind: managed ? 'managed_commit' : 'probe',
+      status: signedIn(email),
+      fingerprint: 'fp:' + email,
+      reason: managed ? 'managed-login' : 'probe',
+      forceInvalidation: false,
+      explicitInvalidationApplied: managed,
+    });
+
+  it('ignores a read completed after the stream detached', async () => {
+    await attach(snapshot(1, { codex: signedOutConfirmed }));
+    const read = Promise.withResolvers<CoreProviderAuthSnapshot>();
+    mockProviderAuthRoute.read.mockReturnValueOnce(read.promise);
+    following().onAttached();
+    following().onDetached();
+    read.resolve(snapshot(2, { codex: signedOutConfirmed }));
+    await settle();
+    expect(auth.peekProviderNativeAuthAvailability().codex).toBeUndefined();
+  });
+
+  it('keeps the session baseline pending until the owner acknowledges the report', async () => {
+    const state = machine();
+    await attach(state.snapshot());
+    mockProviderAuthRoute.select.mockReturnValue(false);
+    await auth.ensureProviderAuthBaselineForSession('codex', 'offline');
+    mockProviderAuthRoute.select.mockReturnValue(true);
+    const report = heldReply();
+    await attach(state.snapshot());
+    expect(mockProviderAuthRoute.observe).toHaveBeenCalledTimes(1);
+    following().onItem(observe(state, 'a'));
+    report.send(
+      state.observe({
+        provider: 'codex',
+        kind: 'baseline_failed',
+        status: null,
+        fingerprint: null,
+        reason: 'baseline-unrecorded',
+        forceInvalidation: false,
+        explicitInvalidationApplied: false,
+      }),
+    );
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it('shares deferred session retirement across all outstanding observations', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    const retired = Promise.withResolvers<void>();
+    invalidate.mockReturnValueOnce(retired.promise);
+    const first = heldReply();
+    const second = heldReply();
+    const done = jest.fn();
+    const a = auth.commitVerifiedCodexAccount(signedIn('a')).then(done);
+    const b = auth.commitVerifiedCodexAccount(signedIn('a')).then(done);
+    const early = observe(state, 'a', true);
+    const later = observe(state, 'a', true);
+    observe(state, 'b');
+    await attach(observe(state, 'b').snapshot);
+    first.send(early);
+    second.send(later);
+    await settle();
+    const before = done.mock.calls.length;
+    retired.resolve();
+    await Promise.all([a, b]);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(before).toBe(0);
+    expect(done).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not repeat a managed retirement across a revision gap', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    observe(state, 'a');
+    const change = observe(state, 'b', true);
+    mockProviderAuthRoute.observe.mockResolvedValueOnce(change);
+    await auth.commitVerifiedCodexAccount(signedIn('b'));
+    following().onItem(change);
+    await settle();
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(heard.at(-1)).toEqual(['codex', 'fp:b', 'in_app']);
+  });
+
+  it('ignores late stream delivery after a read already reconciled that revision', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    observe(state, 'b');
+    const change = observe(state, 'b');
+    await attach(change.snapshot);
+    following().onItem(change);
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(heard).toHaveLength(2);
+  });
+
+  it('keeps the old mirror and retries a failed retirement on reattach', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    observe(state, 'b');
+    const change = observe(state, 'b');
+    invalidate.mockRejectedValueOnce(new Error('retirement failed'));
+    following().onItem(change);
+    await settle();
+    expect(auth.peekProviderAccountIdentity('codex')?.accountEmail).toBe('a');
+    await attach(change.snapshot);
+    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(auth.peekProviderAccountIdentity('codex')?.accountEmail).toBe('b');
+    expect(heard).toHaveLength(2);
+  });
+
+  it('guards shared probe answers and cached sign-outs from the start of a managed sign-in', async () => {
+    await attach(snapshot(1, { codex: signedOutConfirmed }));
+    const early = heldReply();
+    const refresh = auth.getCachedCodexAuthStatusObserved('check', {
+      forceRefresh: true,
+    });
+    await settle();
+    expect(mockProviderAuthRoute.observe.mock.calls[0]?.[0]).toMatchObject({
+      kind: 'probe',
+      status: { authenticated: false },
+    });
+    const pending = heldReply();
+    const commit = auth.commitVerifiedCodexAccount(signedIn('b'));
+    const peek = auth.peekProviderNativeAuthAvailability().codex;
+    const shared = auth.getCachedCodexAuthStatusObserved('also', {
+      forceRefresh: true,
+    });
+    pending.send({
+      status: signedIn('b'),
+      snapshot: snapshot(3, { codex: signedInVia('b', 'in_app') }),
+      transition: {
+        provider: 'codex',
+        reason: 'managed-login',
+        outcome: 'explicit',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    early.send({
+      status: signedOut,
+      snapshot: snapshot(2, { codex: signedOutConfirmed }),
+      transition: {
+        provider: 'codex',
+        reason: 'check',
+        outcome: 'unchanged',
+        invalidate: null,
+        signIn: null,
+      },
+    });
+    await commit;
+    expect(peek).toBeUndefined();
+    for (const result of await Promise.all([refresh, shared]))
+      expect(result.authenticated || result.probeFailed).toBe(true);
+  });
+  it('discards an account probe started before a managed account switch', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    const read = Promise.withResolvers<unknown>();
+    mockAccountRequest.mockReturnValueOnce(read.promise);
+    mockProviderAuthRoute.observe.mockImplementation((params) =>
+      Promise.resolve(state.observe(params)),
+    );
+    const refresh = auth.getCachedCodexAuthStatusObserved('old', {
+      forceRefresh: true,
+    });
+    await settle();
+    await auth.commitVerifiedCodexAccount(signedIn('b'));
+    read.resolve({
+      account: { type: 'chatgpt', email: 'a', planType: 'plus' },
+      requiresOpenaiAuth: true,
+    });
+    const result = await refresh;
+    expect(result.accountEmail).not.toBe('a');
+    expect(state.snapshot().providers.codex.cache?.status.accountEmail).toBe(
+      'b',
+    );
+    expect(auth.peekProviderAccountIdentity('codex')?.accountEmail).toBe('b');
+  });
+
+  it('rejects a probe that reaches the daemon after the next sign-in', async () => {
+    const state = machine();
+    await attach(state.snapshot());
+    const delivered = Promise.withResolvers<void>();
+    mockProviderAuthRoute.observe.mockImplementation(async (params) => {
+      if (params.kind === 'probe') await delivered.promise;
+      return state.observe(params);
+    });
+    const check = auth.checkCodexAuthStatusObserved('early');
+    await settle();
+    await auth.commitVerifiedCodexAccount(signedIn('b'));
+    delivered.resolve();
+    await check;
+    expect(state.snapshot().providers.codex.cache?.status.accountEmail).toBe(
+      'b',
+    );
+    expect(auth.peekProviderNativeAuthAvailability().codex).toBe(true);
+  });
+
+  it('records an explicit sign-in after a routine check saw the new account first', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    mockProviderAuthRoute.observe.mockImplementation((params) =>
+      Promise.resolve(state.observe(params)),
+    );
+    const account = {
+      account: { type: 'chatgpt', email: 'b', planType: 'plus' },
+      requiresOpenaiAuth: true,
+    };
+    const explicitRead = Promise.withResolvers<unknown>();
+    mockAccountRequest.mockReturnValueOnce(explicitRead.promise);
+    const explicit = auth.checkCodexAuthStatusObserved('login', {
+      forceAuthenticatedInvalidation: true,
+    });
+    await settle();
+    // The login modal's poll sees the new account while the explicit
+    // post-login probe is still waiting on its answer.
+    mockAccountRequest.mockResolvedValueOnce(account);
+    await auth.checkCodexAuthStatusObserved('poll');
+    explicitRead.resolve(account);
+    const result = await explicit;
+    await settle();
+    expect(result).toMatchObject({ authenticated: true, accountEmail: 'b' });
+    expect(mockProviderAuthRoute.observe).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: 'login', forceInvalidation: true }),
+    );
+    expect(state.snapshot().providers.codex.lastSignIn).toMatchObject({
+      status: { accountEmail: 'b' },
+      connectSource: 'in_app',
+    });
+    expect(invalidate).toHaveBeenCalledWith('codex', 'login', {
+      activeTurnPolicy: 'interrupt',
+    });
+  });
+
+  it('answers a refresh overtaken by an explicit sign-in in flight with the signed-in account', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    const delivered = Promise.withResolvers<void>();
+    mockProviderAuthRoute.observe.mockImplementation(async (params) => {
+      if (params.reason === 'login') await delivered.promise;
+      return state.observe(params);
+    });
+    const account = {
+      account: { type: 'chatgpt', email: 'b', planType: 'plus' },
+      requiresOpenaiAuth: true,
+    };
+    const modalRead = Promise.withResolvers<unknown>();
+    mockAccountRequest.mockReturnValueOnce(modalRead.promise);
+    // The login modal refreshes as soon as the sign-in terminal exits.
+    const refresh = auth.getCachedCodexAuthStatusObserved('modal', {
+      forceRefresh: true,
+    });
+    await settle();
+    mockAccountRequest.mockResolvedValueOnce(account);
+    const explicit = auth.checkCodexAuthStatusObserved('login', {
+      forceAuthenticatedInvalidation: true,
+    });
+    await settle();
+    modalRead.resolve(account);
+    await settle();
+    delivered.resolve();
+    const [answer] = await Promise.all([refresh, explicit]);
+    expect(answer.probeFailed).toBeFalsy();
+    expect(answer).toMatchObject({ authenticated: true, accountEmail: 'b' });
+  });
+
+  it('answers a refresh superseded by a managed sign-in with the newly verified account', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    mockProviderAuthRoute.observe.mockImplementation((params) =>
+      Promise.resolve(state.observe(params)),
+    );
+    const read = Promise.withResolvers<unknown>();
+    mockAccountRequest.mockReturnValueOnce(read.promise);
+    const refresh = auth.getCachedCodexAuthStatusObserved('old', {
+      forceRefresh: true,
+    });
+    await settle();
+    await auth.commitVerifiedCodexAccount(signedIn('b'));
+    // Model recovery's post-login refresh joins the one already in flight.
+    const joined = auth.getCachedCodexAuthStatusObserved('recovery', {
+      forceRefresh: true,
+    });
+    read.resolve({
+      account: { type: 'chatgpt', email: 'a', planType: 'plus' },
+      requiresOpenaiAuth: true,
+    });
+    for (const result of await Promise.all([refresh, joined])) {
+      expect(result.probeFailed).toBeFalsy();
+      expect(result).toMatchObject({ authenticated: true, accountEmail: 'b' });
+    }
+  });
+
+  it('never marks a newly verified account inconclusive for a probe that failed after starting before it', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    mockProviderAuthRoute.observe.mockImplementation((params) =>
+      Promise.resolve(state.observe(params)),
+    );
+    const read = Promise.withResolvers<unknown>();
+    mockAccountRequest.mockReturnValueOnce(read.promise);
+    const check = auth.checkCodexAuthStatusObserved('old');
+    await settle();
+    await auth.commitVerifiedCodexAccount(signedIn('b'));
+    read.reject(new Error('app-server restarted'));
+    const result = await check;
+    await settle();
+    expect(result.accountEmail).not.toBe('a');
+    expect(
+      state.snapshot().providers.codex.cache?.status.probeFailed,
+    ).toBeFalsy();
+    expect(state.snapshot().providers.codex.cache?.status.accountEmail).toBe(
+      'b',
+    );
+    expect(auth.peekProviderNativeAuthAvailability().codex).toBe(true);
+  });
+
+  it('records a probe failure that started after a sign-in was sent', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    const acked = Promise.withResolvers<void>();
+    mockProviderAuthRoute.observe.mockImplementation(async (params) => {
+      if (params.reason === 'poll') await acked.promise;
+      return state.observe(params);
+    });
+    mockAccountRequest.mockResolvedValueOnce({
+      account: { type: 'chatgpt', email: 'a', planType: 'plus' },
+      requiresOpenaiAuth: true,
+    });
+    const poll = auth.checkCodexAuthStatusObserved('poll');
+    await settle();
+    mockAccountRequest.mockRejectedValueOnce(new Error('app-server down'));
+    const check = auth.checkCodexAuthStatusObserved('outage');
+    await settle();
+    acked.resolve();
+    await Promise.all([poll, check]);
+    expect(mockProviderAuthRoute.observe).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'probe_failed', reason: 'outage' }),
+    );
+  });
+
+  it.each([
+    ['the failure reaches the owner first', ['outage', 'poll']],
+    ['the sign-in reaches the owner first', ['poll', 'outage']],
+  ] as const)(
+    'keeps a newer probe failure over an earlier sign-in when %s',
+    async (_, order) => {
+      const state = machine();
+      await attach(state.snapshot());
+      const gates = {
+        poll: Promise.withResolvers<void>(),
+        outage: Promise.withResolvers<void>(),
+      };
+      const delivered: string[] = [];
+      mockProviderAuthRoute.observe.mockImplementation(async (params) => {
+        const reason = params.reason as keyof typeof gates;
+        await gates[reason].promise;
+        delivered.push(reason);
+        return state.observe(params);
+      });
+      mockAccountRequest.mockResolvedValueOnce({
+        account: { type: 'chatgpt', email: 'a', planType: 'plus' },
+        requiresOpenaiAuth: true,
+      });
+      const poll = auth.checkCodexAuthStatusObserved('poll');
+      await settle();
+      mockAccountRequest.mockRejectedValueOnce(new Error('app-server down'));
+      const check = auth.checkCodexAuthStatusObserved('outage');
+      await settle();
+      for (const reason of order) {
+        gates[reason].resolve();
+        await settle();
+      }
+      await Promise.all([poll, check]);
+      await settle();
+      expect(delivered).toEqual(order);
+      const settled = state.snapshot().providers.codex;
+      // The sign-in's identity is accepted; the newer failure still stands.
+      expect(settled.lastConfirmedStatus?.accountEmail).toBe('a');
+      expect(settled.cache?.status).toMatchObject({
+        authenticated: true,
+        accountEmail: 'a',
+        probeFailed: true,
+      });
+    },
+  );
+
+  it('keeps the newest failure when an older failure reaches the owner after it and an earlier sign-in follows', async () => {
+    const state = machine();
+    await attach(state.snapshot());
+    const gates = {
+      usage: Promise.withResolvers<void>(),
+      poll: Promise.withResolvers<void>(),
+      settings: Promise.withResolvers<void>(),
+    };
+    mockProviderAuthRoute.observe.mockImplementation(async (params) => {
+      await gates[params.reason as keyof typeof gates].promise;
+      return state.observe(params);
+    });
+    // Sent in this order: an older failure, a sign-in, a newer failure.
+    mockAccountRequest.mockRejectedValueOnce(new Error('app-server down'));
+    const usage = auth.checkCodexAuthStatusObserved('usage');
+    await settle();
+    mockAccountRequest.mockResolvedValueOnce({
+      account: { type: 'chatgpt', email: 'a', planType: 'plus' },
+      requiresOpenaiAuth: true,
+    });
+    const poll = auth.checkCodexAuthStatusObserved('poll');
+    await settle();
+    mockAccountRequest.mockRejectedValueOnce(new Error('app-server down'));
+    const settings = auth.checkCodexAuthStatusObserved('settings');
+    await settle();
+    // Delivered newest failure first, then the older failure, then the sign-in.
+    for (const reason of ['settings', 'usage', 'poll'] as const) {
+      gates[reason].resolve();
+      await settle();
+    }
+    await Promise.all([usage, poll, settings]);
+    await settle();
+    const settled = state.snapshot().providers.codex;
+    expect(settled.lastConfirmedStatus?.accountEmail).toBe('a');
+    expect(settled.cache?.status).toMatchObject({
+      authenticated: true,
+      accountEmail: 'a',
+      probeFailed: true,
+    });
+  });
+
+  it('answers a failure a sign-in overtook during its owner call with the settled account', async () => {
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    const replies = {
+      probe_failed: Promise.withResolvers<void>(),
+      managed_commit: Promise.withResolvers<void>(),
+    };
+    mockProviderAuthRoute.observe.mockImplementation(async (params) => {
+      // The owner records each observation at once; only its reply waits.
+      const result = state.observe(params);
+      if (params.kind === 'probe_failed' || params.kind === 'managed_commit')
+        await replies[params.kind].promise;
+      return result;
+    });
+    mockAccountRequest.mockRejectedValueOnce(new Error('app-server down'));
+    const refresh = auth.getCachedCodexAuthStatusObserved('outage', {
+      forceRefresh: true,
+    });
+    await settle();
+    expect(mockProviderAuthRoute.observe).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'probe_failed', reason: 'outage' }),
+    );
+    // Model recovery joins the refresh already in flight.
+    const joined = auth.getCachedCodexAuthStatusObserved('recovery', {
+      forceRefresh: true,
+    });
+    const commit = auth.commitVerifiedCodexAccount(signedIn('b'));
+    await settle();
+    replies.probe_failed.resolve();
+    await settle();
+    replies.managed_commit.resolve();
+    await commit;
+    for (const result of await Promise.all([refresh, joined])) {
+      expect(result.probeFailed).toBeFalsy();
+      expect(result).toMatchObject({ authenticated: true, accountEmail: 'b' });
+    }
+  });
+
+  it.each([
+    ['its stream item arrives while the reply is out', 'stream'],
+    ['a reconnect read reports it after the reply is lost', 'reconnect'],
+  ] as const)(
+    'interrupts sessions once for an explicit sign-in whose owner reply is lost when %s',
+    async (_, delivery) => {
+      const { ProviderAuthOwnerUnavailableError } = jest.requireMock<
+        typeof DaemonProviderAuthRouteModule
+      >('../auth/daemon-provider-auth-route');
+      const state = machine();
+      await attach(observe(state, 'a').snapshot);
+      // The first retirement is still running when the second delivery lands.
+      const retiring = Promise.withResolvers<void>();
+      invalidate.mockReturnValueOnce(retiring.promise);
+      mockProviderAuthRoute.observe.mockImplementation(async (params) => {
+        const result = state.observe(params);
+        if (params.reason !== 'login') return result;
+        if (delivery === 'stream') following().onItem(result);
+        await settle();
+        throw new ProviderAuthOwnerUnavailableError();
+      });
+      mockAccountRequest.mockResolvedValueOnce({
+        account: { type: 'chatgpt', email: 'b', planType: 'plus' },
+        requiresOpenaiAuth: true,
+      });
+      const login = auth.checkCodexAuthStatusObserved('login', {
+        forceAuthenticatedInvalidation: true,
+      });
+      await settle();
+      if (delivery === 'reconnect') {
+        following().onDetached();
+        await attach(state.snapshot());
+      }
+      retiring.resolve();
+      await login;
+      await settle();
+      expect(invalidate.mock.calls).toEqual([
+        ['codex', 'login', { activeTurnPolicy: 'interrupt' }],
+      ]);
+      expect(auth.peekProviderAccountIdentity('codex')?.accountEmail).toBe('b');
+    },
+  );
+
+  it('interrupts sessions once per sign-in when a second sign-in is out as a reconnect reports the first, whose reply was lost', async () => {
+    const { ProviderAuthOwnerUnavailableError } = jest.requireMock<
+      typeof DaemonProviderAuthRouteModule
+    >('../auth/daemon-provider-auth-route');
+    const state = machine();
+    await attach(observe(state, 'a').snapshot);
+    const second = Promise.withResolvers<void>();
+    let logins = 0;
+    mockProviderAuthRoute.observe.mockImplementation(async (params) => {
+      if (params.reason !== 'login') return state.observe(params);
+      logins += 1;
+      if (logins === 1) {
+        state.observe(params);
+        throw new ProviderAuthOwnerUnavailableError();
+      }
+      await second.promise;
+      return state.observe(params);
+    });
+    for (let i = 0; i < 2; i += 1)
+      mockAccountRequest.mockResolvedValueOnce({
+        account: { type: 'chatgpt', email: 'b', planType: 'plus' },
+        requiresOpenaiAuth: true,
+      });
+    // The first sign-in's reply is lost: main interrupts as a fallback.
+    await auth.checkCodexAuthStatusObserved('login', {
+      forceAuthenticatedInvalidation: true,
+    });
+    await settle();
+    const login = auth.checkCodexAuthStatusObserved('login', {
+      forceAuthenticatedInvalidation: true,
+    });
+    await settle();
+    // While the second is out, a reconnect reports the first's decision.
+    following().onDetached();
+    await attach(state.snapshot());
+    second.resolve();
+    await login;
+    await settle();
+    expect(invalidate.mock.calls).toEqual([
+      ['codex', 'login', { activeTurnPolicy: 'interrupt' }],
+      ['codex', 'login', { activeTurnPolicy: 'interrupt' }],
+    ]);
+    expect(auth.peekProviderAccountIdentity('codex')?.accountEmail).toBe('b');
+  });
+
+  it('joins verification once the verified account commit has begun', async () => {
+    const { CodexLoginManager } = jest.requireActual<typeof LoginModule>(
+      '../auth/codex-login',
+    );
+    const manager = new CodexLoginManager();
+    const recorded = Promise.withResolvers<void>();
+    const committing = Promise.withResolvers<void>();
+    const account = signedIn('b');
+    const facade = jest.requireMock<typeof ProviderAuthStateModule>(
+      '../auth/provider-auth-state',
+    );
+    jest.mocked(facade.verifiedCodexAccountStatus).mockReturnValueOnce(account);
+    jest
+      .mocked(facade.commitVerifiedCodexAccount)
+      .mockImplementationOnce(async () => {
+        committing.resolve();
+        await recorded.promise;
+        return account;
+      });
+    const release = jest.fn();
+    Object.assign(manager, {
+      state: { attemptId: 'test', phase: 'waiting', activeWorkCount: 0 },
+      session: {
+        retireLogin: jest.fn(() => Promise.resolve()),
+        verifyAccount: jest.fn(() => Promise.resolve({})),
+        close: jest.fn(() => Promise.resolve()),
+      },
+      releaseSessions: release,
+    });
+    const verification = manager.finish('success');
+    await committing.promise;
+    const cancellation = manager.finish('cancelled');
+    await settle();
+    recorded.resolve();
+    for (const result of await Promise.all([verification, cancellation]))
+      expect(result).toMatchObject({
+        phase: 'complete',
+        outcome: 'success',
+        account,
+      });
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(mockRevokeGrant).not.toHaveBeenCalled();
+  });
+  it('reattaches after the session aborts while opening the event stream', async () => {
+    const onAttached = jest.fn();
+    const onDetached = jest.fn();
+    const controller = new AbortController();
+    const openStream = jest.fn(() => {
+      controller.abort();
+      return Promise.resolve({ close: jest.fn(), onFrame: jest.fn() });
+    });
+    const connection = {
+      client: {
+        manifest: { has: (): boolean => true },
+        signal: controller.signal,
+        openStream,
+      },
+    };
+    jest.useFakeTimers();
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+          onElectronDaemonConnectionsDisposed: jest.fn(() => jest.fn()),
+          getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
+            canonicalDataRoot: '/data',
+            authorityId: 'desktop',
+          }),
+          getElectronDaemonConnections: jest.fn(() => ({
+            get: jest.fn().mockResolvedValue(connection),
+          })),
+        }));
+        jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+          getElectronDaemonHealth: jest.fn(() => ({
+            isLatched: (): boolean => false,
+            setConsumerEnabled: jest.fn(),
+          })),
+        }));
+        jest.doMock('../lib/paths', () => ({
+          getDataDir: (): string => '/data',
+          isSameDataRoot: (): Promise<boolean> => Promise.resolve(true),
+        }));
+        jest.doMock('../canopy-runtime/electron-daemon-connection', () => ({
+          daemonUnreachableReason: (): null => null,
+        }));
+        const route = jest.requireActual<typeof DaemonProviderAuthRouteModule>(
+          '../auth/daemon-provider-auth-route',
+        );
+        const stop = route.followProviderAuthEventsOnDaemon({
+          onAttached,
+          onDetached,
+          onItem: jest.fn(),
+        });
+        try {
+          await jest.advanceTimersByTimeAsync(0);
+          expect(openStream).toHaveBeenCalledTimes(1);
+          expect(onDetached).toHaveBeenCalledTimes(1);
+          expect(onAttached).not.toHaveBeenCalled();
+          await jest.advanceTimersByTimeAsync(500);
+          expect(onDetached).toHaveBeenCalledTimes(2);
+        } finally {
+          stop();
+        }
+      });
+    } finally {
+      jest.useRealTimers();
+      jest.dontMock('../canopy-runtime/electron-daemon-access');
+      jest.dontMock('../canopy-runtime/electron-daemon-health');
+      jest.dontMock('../canopy-runtime/electron-daemon-connection');
+      jest.dontMock('../lib/paths');
+    }
+  });
+});
+
+// CAN-9909 A3: with the provider auth owner unavailable (or a failed probe) a
+// Claude check answers authenticated: false with probeFailed. That answer is
+// unknown, never a sign-out: Claude Usage keeps the signed-in summary it has
+// (unknown when it has none) and terminal launch starts, leaving sign-in to
+// Claude Code. Only a confirmed sign-out reads signed out or asks to sign in.
+describe('CAN-9909 A3 an inconclusive Claude auth answer is never a sign-out', () => {
+  const inconclusive: AgentProviderAuthStatus = {
+    authenticated: false,
+    accountLabel: null,
+    detail: null,
+    error: 'Could not verify Claude authentication.',
+    probeFailed: true,
+  };
+  const confirmedSignOut: AgentProviderAuthStatus = {
+    authenticated: false,
+    accountLabel: null,
+    detail: null,
+    error: 'Not signed in.',
+  };
+
+  describe('terminal launch', () => {
+    const { claudeTerminalAuthRefusal } = jest.requireActual<
+      typeof ClaudeTerminalAuthModule
+    >('../integration/claude-terminal-auth');
+
+    it('launches for a signed-in account or an inconclusive answer', () => {
+      expect(
+        claudeTerminalAuthRefusal({
+          ...confirmedSignOut,
+          authenticated: true,
+          accountLabel: 'a@example.com',
+          error: null,
+        }),
+      ).toBeNull();
+      expect(claudeTerminalAuthRefusal(inconclusive)).toBeNull();
+    });
+
+    it('asks for a sign-in only after a confirmed sign-out, and still refuses a missing CLI', () => {
+      expect(claudeTerminalAuthRefusal(confirmedSignOut)).toMatchObject({
+        code: 'claude_not_authenticated',
+        message:
+          'Claude is not authenticated. Log in from Settings before using terminal mode.',
+      });
+      expect(
+        claudeTerminalAuthRefusal({
+          ...inconclusive,
+          error: 'Claude CLI is not installed.',
+        }),
+      ).toMatchObject({
+        code: 'claude_not_authenticated',
+        message: 'Claude CLI is not installed.',
+      });
+    });
+  });
+
+  // Run 9: Claude Worker launch and retry share one gate.
+  describe('Claude Worker launch and retry', () => {
+    const { claudeWorkerAuthRefusal } = jest.requireActual<
+      typeof ClaudeTerminalAuthModule
+    >('../integration/claude-terminal-auth');
+
+    it('launches for a signed-in account or an inconclusive answer', () => {
+      expect(
+        claudeWorkerAuthRefusal({
+          ...confirmedSignOut,
+          authenticated: true,
+          accountLabel: 'a@example.com',
+          error: null,
+        }),
+      ).toBeNull();
+      expect(claudeWorkerAuthRefusal(inconclusive)).toBeNull();
+    });
+
+    it('asks for a sign-in only after a confirmed sign-out, and still refuses a missing CLI', () => {
+      expect(claudeWorkerAuthRefusal(confirmedSignOut)).toBe(
+        'Claude is not authenticated. Log in from Settings before using Claude Workers.',
+      );
+      expect(
+        claudeWorkerAuthRefusal({
+          ...inconclusive,
+          error: 'Claude CLI is not installed.',
+        }),
+      ).toBe('Claude CLI is not installed.');
+    });
+  });
+
+  describe('Claude Usage', () => {
+    const { ObservabilityService } = jest.requireActual<
+      typeof ObservabilityServiceModule
+    >('../observability/service');
+    interface UsageInternals {
+      usageProviders: { claude: Record<string, unknown> };
+      refreshClaudeUsage(freshnessMs?: number): Promise<void>;
+      nativeUsageResumeAuthDisagrees(provider: 'claude'): boolean;
+    }
+    /** Any host member not given is a no-op that answers another no-op. */
+    const usageService = (answer: AgentProviderAuthStatus): UsageInternals => {
+      const noop = (): unknown =>
+        new Proxy(() => undefined, {
+          get: (_target, key) => (key === 'then' ? undefined : noop()),
+          apply: () => noop(),
+        });
+      const given = new Map<string | symbol, unknown>([
+        [
+          'claude',
+          {
+            checkAuthStatus: (): Promise<AgentProviderAuthStatus> =>
+              Promise.resolve(answer),
+            readOauthCredentials: (): Promise<{ status: string }> =>
+              Promise.resolve({ status: 'missing' }),
+          },
+        ],
+      ]);
+      const host = new Proxy(
+        {},
+        {
+          get: (_target, key): unknown => {
+            if (given.has(key)) return given.get(key);
+            return key === 'then' ? undefined : noop();
+          },
+        },
+      ) as ConstructorParameters<typeof ObservabilityService>[0];
+      return new ObservabilityService(host) as unknown as UsageInternals;
+    };
+
+    it('keeps the signed-in summary', async () => {
+      const service = usageService(inconclusive);
+      const signedIn = {
+        provider: 'claude',
+        authState: 'authenticated',
+        accountEmail: 'a@example.com',
+        accountLabel: 'a@example.com',
+        hasRemainingLimits: true,
+      };
+      service.usageProviders.claude = signedIn;
+      await service.refreshClaudeUsage(0);
+      expect(service.usageProviders.claude).toBe(signedIn);
+    });
+
+    // Run 9: the kept summary is unverified, so automated resume waits.
+    it('holds automated resume on the kept summary until a conclusive answer', async () => {
+      const service = usageService(inconclusive);
+      service.usageProviders.claude = {
+        provider: 'claude',
+        authState: 'authenticated',
+        accountEmail: 'a@example.com',
+        accountLabel: 'a@example.com',
+        hasRemainingLimits: true,
+      };
+      expect(service.nativeUsageResumeAuthDisagrees('claude')).toBe(false);
+      await service.refreshClaudeUsage(0);
+      expect(service.nativeUsageResumeAuthDisagrees('claude')).toBe(true);
+      const cold = usageService(inconclusive);
+      await cold.refreshClaudeUsage(0);
+      expect(cold.nativeUsageResumeAuthDisagrees('claude')).toBe(true);
+      const signedOut = usageService(confirmedSignOut);
+      await signedOut.refreshClaudeUsage(0);
+      expect(signedOut.nativeUsageResumeAuthDisagrees('claude')).toBe(false);
+    });
+
+    it('reads unknown with no summary yet, and signed out only when confirmed', async () => {
+      const cold = usageService(inconclusive);
+      await cold.refreshClaudeUsage(0);
+      expect(cold.usageProviders.claude).toMatchObject({
+        authState: 'unknown',
+      });
+      const signedOut = usageService(confirmedSignOut);
+      await signedOut.refreshClaudeUsage(0);
+      expect(signedOut.usageProviders.claude).toMatchObject({
+        authState: 'unauthenticated',
+      });
+    });
   });
 });

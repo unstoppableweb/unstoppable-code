@@ -980,7 +980,9 @@ function observationRoute(route) {
 
 function fixtureCredentialLabelFor(context) {
   const label = getScenario(context.key)?.cloud?.credentialLabel;
-  return label === 'initial' || label === 'replacement' ? label : null;
+  return label === 'initial' || label === 'replacement' || label === 'fault'
+    ? label
+    : null;
 }
 
 // Every credential-bearing inference request, token counts included.

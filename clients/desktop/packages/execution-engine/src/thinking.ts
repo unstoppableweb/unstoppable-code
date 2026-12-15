@@ -14,6 +14,7 @@ export {
   encodeThinkingSetting,
   isThinkingSetting,
   isThinkingLevel,
+  isChatThinkingLevel,
   normalizePersistedThinkingLevel,
   normalizeThinkingForUi,
   providerFallbackThinkingLevels,

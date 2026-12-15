@@ -9,11 +9,16 @@ import type { BackgroundServiceStatus } from '@canopy/protocol/remote-control/sh
 export {
   BACKGROUND_SERVICE_UNREACHABLE_REASONS,
   BACKGROUND_SERVICE_BACKUP_WARNINGS,
+  BACKGROUND_SERVICE_SECURITY_POLICY_HELP_PATH,
+  BACKGROUND_SERVICE_SECURITY_TOOLS,
+  BACKGROUND_SERVICE_SECURITY_TOOLS_MAX,
   BackgroundServiceStatusSchema,
   INITIAL_BACKGROUND_SERVICE_STATUS,
+  securityToolName,
   type BackgroundServiceHandoffFailure,
   type BackgroundServiceLaunchFacts,
   type BackgroundServiceBackupWarning,
+  type BackgroundServiceSecurityTool,
   type BackgroundServiceStatus,
   type BackgroundServiceUnreachableReason,
 } from '@canopy/protocol/remote-control/shell/background-service';
@@ -77,6 +82,8 @@ export const BACKGROUND_SERVICE_CONSUMERS = [
   'catalog_claude_mods',
   // Main's own local Collection store reads and writes (CAN-9911 T02).
   'collection_store',
+  // Main's native provider auth state on the daemon (CAN-9909 A3).
+  'provider_auth',
   // Main's model harness overrides reads and writes (CAN-9905).
   'model_harness_overrides',
   'antigravity_runtime',
@@ -150,6 +157,8 @@ export const BACKGROUND_SERVICE_CONSUMERS = [
   'mcp_account_route',
   // The Agent Ledger store and journals on the daemon (CAN-9905 LG-2a).
   'ledger_store',
+  // Space notification policy + served campaign config main mirrors (CAN-9905).
+  'space_notifications',
 ] as const;
 export type BackgroundServiceConsumer =
   (typeof BACKGROUND_SERVICE_CONSUMERS)[number];
@@ -159,6 +168,12 @@ export interface BackgroundServiceApi {
   getStatus: () => Promise<BackgroundServiceStatus>;
   /** One bounded attach or start; resolves with the status after it. */
   retry: () => Promise<BackgroundServiceStatus>;
+  /**
+   * Copy details for IT while a security policy blocks the service: local
+   * text (paths, signing identity, observed error), or `null` when no block
+   * was seen. Never part of the status Portal receives.
+   */
+  getItDetails: () => Promise<string | null>;
   /** Subscribe to status pushes. Returns an unsubscribe function. */
   onStatusChanged: (
     callback: (status: BackgroundServiceStatus) => void,

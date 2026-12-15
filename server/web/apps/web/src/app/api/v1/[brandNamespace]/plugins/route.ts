@@ -58,7 +58,10 @@ export const POST = v1Route(
     const user = await authenticate(request, params);
     if (user instanceof Response) return user;
     try {
-      const result = await createSharedPlugin(user, await request.text());
+      // CAN-10044 rule L2: the REST create keeps a reviewed commit.
+      const result = await createSharedPlugin(user, await request.text(), {
+        keepPluginPins: true,
+      });
       return Response.json(result.plugin, {
         status: result.created ? 201 : 200,
       });

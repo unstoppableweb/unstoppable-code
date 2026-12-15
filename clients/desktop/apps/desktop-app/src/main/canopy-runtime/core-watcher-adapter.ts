@@ -24,7 +24,8 @@ export interface CoreWatcherHost {
   create(
     request: WatcherCreateRequest,
     destination: AppAdvisorWatcherDestination,
-    call: { createdBy?: string; signal: AbortSignal },
+    /** `chatTurn`: the calling session's declaration (CAN-10162 C4). */
+    call: { createdBy?: string; signal: AbortSignal; chatTurn: boolean },
   ): Promise<ToolReport>;
   delete(
     watcherIds: string[],
@@ -154,6 +155,7 @@ const desktopWatcherHost: CoreWatcherHost = {
           {
             ...(call.createdBy ? { toolUseId: call.createdBy } : {}),
             signal: call.signal,
+            chatTurn: call.chatTurn,
           },
         );
       }
@@ -166,6 +168,7 @@ const desktopWatcherHost: CoreWatcherHost = {
           {
             ...(call.createdBy ? { toolUseId: call.createdBy } : {}),
             signal: call.signal,
+            chatTurn: call.chatTurn,
             repositoryCwd: await resolveWatcherDirectory(
               destination,
               request.repoId,
@@ -198,6 +201,7 @@ const desktopWatcherHost: CoreWatcherHost = {
               ? { followUpInstruction: request.followUpInstruction }
               : {}),
             signal: call.signal,
+            chatTurn: call.chatTurn,
           },
         );
     }
@@ -275,6 +279,8 @@ export function createCoreWatcherAdapter(
               host.create(params.request, destinationOf(params.recipient), {
                 ...(params.createdBy ? { createdBy: params.createdBy } : {}),
                 signal: context.signal,
+                // Absent is not a chat turn (CAN-10162 C4).
+                chatTurn: params.chatTurn === true,
               }),
             ),
           ),

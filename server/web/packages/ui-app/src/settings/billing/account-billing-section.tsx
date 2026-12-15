@@ -68,9 +68,9 @@ type Status = 'loading' | 'ready' | 'error';
 /**
  * The personal Billing page, as rows: AI Credits (the balance and what was
  * used, with Buy; Automatic top-up; and this device's choice for when a
- * subscription runs out, where the host has one), Payment methods, the
- * routing estimate, and one History list. Every row opens the web where it
- * has to (desktop) or acts in place through the web billing slots.
+ * subscription runs out, where the host has one), Payment methods, and one
+ * History list. Every row opens the web where it has to (desktop) or acts in
+ * place through the web billing slots.
  */
 export function BillingSection(): JSX.Element {
   const client = useSettingsClient();

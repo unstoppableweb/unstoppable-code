@@ -1,4 +1,7 @@
+import type * as CoreStorage from '@canopy/core-runtime/storage';
+import type * as LegacyPipelineDefinitionStorage from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage';
 import type * as InProcessCollectionStore from '../../collections/__tests__/in-process-collection-store';
+import type * as CollectionStoreModule from '../../collections/collection-store';
 import type * as CollectionStorePaths from '../../lib/paths';
 import { Duplex } from 'node:stream';
 import { registerDaemonProcessPidsRouteSuite } from './daemon-process-pids-route-suite';
@@ -53,6 +56,7 @@ import {
   type CanopyHandlerContext,
   type CanopyStreamSink,
 } from '@canopy/core-runtime';
+import type { CorePipelineDefinitionHost } from '@canopy/core-runtime/node/pipeline';
 import {
   RemoteOperationService,
   type OperationLedgerTransport,
@@ -116,6 +120,7 @@ import {
   createPipelineGoldenWorld,
   GOLDEN_WORKSPACE_ID,
   GOLDEN_WORKTREE_ID,
+  keepPipelineStartsInProcess,
   type GoldenWorld,
 } from '../../__tests__/pipeline-golden/world';
 import { getPipelineDefinitionReplaysFilePath } from '../../lib/paths';
@@ -124,7 +129,10 @@ import {
   recordUserPipelineOwner,
 } from '../../pipelines/pipeline-local-metadata-store';
 import * as resourceLanes from '../../pipelines/resource-lanes';
-import { createCorePipelineDefinitionAdapter } from '../core-pipeline-definition-adapter';
+import {
+  createCorePipelineDefinitionAdapter,
+  desktopPipelineDefinitionHost,
+} from '../core-pipeline-definition-adapter';
 import { createDaemonPipelineDefinitionRoute } from '../daemon-pipeline-definition-route';
 import type {
   ElectronDaemonConnectionService,
@@ -136,12 +144,15 @@ import {
 } from '../electron-daemon-host';
 
 /*
- * CAN-5092 S1b: the unselected Electron route to the daemon's workflow
- * definitions. Against a production daemon it refuses locally and falls
- * back to nothing. Against a daemon switched on by the trusted seam, over
- * the same seeded store and replay receipts, it answers as Electron main's
- * own adapter does for the bundled and user definitions with resource
- * contexts off. What the daemon does not serve yet is pinned as a gap.
+ * CAN-5092 S1b, flipped by CAN-7524: the Electron route to the daemon's
+ * workflow definitions. Under the compiled rows a production daemon serves
+ * it, and Electron main's adapter reads and writes only through it, so
+ * nothing in process writes a definition. Under the pre-flip rows, pinned,
+ * a production daemon refuses locally, and a daemon switched on by the
+ * trusted seam, over the same seeded store and replay receipts, answers as
+ * Electron main's in-process adapter did for the bundled and user
+ * definitions with resource contexts off. What the daemon does not serve
+ * yet is pinned as a gap.
  */
 
 jest.setTimeout(120_000);
@@ -256,6 +267,8 @@ const SEEDED_RECEIPT = {
   fingerprint: 'b'.repeat(64),
   receipt: { kind: 'result', result: { definitionId: 'gone', revision: 1 } },
 };
+
+beforeEach(keepPipelineStartsInProcess);
 
 beforeAll(async () => {
   world = await createPipelineGoldenWorld();
@@ -883,12 +896,28 @@ async function startDaemon(switchedOn: boolean): Promise<ElectronDaemonClient> {
   return client;
 }
 
-function electron(): CanopyDispatcher<
+/**
+ * Electron main's host with a service of its own, built under the rows the
+ * case selected: main builds its shared service once per process.
+ */
+function uncachedHost(): CorePipelineDefinitionHost {
+  return {
+    ...desktopPipelineDefinitionHost,
+    load: async () =>
+      (
+        await import('../../pipelines/core-pipeline-definition-sources')
+      ).createDesktopPipelineDefinitionService(),
+  };
+}
+
+function electron(
+  host: CorePipelineDefinitionHost = desktopPipelineDefinitionHost,
+): CanopyDispatcher<
   typeof PIPELINE_DEFINITION_QUERY_DEFINITIONS,
   typeof PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
   Record<never, never>
 > {
-  const adapter = createCorePipelineDefinitionAdapter();
+  const adapter = createCorePipelineDefinitionAdapter(host);
   return createCanopyDispatcher({
     profile: 'core',
     definitions: {
@@ -946,7 +975,12 @@ interface Case {
   readonly run: (
     host: 'electron' | 'daemon',
   ) => Promise<{ result: unknown; minted?: readonly string[] }>;
-  readonly writes?: boolean;
+  /**
+   * A write, which only the daemon makes since CAN-7524: Electron main's
+   * pre-flip adapter can no longer write, so the daemon's answer is held to
+   * this instead.
+   */
+  readonly writes?: object;
 }
 
 import type * as ArchiveListArchiveIoEngine from '../../archive/archive-io-engine';
@@ -1297,6 +1331,12 @@ describe('archived container list parity on the daemon (CAN-9100)', () => {
     if (previousDataDir === undefined) delete process.env['CANOPY_DATA_DIR'];
     else process.env['CANOPY_DATA_DIR'] = previousDataDir;
     rmSync(dataDir, { recursive: true, force: true });
+    // Release the case's module registry so it is not kept to the file's end.
+    paths = undefined as never;
+    archives = undefined as never;
+    retention = undefined as never;
+    adapter = undefined as never;
+    daemonModule = undefined as never;
   });
 
   it("rejects the Git state fixture on main's identity check, past the shared contract", () => {
@@ -1451,6 +1491,34 @@ describe('archived container list parity on the daemon (CAN-9100)', () => {
 });
 
 posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
+  // CAN-7524 names the daemon the only writer of pipeline_definitions. This
+  // suite pins Electron main's pre-flip in-process adapter as the baseline the
+  // daemon answers as, so its rows stay pre-flip unless a case asks for the
+  // compiled ones. The rows are read where they are used, so a case can switch.
+  const coreStorage = jest.requireActual<typeof CoreStorage>(
+    '@canopy/core-runtime/storage',
+  );
+  const compiledRows = coreStorage.STORAGE_OWNERSHIP;
+  const preFlipRows = jest
+    .requireActual<
+      typeof LegacyPipelineDefinitionStorage
+    >('@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage')
+    .legacyPipelineDefinitionRows(compiledRows);
+  let rows: jest.SpyInstance;
+  beforeEach(() => {
+    rows = jest
+      .spyOn(coreStorage, 'STORAGE_OWNERSHIP', 'get')
+      .mockReturnValue(preFlipRows as unknown as typeof compiledRows);
+  });
+  afterEach(() => {
+    rows.mockRestore();
+  });
+
+  /** Switches the suite's rows to the compiled ones, or back to the pre-flip ones. */
+  function useCompiledRows(on: boolean): void {
+    rows.mockReturnValue(on ? compiledRows : preFlipRows);
+  }
+
   it('opens nothing when constructed and refuses without a session', async () => {
     const session = jest.fn((): ElectronDaemonClient | null => null);
     const route = createDaemonPipelineDefinitionRoute({ client: session });
@@ -1464,7 +1532,7 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
     });
   });
 
-  it("refuses locally on a production daemon and never uses Electron main's store", async () => {
+  it("refuses locally on a production daemon under the pre-flip rows and never uses Electron main's store", async () => {
     reseed();
     const before = store.listStoredPipelines();
     const route = createDaemonPipelineDefinitionRoute({
@@ -1490,7 +1558,151 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
     expect(receipts()).toEqual([SEEDED_RECEIPT]);
   });
 
-  it("answers as Electron main's adapter for the bundled and user definitions", async () => {
+  it("serves on a production daemon under the compiled rows, and Electron main's adapter and store write nothing in process (CAN-7524)", async () => {
+    reseed();
+    useCompiledRows(true);
+    const before = store.listStoredPipelines();
+    // In process, the store refuses the write: the daemon is the writer.
+    const written = store.writeStoredPipeline(
+      {
+        name: 'In process',
+        description: '',
+        icon: '',
+        content: userPipeline('In process'),
+      },
+      { createId: 'in-process' },
+    );
+    expect(written).toMatchObject({ ok: false });
+    expect(written.ok ? '' : written.message).toContain(
+      'saved by the background service',
+    );
+    // Electron main's adapter reads over the daemon route, which refuses
+    // while no session is open, and builds no store writer, so a write
+    // that reaches it is refused rather than written in process.
+    const main = electron(uncachedHost());
+    await expect(
+      main.query(
+        'core.pipeline.definition.list',
+        { sources: ['user'] },
+        { caller: CALLER },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.pipeline.targetUnavailable',
+        message: 'No daemon session is open.',
+      },
+    });
+    await expect(
+      main.instruction(
+        'core.pipeline.definition.delete',
+        {
+          definitionId: world.userPipelineId,
+          expectedRevision: null,
+          _meta: { idempotencyKey: 'in-process' },
+        },
+        { caller: CALLER, metadata: { idempotencyKey: 'in-process' } },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.pipeline.sourceUnavailable',
+      },
+    });
+    expect(store.listStoredPipelines()).toEqual(before);
+    expect(receipts()).toEqual([SEEDED_RECEIPT]);
+    // A production daemon serves the route over the same data root.
+    const route = createDaemonPipelineDefinitionRoute({
+      client: () => client ?? null,
+    });
+    await startDaemon(false);
+    const listed = await route.list({ sources: ['user'] });
+    expect(listed.items.map((item) => item.definitionId)).toContain(
+      world.userPipelineId,
+    );
+    await expect(
+      route.get({ definitionId: world.userPipelineId }),
+    ).resolves.toMatchObject({
+      definition: { definitionId: world.userPipelineId, source: 'user' },
+    });
+  });
+
+  it("shares a stored workflow and clears its link by remote id through the daemon, where Electron main's store refuses (CAN-7524)", async () => {
+    reseed();
+    useCompiledRows(true);
+    const remote = {
+      remoteId: 'share-remote',
+      contentHash: 'share-hash',
+      shareScope: 'private' as const,
+      sharedAt: '2026-12-03T10:00:00.000Z',
+    };
+    const linked = (): unknown =>
+      store
+        .listStoredPipelines()
+        .data?.find((info) => info.id === world.userPipelineId)?.remote;
+    // In process, main's share-link write is refused: the daemon is the
+    // only writer, so sharing goes through the route.
+    const direct = ((): { success: boolean; error?: string } => {
+      try {
+        return store.writeStoredPipelineRemoteMetadata(
+          world.userPipelineId,
+          remote,
+        );
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    })();
+    expect(direct.success).toBe(false);
+    expect(direct.error ?? '').toContain('saved by the background service');
+    expect(linked()).toBeUndefined();
+    const route = createDaemonPipelineDefinitionRoute({
+      client: () => client ?? null,
+    });
+    await startDaemon(false);
+    // Read at run time, so a route without the method fails this case
+    // rather than the build.
+    const call =
+      (name: 'remoteSet' | 'remoteClear') =>
+      (...args: unknown[]): Promise<unknown> => {
+        const method: unknown = Reflect.get(route, name);
+        if (typeof method !== 'function')
+          return Promise.reject(new Error(`The daemon route has no ${name}.`));
+        return Promise.resolve(Reflect.apply(method, route, args));
+      };
+    await expect(
+      call('remoteSet')(
+        {
+          scope: {},
+          source: 'user',
+          definitionId: world.userPipelineId,
+          remote,
+          _meta: { idempotencyKey: 'share-set' },
+        },
+        { metadata: { idempotencyKey: 'share-set' } },
+      ),
+    ).resolves.toMatchObject({
+      definition: { definitionId: world.userPipelineId },
+    });
+    expect(linked()).toEqual(remote);
+    // Deleting the share clears every stored link to it.
+    await expect(
+      call('remoteClear')(
+        {
+          scope: {},
+          source: 'user',
+          remoteId: remote.remoteId,
+          _meta: { idempotencyKey: 'share-clear' },
+        },
+        { metadata: { idempotencyKey: 'share-clear' } },
+      ),
+    ).resolves.toEqual({ cleared: 1 });
+    expect(linked()).toBeUndefined();
+  });
+
+  it("reads as Electron main's pre-flip adapter did for the bundled and user definitions, and writes as the only writer", async () => {
     const route = createDaemonPipelineDefinitionRoute({
       client: () => client ?? null,
     });
@@ -1555,8 +1767,15 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
       ),
       {
         name: 'upsert new',
-        writes: true,
-        run: async (host) => {
+        writes: {
+          definition: {
+            definitionId: '<minted>',
+            source: 'user',
+            name: 'Created',
+            description: 'Created by a host',
+          },
+        },
+        run: async () => {
           const params = {
             definitionId: null,
             expectedRevision: null,
@@ -1569,23 +1788,22 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
             document: { pipeline: userPipeline('Created') },
             _meta: { idempotencyKey: 'create' },
           };
-          const result =
-            host === 'daemon'
-              ? await route.upsert(params, {
-                  metadata: { idempotencyKey: 'create' },
-                })
-              : await electron().instruction(
-                  'core.pipeline.definition.upsert',
-                  params,
-                  { caller: CALLER, metadata: { idempotencyKey: 'create' } },
-                );
+          const result = await route.upsert(params, {
+            metadata: { idempotencyKey: 'create' },
+          });
           return { result, minted: [result.definition.definitionId] };
         },
       },
       {
         name: 'upsert existing',
-        writes: true,
-        run: async (host) => {
+        writes: {
+          definition: {
+            definitionId: world.userPipelineId,
+            source: 'user',
+            name: 'Edited',
+          },
+        },
+        run: async () => {
           const params = {
             definitionId: world.userPipelineId,
             expectedRevision: null,
@@ -1599,47 +1817,39 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
             _meta: { idempotencyKey: 'edit' },
           };
           return {
-            result:
-              host === 'daemon'
-                ? await route.upsert(params, {
-                    metadata: { idempotencyKey: 'edit' },
-                  })
-                : await electron().instruction(
-                    'core.pipeline.definition.upsert',
-                    params,
-                    { caller: CALLER, metadata: { idempotencyKey: 'edit' } },
-                  ),
+            result: await route.upsert(params, {
+              metadata: { idempotencyKey: 'edit' },
+            }),
           };
         },
       },
       {
         name: 'delete',
-        writes: true,
-        run: async (host) => {
+        writes: { definitionId: world.userPipelineId, deleted: true },
+        run: async () => {
           const params = {
             definitionId: world.userPipelineId,
             expectedRevision: null,
             _meta: { idempotencyKey: 'delete' },
           };
           return {
-            result:
-              host === 'daemon'
-                ? await route.delete(params, {
-                    metadata: { idempotencyKey: 'delete' },
-                  })
-                : await electron().instruction(
-                    'core.pipeline.definition.delete',
-                    params,
-                    { caller: CALLER, metadata: { idempotencyKey: 'delete' } },
-                  ),
+            result: await route.delete(params, {
+              metadata: { idempotencyKey: 'delete' },
+            }),
           };
         },
       },
       ...[GOLDEN_BUNDLED_PIPELINE_ID, 'user'].map(
         (which): Case => ({
           name: `duplicate ${which}`,
-          writes: true,
-          run: async (host) => {
+          writes: {
+            definition: {
+              definitionId: '<minted>',
+              source: 'user',
+              name: 'Copied',
+            },
+          },
+          run: async () => {
             const definitionId =
               which === 'user' ? world.userPipelineId : which;
             const params = {
@@ -1648,19 +1858,9 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
               name: 'Copied',
               _meta: { idempotencyKey: `copy-${which}` },
             };
-            const result =
-              host === 'daemon'
-                ? await route.duplicate(params, {
-                    metadata: { idempotencyKey: `copy-${which}` },
-                  })
-                : await electron().instruction(
-                    'core.pipeline.definition.duplicate',
-                    params,
-                    {
-                      caller: CALLER,
-                      metadata: { idempotencyKey: `copy-${which}` },
-                    },
-                  );
+            const result = await route.duplicate(params, {
+              metadata: { idempotencyKey: `copy-${which}` },
+            });
             return { result, minted: [result.definition.definitionId] };
           },
         }),
@@ -1669,12 +1869,13 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
     const outcomes: Record<string, unknown[]> = {};
     for (const host of ['electron', 'daemon'] as const) {
       for (const test of cases) {
+        if (test.writes && host === 'electron') continue;
         reseed();
         if (host === 'daemon') await startDaemon(true);
         const { result, minted } = await test.run(host);
         (outcomes[test.name] ??= []).push(normalize(result, minted));
         if (test.writes) {
-          // Each host keeps the receipts it found and adds its own.
+          // The daemon keeps the receipts it found and adds its own.
           const kept = receipts();
           expect(kept).toHaveLength(2);
           expect(kept).toContainEqual(SEEDED_RECEIPT);
@@ -1686,6 +1887,13 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
       }
     }
     for (const test of cases) {
+      if (test.writes) {
+        expect(outcomes[test.name]).toHaveLength(1);
+        expect({ [test.name]: outcomes[test.name]?.[0] }).toMatchObject({
+          [test.name]: test.writes,
+        });
+        continue;
+      }
       expect(outcomes[test.name]).toHaveLength(2);
       const [fromElectron, fromDaemon] = outcomes[test.name] ?? [];
       expect(fromElectron).toBeTruthy();
@@ -1695,7 +1903,7 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
     }
   });
 
-  it('pins what the daemon does not serve yet', async () => {
+  it('pins what the daemon does not serve yet, against the pre-flip adapter', async () => {
     reseed();
     const scope = {
       workspaceId: GOLDEN_WORKSPACE_ID,
@@ -1733,8 +1941,10 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
     ).rejects.toMatchObject({
       payload: { code: 'core.pipeline.sourceUnavailable' },
     });
-    // Delete effects stay with Electron main: the daemon's delete leaves the
-    // definition's local metadata, which Electron main's removes with it.
+    // Delete effects stay with Electron main, as the owner: with no owner
+    // subscribed, the daemon's delete leaves the definition's local
+    // metadata. Main's pre-flip in-process delete, which removed it, can no
+    // longer write (CAN-7524); the owner's delete effect does it now.
     const locator = {
       type: 'stored' as const,
       source: 'user' as const,
@@ -1752,17 +1962,1914 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
     expect(readPipelineLocalMetadata(locator)).toMatchObject({
       owner: 'gap-owner',
     });
-    reseed();
-    await electron().instruction(
-      'core.pipeline.definition.delete',
-      deleteParams('gap-electron'),
-      { caller: CALLER, metadata: { idempotencyKey: 'gap-electron' } },
-    );
-    expect(readPipelineLocalMetadata(locator)).toEqual({});
     // Electron's path helper names the receipts file the daemon's does.
     expect(getPipelineDefinitionReplaysFilePath()).toBe(
       pipelineDefinitionReplaysPath(world.dataDir),
     );
+  });
+});
+
+import type * as C7524IROutcomeModule from '@canopy/core-client/outcome';
+import type * as C7524IRStoreModule from '@canopy/execution-engine/pipelines/store';
+import type * as C7524IRDispatchModule from '../pipeline-definition-dispatch';
+import type * as C7524WPStoreModule from '@canopy/execution-engine/pipelines/store';
+import type * as C7524WPDispatchModule from '../pipeline-definition-dispatch';
+import type * as C7524WPAdapterModule from '../core-pipeline-definition-adapter';
+import type * as C7524WPRoutedImportModule from '../../pipelines/installed-definition-writes';
+import type * as C7524WPSourcesModule from '../../pipelines/core-pipeline-definition-sources';
+import type * as C7524CoreClient from '@canopy/core-client';
+import type * as C7524ProtocolCanopyCore from '@canopy/protocol/canopy-core';
+import type * as C7524PipelineDefinitionDispatch from '../pipeline-definition-dispatch';
+import type * as C7524PipelinesRoutedRemoteImport from '../../pipelines/installed-definition-writes';
+import type * as C7524CoreRuntime from '@canopy/core-runtime';
+import type * as C7524DaemonPipelineDefinitionRoute from '../daemon-pipeline-definition-route';
+import type * as C7524ExecutionEnginePipelinesStore from '@canopy/execution-engine/pipelines/store';
+import type * as C7524ExecutionEnginePipelinesParsePipeline from '@canopy/execution-engine/pipelines/parse-pipeline';
+import type * as C7524ExecutionEngineTypesPipeline from '@canopy/execution-engine/types/pipeline';
+import type * as C7524NodeFs from 'node:fs';
+import type * as C7524NodePath from 'node:path';
+import type * as C7524Typescript from 'typescript';
+import type * as C7524CoreRuntimeStorage from '@canopy/core-runtime/storage';
+import type * as C7524NodeCrypto from 'node:crypto';
+import type * as C7524NodeOs from 'node:os';
+import type * as C7524CoreRuntimeStorageStorageOwnershipGenerated from '@canopy/core-runtime/storage/storage-ownership.generated';
+import type * as C7524ExecutionEngineCanopyPaths from '@canopy/execution-engine/canopy-paths';
+import type * as C7524ExecutionEngineNodePipelinesTestsPipelineDefinitionsSeed from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-seed';
+import type * as C7524ExecutionEnginePipelinesConfigPaths from '@canopy/execution-engine/pipelines/config-paths';
+import type * as C7524CorePipelineDefinitionAdapter from '../core-pipeline-definition-adapter';
+import type * as C7524LibPaths from '../../lib/paths';
+describe('the daemon pipeline definition route goldens (CAN-7524)', () => {
+  describe("main's definition writes over the daemon route, from the dispatch golden (CAN-7507, CAN-7524)", () => {
+    interface KeyedParams {
+      readonly _meta?: { readonly idempotencyKey?: string };
+    }
+    interface KeyedOptions {
+      readonly metadata?: { readonly idempotencyKey?: string };
+    }
+    type InstructionArgs = [
+      name: string,
+      params: KeyedParams,
+      options: KeyedOptions,
+    ];
+    let mockRuntime: {
+      instruction: jest.Mock<Promise<unknown>, InstructionArgs>;
+    };
+    const mockStoredInfo = {
+      id: 'copy-1',
+      name: 'Copy',
+      filename: 'copy-1.yaml',
+      description: '',
+      icon: '',
+      createdAt: '2026-11-01T00:00:00.000Z',
+      updatedAt: '2026-11-01T00:00:00.000Z',
+      source: 'user',
+      readonly: false,
+    };
+    const { CanopyClientError } = jest.requireActual<typeof C7524CoreClient>(
+      '@canopy/core-client',
+    );
+    type CanopyCallerDescriptor =
+      C7524ProtocolCanopyCore.CanopyCallerDescriptor;
+    type PipelineDefinition = C7524ProtocolCanopyCore.PipelineDefinition;
+    type PipelineDefinitionImportResult =
+      C7524ProtocolCanopyCore.PipelineDefinitionImportResult;
+    type PipelineDefinitionWriteOperation =
+      C7524PipelineDefinitionDispatch.PipelineDefinitionWriteOperation;
+    type PipelineDefinitionWriteRoute =
+      C7524PipelineDefinitionDispatch.PipelineDefinitionWriteRoute;
+    type Dispatch = typeof C7524PipelineDefinitionDispatch;
+    // The route provider is set once per process, so each case loads a fresh
+    // dispatch module instead of resetting it.
+    let importRemotePipeline: Dispatch['importRemotePipeline'];
+    let setPipelineDefinitionRouteProvider: Dispatch['setPipelineDefinitionRouteProvider'];
+    let sendDispatcherDefinitionWrite: Dispatch['sendDispatcherDefinitionWrite'];
+    let writeInstalledDefinition: Dispatch['writeInstalledDefinition'];
+    let noteRoutedRemoteImportRead: typeof C7524PipelinesRoutedRemoteImport.noteRoutedRemoteImportRead;
+    const CONTENT: Pipeline = {
+      name: 'Release',
+      on: 'dispatch',
+      jobs: { main: { steps: [{ id: 'note', run: 'echo release' }] } },
+    } as unknown as Pipeline;
+
+    function definition(id: string): PipelineDefinition {
+      return {
+        definitionId: id,
+        name: 'Release',
+        description: '',
+        icon: '',
+        revision: 2,
+        triggerTypes: ['dispatch'],
+        executionScopes: ['global'],
+        createdAt: '2026-11-01T00:00:00.000Z',
+        updatedAt: '2026-11-02T00:00:00.000Z',
+      } as unknown as PipelineDefinition;
+    }
+
+    interface FakeRoute extends PipelineDefinitionWriteRoute {
+      upsert: jest.MockedFunction<PipelineDefinitionWriteRoute['upsert']>;
+      delete: jest.MockedFunction<PipelineDefinitionWriteRoute['delete']>;
+      duplicate: jest.MockedFunction<PipelineDefinitionWriteRoute['duplicate']>;
+      setEnabled: jest.MockedFunction<
+        PipelineDefinitionWriteRoute['setEnabled']
+      >;
+      import: jest.MockedFunction<PipelineDefinitionWriteRoute['import']>;
+    }
+
+    function fakeRoute(
+      served: readonly PipelineDefinitionWriteOperation[],
+    ): FakeRoute {
+      return {
+        serves: (operation) => served.includes(operation),
+        clientInstanceId: 'owner-client',
+        upsert: jest.fn(),
+        delete: jest.fn(),
+        duplicate: jest.fn(),
+        setEnabled: jest.fn(),
+        import: jest.fn(),
+        preparedImports: () => Promise.resolve(),
+      };
+    }
+
+    /**
+     * Main's own core for a routed import (CAN-7524): it reads the remote, then
+     * writes the install's definition, which goes to the route as the import
+     * with what main read in `prepared`.
+     */
+    function coreImportsOverTheRoute(): void {
+      mockRuntime.instruction.mockImplementation(async (name) => {
+        if (name !== 'core.pipeline.definition.import')
+          throw new Error(`Main's core was asked for ${name}.`);
+        noteRoutedRemoteImportRead({ remoteVersion: 'sha256:release' });
+        const saved = await writeInstalledDefinition({
+          name: 'Release',
+          description: '',
+          icon: '',
+          content: CONTENT,
+          rawContent: IMPORTED_DOCUMENT,
+        });
+        if (!saved.success || !saved.data) throw new Error(saved.error);
+        return imported(saved.data.id);
+      });
+    }
+
+    const IMPORTED_DOCUMENT = [
+      'pipeline:',
+      '  name: Release',
+      '  on: dispatch',
+      '  jobs:',
+      '    main:',
+      '      steps:',
+      '        - id: note',
+      '          run: echo release',
+      '',
+    ].join('\n');
+
+    function imported(id: string): PipelineDefinitionImportResult {
+      return {
+        definition: {
+          ...definition(id),
+          document: IMPORTED_DOCUMENT,
+        },
+        remoteDefinitionId: 'curated:release',
+        remoteVersion: 'sha256:release',
+      };
+    }
+
+    const CURATED_IMPORT = {
+      remoteDefinitionId: 'curated:release',
+      expectedRemoteVersion: null,
+      nameOverride: null,
+    };
+
+    function keyOf(params: KeyedParams): string {
+      const key = params._meta?.idempotencyKey;
+      if (key === undefined) throw new Error('The write carries no key.');
+      return key;
+    }
+
+    /** The modules these cases stand in for, loaded only in each case's own registry. */
+    const STAND_INS = [
+      '../desktop-runtime-access',
+      '../../pipelines/pipeline-service',
+      '../../pipelines/pipeline-definition-presentation',
+      '../../pipelines/pipeline-enablement-commit',
+      '../../pipelines/pipeline-local-metadata-store',
+    ] as const;
+
+    beforeEach(async () => {
+      mockRuntime = {
+        instruction: jest.fn<Promise<unknown>, InstructionArgs>(),
+      };
+      jest.doMock('../desktop-runtime-access', () => ({
+        getDesktopCanopyRuntime: (): unknown => mockRuntime,
+      }));
+      jest.doMock('../../pipelines/pipeline-service', () => ({
+        getStoredPipelineBySource: (): unknown => ({
+          success: true,
+          data: { info: mockStoredInfo },
+        }),
+      }));
+      jest.doMock('../../pipelines/pipeline-definition-presentation', () => ({
+        withPipelinePresentation: <T>(run: (presentation: unknown) => T): T =>
+          run({}),
+      }));
+      jest.doMock('../../pipelines/pipeline-enablement-commit', () => ({
+        withPipelineEnablementCommit: async (
+          run: () => Promise<void>,
+        ): Promise<undefined> => {
+          await run();
+          return undefined;
+        },
+        adoptRoutedPipelineEnablement: (): void => undefined,
+      }));
+      const mockSetAgentAuthor = jest.fn<string, unknown[]>(() => 'written');
+      const mockRecordUnconfirmed = jest.fn<void, [string]>();
+      jest.doMock('../../pipelines/pipeline-local-metadata-store', () => ({
+        readPipelineLocalMetadata: (): unknown => ({}),
+        setUserPipelineAgentAuthorIfCurrent: (...args: unknown[]): string =>
+          mockSetAgentAuthor(...args),
+        recordUserPipelineMarkerUnconfirmed: (id: string): void =>
+          mockRecordUnconfirmed(id),
+      }));
+
+      // The route provider is set once per process, so each case loads a fresh
+      // dispatch module in its own registry.
+      await jest.isolateModulesAsync(async () => {
+        ({
+          importRemotePipeline,
+          setPipelineDefinitionRouteProvider,
+          sendDispatcherDefinitionWrite,
+          writeInstalledDefinition,
+        } = await import('../pipeline-definition-dispatch'));
+        ({ noteRoutedRemoteImportRead } =
+          await import('../../pipelines/installed-definition-writes'));
+      });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+      for (const path of STAND_INS) jest.dontMock(path);
+      // Each case's registry loads all of main (~400 MB). A binding left set
+      // keeps it alive until the file ends, and the Jest worker runs out of heap.
+      importRemotePipeline = undefined as never;
+      setPipelineDefinitionRouteProvider = undefined as never;
+      sendDispatcherDefinitionWrite = undefined as never;
+      writeInstalledDefinition = undefined as never;
+      noteRoutedRemoteImportRead = undefined as never;
+    });
+
+    describe('pipeline definition writes over the daemon route (CAN-7507)', () => {
+      it("sends a served import's definition write to the route with its key, prepared, never in process", async () => {
+        const route = fakeRoute(['import']);
+        route.import.mockResolvedValue(imported('i'));
+        setPipelineDefinitionRouteProvider(() => route);
+        coreImportsOverTheRoute();
+        await expect(
+          importRemotePipeline(CURATED_IMPORT),
+        ).resolves.toMatchObject({
+          id: 'i',
+          revision: 2,
+          source: 'user',
+        });
+        // Main's core only read the remote; its one write went to the route.
+        expect(mockRuntime.instruction).toHaveBeenCalledTimes(1);
+        expect(route.import).toHaveBeenCalledTimes(1);
+        const [params, options] = route.import.mock.calls[0];
+        expect(params).toMatchObject({
+          remoteDefinitionId: 'curated:release',
+          targetScope: {},
+          expectedRemoteVersion: null,
+          nameOverride: null,
+          prepared: {
+            remoteVersion: 'sha256:release',
+            document: { text: IMPORTED_DOCUMENT },
+          },
+        });
+        expect(options?.metadata?.idempotencyKey).toBe(keyOf(params));
+      });
+    });
+
+    describe("main's dispatcher's own definition writes (CAN-7524)", () => {
+      const INTERFACE: CanopyCallerDescriptor = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'renderer-relay',
+        authorityId: 'authority',
+        interfaceKind: 'desktop',
+        grants: [],
+      };
+      const AGENT: CanopyCallerDescriptor = {
+        ...INTERFACE,
+        interfaceKind: 'mcp',
+      };
+      const params = {
+        definitionId: 'b',
+        expectedRevision: 1,
+        scope: {},
+        source: 'user',
+        name: 'Release',
+        format: 'yaml',
+        document: IMPORTED_DOCUMENT,
+        _meta: { idempotencyKey: 'relay-key' },
+      } as const;
+
+      it('refuses unlisted deletes in the dispatcher before using the shared route', async () => {
+        const route = fakeRoute(['delete']);
+        setPipelineDefinitionRouteProvider(() => route);
+        await expect(
+          sendDispatcherDefinitionWrite(
+            'delete',
+            INTERFACE,
+            'relay-key',
+            jest.fn(),
+            (served, options) =>
+              served.delete(
+                {
+                  definitionId: 'hidden',
+                  expectedRevision: null,
+                  unlisted: { contentSha256: 'c'.repeat(64) },
+                  _meta: { idempotencyKey: 'relay-key' },
+                },
+                options,
+              ),
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        expect(route.delete).not.toHaveBeenCalled();
+      });
+
+      it("sends an interface's write on the route under the caller's key, never in process", async () => {
+        const route = fakeRoute(['upsert']);
+        route.upsert.mockResolvedValue({ definition: definition('b') });
+        setPipelineDefinitionRouteProvider(() => route);
+        const inProcess = jest.fn(() =>
+          Promise.reject(new Error('This host cannot save workflows.')),
+        );
+        await expect(
+          sendDispatcherDefinitionWrite(
+            'upsert',
+            INTERFACE,
+            'relay-key',
+            inProcess,
+            (served, options) => served.upsert(params as never, options),
+          ),
+        ).resolves.toEqual({ definition: definition('b') });
+        expect(inProcess).not.toHaveBeenCalled();
+        expect(route.upsert).toHaveBeenCalledTimes(1);
+        expect(route.upsert.mock.calls[0][1]?.metadata?.idempotencyKey).toBe(
+          'relay-key',
+        );
+      });
+
+      it("keeps an agent's write, and one with no key, in process, where it is refused", async () => {
+        const route = fakeRoute(['upsert']);
+        setPipelineDefinitionRouteProvider(() => route);
+        const refusal = new Error('This host cannot save workflows.');
+        const inProcess = jest.fn(() => Promise.reject(refusal));
+        const routed = jest.fn();
+        await expect(
+          sendDispatcherDefinitionWrite(
+            'upsert',
+            AGENT,
+            'agent-key',
+            inProcess,
+            routed,
+          ),
+        ).rejects.toBe(refusal);
+        await expect(
+          sendDispatcherDefinitionWrite(
+            'upsert',
+            INTERFACE,
+            undefined,
+            inProcess,
+            routed,
+          ),
+        ).rejects.toBe(refusal);
+        expect(inProcess).toHaveBeenCalledTimes(2);
+        expect(routed).not.toHaveBeenCalled();
+        expect(route.upsert).not.toHaveBeenCalled();
+      });
+
+      it("answers an interface with the daemon's typed refusal, as an operation error", async () => {
+        const route = fakeRoute(['upsert']);
+        route.upsert.mockRejectedValue(
+          new CanopyClientError({
+            kind: 'permission_denied',
+            code: 'core.pipeline.contextMismatch',
+            message: 'Workflow unavailable (context-mismatch)',
+            retry: { kind: 'never' },
+          }),
+        );
+        setPipelineDefinitionRouteProvider(() => route);
+        const refused = sendDispatcherDefinitionWrite(
+          'upsert',
+          INTERFACE,
+          'relay-key',
+          () => Promise.reject(new Error('in process')),
+          (served, options) => served.upsert(params as never, options),
+        );
+        // By name: the test and the dispatcher may load separate copies of it.
+        await expect(refused).rejects.toMatchObject({
+          name: 'CanopyOperationError',
+          payload: {
+            kind: 'permission_denied',
+            code: 'core.pipeline.contextMismatch',
+          },
+        });
+      });
+
+      it('writes in process where no route is selected, as on Windows', async () => {
+        setPipelineDefinitionRouteProvider(() => null);
+        const inProcess = jest.fn(() =>
+          Promise.resolve({ definition: definition('b') }),
+        );
+        const routed = jest.fn();
+        await expect(
+          sendDispatcherDefinitionWrite(
+            'upsert',
+            INTERFACE,
+            'relay-key',
+            inProcess,
+            routed,
+          ),
+        ).resolves.toEqual({ definition: definition('b') });
+        expect(routed).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  describe('the daemon a definition call waits for, from its golden (CAN-7524)', () => {
+    const { CanopyOperationError } = jest.requireActual<
+      typeof C7524CoreRuntime
+    >('@canopy/core-runtime');
+    type CanopyOperationError = C7524CoreRuntime.CanopyOperationError;
+    const {
+      CORE_PIPELINE_DEFINITION_OWNER_KEYED_REVISION,
+      CORE_PIPELINE_DEFINITION_SCHEMA_REVISIONS,
+    } = jest.requireActual<typeof C7524ProtocolCanopyCore>(
+      '@canopy/protocol/canopy-core',
+    );
+    type DaemonDefinitionConnection =
+      C7524DaemonPipelineDefinitionRoute.DaemonDefinitionConnection;
+    const {
+      createGatedDaemonPipelineDefinitionRoute,
+      DAEMON_DEFINITION_CAPABLE_WAIT_MS,
+    } = jest.requireActual<typeof C7524DaemonPipelineDefinitionRoute>(
+      '../daemon-pipeline-definition-route',
+    );
+
+    /*
+     * CAN-7524: main's definition calls wait for a connected daemon that serves
+     * them, reprobing once a second until 35 s after the first probe, then
+     * answer that the background service is still updating. Nothing runs before
+     * a daemon serves the operation, and an abort ends the wait.
+     */
+
+    const LIST = 'core.pipeline.definition.list';
+    const UPSERT = 'core.pipeline.definition.upsert';
+    const DELETE = 'core.pipeline.definition.delete';
+    const DUPLICATE = 'core.pipeline.definition.duplicate';
+
+    interface Probe {
+      readonly at: number;
+      readonly reprobe: boolean;
+    }
+
+    /** A route whose daemon serves the definitions from probe `servesFrom` on. */
+    function gatedRoute(servesFrom: number): {
+      route: ReturnType<typeof createGatedDaemonPipelineDefinitionRoute>;
+      probes: Probe[];
+      records: string[];
+      query: jest.Mock;
+      instruction: jest.Mock;
+    } {
+      const start = Date.now();
+      const probes: Probe[] = [];
+      const records: string[] = [];
+      const query = jest.fn(() => Promise.resolve({ definitions: [] }));
+      const instruction = jest.fn(() => Promise.resolve({ committed: true }));
+      const route = createGatedDaemonPipelineDefinitionRoute({
+        clientInstanceId: 'capable-wait-golden',
+        importClientInstanceId: 'capable-wait-golden',
+        connect: (reprobe) => {
+          probes.push({ at: Date.now() - start, reprobe });
+          const serving = probes.length > servesFrom;
+          return Promise.resolve({
+            query: query as unknown as DaemonDefinitionConnection['query'],
+            instruction:
+              instruction as unknown as DaemonDefinitionConnection['instruction'],
+            serves: (operation: string): boolean =>
+              serving && (operation === LIST || operation === UPSERT),
+            revision: (operation: string): number =>
+              CORE_PIPELINE_DEFINITION_SCHEMA_REVISIONS[operation] ?? 1,
+          });
+        },
+        import: () => Promise.reject(new Error('No import in this golden.')),
+        record: (reason) => {
+          records.push(reason);
+        },
+      });
+      return { route, probes, records, query, instruction };
+    }
+
+    /** A call's outcome, read without leaving a rejection unhandled. */
+    function settle(call: Promise<unknown>): () => unknown {
+      let outcome: unknown = 'pending';
+      void call.then(
+        () => {
+          outcome = 'resolved';
+        },
+        (error: unknown) => {
+          outcome = error;
+        },
+      );
+      return () => outcome;
+    }
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('reprobes once a second and runs the call on the daemon that replaces an older one', async () => {
+      const { route, probes, records, query } = gatedRoute(3);
+      const outcome = settle(route.list({}));
+      await jest.advanceTimersByTimeAsync(3_000);
+      expect(outcome()).toBe('resolved');
+      expect(probes).toEqual([
+        { at: 0, reprobe: false },
+        { at: 1_000, reprobe: true },
+        { at: 2_000, reprobe: true },
+        { at: 3_000, reprobe: true },
+      ]);
+      expect(records).toEqual(['not_capable', 'served']);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(query).toHaveBeenCalledWith(LIST, {}, undefined);
+    });
+
+    it('sends a write only once a daemon serves it', async () => {
+      const { route, probes, instruction } = gatedRoute(2);
+      const params = {} as Parameters<typeof route.upsert>[0];
+      const outcome = settle(route.upsert(params));
+      await jest.advanceTimersByTimeAsync(1_999);
+      expect(outcome()).toBe('pending');
+      expect(instruction).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(outcome()).toBe('resolved');
+      expect(probes).toHaveLength(3);
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(instruction).toHaveBeenCalledWith(UPSERT, params, undefined);
+    });
+
+    it('sends an unlisted delete only to a daemon that accepts one, and a plain delete to any daemon that serves deletes (CAN-7524)', async () => {
+      let probes = 0;
+      const instruction = jest.fn(() => Promise.resolve({ committed: true }));
+      const route = createGatedDaemonPipelineDefinitionRoute({
+        clientInstanceId: 'capable-wait-golden',
+        importClientInstanceId: 'capable-wait-golden',
+        connect: () => {
+          probes += 1;
+          // The daemon that replaces the first one accepts unlisted deletes.
+          const accepts = probes > 2;
+          return Promise.resolve({
+            query: jest.fn(),
+            instruction:
+              instruction as unknown as DaemonDefinitionConnection['instruction'],
+            serves: (operation: string): boolean => operation === DELETE,
+            revision: (operation: string): number =>
+              operation === DELETE && accepts ? 2 : 1,
+          });
+        },
+        import: () => Promise.reject(new Error('No import in this golden.')),
+      });
+      const plain = {
+        definitionId: 'definition-1',
+        expectedRevision: null,
+        _meta: { idempotencyKey: 'plain' },
+      };
+      await expect(route.delete(plain)).resolves.toEqual({ committed: true });
+      expect(probes).toBe(1);
+      const unlisted = {
+        ...plain,
+        unlisted: { contentSha256: 'c'.repeat(64) },
+        _meta: { idempotencyKey: 'unlisted' },
+      };
+      const outcome = settle(route.delete(unlisted));
+      await jest.advanceTimersByTimeAsync(999);
+      expect(outcome()).toBe('pending');
+      expect(instruction).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(outcome()).toBe('resolved');
+      expect(probes).toBe(3);
+      expect(instruction).toHaveBeenLastCalledWith(DELETE, unlisted, undefined);
+    });
+
+    it("claims a create's and a copy's owner before the commit, and sends them only to a daemon that raises it (CAN-7524)", async () => {
+      let probes = 0;
+      let raisesFrom = 3;
+      const instruction = jest.fn(() => Promise.resolve({ committed: true }));
+      const route = createGatedDaemonPipelineDefinitionRoute({
+        clientInstanceId: 'capable-wait-golden',
+        importClientInstanceId: 'capable-wait-golden',
+        connect: () => {
+          probes += 1;
+          // An older daemon serves the writes but raises no owner effect before
+          // their commit; the one that replaces it does.
+          const raises = probes >= raisesFrom;
+          return Promise.resolve({
+            query: jest.fn(),
+            instruction:
+              instruction as unknown as DaemonDefinitionConnection['instruction'],
+            serves: (operation: string): boolean =>
+              operation === UPSERT || operation === DUPLICATE,
+            revision: (operation: string): number =>
+              raises && (operation === UPSERT || operation === DUPLICATE)
+                ? CORE_PIPELINE_DEFINITION_OWNER_KEYED_REVISION
+                : 1,
+          });
+        },
+        import: () => Promise.reject(new Error('No import in this golden.')),
+      });
+      // Main sends a marked write only where the route claims its owner.
+      expect(route.claimsOwnerBeforeCommit?.('upsert')).toBe(true);
+      expect(route.claimsOwnerBeforeCommit?.('duplicate')).toBe(true);
+      expect(route.claimsOwnerBeforeCommit?.('delete')).toBe(false);
+      expect(route.claimsOwnerBeforeCommit?.('setEnabled')).toBe(false);
+      expect(route.claimsOwnerBeforeCommit?.('import')).toBe(false);
+
+      const save = {} as Parameters<typeof route.upsert>[0];
+      const saved = settle(route.upsert(save));
+      await jest.advanceTimersByTimeAsync(1_999);
+      expect(saved()).toBe('pending');
+      expect(instruction).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(saved()).toBe('resolved');
+      expect(instruction).toHaveBeenLastCalledWith(UPSERT, save, undefined);
+
+      // An older daemon that never raises it is waited out; the copy is refused
+      // typed and nothing is sent.
+      probes = 0;
+      raisesFrom = Number.POSITIVE_INFINITY;
+      instruction.mockClear();
+      const copy = {} as Parameters<typeof route.duplicate>[0];
+      const copied = settle(route.duplicate(copy));
+      await jest.advanceTimersByTimeAsync(DAEMON_DEFINITION_CAPABLE_WAIT_MS);
+      const error = copied();
+      expect(error).toBeInstanceOf(CanopyOperationError);
+      expect((error as CanopyOperationError).payload).toMatchObject({
+        kind: 'unavailable',
+        code: 'core.pipeline.targetUnavailable',
+        retry: { kind: 'same_idempotency_key' },
+      });
+      expect(instruction).not.toHaveBeenCalled();
+    });
+
+    it('answers still updating, with a same-key retry, 35 s after the first probe and runs nothing', async () => {
+      expect(DAEMON_DEFINITION_CAPABLE_WAIT_MS).toBe(35_000);
+      const { route, probes, records, query, instruction } = gatedRoute(
+        Number.POSITIVE_INFINITY,
+      );
+      const outcome = settle(route.list({}));
+      await jest.advanceTimersByTimeAsync(34_999);
+      expect(outcome()).toBe('pending');
+      await jest.advanceTimersByTimeAsync(1);
+      const error = outcome();
+      expect(error).toBeInstanceOf(CanopyOperationError);
+      expect((error as CanopyOperationError).payload).toMatchObject({
+        kind: 'unavailable',
+        code: 'core.pipeline.targetUnavailable',
+        message:
+          'The background service is still updating, so nothing was changed. Try again in a moment.',
+        retry: { kind: 'same_idempotency_key' },
+      });
+      expect(probes).toHaveLength(36);
+      expect(probes.map(({ at }) => at)).toEqual(
+        Array.from({ length: 36 }, (_, index) => index * 1_000),
+      );
+      expect(records).toEqual(['not_capable', 'not_capable_expired']);
+      expect(query).not.toHaveBeenCalled();
+      expect(instruction).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('stops waiting on abort with the caller reason, clears its timer and probes no more', async () => {
+      const { route, probes, query } = gatedRoute(Number.POSITIVE_INFINITY);
+      const controller = new AbortController();
+      const outcome = settle(route.list({}, { signal: controller.signal }));
+      await jest.advanceTimersByTimeAsync(2_500);
+      expect(probes).toHaveLength(3);
+      const reason = new Error('The caller gave up.');
+      controller.abort(reason);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(outcome()).toBe(reason);
+      expect(jest.getTimerCount()).toBe(0);
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(probes).toHaveLength(3);
+      expect(query).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('install recovery definition writes, from their golden (CAN-7524)', () => {
+    const { CanopyClientError } = jest.requireActual<typeof C7524CoreClient>(
+      '@canopy/core-client',
+    );
+    type StoredPipelineWriteResult<T> =
+      C7524ExecutionEnginePipelinesStore.StoredPipelineWriteResult<T>;
+    type PipelineDefinition = C7524ProtocolCanopyCore.PipelineDefinition;
+    type PipelineDefinitionWriteOperation =
+      C7524PipelineDefinitionDispatch.PipelineDefinitionWriteOperation;
+    type PipelineDefinitionWriteRoute =
+      C7524PipelineDefinitionDispatch.PipelineDefinitionWriteRoute;
+
+    /** The modules this block stands in for, registered for its cases only. */
+    beforeEach(() => {
+      jest.doMock('../desktop-runtime-access', () => ({
+        getDesktopCanopyRuntime: (): unknown => mockRuntime,
+      }));
+      jest.doMock('../../pipelines/pipeline-service', () => ({
+        getStoredPipelineBySource: (): unknown => ({ success: false }),
+      }));
+      jest.doMock('../../pipelines/pipeline-definition-presentation', () => ({
+        withPipelinePresentation: <T>(run: (presentation: unknown) => T): T =>
+          run({}),
+      }));
+      jest.doMock('../../pipelines/pipeline-enablement-commit', () => ({
+        withPipelineEnablementCommit: async (
+          run: () => Promise<void>,
+        ): Promise<undefined> => {
+          await run();
+          return undefined;
+        },
+      }));
+      jest.doMock('../../pipelines/pipeline-local-metadata-store', () => ({
+        readPipelineLocalMetadata: (): unknown => ({}),
+      }));
+      jest.doMock('@canopy/execution-engine/pipelines/store', () => ({
+        ...jest.requireActual<typeof C7524IRStoreModule>(
+          '@canopy/execution-engine/pipelines/store',
+        ),
+        writeStoredPipeline: (...args: unknown[]): unknown =>
+          mockWriteStoredPipeline(...args),
+        removeStoredPipeline: (...args: unknown[]): unknown =>
+          mockRemoveStoredPipeline(...args),
+      }));
+    });
+    afterEach(() => {
+      jest.dontMock('../desktop-runtime-access');
+      jest.dontMock('../../pipelines/pipeline-service');
+      jest.dontMock('../../pipelines/pipeline-definition-presentation');
+      jest.dontMock('../../pipelines/pipeline-enablement-commit');
+      jest.dontMock('../../pipelines/pipeline-local-metadata-store');
+      jest.dontMock('@canopy/execution-engine/pipelines/store');
+      // Release the case's registry (all of main) so cases don't pile up.
+      restoreInstalledPipelineDefinition = undefined as never;
+      removeInstalledPipelineDefinition = undefined as never;
+      setPipelineDefinitionRouteProvider = undefined as never;
+      CanopyOutcomeUnknownError = undefined as never;
+    });
+
+    interface KeyedParams {
+      readonly _meta?: { readonly idempotencyKey?: string };
+    }
+    let mockRuntime: { instruction: jest.Mock };
+    const mockWriteStoredPipeline = jest.fn();
+    const mockRemoveStoredPipeline = jest.fn();
+
+    /*
+     * CAN-7524: install recovery's definition writes. Without a route they are
+     * the store's own calls, unchanged; on a route that serves them they go to
+     * the definitions' writer keyed, and its typed refusal reads back as the
+     * store's, so the journal's precondition checks hold either way.
+     */
+
+    type Dispatch = typeof C7524IRDispatchModule;
+    type RevisionWrite = StoredPipelineWriteResult<{
+      readonly revision: number;
+    }>;
+    // The route provider is set once per process, so each case loads a fresh
+    // dispatch module instead of resetting it.
+    let restoreInstalledPipelineDefinition: Dispatch['restoreInstalledPipelineDefinition'];
+    let removeInstalledPipelineDefinition: Dispatch['removeInstalledPipelineDefinition'];
+    let setPipelineDefinitionRouteProvider: Dispatch['setPipelineDefinitionRouteProvider'];
+    // From the same fresh module registry as the dispatch, so `instanceof` holds.
+    let CanopyOutcomeUnknownError: typeof C7524IROutcomeModule.CanopyOutcomeUnknownError;
+
+    const RAW = [
+      'name: Release',
+      'on: dispatch',
+      'jobs:',
+      '  main:',
+      '    steps:',
+      '      - id: note',
+      '        run: echo release',
+      '',
+    ].join('\n');
+    const RESTORE = {
+      name: 'Release',
+      description: 'Before the install',
+      icon: 'rocket',
+      rawContent: RAW,
+    };
+    const restore = (): ReturnType<
+      Dispatch['restoreInstalledPipelineDefinition']
+    > => restoreInstalledPipelineDefinition('installed', RESTORE, 3);
+    const remove = (): ReturnType<
+      Dispatch['removeInstalledPipelineDefinition']
+    > => removeInstalledPipelineDefinition('installed', 3);
+
+    interface FakeRoute extends PipelineDefinitionWriteRoute {
+      upsert: jest.MockedFunction<PipelineDefinitionWriteRoute['upsert']>;
+      delete: jest.MockedFunction<PipelineDefinitionWriteRoute['delete']>;
+    }
+
+    function fakeRoute(
+      served: readonly PipelineDefinitionWriteOperation[],
+    ): FakeRoute {
+      return {
+        serves: (operation) => served.includes(operation),
+        clientInstanceId: 'owner-client',
+        upsert: jest.fn(),
+        delete: jest.fn(),
+        duplicate: jest.fn(),
+        setEnabled: jest.fn(),
+        import: jest.fn(),
+      };
+    }
+
+    function restored(revision: number): { definition: PipelineDefinition } {
+      return {
+        definition: {
+          definitionId: 'installed',
+          revision,
+        } as unknown as PipelineDefinition,
+      };
+    }
+
+    const refusal = (
+      code: `core.${string}.${string}`,
+      message: string,
+    ): CanopyClientError =>
+      new CanopyClientError({
+        kind:
+          code === 'core.pipeline.revisionConflict' ? 'conflict' : 'not_found',
+        code,
+        message,
+        retry: { kind: 'never' },
+      });
+
+    const sessionDown = (): CanopyClientError =>
+      new CanopyClientError({
+        kind: 'failed_precondition',
+        code: 'core.pipeline.targetUnavailable',
+        message: 'No daemon session is open.',
+        retry: { kind: 'never' },
+      });
+
+    const lostNeverResent = (): CanopyClientError =>
+      new CanopyClientError({
+        kind: 'unavailable',
+        message: 'The daemon connection closed before the reply.',
+        retry: { kind: 'never' },
+      });
+
+    const lostReply = (): CanopyClientError =>
+      new CanopyClientError({
+        kind: 'unavailable',
+        message: 'The daemon connection closed before the reply.',
+        retry: { kind: 'same_idempotency_key' },
+      });
+
+    function keyOf(params: KeyedParams): string {
+      const key = params._meta?.idempotencyKey;
+      if (key === undefined) throw new Error('The write carries no key.');
+      return key;
+    }
+
+    async function loadDispatch(): Promise<void> {
+      ({
+        removeInstalledPipelineDefinition,
+        restoreInstalledPipelineDefinition,
+        setPipelineDefinitionRouteProvider,
+      } = await import('../pipeline-definition-dispatch'));
+      ({ CanopyOutcomeUnknownError } =
+        await import('@canopy/core-client/outcome'));
+    }
+
+    beforeEach(async () => {
+      mockRuntime = { instruction: jest.fn() };
+      mockWriteStoredPipeline.mockReset();
+      mockRemoveStoredPipeline.mockReset();
+      await jest.isolateModulesAsync(loadDispatch);
+    });
+
+    describe('install recovery definition writes (CAN-7524)', () => {
+      // CAN-7524: this process's store no longer writes the definitions, so the
+      // store's own answer with no route is its refusal (the daemon is the
+      // writer), returned as it is; nothing goes to the runtime.
+      it("makes the store call itself while no route provider is set, and returns the store's refusal unchanged", async () => {
+        const refused: RevisionWrite = {
+          ok: false,
+          reason: 'io',
+          message: 'Workflow definitions are saved by the background service.',
+        };
+        mockWriteStoredPipeline.mockReturnValue(refused);
+        mockRemoveStoredPipeline.mockReturnValue(refused);
+        await expect(restore()).resolves.toBe(refused);
+        await expect(remove()).resolves.toBe(refused);
+        expect(mockWriteStoredPipeline).toHaveBeenCalledWith(
+          expect.objectContaining({
+            id: 'installed',
+            name: 'Release',
+            description: 'Before the install',
+            icon: 'rocket',
+            rawContent: RAW,
+          }),
+          { expectedRevision: 3, requireExisting: true },
+        );
+        expect(mockRemoveStoredPipeline).toHaveBeenCalledWith('installed', {
+          expectedRevision: 3,
+        });
+        expect(mockRuntime.instruction).not.toHaveBeenCalled();
+      });
+
+      it('lets an in-process failure through as it is', async () => {
+        const failure = new Error('disk gone');
+        mockWriteStoredPipeline.mockImplementation(() => {
+          throw failure;
+        });
+        mockRemoveStoredPipeline.mockImplementation(() => {
+          throw failure;
+        });
+        await expect(restore()).rejects.toBe(failure);
+        await expect(remove()).rejects.toBe(failure);
+      });
+
+      it('stays in process when the provider answers no route or the route does not serve the write', async () => {
+        const route = fakeRoute(['duplicate', 'setEnabled', 'import']);
+        let current: FakeRoute | null = null;
+        setPipelineDefinitionRouteProvider(() => current);
+        const stored: RevisionWrite = { ok: true, value: { revision: 4 } };
+        mockWriteStoredPipeline.mockReturnValue(stored);
+        mockRemoveStoredPipeline.mockReturnValue(stored);
+        for (const next of [null, route]) {
+          current = next;
+          await restore();
+          await remove();
+        }
+        expect(mockWriteStoredPipeline).toHaveBeenCalledTimes(2);
+        expect(mockRemoveStoredPipeline).toHaveBeenCalledTimes(2);
+        expect(route.upsert).not.toHaveBeenCalled();
+        expect(route.delete).not.toHaveBeenCalled();
+      });
+
+      it('sends a served restore as a keyed core.pipeline.definition.upsert of the existing definition, never in process', async () => {
+        const route = fakeRoute(['upsert']);
+        route.upsert.mockResolvedValue(restored(4));
+        setPipelineDefinitionRouteProvider(() => route);
+        await expect(restore()).resolves.toEqual({
+          ok: true,
+          value: { revision: 4 },
+        });
+        expect(mockWriteStoredPipeline).not.toHaveBeenCalled();
+        expect(route.upsert).toHaveBeenCalledTimes(1);
+        const [params, options] = route.upsert.mock.calls[0];
+        expect(params).toEqual({
+          definitionId: 'installed',
+          expectedRevision: 3,
+          scope: {},
+          source: 'user',
+          name: 'Release',
+          description: 'Before the install',
+          icon: 'rocket',
+          format: 'yaml',
+          document: RAW,
+          _meta: { idempotencyKey: keyOf(params) },
+        });
+        expect(options?.metadata?.idempotencyKey).toBe(keyOf(params));
+      });
+
+      it('sends a served removal as a keyed core.pipeline.definition.delete at the revision recovery read', async () => {
+        const route = fakeRoute(['delete']);
+        route.delete.mockResolvedValue({
+          definitionId: 'installed',
+          deleted: true,
+          revision: 3,
+        } as unknown as Awaited<
+          ReturnType<PipelineDefinitionWriteRoute['delete']>
+        >);
+        setPipelineDefinitionRouteProvider(() => route);
+        await expect(remove()).resolves.toEqual({
+          ok: true,
+          value: { revision: 3 },
+        });
+        expect(mockRemoveStoredPipeline).not.toHaveBeenCalled();
+        const [params, options] = route.delete.mock.calls[0];
+        expect(params).toEqual({
+          definitionId: 'installed',
+          expectedRevision: 3,
+          _meta: { idempotencyKey: keyOf(params) },
+        });
+        expect(options?.metadata?.idempotencyKey).toBe(keyOf(params));
+      });
+
+      it("reads a routed refusal back as the store's, so a later edit is kept and a missing copy refuses", async () => {
+        const route = fakeRoute(['upsert', 'delete']);
+        setPipelineDefinitionRouteProvider(() => route);
+        route.upsert.mockRejectedValueOnce(
+          refusal('core.pipeline.revisionConflict', 'Workflow changed.'),
+        );
+        await expect(restore()).resolves.toEqual({
+          ok: false,
+          reason: 'revision_conflict',
+          message: 'Workflow changed.',
+        });
+        route.upsert.mockRejectedValueOnce(
+          refusal('core.pipeline.definitionNotFound', 'Workflow not found.'),
+        );
+        await expect(restore()).resolves.toEqual({
+          ok: false,
+          reason: 'not_found',
+          message: 'Workflow not found.',
+        });
+        route.delete.mockRejectedValueOnce(
+          refusal('core.pipeline.definitionNotFound', 'Workflow not found.'),
+        );
+        await expect(remove()).resolves.toEqual({
+          ok: false,
+          reason: 'not_found',
+          message: 'Workflow not found.',
+        });
+        route.delete.mockRejectedValueOnce(sessionDown());
+        await expect(remove()).resolves.toEqual({
+          ok: false,
+          reason: 'io',
+          message: 'No daemon session is open.',
+        });
+        expect(mockWriteStoredPipeline).not.toHaveBeenCalled();
+        expect(mockRemoveStoredPipeline).not.toHaveBeenCalled();
+      });
+
+      it('resends a lost reply with the same key and throws an unknown outcome, so the record stays for the next start', async () => {
+        const route = fakeRoute(['upsert', 'delete']);
+        setPipelineDefinitionRouteProvider(() => route);
+        route.upsert
+          .mockRejectedValueOnce(lostReply())
+          .mockResolvedValueOnce(restored(4));
+        await expect(restore()).resolves.toEqual({
+          ok: true,
+          value: { revision: 4 },
+        });
+        const [first, second] = route.upsert.mock.calls.map(([params]) =>
+          keyOf(params),
+        );
+        expect(second).toBe(first);
+        route.delete.mockRejectedValue(lostNeverResent());
+        await expect(remove()).rejects.toBeInstanceOf(
+          CanopyOutcomeUnknownError,
+        );
+      });
+
+      it('resumes after a restart with the answer lost: the retry sends the same key, so the daemon answers with what the first write committed', async () => {
+        const undoKey = 'install-undo:intent-1:restore:installed:3';
+        const before = fakeRoute(['upsert']);
+        before.upsert.mockRejectedValue(lostNeverResent());
+        setPipelineDefinitionRouteProvider(() => before);
+        await expect(
+          restoreInstalledPipelineDefinition('installed', RESTORE, 3, undoKey),
+        ).rejects.toBeInstanceOf(CanopyOutcomeUnknownError);
+        // The next start loads everything afresh and derives the same key.
+        await jest.isolateModulesAsync(loadDispatch);
+        const after = fakeRoute(['upsert']);
+        after.upsert.mockResolvedValue(restored(4));
+        setPipelineDefinitionRouteProvider(() => after);
+        await expect(
+          restoreInstalledPipelineDefinition('installed', RESTORE, 3, undoKey),
+        ).resolves.toEqual({ ok: true, value: { revision: 4 } });
+        expect(keyOf(before.upsert.mock.calls[0][0])).toBe(undoKey);
+        expect(keyOf(after.upsert.mock.calls[0][0])).toBe(undoKey);
+        expect(mockWriteStoredPipeline).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  describe('routed definition writes, from their parity golden (CAN-7524 with CAN-8244)', () => {
+    const { parsePipelineText } = jest.requireActual<
+      typeof C7524ExecutionEnginePipelinesParsePipeline
+    >('@canopy/execution-engine/pipelines/parse-pipeline');
+    type Pipeline = C7524ExecutionEngineTypesPipeline.Pipeline;
+    type PipelineDefinition = C7524ProtocolCanopyCore.PipelineDefinition;
+    type PipelineDefinitionImportParams =
+      C7524ProtocolCanopyCore.PipelineDefinitionImportParams;
+    type PipelineDefinitionImportResult =
+      C7524ProtocolCanopyCore.PipelineDefinitionImportResult;
+    type PipelineDefinitionWriteOperation =
+      C7524PipelineDefinitionDispatch.PipelineDefinitionWriteOperation;
+    type PipelineDefinitionWriteRoute =
+      C7524PipelineDefinitionDispatch.PipelineDefinitionWriteRoute;
+
+    /** The modules this block stands in for, registered for its cases only. */
+    beforeEach(() => {
+      jest.doMock('../desktop-runtime-access', () => ({
+        getDesktopCanopyRuntime: (): unknown => mockRuntime,
+      }));
+      jest.doMock('../../pipelines/pipeline-service', () => ({
+        getStoredPipelineBySource: (): unknown => ({ success: false }),
+      }));
+      jest.doMock('../../pipelines/pipeline-definition-presentation', () => ({
+        withPipelinePresentation: <T>(run: (presentation: unknown) => T): T =>
+          run({}),
+      }));
+      jest.doMock('../../pipelines/pipeline-enablement-commit', () => ({
+        withPipelineEnablementCommit: async (
+          run: () => Promise<void>,
+        ): Promise<undefined> => {
+          await run();
+          return undefined;
+        },
+        adoptRoutedPipelineEnablement: (): void => undefined,
+      }));
+      jest.doMock('../../pipelines/pipeline-local-metadata-store', () => ({
+        readPipelineLocalMetadata: (): unknown => ({}),
+        setUserPipelineAgentAuthorIfCurrent: (): string => 'written',
+        recordUserPipelineMarkerUnconfirmed: (): void => undefined,
+      }));
+      jest.doMock('@canopy/execution-engine/pipelines/store', () => ({
+        ...jest.requireActual<typeof C7524WPStoreModule>(
+          '@canopy/execution-engine/pipelines/store',
+        ),
+        saveStoredPipeline: (...args: unknown[]): unknown =>
+          mockSaveStoredPipeline(...args),
+      }));
+      jest.doMock('../../pipelines/pipeline-install-intents', () => ({
+        ...jest.requireActual<object>(
+          '../../pipelines/pipeline-install-intents',
+        ),
+        whenPipelineInstallsRecovered: (): Promise<void> => Promise.resolve(),
+        settleLiveCommittedImportIntent: (intentId: string): Promise<void> =>
+          mockSettleCommittedImport(intentId),
+      }));
+      jest.doMock('../../pipelines/pipeline-upsert-intents', () => ({
+        ...jest.requireActual<object>(
+          '../../pipelines/pipeline-upsert-intents',
+        ),
+        getPipelineUpsertIntentStore: (): unknown => mockUpsertIntents,
+      }));
+      jest.doMock('../../pipelines/core-pipeline-definition-sources', () => {
+        const actual = jest.requireActual<typeof C7524WPSourcesModule>(
+          '../../pipelines/core-pipeline-definition-sources',
+        );
+        return {
+          ...actual,
+          withPipelineImportBoundaryContext: <T>(
+            context: C7524WPSourcesModule.PipelineImportBoundaryContext,
+            run: () => Promise<T>,
+          ): Promise<T> => {
+            mockImportBoundaries.push(context);
+            return actual.withPipelineImportBoundaryContext(context, run);
+          },
+        };
+      });
+      jest.doMock('../../lib/main-process-logging', () => ({
+        ...jest.requireActual<object>('../../lib/main-process-logging'),
+        logMainProcessWarn: (...args: unknown[]): void => {
+          mockWarn(...args);
+        },
+      }));
+    });
+    afterEach(() => {
+      jest.dontMock('../desktop-runtime-access');
+      jest.dontMock('../../pipelines/pipeline-service');
+      jest.dontMock('../../pipelines/pipeline-definition-presentation');
+      jest.dontMock('../../pipelines/pipeline-enablement-commit');
+      jest.dontMock('../../pipelines/pipeline-local-metadata-store');
+      jest.dontMock('@canopy/execution-engine/pipelines/store');
+      jest.dontMock('../../pipelines/pipeline-install-intents');
+      jest.dontMock('../../pipelines/pipeline-upsert-intents');
+      jest.dontMock('../../pipelines/core-pipeline-definition-sources');
+      jest.dontMock('../../lib/main-process-logging');
+      // Release the case's registry (all of main) so cases don't pile up.
+      importRemotePipeline = undefined as never;
+      saveUserPipeline = undefined as never;
+      writeInstalledDefinition = undefined as never;
+      setPipelineDefinitionRouteProvider = undefined as never;
+      noteRoutedRemoteImportRead = undefined as never;
+    });
+
+    let mockRuntime: {
+      instruction: jest.Mock;
+      pipelineDefinitionReplays: { isReceiptStored: jest.Mock };
+    };
+    const mockSaveStoredPipeline = jest.fn();
+    const mockSettleCommittedImport = jest.fn<Promise<void>, [string]>(() =>
+      Promise.resolve(),
+    );
+    const mockUpsertIntents = {
+      writeIntent: jest.fn(() => Promise.resolve()),
+      removeIntent: jest.fn(() => Promise.resolve()),
+    };
+    // The import's boundary as main's import runs under it, so a case can play
+    // the in-process install that defers its version-7 receipt.
+    const mockImportBoundaries: { committedIntentId?: string }[] = [];
+    const mockWarn = jest.fn();
+
+    /*
+     * CAN-7524 with CAN-8244: where the daemon owns the definitions, main's
+     * write boundaries stay out of the daemon's writes. A routed save writes no
+     * sealed upsert intent and asks main's receipts nothing; a routed import
+     * waits for the daemon's receipt before retiring its version-7 intent.
+     * The daemon holds receipts on macOS, Linux and Windows.
+     */
+
+    type Dispatch = typeof C7524WPDispatchModule;
+    let importRemotePipeline: Dispatch['importRemotePipeline'];
+    let saveUserPipeline: Dispatch['saveUserPipeline'];
+    let writeInstalledDefinition: Dispatch['writeInstalledDefinition'];
+    let setPipelineDefinitionRouteProvider: Dispatch['setPipelineDefinitionRouteProvider'];
+    let noteRoutedRemoteImportRead: (typeof C7524WPRoutedImportModule)['noteRoutedRemoteImportRead'];
+
+    const RAW = [
+      'name: Release',
+      'on: dispatch',
+      'jobs:',
+      '  main:',
+      '    steps:',
+      '      - id: note',
+      '        run: echo release',
+      '',
+    ].join('\n');
+    const PIPELINE: Pipeline = parsePipelineText(RAW);
+    const VERSION = 'definition_only:v1';
+    const SHARE = 'public-share:share-1';
+    const INPUT = {
+      name: 'Release',
+      description: 'Ships it',
+      icon: 'rocket',
+      content: PIPELINE,
+      rawContent: RAW,
+    };
+    const share = {
+      remoteDefinitionId: SHARE,
+      expectedRemoteVersion: VERSION,
+      nameOverride: null,
+    };
+
+    function definition(definitionId: string): PipelineDefinition {
+      return {
+        definitionId,
+        name: 'Release',
+        description: 'Ships it',
+        icon: 'rocket',
+        revision: 1,
+        createdAt: null,
+        updatedAt: null,
+        triggerTypes: ['dispatch'],
+        executionScopes: [],
+        document: RAW,
+      } as unknown as PipelineDefinition;
+    }
+
+    function imported(definitionId: string): PipelineDefinitionImportResult {
+      return {
+        definition: definition(definitionId),
+        remoteDefinitionId: SHARE,
+        remoteVersion: VERSION,
+      };
+    }
+
+    interface FakeRoute extends PipelineDefinitionWriteRoute {
+      import: jest.MockedFunction<PipelineDefinitionWriteRoute['import']>;
+      upsert: jest.MockedFunction<PipelineDefinitionWriteRoute['upsert']>;
+    }
+
+    function fakeRoute(
+      served: readonly PipelineDefinitionWriteOperation[],
+    ): FakeRoute {
+      return {
+        serves: (operation) => served.includes(operation),
+        clientInstanceId: 'owner-client',
+        upsert: jest.fn(),
+        delete: jest.fn(),
+        duplicate: jest.fn(),
+        setEnabled: jest.fn(),
+        import: jest.fn(),
+        preparedImports: () => Promise.resolve(),
+      };
+    }
+
+    /**
+     * Main's core import as the share install runs it: read, write the
+     * install's definition, and defer the version-7 receipt to the settle.
+     */
+    function mainCoreImportsDeferringItsReceipt(): void {
+      mockRuntime.instruction.mockImplementation(
+        async (
+          _operation: string,
+          params: PipelineDefinitionImportParams,
+        ): Promise<PipelineDefinitionImportResult> => {
+          noteRoutedRemoteImportRead({
+            remoteVersion: VERSION,
+            installTarget: null,
+          });
+          const saved = await writeInstalledDefinition(INPUT, {
+            id: 'chosen-1',
+          });
+          if (!saved.success || !saved.data) throw new Error('not saved');
+          const boundary = mockImportBoundaries.at(-1);
+          if (boundary) boundary.committedIntentId = 'intent-7';
+          return {
+            ...imported(saved.data.id),
+            remoteDefinitionId: params.remoteDefinitionId,
+          };
+        },
+      );
+    }
+
+    beforeEach(async () => {
+      mockRuntime = {
+        instruction: jest.fn(),
+        pipelineDefinitionReplays: { isReceiptStored: jest.fn(() => false) },
+      };
+      mockSaveStoredPipeline.mockReset();
+      mockSettleCommittedImport.mockReset().mockResolvedValue(undefined);
+      mockUpsertIntents.writeIntent.mockClear();
+      mockUpsertIntents.removeIntent.mockClear();
+      mockWarn.mockReset();
+      mockImportBoundaries.length = 0;
+      await jest.isolateModulesAsync(async () => {
+        ({
+          importRemotePipeline,
+          saveUserPipeline,
+          writeInstalledDefinition,
+          setPipelineDefinitionRouteProvider,
+        } = await import('../pipeline-definition-dispatch'));
+        ({ noteRoutedRemoteImportRead } =
+          await import('../../pipelines/installed-definition-writes'));
+      });
+    });
+
+    describe('a routed save under the sealed upsert boundary (CAN-7524 with CAN-8244)', () => {
+      it('writes no upsert intent and asks main’s receipts nothing for a keyed save on the route', async () => {
+        const route = fakeRoute(['upsert']);
+        route.upsert.mockResolvedValue({ definition: definition('b') });
+        setPipelineDefinitionRouteProvider(() => route);
+
+        const saved = await saveUserPipeline({
+          id: 'b',
+          expectedRevision: 1,
+          name: 'Release',
+          description: '',
+          icon: '',
+          content: PIPELINE,
+          idempotencyKey: 'draft-save-key',
+          draftKey: 'draft-1',
+        });
+
+        expect(saved).toMatchObject({ success: true, data: { id: 'b' } });
+        expect(route.upsert).toHaveBeenCalledTimes(1);
+        expect(route.upsert.mock.calls[0]?.[1]?.metadata?.idempotencyKey).toBe(
+          'draft-save-key',
+        );
+        expect(mockRuntime.instruction).not.toHaveBeenCalled();
+        expect(
+          mockRuntime.pipelineDefinitionReplays.isReceiptStored,
+        ).not.toHaveBeenCalled();
+        expect(mockUpsertIntents.writeIntent).not.toHaveBeenCalled();
+        expect(mockUpsertIntents.removeIntent).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('a routed import’s version-7 intent (CAN-7524 with CAN-8244)', () => {
+      it('retains the import intent when the daemon committed without a durable receipt', async () => {
+        const route = fakeRoute(['import']);
+        setPipelineDefinitionRouteProvider(() => route);
+        route.import.mockResolvedValue({
+          ...imported('chosen-1'),
+          receiptStored: false,
+        });
+        mainCoreImportsDeferringItsReceipt();
+        await importRemotePipeline({
+          ...share,
+          idempotencyKey: 'unknown-durability',
+        });
+        expect(mockSettleCommittedImport).not.toHaveBeenCalled();
+        expect(mockWarn).toHaveBeenCalledWith(
+          expect.stringContaining('retaining version-7 intent'),
+          { intentId: 'intent-7' },
+        );
+      });
+
+      it('settles on the daemon’s durable acknowledgement, never asking main’s receipts', async () => {
+        const route = fakeRoute(['import']);
+        setPipelineDefinitionRouteProvider(() => route);
+        route.import.mockResolvedValue({
+          ...imported('chosen-1'),
+          receiptStored: true,
+        });
+        mainCoreImportsDeferringItsReceipt();
+
+        await expect(
+          importRemotePipeline({ ...share, idempotencyKey: 'routed-v7-key' }),
+        ).resolves.toMatchObject({ id: 'chosen-1' });
+
+        expect(mockImportBoundaries).toHaveLength(1);
+        expect(route.import).toHaveBeenCalledTimes(1);
+        expect(mockSettleCommittedImport).toHaveBeenCalledTimes(1);
+        expect(mockSettleCommittedImport).toHaveBeenCalledWith('intent-7');
+        expect(
+          mockRuntime.pipelineDefinitionReplays.isReceiptStored,
+        ).not.toHaveBeenCalled();
+        expect(mockWarn).not.toHaveBeenCalled();
+      });
+
+      it('keeps the intent in process until main’s own receipts hold it, as before', async () => {
+        mockSaveStoredPipeline.mockReturnValue({
+          success: true,
+          data: { id: 'chosen-1', revision: 1 },
+        });
+        mainCoreImportsDeferringItsReceipt();
+
+        await importRemotePipeline({
+          ...share,
+          idempotencyKey: 'local-v7-key',
+        });
+        expect(
+          mockRuntime.pipelineDefinitionReplays.isReceiptStored,
+        ).toHaveBeenCalledWith(
+          'core.pipeline.definition.import',
+          expect.any(String),
+        );
+        expect(mockSettleCommittedImport).not.toHaveBeenCalled();
+        expect(mockWarn).toHaveBeenCalledWith(
+          expect.stringContaining('retaining version-7 intent for recovery'),
+          { intentId: 'intent-7' },
+        );
+
+        mockRuntime.pipelineDefinitionReplays.isReceiptStored.mockReturnValue(
+          true,
+        );
+        await importRemotePipeline({
+          ...share,
+          idempotencyKey: 'local-v7-key-2',
+        });
+        expect(mockSettleCommittedImport).toHaveBeenCalledTimes(1);
+        expect(mockSettleCommittedImport).toHaveBeenCalledWith('intent-7');
+      });
+    });
+
+    describe('where main keeps its write receipts (CAN-7524 with CAN-8244)', () => {
+      async function hostOn(
+        os: 'darwin' | 'linux' | 'win32',
+      ): Promise<typeof C7524WPAdapterModule.desktopPipelineDefinitionHost> {
+        jest.doMock('@canopy/core-platform/host-platform', () => ({
+          ...jest.requireActual<object>('@canopy/core-platform/host-platform'),
+          hostOperatingSystem: (): string => os,
+        }));
+        try {
+          const loaded: {
+            host?: typeof C7524WPAdapterModule.desktopPipelineDefinitionHost;
+          } = {};
+          await jest.isolateModulesAsync(async () => {
+            loaded.host = (
+              await import('../core-pipeline-definition-adapter')
+            ).desktopPipelineDefinitionHost;
+          });
+          if (!loaded.host) throw new Error('The adapter did not load.');
+          return loaded.host;
+        } finally {
+          jest.dontMock('@canopy/core-platform/host-platform');
+        }
+      }
+
+      it.each(['darwin', 'linux', 'win32'] as const)(
+        'keeps no replay store on %s, where the daemon keeps the receipts',
+        async (os) => {
+          const host = await hostOn(os);
+          // Main keeps no receipts store of its own on any platform
+          // (CAN-9910): its in-process replay store is gone.
+          expect(host).not.toHaveProperty('replays');
+          expect(host.beforeAdmitWrite).toEqual(expect.any(Function));
+        },
+      );
+    });
+  });
+
+  describe('platform-scoped storage callers, from their golden (CAN-7524)', () => {
+    const { existsSync, readdirSync, readFileSync } =
+      jest.requireActual<typeof C7524NodeFs>('node:fs');
+    const nodePath = jest.requireActual<typeof C7524NodePath>('node:path');
+    const ts = jest.requireActual<typeof C7524Typescript>('typescript');
+    type TsNode = C7524Typescript.Node;
+    const { STORAGE_OWNERSHIP } = jest.requireActual<
+      typeof C7524CoreRuntimeStorage
+    >('@canopy/core-runtime/storage');
+    // CAN-7524 (3 Dec): a row with legacyPlatforms is decided only with the
+    // platform its caller's host passes. A production call that can reach such a
+    // row without one is refused at runtime as platform_required; this golden
+    // makes it fail here first. Every non-test source is parsed and every call to
+    // the storage authority is checked: it passes a platform, or names a row
+    // without legacyPlatforms, or is a reviewed site below whose namespace is
+    // never a platform-scoped row. A new caller of either kind fails until it
+    // passes the platform or is reviewed into the list.
+
+    const ROOT = nodePath.join(__dirname, '..', '..', '..', '..', '..', '..');
+
+    /** Each authority function and the index of its platform argument. */
+    const PLATFORM_ARGUMENT: ReadonlyMap<string, number> = new Map([
+      ['evaluateStorageWrite', 3],
+      ['assertStorageWriteAllowed', 3],
+      ['evaluateAdmittedWriter', 4],
+      ['assertAdmittedWriter', 4],
+      ['isDaemonPipelineDefinitionOwner', 0],
+    ]);
+
+    const SCOPED: ReadonlySet<string> = new Set(
+      STORAGE_OWNERSHIP.filter(
+        (row) =>
+          'legacyPlatforms' in row &&
+          (row.legacyPlatforms as readonly string[]).length > 0,
+      ).map((row) => row.id),
+    );
+
+    /**
+     * Calls whose namespace is a variable and that pass no platform, each
+     * reviewed to name only rows without legacyPlatforms. `file | argument`.
+     */
+    const REVIEWED_UNSCOPED: ReadonlySet<string> = new Set([
+      // CHAT_WRITE_NAMESPACES: the chat rows, none platform-scoped.
+      'apps/core-daemon/src/chat-host-lifecycle.ts | namespace',
+      // These hosts check only chat_storage_v2 and chat_storage_manifests.
+      // Neither row has legacyPlatforms.
+      'apps/core-daemon/src/chat-host-live-turns.ts | namespace',
+      'apps/core-daemon/src/chat-host-messaging.ts | namespace',
+      'apps/core-daemon/src/chat-host-queue.ts | namespace',
+      'apps/core-daemon/src/chat-host-reconcile.ts | namespace',
+      'apps/core-daemon/src/chat-host-sessions.ts | namespace',
+      'apps/core-daemon/src/chat-turn-launch.ts | namespace',
+      // CHAT_WRITE_NAMESPACES and LOCATION_NAMESPACES name only rows without legacyPlatforms.
+      'apps/core-daemon/src/chat-host-scope.ts | namespace',
+      'apps/core-daemon/src/chat-host-turn-cancel.ts | namespace',
+      'apps/desktop-app/src/main/app-advisor/watchers.ts | namespace',
+      'apps/desktop-app/src/main/lib/code-review-namespace-reconciliation.ts | namespace',
+      'apps/desktop-app/src/main/lib/code-review-storage-admission.ts | namespace',
+      'apps/desktop-app/src/main/lib/workspace-items.ts | STORE[kind]',
+      'apps/desktop-app/src/main/mcp/config-writer-admission.ts | namespace',
+      'apps/desktop-app/src/main/plugins/plugin-catalog-store.ts | namespace',
+      'packages/core-runtime/src/node/agent/hosting.ts | namespace',
+      // CAN-4735: the file annotations owner flip names only file_annotations,
+      // a row with no legacyPlatforms.
+      'packages/core-runtime/src/node/annotations/owner-flip-activation.ts | NAMESPACE_ID',
+      // PluginCacheDocument is limited to the unscoped plugins_cache and plugin_cache_index rows.
+      'packages/core-runtime/src/node/catalog/plugin-cache-store.ts | document',
+      // CAN-9905: the Labs store names only its three labs_experiment_* rows,
+      // none with legacyPlatforms.
+      'packages/core-runtime/src/node/labs/store.ts | namespace',
+      'packages/core-runtime/src/node/preferences/daemon-document.ts | CLAIM.namespace',
+      'packages/core-runtime/src/node/preferences/daemon-writer-row.ts | DAEMON_PREFERENCES_CLAIM.namespace',
+      'packages/core-runtime/src/node/preferences/owner-flip-activation.ts | PREFERENCES_NAMESPACE_ID',
+      'packages/core-runtime/src/node/terminal/record/repository.ts | CLAIM.namespace',
+      'packages/core-runtime/src/node/w5/cold-authority.ts | namespace',
+      'packages/core-runtime/src/node/w5/commit-log-file-store.ts | target.namespace',
+      'packages/core-runtime/src/node/w5/record-port/authority.ts | namespace',
+      'packages/core-runtime/src/node/w5/storage-binding.ts | namespace',
+      'packages/core-runtime/src/node/w5/workspace-metadata/daemon-binding.ts | namespace',
+      'packages/core-runtime/src/node/w5/workspace-metadata/daemon-binding.ts | target.namespace',
+      'packages/desktop-shared/src/node/w5-routed-writes/selector.ts | namespace',
+    ]);
+
+    function sourceFiles(directory: string): string[] {
+      return readdirSync(directory, { withFileTypes: true }).flatMap(
+        (entry) => {
+          const path = nodePath.join(directory, entry.name);
+          if (entry.isDirectory())
+            return entry.name === '__tests__' || entry.name === 'node_modules'
+              ? []
+              : sourceFiles(path);
+          return /\.tsx?$/.test(entry.name) &&
+            !/\.(test|d)\.tsx?$/.test(entry.name)
+            ? [path]
+            : [];
+        },
+      );
+    }
+
+    function productionSources(): string[] {
+      return ['apps', 'packages'].flatMap((top) =>
+        readdirSync(nodePath.join(ROOT, top), { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => nodePath.join(ROOT, top, entry.name, 'src'))
+          .filter((src) => existsSync(src))
+          .flatMap(sourceFiles),
+      );
+    }
+
+    interface Finding {
+      readonly site: string;
+      readonly reason: string;
+    }
+
+    function findings(): {
+      checked: number;
+      found: Finding[];
+      reviewed: Set<string>;
+    } {
+      const found: Finding[] = [];
+      const reviewed = new Set<string>();
+      let checked = 0;
+      for (const path of productionSources()) {
+        const file = nodePath
+          .relative(ROOT, path)
+          .split(nodePath.sep)
+          .join('/');
+        if (file === 'packages/core-runtime/src/storage/writer-authority.ts')
+          continue;
+        const text = readFileSync(path, 'utf8');
+        if (![...PLATFORM_ARGUMENT.keys()].some((name) => text.includes(name)))
+          continue;
+        const source = ts.createSourceFile(
+          path,
+          text,
+          ts.ScriptTarget.Latest,
+          true,
+        );
+        const visit = (node: TsNode): void => {
+          if (
+            ts.isCallExpression(node) &&
+            ts.isIdentifier(node.expression) &&
+            PLATFORM_ARGUMENT.has(node.expression.text)
+          ) {
+            checked += 1;
+            const index = PLATFORM_ARGUMENT.get(node.expression.text) ?? 0;
+            const line =
+              source.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+            const site = `${file}:${line}`;
+            const namespace = node.arguments[0];
+            if (node.arguments.length > index) {
+              ts.forEachChild(node, visit);
+              return;
+            }
+            if (node.expression.text === 'isDaemonPipelineDefinitionOwner')
+              found.push({ site, reason: 'passes no platform' });
+            else if (namespace && ts.isStringLiteral(namespace)) {
+              if (SCOPED.has(namespace.text))
+                found.push({
+                  site,
+                  reason: `decides ${namespace.text}, which has legacyPlatforms, without a platform`,
+                });
+            } else {
+              const key = `${file} | ${namespace?.getText(source) ?? ''}`;
+              if (REVIEWED_UNSCOPED.has(key)) reviewed.add(key);
+              else
+                found.push({
+                  site,
+                  reason: `names a variable namespace (${key}) without a platform and is not reviewed`,
+                });
+            }
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(source);
+      }
+      return { checked, found, reviewed };
+    }
+
+    describe('platform-scoped rows are decided only with a platform (CAN-7524)', () => {
+      const result = findings();
+
+      it('finds pipeline_definitions and its replays fully daemon-owned (no legacyPlatforms, CAN-9910)', () => {
+        expect([...SCOPED]).not.toContain('pipeline_definitions');
+        expect([...SCOPED]).not.toContain('pipeline_definition_replays');
+      });
+
+      it('has every production authority call pass the platform, name an unscoped row, or be reviewed', () => {
+        expect(result.checked).toBeGreaterThan(20);
+        expect(result.found).toEqual([]);
+      });
+
+      it('keeps no stale reviewed site', () => {
+        expect(
+          [...REVIEWED_UNSCOPED].filter((key) => !result.reviewed.has(key)),
+        ).toEqual([]);
+      });
+    });
+  });
+
+  describe('older app and CLI writes, from the owner-records qualification (CAN-7690, CAN-7524)', () => {
+    const { createHash } =
+      jest.requireActual<typeof C7524NodeCrypto>('node:crypto');
+    const {
+      existsSync,
+      mkdirSync,
+      mkdtempSync,
+      readFileSync,
+      readdirSync,
+      rmSync,
+      statSync,
+      writeFileSync,
+    } = jest.requireActual<typeof C7524NodeFs>('node:fs');
+    const { tmpdir } = jest.requireActual<typeof C7524NodeOs>('node:os');
+    const nodePath = jest.requireActual<typeof C7524NodePath>('node:path');
+    const { STORAGE_OWNERSHIP } = jest.requireActual<
+      typeof C7524CoreRuntimeStorageStorageOwnershipGenerated
+    >('@canopy/core-runtime/storage/storage-ownership.generated');
+    const { resetResolvedCanopyDataDirCache } = jest.requireActual<
+      typeof C7524ExecutionEngineCanopyPaths
+    >('@canopy/execution-engine/canopy-paths');
+    const { seedAsDefinitionsWriter } = jest.requireActual<
+      typeof C7524ExecutionEngineNodePipelinesTestsPipelineDefinitionsSeed
+    >(
+      '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-seed',
+    );
+    const pipelinePaths = jest.requireActual<
+      typeof C7524ExecutionEnginePipelinesConfigPaths
+    >('@canopy/execution-engine/pipelines/config-paths');
+    const { parsePipelineText } = jest.requireActual<
+      typeof C7524ExecutionEnginePipelinesParsePipeline
+    >('@canopy/execution-engine/pipelines/parse-pipeline');
+    const {
+      deleteStoredPipeline,
+      saveStoredPipeline,
+      withStoredPipelineWriter,
+    } = jest.requireActual<typeof C7524ExecutionEnginePipelinesStore>(
+      '@canopy/execution-engine/pipelines/store',
+    );
+    const { desktopPipelineDefinitionHost } = jest.requireActual<
+      typeof C7524CorePipelineDefinitionAdapter
+    >('../core-pipeline-definition-adapter');
+
+    const desktopPaths =
+      jest.requireActual<typeof C7524LibPaths>('../../lib/paths');
+    beforeEach(() => {
+      jest
+        .spyOn(desktopPaths, 'getPipelineDefinitionReplaysFilePath')
+        .mockImplementation(
+          (): string => `${mockRoot}/pipeline-definition-replays.json`,
+        );
+    });
+    afterEach(() => {
+      jest
+        .mocked(desktopPaths.getPipelineDefinitionReplaysFilePath)
+        .mockRestore();
+    });
+
+    let mockRoot = '';
+
+    /*
+     * CAN-7690, flipped by CAN-7524: Electron main and the CLI used to write the
+     * definitions store through the execution-engine environment, and Electron
+     * main the definition receipts through its own store, each refusing once
+     * the row's owner record named the daemon. The daemon is now the only
+     * writer of both, so neither host writes either one, with or without a
+     * record, and the definitions they need are seeded through the daemon's
+     * store. Main keeps its setEnabled receipts in memory.
+     */
+
+    const TEXT =
+      'name: Alpha\non: dispatch\njobs:\n  run:\n    steps:\n      - run: echo alpha\n';
+
+    function record(namespaceId: string, toOwner: 'daemon' | 'legacy'): void {
+      const path = nodePath.join(
+        mockRoot,
+        'storage-records',
+        namespaceId,
+        'owner-flip.json',
+      );
+      mkdirSync(nodePath.join(path, '..'), { recursive: true });
+      writeFileSync(
+        path,
+        JSON.stringify({
+          namespaceId,
+          fromOwner: toOwner === 'daemon' ? 'legacy' : 'daemon',
+          toOwner,
+          workPackage: 'W6',
+          backupRecord: `storage-records/${namespaceId}/namespace-backup.json#sha256:${'a'.repeat(64)}`,
+          flippedAt: '2026-11-24T10:00:00.000Z',
+        }),
+      );
+    }
+
+    /** Every file under the root but the owner records, by path and digest. */
+    function tree(): Record<string, string> {
+      const files: Record<string, string> = {};
+      const walk = (folder: string): void => {
+        for (const name of readdirSync(folder)) {
+          const path = nodePath.join(folder, name);
+          if (nodePath.relative(mockRoot, path) === 'storage-records') continue;
+          if (statSync(path).isDirectory()) walk(path);
+          else
+            files[nodePath.relative(mockRoot, path)] = createHash('sha256')
+              .update(readFileSync(path))
+              .digest('hex');
+        }
+      };
+      walk(mockRoot);
+      return files;
+    }
+
+    const input = (name: string): Parameters<typeof saveStoredPipeline>[0] => ({
+      name,
+      description: '',
+      icon: '',
+      content: parsePipelineText(TEXT),
+      rawContent: TEXT,
+    });
+
+    function save(name: string): ReturnType<typeof saveStoredPipeline> {
+      return saveStoredPipeline(input(name));
+    }
+
+    /** A definition on disk, written by the daemon's store. */
+    function seeded(name: string): string {
+      const created = seedAsDefinitionsWriter((store) =>
+        store.saveStoredPipeline(input(name)),
+      );
+      if (!created.success || !created.data) throw new Error(created.error);
+      return created.data.id;
+    }
+
+    const RECORDS = ['absent', 'legacy', 'daemon'] as const;
+
+    function withRecord(
+      which: (typeof RECORDS)[number],
+      namespaceId: string,
+    ): void {
+      rmSync(nodePath.join(mockRoot, 'storage-records'), {
+        recursive: true,
+        force: true,
+      });
+      if (which !== 'absent') record(namespaceId, which);
+    }
+
+    // Read when each case starts, not when the file is collected: the file's
+    // beforeAll sets the golden world's data root after collection, and later
+    // describes read that root's workspaces/index.json.
+    let previousDataDir: string | undefined;
+
+    beforeEach(() => {
+      previousDataDir = process.env.CANOPY_DATA_DIR;
+      mockRoot = mkdtempSync(nodePath.join(tmpdir(), 'owner-records-hosts-'));
+      process.env.CANOPY_DATA_DIR = mockRoot;
+      resetResolvedCanopyDataDirCache();
+      jest
+        .spyOn(pipelinePaths, 'getUserPipelinesDir')
+        .mockReturnValue(nodePath.join(mockRoot, 'pipelines'));
+      jest
+        .spyOn(pipelinePaths, 'getUserPipelineIndexPath')
+        .mockReturnValue(nodePath.join(mockRoot, 'pipelines', 'index.json'));
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+      if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previousDataDir;
+      resetResolvedCanopyDataDirCache();
+      rmSync(mockRoot, { recursive: true, force: true });
+    });
+
+    describe('older app and CLI writes refused once the daemon owns a pipeline store (CAN-7690, CAN-7524)', () => {
+      it.each(RECORDS)(
+        'refuses every write to the definitions store with the owner record %s, writing nothing',
+        (which) => {
+          const id = seeded('Alpha');
+          withRecord(which, 'pipeline_definitions');
+          const before = tree();
+          expect(save('Beta').success).toBe(false);
+          expect(deleteStoredPipeline(id).success).toBe(false);
+          expect(tree()).toEqual(before);
+        },
+      );
+
+      it('keeps Electron main’s receipts in memory: its host carries no receipt store, so it never writes the receipts file', () => {
+        // Dropped by design (CAN-7524), not weakened: main persisted its
+        // receipts beside the daemon's, two writers on one file.
+        expect(desktopPipelineDefinitionHost).not.toHaveProperty('replays');
+        expect(
+          existsSync(
+            nodePath.join(mockRoot, 'pipeline-definition-replays.json'),
+          ),
+        ).toBe(false);
+      });
+
+      it.each(RECORDS)(
+        'refuses the desktop CLI by name with the owner record %s, writing nothing',
+        (which) => {
+          const asCli = <T>(run: () => T): T =>
+            withStoredPipelineWriter(
+              {
+                writer: 'desktop_cli',
+                ownership: STORAGE_OWNERSHIP,
+                platform: 'darwin',
+              },
+              run,
+            );
+          const id = seeded('Alpha');
+          withRecord(which, 'pipeline_definitions');
+          const before = tree();
+          expect(asCli(() => save('Beta')).success).toBe(false);
+          expect(asCli(() => deleteStoredPipeline(id)).success).toBe(false);
+          expect(tree()).toEqual(before);
+        },
+      );
+    });
   });
 });
 
@@ -7090,6 +9197,131 @@ describe('agent-models.json store, lock and normalizer (CAN-3166)', () => {
   });
 });
 
+/*
+ * CAN-9910: the receipt ops need the ownerImport grant only the owner session
+ * holds, so the route sends them over the owner session (`connectedOwner`)
+ * and never over the interface session, on every platform. The daemon's side
+ * of the refusal is pinned in pipeline-definition-owner-import.test.ts
+ * ('owner receipts on the daemon route').
+ */
+describe('the receipt ops go only over the owner session (CAN-9910)', () => {
+  const RECEIPT_OPS = [
+    ['queries', 'core.pipeline.definition.receipt.get'],
+    ['instructions', 'core.pipeline.definition.receipt.unpin'],
+    ['instructions', 'core.pipeline.definition.receipt.recordRecovered'],
+  ] as const;
+  const KEY = 'a'.repeat(64);
+
+  /** A session stand-in that records every call it is asked to send. */
+  function session(answer: unknown): {
+    readonly calls: string[];
+    readonly query: jest.Mock;
+    readonly instruction: jest.Mock;
+  } {
+    const calls: string[] = [];
+    const send = jest.fn((operation: string): Promise<unknown> => {
+      calls.push(operation);
+      return Promise.resolve(answer);
+    });
+    return { calls, query: send, instruction: send };
+  }
+
+  type Stub = ReturnType<typeof session>;
+
+  async function sendEveryReceiptOp(
+    route: ReturnType<typeof createDaemonPipelineDefinitionRoute>,
+  ): Promise<PromiseSettledResult<unknown>[]> {
+    return Promise.allSettled([
+      route.receiptGet({
+        operation: 'core.pipeline.definition.import',
+        key: KEY,
+      }),
+      route.receiptUnpin({
+        operation: 'core.pipeline.definition.import',
+        key: KEY,
+        _meta: { idempotencyKey: 'receipt-unpin' },
+      }),
+      route.receiptRecordRecovered({
+        operation: 'core.pipeline.definition.upsert',
+        key: KEY,
+        fingerprint: 'f'.repeat(64),
+        receipt: {
+          kind: 'definition',
+          definitionId: 'recovered-definition',
+          revision: 1,
+          checksum: 'recovered-checksum',
+          enabled: true,
+        },
+        _meta: { idempotencyKey: 'receipt-record' },
+      }),
+    ]);
+  }
+
+  it('declares every receipt op on the owner session, which holds the ownerImport grant they need', () => {
+    for (const [kind, operation] of RECEIPT_OPS) {
+      expect(Object.keys(ELECTRON_DAEMON_OWNER_DEFINITIONS[kind])).toContain(
+        operation,
+      );
+    }
+    for (const definition of [
+      ELECTRON_DAEMON_OWNER_DEFINITIONS.queries[
+        'core.pipeline.definition.receipt.get'
+      ],
+      ELECTRON_DAEMON_OWNER_DEFINITIONS.instructions[
+        'core.pipeline.definition.receipt.unpin'
+      ],
+      ELECTRON_DAEMON_OWNER_DEFINITIONS.instructions[
+        'core.pipeline.definition.receipt.recordRecovered'
+      ],
+    ])
+      expect(definition.requiredGrants).toContain(PIPELINE_GRANTS.ownerImport);
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'on %s sends every receipt op over the owner session and none over the interface session',
+    async (platform) => {
+      const iface = session({});
+      const owner = session({ status: 'missing', unpinned: false });
+      const route = createDaemonPipelineDefinitionRoute({
+        platform,
+        client: (): Promise<Stub> => Promise.resolve(iface),
+        ownerClient: (): Promise<Stub> => Promise.resolve(owner),
+      });
+      const settled = await sendEveryReceiptOp(route);
+      expect(settled.map((result) => result.status)).toEqual([
+        'fulfilled',
+        'fulfilled',
+        'fulfilled',
+      ]);
+      expect(owner.calls).toEqual(
+        RECEIPT_OPS.map(([, operation]) => operation),
+      );
+      expect(iface.calls).toEqual([]);
+    },
+  );
+
+  it('refuses every receipt op without an owner session and never falls back to the interface session', async () => {
+    const iface = session({ status: 'missing', unpinned: false });
+    const route = createDaemonPipelineDefinitionRoute({
+      platform: 'win32',
+      client: (): Promise<Stub> => Promise.resolve(iface),
+    });
+    const settled = await sendEveryReceiptOp(route);
+    for (const result of settled)
+      expect(result).toMatchObject({
+        status: 'rejected',
+        reason: {
+          payload: {
+            kind: 'unavailable',
+            code: 'core.pipeline.targetUnavailable',
+            message: 'No background service owner session is open.',
+          },
+        },
+      });
+    expect(iface.calls).toEqual([]);
+  });
+});
+
 import type * as ExecutionReadsRoute from '../../lib/daemon-pipeline-execution-route';
 import type { DesktopCanopyDispatcher } from '../desktop-runtime';
 import type {
@@ -7139,6 +9371,19 @@ describe('pipeline execution reads routed to the daemon (CAN-9913 L7-S79l)', () 
   });
 
   beforeAll(async () => {
+    // The jest setup mocks the @canopy/core-runtime/node/pipeline barrel, and
+    // isolateModules reuses a mock the outer registry already built, so the
+    // route's sourceUnavailable error is the outer registry's
+    // CanopyOperationError. The isolated dispatcher takes that same class
+    // here; resetting the registry instead would leave later describes with
+    // a second @canopy/core-client next to this file's imports.
+    const outerErrors = jest.requireActual<Record<string, unknown>>(
+      '../../../../../../packages/core-runtime/src/runtime/errors',
+    );
+    jest.doMock(
+      '../../../../../../packages/core-runtime/src/runtime/errors',
+      () => outerErrors,
+    );
     await jest.isolateModulesAsync(async () => {
       jest.doMock('../electron-daemon-access', () => ({
         getElectronDaemonPreferenceSessions: (): unknown => ({
@@ -7190,6 +9435,7 @@ describe('pipeline execution reads routed to the daemon (CAN-9913 L7-S79l)', () 
     relay?.dispose();
     ungranted?.dispose();
     await runtime?.shutdown();
+    jest.dontMock('../../../../../../packages/core-runtime/src/runtime/errors');
     jest.dontMock('../electron-daemon-access');
     jest.dontMock('../electron-daemon-health');
     route = RELEASED;
@@ -7656,6 +9902,2504 @@ describe('S15 shared-plugin single lane inventory and per-lane fallback (CAN-991
       rcEnabledSpy.mockRestore();
       capSpy.mockRestore();
       registerSpy.mockRestore();
+    }
+  });
+});
+
+import type * as C9910SplitAdapterModule from '../core-pipeline-definition-adapter';
+import type * as C9910GatedRouteModule from '../daemon-pipeline-definition-route';
+import type * as C9910OwnerImportModule from '../daemon-pipeline-definition-import';
+import type * as C9910InstalledWritesModule from '../../pipelines/installed-definition-writes';
+import type * as C9910CoreRuntimeNodePipeline from '@canopy/core-runtime/node/pipeline';
+
+describe('every definition source and prepared imports once the daemon owns the definitions (CAN-9910)', () => {
+  const { createRoutedCorePipelineDefinitionAdapter } = jest.requireActual<
+    typeof C9910SplitAdapterModule
+  >('../core-pipeline-definition-adapter');
+  const { createGatedDaemonPipelineDefinitionRoute } = jest.requireActual<
+    typeof C9910GatedRouteModule
+  >('../daemon-pipeline-definition-route');
+  const { createDaemonPipelineDefinitionImport } = jest.requireActual<
+    typeof C9910OwnerImportModule
+  >('../daemon-pipeline-definition-import');
+  const { routedRemoteImports } = jest.requireActual<
+    typeof C9910InstalledWritesModule
+  >('../../pipelines/installed-definition-writes');
+  type Handlers = C9910CoreRuntimeNodePipeline.CorePipelineDefinitionHandlers;
+  type ImportHandler =
+    Handlers['instructions']['core.pipeline.definition.import'];
+  type ListHandler = Handlers['queries']['core.pipeline.definition.list'];
+  type HandlerContext = Parameters<ListHandler>[1];
+  type GatedConnection = C9910GatedRouteModule.DaemonDefinitionConnection;
+  const IMPORT = 'core.pipeline.definition.import';
+  const UPSERT = 'core.pipeline.definition.upsert';
+
+  const context = {
+    caller: {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'split-golden',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop',
+      grants: [],
+    },
+    metadata: {},
+  } as unknown as HandlerContext;
+
+  /** An interface session: it serves the writes, never the owner-only import. */
+  function interfaceSession(): GatedConnection {
+    return {
+      query: jest.fn(),
+      instruction: jest.fn(),
+      serves: (operation: string): boolean => operation === UPSERT,
+      revision: (operation: string): number => (operation === UPSERT ? 3 : 1),
+    };
+  }
+
+  it("reads a current daemon's prepared-import revision from the owner session, not the interface session", async () => {
+    const route = createGatedDaemonPipelineDefinitionRoute({
+      clientInstanceId: 'split-golden',
+      importClientInstanceId: 'split-golden-owner',
+      connect: () => Promise.resolve(interfaceSession()),
+      import: () => Promise.reject(new Error('No import in this golden.')),
+      importRevision: () => Promise.resolve(3),
+      waitMs: 50,
+      pollMs: 10,
+    });
+    await expect(route.preparedImports?.()).resolves.toBeUndefined();
+  });
+
+  it('waits out an older owner session that takes no prepared import, then answers still updating', async () => {
+    const revisions = [2, 2, 2, 2, 2, 2, 2, 2, 2, 2];
+    const records: string[] = [];
+    const route = createGatedDaemonPipelineDefinitionRoute({
+      clientInstanceId: 'split-golden',
+      importClientInstanceId: 'split-golden-owner',
+      connect: () => Promise.resolve(interfaceSession()),
+      import: () => Promise.reject(new Error('No import in this golden.')),
+      importRevision: () => Promise.resolve(revisions.shift() ?? 2),
+      waitMs: 30,
+      pollMs: 10,
+      record: (reason) => {
+        records.push(reason);
+      },
+    });
+    await expect(route.preparedImports?.()).rejects.toMatchObject({
+      payload: { code: 'core.pipeline.targetUnavailable' },
+    });
+    expect(records).toContain('not_capable_expired');
+  });
+
+  it("answers the owner session's advertised import revision, and 0 where it serves no import", async () => {
+    const manifest = (
+      served: boolean,
+      revision?: number,
+    ): C9910OwnerImportModule.DaemonPipelineOwnerImportClient['manifest'] => ({
+      has: (_kind, name) => served && name === IMPORT,
+      schemaRevisions: new Map(
+        revision === undefined ? [] : [[IMPORT, revision]],
+      ),
+    });
+    const owner = (
+      served: boolean,
+      revision?: number,
+    ): C9910OwnerImportModule.DaemonPipelineDefinitionImport =>
+      createDaemonPipelineDefinitionImport({
+        ownerClient: () =>
+          Promise.resolve({
+            instruction: jest.fn(),
+            manifest: manifest(served, revision),
+          }),
+      });
+    await expect(owner(true, 3).importRevision()).resolves.toBe(3);
+    await expect(owner(true).importRevision()).resolves.toBe(1);
+    await expect(owner(false, 3).importRevision()).resolves.toBe(0);
+  });
+
+  function splitAdapter(options: {
+    readonly writeRoute?: C9910GatedRouteModule.DaemonPipelineDefinitionRoute & {
+      serves(operation: string): boolean;
+      preparedImports?(signal?: AbortSignal): Promise<void>;
+    };
+  }): {
+    adapter: Handlers;
+    localList: jest.Mock;
+    localImport: jest.Mock;
+    daemonCall: jest.Mock;
+  } {
+    const localList = jest.fn(() =>
+      Promise.resolve({
+        items: [{ definitionId: 'curated:review', source: 'curated' }],
+      }),
+    );
+    const localImport = jest.fn(() =>
+      Promise.resolve({
+        inside: routedRemoteImports.getStore() !== undefined,
+      }),
+    );
+    const daemonCall = jest.fn((operation: string, params: unknown) =>
+      Promise.resolve({ operation, params }),
+    );
+    const daemonRoute = new Proxy(
+      {},
+      {
+        get: (
+          _target,
+          name,
+        ): ((params: unknown) => Promise<unknown>) | undefined =>
+          typeof name === 'string'
+            ? (params: unknown): Promise<unknown> => daemonCall(name, params)
+            : undefined,
+      },
+    ) as unknown as C9910GatedRouteModule.DaemonPipelineDefinitionRoute;
+    const local = {
+      queries: {
+        'core.pipeline.definition.list': localList,
+        'core.pipeline.definition.get': jest.fn(),
+        'core.pipeline.definition.validate': jest.fn(),
+      },
+      instructions: { [IMPORT]: localImport },
+    } as unknown as Handlers;
+    const adapter = createRoutedCorePipelineDefinitionAdapter({
+      route: daemonRoute,
+      writeRoute: () => options.writeRoute ?? null,
+      hiddenFromAgents: () => Promise.resolve(new Set()),
+      local,
+    });
+    return { adapter, localList, localImport, daemonCall };
+  }
+
+  it('lists through the daemon, which reads the curated, shared and project sources from main (CAN-9910 PR-1)', async () => {
+    const { adapter, localList, daemonCall } = splitAdapter({});
+    daemonCall.mockImplementation((operation: string, params: unknown) =>
+      Promise.resolve(
+        operation === 'list'
+          ? {
+              items: [{ definitionId: 'curated:review', source: 'curated' }],
+              nextCursor: null,
+              unavailableSources: [],
+            }
+          : { operation, params },
+      ),
+    );
+    const listed = await adapter.queries['core.pipeline.definition.list'](
+      {
+        scope: { sources: ['bundled', 'user', 'curated'] },
+      } as Parameters<ListHandler>[0],
+      context,
+    );
+    expect(listed.items.map((item) => item.definitionId)).toEqual([
+      'curated:review',
+    ]);
+    expect(localList).not.toHaveBeenCalled();
+    expect(daemonCall).toHaveBeenCalledWith('list', expect.anything());
+  });
+
+  it('prepares a remote import in main under the routed import, and sends only a prepared one to the daemon', async () => {
+    const preparedImports = jest.fn(() => Promise.resolve());
+    const writeRoute = {
+      serves: (): boolean => true,
+      preparedImports,
+    } as unknown as NonNullable<
+      Parameters<typeof splitAdapter>[0]['writeRoute']
+    >;
+    const { adapter, localImport, daemonCall } = splitAdapter({ writeRoute });
+    const importHandler: ImportHandler =
+      adapter.instructions['core.pipeline.definition.import'];
+    const params = {
+      remoteDefinitionId: 'curated:review',
+      targetScope: {},
+      expectedRemoteVersion: null,
+      nameOverride: null,
+      _meta: { idempotencyKey: 'split-import' },
+    } as Parameters<ImportHandler>[0];
+    await expect(importHandler(params, context)).resolves.toEqual({
+      inside: true,
+    });
+    expect(preparedImports).toHaveBeenCalledTimes(1);
+    expect(localImport).toHaveBeenCalledTimes(1);
+    expect(daemonCall).not.toHaveBeenCalled();
+
+    const prepared = {
+      ...params,
+      prepared: { remoteVersion: 'v1' },
+    } as unknown as Parameters<ImportHandler>[0];
+    await importHandler(prepared, context);
+    expect(localImport).toHaveBeenCalledTimes(1);
+    expect(daemonCall).toHaveBeenCalledWith('import', prepared);
+  });
+
+  it('refuses a remote import, typed and before reading anything, where no route takes a prepared one', async () => {
+    const { adapter, localImport } = splitAdapter({});
+    await expect(
+      adapter.instructions['core.pipeline.definition.import'](
+        {
+          remoteDefinitionId: 'shared:abc',
+          targetScope: {},
+          expectedRemoteVersion: null,
+          nameOverride: null,
+          _meta: { idempotencyKey: 'split-refused' },
+        },
+        context,
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.pipeline.sourceUnavailable' },
+    });
+    expect(localImport).not.toHaveBeenCalled();
+  });
+});
+
+import type * as C9910DispatchModule from '../pipeline-definition-dispatch';
+import type * as C9910PendingOwnersModule from '../../pipelines/daemon-definition-pending-owners';
+import type * as C9910OwnerIdentityModule from '../daemon-owner-identity';
+import type * as C9910ServerClientModule from '../../pipelines/canopy-server-client';
+import type * as C9910CloudClientModule from '../../canopy-cloud/client';
+import type * as C9910ProtocolModule from '@canopy/protocol/canopy-core';
+
+describe('main sends the runtime writes, keys their receipts and keeps its sessions as the daemon does (CAN-9910)', () => {
+  const { createRoutedCorePipelineDefinitionAdapter } = jest.requireActual<
+    typeof C9910SplitAdapterModule
+  >('../core-pipeline-definition-adapter');
+  const {
+    desktopDefinitionReplayKey,
+    setDefaultPipelineDefinitionRouteProvider,
+  } = jest.requireActual<typeof C9910DispatchModule>(
+    '../pipeline-definition-dispatch',
+  );
+  const { isOwnerlessDefinitionWrite } = jest.requireActual<
+    typeof C9910PendingOwnersModule
+  >('../../pipelines/daemon-definition-pending-owners');
+  const { DESKTOP_PIPELINE_DEFINITIONS_CLIENT_INSTANCE_ID } =
+    jest.requireActual<typeof C9910OwnerIdentityModule>(
+      '../daemon-owner-identity',
+    );
+  const { pipelineDefinitionOwnerKey, pipelineDefinitionReplayKey } =
+    jest.requireActual<typeof C9910CoreRuntimeNodePipeline>(
+      '@canopy/core-runtime/node/pipeline',
+    );
+  type Handlers = C9910CoreRuntimeNodePipeline.CorePipelineDefinitionHandlers;
+  type UpsertHandler =
+    Handlers['instructions']['core.pipeline.definition.upsert'];
+  type HandlerContext = Parameters<UpsertHandler>[1];
+  type WriteRoute = C9910DispatchModule.PipelineDefinitionWriteRoute;
+  const CLIENT = 'electron-main:pipeline-definitions';
+
+  const contextFor = (interfaceKind: string): HandlerContext =>
+    ({
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'renderer-relay',
+        authorityId: 'local-desktop',
+        interfaceKind,
+        grants: [],
+      },
+      metadata: { idempotencyKey: 'runtime-write' },
+      signal: new AbortController().signal,
+    }) as unknown as HandlerContext;
+
+  const upsertParams = {
+    definitionId: null,
+    expectedRevision: null,
+    scope: {},
+    source: 'user',
+    name: 'Runtime',
+    format: 'yaml',
+    document: 'name: Runtime\n',
+    _meta: { idempotencyKey: 'runtime-write' },
+  } as unknown as Parameters<UpsertHandler>[0];
+
+  function adapterOver(writeRoute: WriteRoute): Handlers {
+    const daemonRoute = new Proxy(
+      {},
+      {
+        get: (): (() => Promise<never>) => () =>
+          Promise.reject(new Error('Sent unregistered, around main.')),
+      },
+    ) as unknown as C9910GatedRouteModule.DaemonPipelineDefinitionRoute;
+    return createRoutedCorePipelineDefinitionAdapter({
+      route: daemonRoute,
+      writeRoute: () => writeRoute,
+      hiddenFromAgents: () => Promise.resolve(new Set()),
+      local: { queries: {}, instructions: {} } as unknown as Handlers,
+    });
+  }
+
+  it.each(['desktop', 'portal', 'mcp'])(
+    'CAN-9910 R8 refuses recovery deletes from %s at every adapter',
+    async (kind) => {
+      const {
+        createCorePipelineDefinitionAdapter,
+        createDaemonCorePipelineDefinitionAdapter,
+      } = jest.requireActual<typeof C9910SplitAdapterModule>(
+        '../core-pipeline-definition-adapter',
+      );
+      const remove = jest.fn();
+      const load = jest.fn();
+      const route = {
+        clientInstanceId: CLIENT,
+        serves: () => true,
+        delete: remove,
+      } as unknown as WriteRoute &
+        C9910GatedRouteModule.DaemonPipelineDefinitionRoute;
+      for (const adapter of [
+        adapterOver(route),
+        createDaemonCorePipelineDefinitionAdapter(route),
+        createCorePipelineDefinitionAdapter({
+          authorityId: 'local-desktop',
+          load,
+        }),
+      ]) {
+        for (const unlisted of [{ contentSha256: 'c'.repeat(64) }, true]) {
+          const params = {
+            definitionId: 'hidden',
+            expectedRevision: null,
+            unlisted,
+            _meta: { idempotencyKey: 'runtime-write' },
+          };
+          const run = adapter.instructions['core.pipeline.definition.delete'];
+          await expect(
+            Promise.resolve().then(() =>
+              run(params as Parameters<typeof run>[0], contextFor(kind)),
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        }
+      }
+      expect(remove).not.toHaveBeenCalled();
+      expect(load).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['probe', 'send'] as const)(
+    'CAN-9910 R5 classifies cancellation during %s in both dispatchers',
+    async (stage) => {
+      const { createGatedDaemonPipelineDefinitionRoute } = jest.requireActual<
+        typeof C9910GatedRouteModule
+      >('../daemon-pipeline-definition-route');
+      const controller = new AbortController();
+      const instruction = jest.fn(() => {
+        controller.abort();
+        return Promise.reject(new Error('Lost reply'));
+      });
+      const route = createGatedDaemonPipelineDefinitionRoute({
+        clientInstanceId: CLIENT,
+        importClientInstanceId: 'owner',
+        connect: () => {
+          if (stage === 'probe') controller.abort();
+          return Promise.resolve({
+            query: jest.fn(),
+            instruction,
+            serves: (): boolean => true,
+            revision: (): number => 2,
+          });
+        },
+        import: jest.fn(),
+      });
+      const adapter = adapterOver(route);
+      const name = 'core.pipeline.definition.upsert';
+      const forward = jest.fn(adapter.instructions[name]);
+      const dispatcher = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+          instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+          streams: {},
+        },
+        handlers: {
+          queries: adapter.queries,
+          instructions: { ...adapter.instructions, [name]: forward },
+          streams: {},
+        },
+      });
+      const expected = {
+        payload:
+          stage === 'probe'
+            ? { kind: 'cancelled' }
+            : {
+                kind: 'unavailable',
+                message: 'The outcome is unknown.',
+                retry: { kind: 'never' },
+              },
+      };
+      await expect(
+        dispatcher.instruction(name, upsertParams, {
+          caller: CALLER,
+          signal: controller.signal,
+          metadata: upsertParams._meta,
+        }),
+      ).rejects.toMatchObject(expected);
+      await expect(forward.mock.results[0]?.value).rejects.toMatchObject(
+        expected,
+      );
+      expect(instruction).toHaveBeenCalledTimes(stage === 'probe' ? 0 : 1);
+    },
+  );
+
+  it.each(['connect', 'backoff', 'expiry'] as const)(
+    'CAN-9910 R5 reports a write that fails before the send (%s) as not sent in both dispatchers',
+    async (stage) => {
+      const { createGatedDaemonPipelineDefinitionRoute } = jest.requireActual<
+        typeof C9910GatedRouteModule
+      >('../daemon-pipeline-definition-route');
+      const controller = new AbortController();
+      const instruction = jest.fn();
+      // `backoff`: the owner can't subscribe, a refusal asking for the same
+      // key, and the caller cancels while delivery waits to resend it.
+      // `expiry`: the same refusal, then the resend's connection is still
+      // opening when the write's deadline passes, so neither attempt sent.
+      const ownerReady = jest.fn(() => {
+        if (stage === 'backoff') setTimeout(() => controller.abort(), 0);
+        return Promise.reject(new Error('Owner subscription failed'));
+      });
+      let connects = 0;
+      const route = createGatedDaemonPipelineDefinitionRoute({
+        clientInstanceId: CLIENT,
+        importClientInstanceId: 'owner',
+        connect: () => {
+          connects += 1;
+          if (stage === 'connect')
+            return Promise.reject(new Error('Daemon socket refused'));
+          if (stage === 'expiry' && connects > 1)
+            return new Promise<never>(() => undefined);
+          return Promise.resolve({
+            query: jest.fn(),
+            instruction,
+            serves: (): boolean => true,
+            revision: (): number => 2,
+          });
+        },
+        import: jest.fn(),
+        ...(stage !== 'connect' && { ownerReady }),
+      });
+      const adapter = adapterOver(route);
+      const name = 'core.pipeline.definition.upsert';
+      const forward = jest.fn(adapter.instructions[name]);
+      const dispatcher = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+          instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+          streams: {},
+        },
+        handlers: {
+          queries: adapter.queries,
+          instructions: { ...adapter.instructions, [name]: forward },
+          streams: {},
+        },
+      });
+      const expected = {
+        payload:
+          stage === 'connect'
+            ? {
+                kind: 'unavailable',
+                code: 'core.pipeline.targetUnavailable',
+                message: 'No daemon session is open.',
+              }
+            : { kind: stage === 'backoff' ? 'cancelled' : 'deadline_exceeded' },
+      };
+      // Past the first resend's 1 s wait, while its connection still opens.
+      // Sent to the handler with a live signal: through the dispatcher its
+      // own deadline races delivery's and may cancel the handler first.
+      const deadlineAt = new Date(Date.now() + 1_500).toISOString();
+      await expect(
+        stage === 'expiry'
+          ? forward(upsertParams, {
+              ...contextFor('desktop'),
+              metadata: { ...upsertParams._meta, deadlineAt },
+            })
+          : dispatcher.instruction(name, upsertParams, {
+              caller: CALLER,
+              signal: controller.signal,
+              metadata: upsertParams._meta,
+            }),
+      ).rejects.toMatchObject(expected);
+      await expect(forward.mock.results[0]?.value).rejects.toMatchObject(
+        expected,
+      );
+      expect(instruction).not.toHaveBeenCalled();
+      expect(ownerReady).toHaveBeenCalledTimes(stage === 'connect' ? 0 : 1);
+      expect(connects).toBe(stage === 'expiry' ? 2 : 1);
+    },
+  );
+
+  it.each(['after', 'before'] as const)(
+    'CAN-9910 R5 reads a session closed %s the write is forwarded as unknown only once it was forwarded',
+    async (closed) => {
+      const { createGatedDaemonPipelineDefinitionRoute } = jest.requireActual<
+        typeof C9910GatedRouteModule
+      >('../daemon-pipeline-definition-route');
+      const controller = new AbortController();
+      const session = new AbortController();
+      // The session fence answers a call out when its session closes with
+      // this cancel, whatever the daemon said, and refuses a call on a closed
+      // session with it before forwarding anything
+      // (electron-daemon-connection.ts).
+      const fenceCancel = (): CanopyClientError =>
+        new CanopyClientError({
+          kind: 'cancelled',
+          message: 'Desktop connection owner is closed.',
+          retry: { kind: 'never' },
+        });
+      const forwarded = jest.fn();
+      const instruction = jest.fn(() => {
+        if (session.signal.aborted) return Promise.reject(fenceCancel());
+        forwarded();
+        session.abort();
+        return Promise.reject(fenceCancel());
+      });
+      const route = createGatedDaemonPipelineDefinitionRoute({
+        clientInstanceId: CLIENT,
+        importClientInstanceId: 'owner',
+        connect: () =>
+          Promise.resolve({
+            query: jest.fn(),
+            instruction,
+            serves: (): boolean => true,
+            revision: (): number => 2,
+            signal: session.signal,
+          } as unknown as C9910GatedRouteModule.DaemonDefinitionConnection),
+        import: jest.fn(),
+        // `before`: the session closes while the write waits for its owner.
+        ownerReady: () => {
+          if (closed === 'before') session.abort();
+          return Promise.resolve();
+        },
+      });
+      const adapter = adapterOver(route);
+      const name = 'core.pipeline.definition.upsert';
+      const forward = jest.fn(adapter.instructions[name]);
+      const dispatcher = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+          instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
+          streams: {},
+        },
+        handlers: {
+          queries: adapter.queries,
+          instructions: { ...adapter.instructions, [name]: forward },
+          streams: {},
+        },
+      });
+      const unknown = {
+        payload: {
+          kind: 'unavailable',
+          message: 'The outcome is unknown.',
+          retry: { kind: 'never' },
+        },
+      };
+      const notSent = {
+        payload: {
+          kind: 'cancelled',
+          message: 'Desktop connection owner is closed.',
+        },
+      };
+      await expect(
+        dispatcher.instruction(name, upsertParams, {
+          caller: CALLER,
+          signal: controller.signal,
+          metadata: upsertParams._meta,
+        }),
+      ).rejects.toMatchObject(closed === 'after' ? unknown : notSent);
+      await expect(forward.mock.results[0]?.value).rejects.toMatchObject(
+        closed === 'after' ? unknown : notSent,
+      );
+      // Nothing reached the daemon when the session closed first, so the
+      // write fails definite and its caller's cleanup runs.
+      expect(forwarded).toHaveBeenCalledTimes(closed === 'after' ? 1 : 0);
+      expect(controller.signal.aborted).toBe(false);
+    },
+  );
+
+  it('CAN-9910 Run 6 resends a save under its key when its session closed with a same-request closure before forwarding', async () => {
+    const { createGatedDaemonPipelineDefinitionRoute } = jest.requireActual<
+      typeof C9910GatedRouteModule
+    >('../daemon-pipeline-definition-route');
+    // The client's error class as the route loaded it: an earlier describe
+    // resets the module registry.
+    const { CanopyClientError: RouteClientError } = jest.requireActual<
+      typeof AgentDefsCoreClient
+    >('@canopy/core-client');
+    // A client that loses its connection aborts its signal with its raw
+    // close reason; its own instruction would answer that reason keyed
+    // (`forDefinition`, packages/core-client/src/client.ts), so a keyed
+    // write resends under its key on the next session.
+    const lost = new AbortController();
+    lost.abort(
+      new RouteClientError({
+        kind: 'unavailable',
+        message: 'The connection closed.',
+        retry: { kind: 'same_request' },
+      }),
+    );
+    const live = new AbortController();
+    const instruction = jest.fn<
+      Promise<unknown>,
+      [string, unknown, { readonly metadata?: { idempotencyKey?: string } }?]
+    >(() => Promise.resolve({ definition: { definitionId: 'created' } }));
+    let sessions = 0;
+    const connect = jest.fn(() => {
+      sessions += 1;
+      return Promise.resolve({
+        query: jest.fn(),
+        instruction,
+        serves: (): boolean => true,
+        revision: (): number => 2,
+        signal: sessions === 1 ? lost.signal : live.signal,
+      } as unknown as C9910GatedRouteModule.DaemonDefinitionConnection);
+    });
+    const route = createGatedDaemonPipelineDefinitionRoute({
+      clientInstanceId: CLIENT,
+      importClientInstanceId: 'owner',
+      connect,
+      import: jest.fn(),
+    });
+    await expect(
+      adapterOver(route).instructions['core.pipeline.definition.upsert'](
+        upsertParams,
+        contextFor('desktop'),
+      ),
+    ).resolves.toMatchObject({ definition: { definitionId: 'created' } });
+    // The closed session forwarded nothing; the next one sent it once, keyed.
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(instruction).toHaveBeenCalledTimes(1);
+    expect(
+      typeof instruction.mock.calls[0]?.[2]?.metadata?.idempotencyKey,
+    ).toBe('string');
+  });
+
+  it('CAN-9910 R3 lets a taken-over daemon idle out before subscribing to its replacement', async () => {
+    const mocks = [
+      '../electron-daemon-access',
+      '../electron-daemon-connection',
+      '../electron-daemon-health',
+      '../../pipelines/daemon-definition-owner-requests',
+      '../../pipelines/daemon-pipeline-owner',
+      '@canopy/core-runtime/node/agent/hosting',
+    ];
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const events: string[] = [];
+        let old = true;
+        const identity = { runtimeId: 'core', daemonEpoch: 'old' };
+        const record = (event: string): Promise<void> => {
+          events.push(event);
+          return Promise.resolve();
+        };
+        const ownerClose = jest.fn(() => record('owner released'));
+        const instruction = jest.fn(() => record('sent'));
+        const wait = jest.fn(() => {
+          events.push('waiting');
+          if (!ownerClose.mock.calls.length)
+            return Promise.reject(new Error('Owner lease still renewing'));
+          old = false;
+          return Promise.resolve();
+        });
+        const get = jest.fn(() =>
+          Promise.resolve({
+            client: {
+              identity: old ? identity : { ...identity, daemonEpoch: 'new' },
+              query: jest.fn(),
+              instruction,
+              manifest: {
+                has: (): boolean => !old,
+                schemaRevisions: new Map(),
+              },
+            },
+            close: (): Promise<void> => record('definitions released'),
+          }),
+        );
+        const host = { authorityId: 'local-desktop' };
+        jest.doMock('../electron-daemon-access', () => ({
+          getElectronDaemonHost: jest.fn().mockResolvedValue(host),
+          getElectronDaemonFilesContext: jest.fn().mockResolvedValue(host),
+          getElectronDaemonConnections: jest.fn().mockReturnValue({ get }),
+          readPublishedElectronDaemon: jest
+            .fn()
+            .mockResolvedValue({ pid: 123 }),
+          waitForElectronDaemonRelease: wait,
+        }));
+        jest.doMock('../electron-daemon-health', () => ({
+          getElectronDaemonHealth: jest.fn().mockReturnValue({}),
+        }));
+        jest.doMock('@canopy/core-runtime/node/agent/hosting', () => ({
+          isAgentDaemonHostingRequired: (): boolean => false,
+        }));
+        jest.doMock('../electron-daemon-connection', () => ({
+          createElectronDaemonConnectionService: jest.fn().mockReturnValue({
+            get: jest.fn().mockResolvedValue({
+              signal: new AbortController().signal,
+              client: { identity },
+              close: ownerClose,
+            }),
+          }),
+        }));
+        jest.doMock('../../pipelines/daemon-definition-owner-requests', () => ({
+          registerDaemonDefinitionOwnerRequests: jest.fn(),
+        }));
+        jest.doMock('../../pipelines/daemon-pipeline-owner', () => ({
+          ensureDaemonPipelineOwnerSettlement: (): Promise<void> =>
+            record(old ? 'stale subscription' : 'subscribed'),
+        }));
+        const owner = await import('../electron-daemon-owner');
+        await owner.getDaemonOwnerSession();
+        const { getDesktopPipelineDefinitionRoute } =
+          await import('../daemon-pipeline-definition-route');
+        const route = getDesktopPipelineDefinitionRoute();
+        await route?.delete({
+          definitionId: 'test',
+          expectedRevision: null,
+          _meta: upsertParams._meta,
+        });
+        expect(events).toEqual([
+          'definitions released',
+          'owner released',
+          'waiting',
+          'subscribed',
+          'sent',
+        ]);
+      });
+    } finally {
+      for (const name of mocks) jest.dontMock(name);
+    }
+  });
+
+  it('CAN-9910 R5 carries the deadline and cancels an interface delivery', async () => {
+    const controller = new AbortController();
+    const deadlineAt = new Date(Date.now() + 5000).toISOString();
+    const context = {
+      ...contextFor('desktop'),
+      signal: controller.signal,
+      metadata: { idempotencyKey: 'runtime-write', deadlineAt },
+    };
+    const upsert = jest.fn<
+      ReturnType<WriteRoute['upsert']>,
+      Parameters<WriteRoute['upsert']>
+    >(() => {
+      controller.abort();
+      return Promise.reject(new Error('Cancelled during delivery'));
+    });
+    const adapter = adapterOver({
+      clientInstanceId: CLIENT,
+      serves: () => true,
+      upsert,
+    } as unknown as WriteRoute);
+    await Promise.resolve(
+      adapter.instructions['core.pipeline.definition.upsert'](
+        upsertParams,
+        context,
+      ),
+    ).catch(() => undefined);
+    expect(upsert.mock.calls[0]?.[1]?.metadata?.deadlineAt).toBe(deadlineAt);
+    expect(upsert.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    await expect(
+      Promise.resolve().then(() =>
+        adapter.instructions['core.pipeline.definition.upsert'](
+          upsertParams,
+          context,
+        ),
+      ),
+    ).rejects.toBeDefined();
+    expect(upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it('CAN-9910 R3 releases a concurrent probe cancelled during connection setup, so the first caller still hands off', async () => {
+    const { createGatedDaemonPipelineDefinitionRoute } = jest.requireActual<
+      typeof C9910GatedRouteModule
+    >('../daemon-pipeline-definition-route');
+    // Sessions still open on the old daemon: it idles out only once none is.
+    const held = new Set<number>();
+    let retired = false;
+    let opened = 0;
+    const cancel = new AbortController();
+    let reachedWait: () => void = () => undefined;
+    const waiting = new Promise<void>((resolve) => {
+      reachedWait = resolve;
+    });
+    let probeSettled: () => void = () => undefined;
+    const settled = new Promise<void>((resolve) => {
+      probeSettled = resolve;
+    });
+    const route = createGatedDaemonPipelineDefinitionRoute({
+      clientInstanceId: CLIENT,
+      importClientInstanceId: 'owner',
+      connect: () => {
+        opened += 1;
+        const id = opened;
+        const old = !retired;
+        if (old) held.add(id);
+        // The second caller is cancelled while its session opens.
+        if (id === 2) cancel.abort(new Error('Second caller cancelled'));
+        return Promise.resolve({
+          query: jest.fn(() =>
+            Promise.resolve({ items: [] }),
+          ) as unknown as C9910GatedRouteModule.DaemonDefinitionConnection['query'],
+          instruction: jest.fn(),
+          serves: (): boolean => !old,
+          revision: (): number => 2,
+          release: (): Promise<void> => {
+            held.delete(id);
+            return Promise.resolve();
+          },
+          waitForRelease: async (): Promise<void> => {
+            reachedWait();
+            await settled;
+            if (held.size > 0)
+              throw new Error('A definitions lease still holds the daemon');
+            retired = true;
+          },
+        });
+      },
+      import: jest.fn(),
+      waitMs: 60_000,
+      pollMs: 1,
+    });
+    const first = route.list({});
+    await waiting;
+    await expect(
+      route.upsert(upsertParams, {
+        signal: cancel.signal,
+        metadata: upsertParams._meta,
+      }),
+    ).rejects.toThrow('Second caller cancelled');
+    probeSettled();
+    await expect(first).resolves.toEqual({ items: [] });
+    expect(held.size).toBe(0);
+    expect(opened).toBe(3);
+  });
+
+  it('CAN-9910 R3 waits through the idle grace without taking another lease and still sends', async () => {
+    jest.useFakeTimers();
+    try {
+      const { createGatedDaemonPipelineDefinitionRoute } = jest.requireActual<
+        typeof C9910GatedRouteModule
+      >('../daemon-pipeline-definition-route');
+      let ready = false;
+      const instruction = jest
+        .fn()
+        .mockResolvedValue({ definition: { definitionId: 'created' } });
+      const connect = jest.fn(() =>
+        Promise.resolve({
+          serves: (): boolean => ready,
+          revision: (): number => 2,
+          query: jest.fn(),
+          instruction,
+          release: (): Promise<void> => Promise.resolve(),
+          waitForRelease: async (): Promise<void> => {
+            await new Promise((resolve) => setTimeout(resolve, 31000));
+            ready = true;
+          },
+        }),
+      );
+      const route = createGatedDaemonPipelineDefinitionRoute({
+        clientInstanceId: CLIENT,
+        importClientInstanceId: 'owner',
+        connect,
+        import: jest.fn(),
+      });
+      const result = Promise.resolve(
+        adapterOver(route).instructions['core.pipeline.definition.upsert'](
+          upsertParams,
+          contextFor('desktop'),
+        ),
+      );
+      void result.catch(() => undefined);
+      await jest.advanceTimersByTimeAsync(32000);
+      expect(connect).toHaveBeenCalledTimes(2);
+      await expect(result).resolves.toMatchObject({
+        definition: { definitionId: 'created' },
+      });
+      expect(instruction).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("sends an interface's write on main's write route, registered so the owner answers its marked effect", async () => {
+    let registered: boolean | undefined;
+    const upsert = jest.fn(() => {
+      registered = isOwnerlessDefinitionWrite(
+        pipelineDefinitionOwnerKey(CLIENT, 'runtime-write'),
+      );
+      return Promise.resolve({
+        definition: { definitionId: 'created', revision: 1 },
+      });
+    });
+    const writeRoute = {
+      clientInstanceId: CLIENT,
+      serves: (): boolean => true,
+      upsert,
+    } as unknown as WriteRoute;
+    await expect(
+      adapterOver(writeRoute).instructions['core.pipeline.definition.upsert'](
+        upsertParams,
+        contextFor('desktop'),
+      ),
+    ).resolves.toMatchObject({ definition: { definitionId: 'created' } });
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(registered).toBe(true);
+    // Released once answered.
+    expect(
+      isOwnerlessDefinitionWrite(
+        pipelineDefinitionOwnerKey(CLIENT, 'runtime-write'),
+      ),
+    ).toBe(false);
+  });
+
+  it("refuses an agent's write, typed, and sends nothing, since only its workflow tools record its authorship", async () => {
+    const upsert = jest.fn();
+    const writeRoute = {
+      clientInstanceId: CLIENT,
+      serves: (): boolean => true,
+      upsert,
+    } as unknown as WriteRoute;
+    await expect(
+      adapterOver(writeRoute).instructions['core.pipeline.definition.upsert'](
+        upsertParams,
+        contextFor('mcp'),
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.pipeline.sourceUnavailable' },
+    });
+    expect(upsert).not.toHaveBeenCalled();
+  });
+
+  it("keys a routed write's receipt as the daemon does: a save by main's leased session, an import by the owner session", () => {
+    const protocol = jest.requireActual<typeof C9910ProtocolModule>(
+      '@canopy/protocol/canopy-core',
+    );
+    try {
+      setDefaultPipelineDefinitionRouteProvider(
+        () =>
+          ({
+            clientInstanceId: DESKTOP_PIPELINE_DEFINITIONS_CLIENT_INSTANCE_ID,
+            importClientInstanceId: 'electron-main:pipeline-owner',
+            serves: (): boolean => true,
+          }) as unknown as WriteRoute,
+      );
+      // The daemon names a leased connection's principal itself.
+      expect(protocol.CANOPY_DAEMON_LEASED_PRINCIPAL_ID).toBe('local-user');
+      expect(desktopDefinitionReplayKey('upsert', 'draft-key')).toBe(
+        pipelineDefinitionReplayKey(
+          {
+            principalId: protocol.CANOPY_DAEMON_LEASED_PRINCIPAL_ID,
+            clientInstanceId: DESKTOP_PIPELINE_DEFINITIONS_CLIENT_INSTANCE_ID,
+          },
+          'draft-key',
+        ),
+      );
+      expect(desktopDefinitionReplayKey('import', 'draft-key')).toBe(
+        pipelineDefinitionReplayKey(
+          {
+            principalId: protocol.CANOPY_DAEMON_OWNER_PRINCIPAL_ID,
+            clientInstanceId: 'electron-main:pipeline-owner',
+          },
+          'draft-key',
+        ),
+      );
+    } finally {
+      setDefaultPipelineDefinitionRouteProvider(null);
+    }
+  });
+
+  it("leases main's definitions session under one lifetime for reads and writes, so a read never closes a save's session", async () => {
+    const owners: AbortSignal[] = [];
+    const mocks = [
+      '../electron-daemon-access',
+      '../../pipelines/daemon-definition-owner-requests',
+    ];
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const client = {
+          query: jest.fn(() => Promise.resolve({ items: [] })),
+          instruction: jest.fn(),
+          manifest: { has: (): boolean => true, schemaRevisions: new Map() },
+        };
+        jest.doMock('../electron-daemon-access', () => ({
+          getElectronDaemonConnections: (): {
+            get: (
+              caller: unknown,
+              owner: AbortSignal,
+            ) => Promise<{ client: typeof client }>;
+          } => ({
+            get: (
+              _caller: unknown,
+              owner: AbortSignal,
+            ): Promise<{ client: typeof client }> => {
+              owners.push(owner);
+              return Promise.resolve({ client });
+            },
+          }),
+          getElectronDaemonFilesContext: (): Promise<{ authorityId: string }> =>
+            Promise.resolve({ authorityId: 'local-desktop' }),
+        }));
+        jest.doMock('../../pipelines/daemon-definition-owner-requests', () => ({
+          registerDaemonDefinitionOwnerRequests: jest.fn(),
+        }));
+        const route = await import('../daemon-pipeline-definition-route');
+        await route.getDesktopPipelineDefinitionRoute()?.list({});
+        await route.createDesktopDaemonPipelineDefinitionRoute().list({});
+      });
+    } finally {
+      // These stand-ins outlive the isolated registry; later blocks load the
+      // real modules.
+      for (const name of mocks) jest.dontMock(name);
+    }
+    expect(owners).toHaveLength(2);
+    expect(owners[0]).toBe(owners[1]);
+  });
+
+  it("clears a deleted share's local link on a retry that finds the share already gone", async () => {
+    const cloud = jest.requireActual<typeof C9910CloudClientModule>(
+      '../../canopy-cloud/client',
+    );
+    const { deleteSharedPipelineIfPresent } = jest.requireActual<
+      typeof C9910ServerClientModule
+    >('../../pipelines/canopy-server-client');
+    const failing =
+      (status: number, message = `HTTP ${status}`) =>
+      (): Promise<void> =>
+        Promise.reject(
+          new cloud.CanopyCloudClientError('http-error', message, status),
+        );
+    await expect(
+      deleteSharedPipelineIfPresent('share-1', () => Promise.resolve()),
+    ).resolves.toBe('deleted');
+    // An earlier attempt deleted it in the cloud: the link is still cleared.
+    await expect(
+      deleteSharedPipelineIfPresent(
+        'share-1',
+        failing(404, 'Workflow not found'),
+      ),
+    ).resolves.toBe('gone');
+    // A 404 from anything but the workflow service, such as a route the
+    // gateway doesn't know, keeps the link.
+    await expect(
+      deleteSharedPipelineIfPresent('share-1', failing(404, 'Not Found')),
+    ).rejects.toThrow('Not Found');
+    // Any other failure stops the delete before the link is touched.
+    await expect(
+      deleteSharedPipelineIfPresent('share-1', failing(500)),
+    ).rejects.toThrow('HTTP 500');
+  });
+});
+
+describe('a routed definition write waits for the owner subscription (CAN-9910)', () => {
+  const { createGatedDaemonPipelineDefinitionRoute } = jest.requireActual<
+    typeof C9910GatedRouteModule
+  >('../daemon-pipeline-definition-route');
+  type GatedConnection = C9910GatedRouteModule.DaemonDefinitionConnection;
+
+  it('sends nothing while the owner subscription cannot open, and sends once a retry opens it', async () => {
+    const instruction = jest.fn(() => Promise.resolve({ committed: true }));
+    const ownerReady = jest
+      .fn<Promise<void>, []>()
+      .mockRejectedValueOnce(new Error('The daemon is still starting.'))
+      .mockResolvedValue(undefined);
+    const route = createGatedDaemonPipelineDefinitionRoute({
+      clientInstanceId: 'owner-ready-golden',
+      importClientInstanceId: 'owner-ready-golden-owner',
+      connect: () =>
+        Promise.resolve({
+          query: jest.fn(),
+          instruction: instruction as unknown as GatedConnection['instruction'],
+          serves: (): boolean => true,
+          revision: (): number => 3,
+        }),
+      import: () => Promise.reject(new Error('No import in this golden.')),
+      ownerReady,
+    });
+    const params = {} as Parameters<typeof route.setEnabled>[0];
+    await expect(route.setEnabled(params)).rejects.toMatchObject({
+      payload: {
+        code: 'core.pipeline.targetUnavailable',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    expect(instruction).not.toHaveBeenCalled();
+    await expect(route.setEnabled(params)).resolves.toEqual({
+      committed: true,
+    });
+    expect(ownerReady).toHaveBeenCalledTimes(2);
+    expect(instruction).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases an older daemon's session before each reprobe, so its lease neither keeps it alive nor hides the daemon that replaces it", async () => {
+    const releases: number[] = [];
+    let probes = 0;
+    const route = createGatedDaemonPipelineDefinitionRoute({
+      clientInstanceId: 'release-golden',
+      importClientInstanceId: 'release-golden-owner',
+      connect: () => {
+        probes += 1;
+        const probe = probes;
+        const serving = probe > 2;
+        return Promise.resolve({
+          query: jest.fn(() =>
+            Promise.resolve({ items: [] }),
+          ) as unknown as GatedConnection['query'],
+          instruction: jest.fn(),
+          serves: (): boolean => serving,
+          revision: (): number => 1,
+          release: (): Promise<void> => {
+            releases.push(probe);
+            return Promise.resolve();
+          },
+        });
+      },
+      import: () => Promise.reject(new Error('No import in this golden.')),
+      waitMs: 1_000,
+      pollMs: 1,
+    });
+    await expect(route.list({})).resolves.toEqual({ items: [] });
+    // Each session that served nothing was released; the serving one kept.
+    expect(releases).toEqual([1, 2]);
+    expect(probes).toBe(3);
+  });
+});
+
+import type * as T05Route from '../../lib/daemon-catalog-selection-route';
+
+// CAN-9911 T05: Electron main's route for core.catalog.snapshot.get,
+// .selection.get and .selection.update (served only by core-daemon), and its
+// answer to the daemon's interim owner.catalog.mainFacts request. Each failure
+// is unavailable; nothing runs in process.
+describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', () => {
+  const UNAVAILABLE = { payload: { kind: 'unavailable' } };
+  type T05Session = {
+    signal: AbortSignal;
+    query: jest.Mock;
+    instruction: jest.Mock;
+  };
+  const caller = (principalId: string): CanopyCallerDescriptor => ({
+    principalId,
+    clientInstanceId: `client-${principalId}`,
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['core.catalog.read', 'core.catalog.write'],
+  });
+  const context = (
+    principalId = 'local-desktop-user',
+  ): { caller: CanopyCallerDescriptor } => ({ caller: caller(principalId) });
+
+  const T05_PREIMAGE = 'ab'.repeat(32);
+
+  async function routeWith(options: {
+    filesContext?: () => Promise<{
+      authorityId: string;
+      canonicalDataRoot: string;
+    }>;
+    sameDataRoot?: boolean;
+    session?: T05Session;
+  }): Promise<{
+    route: typeof T05Route;
+    health: { noteFallback: jest.Mock; setConsumerEnabled: jest.Mock };
+    dirty: jest.SpyInstance;
+    reconcile: jest.SpyInstance;
+    prepare: jest.SpyInstance;
+    ownerHandler: () => unknown;
+    connectionsGet: jest.Mock;
+  }> {
+    const access = await import('../electron-daemon-access');
+    const healthModule = await import('../electron-daemon-health');
+    const owner = await import('../../pipelines/daemon-pipeline-owner');
+    const paths = await import('../../lib/paths');
+    const curated = await import('../../lib/daemon-mcp-curated-route');
+    const cache = await import('../w5-read-cache-server');
+    const defaults = await import('../../lib/workspace-plugin-defaults');
+    const persistence = await import('../../lib/workspace-persistence');
+    const route = await import('../../lib/daemon-catalog-selection-route');
+    const health = {
+      isLatched: (): boolean => false,
+      noteFallback: jest.fn(),
+      setConsumerEnabled: jest.fn(),
+    };
+    let handler: unknown;
+    const connectionsGet = jest.fn(() =>
+      Promise.resolve({
+        client:
+          options.session ??
+          ({
+            signal: new AbortController().signal,
+            query: jest.fn(),
+            instruction: jest.fn(),
+          } satisfies T05Session),
+      }),
+    );
+    jest.spyOn(curated, 'daemonHostPlatform').mockReturnValue('linux');
+    jest
+      .spyOn(healthModule, 'getElectronDaemonHealth')
+      .mockReturnValue(
+        health as unknown as ReturnType<
+          typeof healthModule.getElectronDaemonHealth
+        >,
+      );
+    const filesContext =
+      options.filesContext ??
+      ((): Promise<{ authorityId: string; canonicalDataRoot: string }> =>
+        Promise.resolve({
+          authorityId: 'local-desktop',
+          canonicalDataRoot: '/data',
+        }));
+    jest
+      .spyOn(access, 'getElectronDaemonFilesContext')
+      .mockImplementation(filesContext);
+    jest.spyOn(access, 'getElectronDaemonConnections').mockReturnValue({
+      get: connectionsGet,
+    } as unknown as ReturnType<typeof access.getElectronDaemonConnections>);
+    jest
+      .spyOn(owner, 'ensureDaemonPipelineOwnerSettlement')
+      .mockResolvedValue(undefined);
+    jest
+      .spyOn(owner, 'setDaemonPipelineOwnerScopeHandler')
+      .mockImplementation((_scope, registered) => {
+        handler = registered;
+      });
+    jest
+      .spyOn(paths, 'isSameDataRoot')
+      .mockResolvedValue(options.sameDataRoot ?? true);
+    jest.spyOn(paths, 'getDataDir').mockReturnValue('/data');
+    const dirty = jest
+      .spyOn(cache, 'markDesktopW5ReadCacheDirty')
+      .mockImplementation(() => undefined);
+    const reconcile = jest
+      .spyOn(defaults, 'reconcileDaemonPluginDefaults')
+      .mockResolvedValue(undefined);
+    const prepare = jest
+      .spyOn(persistence, 'prepareDaemonPluginDefaultsSave')
+      .mockResolvedValue(T05_PREIMAGE);
+    return {
+      route,
+      health,
+      dirty,
+      reconcile,
+      prepare,
+      ownerHandler: () => handler,
+      connectionsGet,
+    };
+  }
+
+  // Fresh modules per case, since main registers its owner answer once per
+  // process. Each case runs in an isolated registry dropped after it:
+  // replacing the file's main registry instead keeps a second copy of the
+  // main-process graph alive for the rest of the file (CI Jest OOM).
+  const it = (name: string, run: () => Promise<void>): void => {
+    test(name, () => jest.isolateModulesAsync(run));
+  };
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('answers unavailable, with the fallback noted, when the daemon host cannot be reached', async () => {
+    const { route, health, connectionsGet } = await routeWith({
+      filesContext: () => Promise.reject(new Error('no daemon host')),
+    });
+    await expect(
+      route.daemonCatalogSnapshot(
+        { scope: {}, kinds: [], includeUnavailable: true },
+        context() as never,
+      ),
+    ).rejects.toMatchObject(UNAVAILABLE);
+    expect(health.noteFallback).toHaveBeenCalledWith(
+      'catalog_plugin_reads',
+      'host_unavailable',
+    );
+    expect(connectionsGet).not.toHaveBeenCalled();
+  });
+
+  it('answers unavailable without opening a session for another data root', async () => {
+    const { route, connectionsGet } = await routeWith({ sameDataRoot: false });
+    await expect(
+      route.daemonCatalogSelectionGet({ scope: {} }, context() as never),
+    ).rejects.toMatchObject(UNAVAILABLE);
+    expect(connectionsGet).not.toHaveBeenCalled();
+  });
+
+  it("requests the peer marker and passes the daemon's own refusal through", async () => {
+    const session: T05Session = {
+      signal: new AbortController().signal,
+      query: jest.fn(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'not_found',
+            code: 'core.catalog.selection.notFound',
+            message: 'The selection was not found.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      ),
+      instruction: jest.fn(),
+    };
+    const { route, connectionsGet } = await routeWith({ session });
+    await expect(
+      route.daemonCatalogSelectionGet(
+        { scope: { workspaceId: 'ws-1' } },
+        context() as never,
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'not_found', code: 'core.catalog.selection.notFound' },
+    });
+    const [sessionCaller] = connectionsGet.mock.calls[0] as [
+      CanopyCallerDescriptor,
+    ];
+    expect(sessionCaller.grants).toEqual(
+      expect.arrayContaining([
+        'core.catalog.read',
+        'core.catalog.write',
+        'core.catalog.selection.peer',
+        'core.workspace.plugins.write',
+      ]),
+    );
+  });
+
+  it("scopes a selection change's idempotency key by the original caller's principal", async () => {
+    const { route } = await routeWith({});
+    const key = 'selection-key-1';
+    const a = route.daemonCatalogSelectionKey('principal-a', key);
+    const b = route.daemonCatalogSelectionKey('principal-b', key);
+    expect(a).not.toBe(b);
+    expect(a).toBe(route.daemonCatalogSelectionKey('principal-a', key));
+    expect(a).toMatch(/^p:[0-9a-f]{16}:selection-key-1$/);
+    // A key that would pass 512 characters is hashed, still per principal.
+    const long = 'k'.repeat(512);
+    const hashed = route.daemonCatalogSelectionKey('principal-a', long);
+    expect(hashed).toMatch(/^p:[0-9a-f]{16}:sha256:[0-9a-f]{64}$/);
+    expect(hashed.length).toBeLessThanOrEqual(512);
+    expect(hashed).not.toBe(
+      route.daemonCatalogSelectionKey('principal-b', long),
+    );
+  });
+
+  it('sends a workspace selection change under the scoped key, then marks the manifest dirty and reconciles the plugin layer', async () => {
+    const session: T05Session = {
+      signal: new AbortController().signal,
+      query: jest.fn(),
+      instruction: jest.fn(() =>
+        Promise.resolve({
+          revision: 3,
+          selectedItemIds: ['plugin:acme/tools'],
+          materializationOperation: null,
+        }),
+      ),
+    };
+    const { route, dirty, reconcile, prepare } = await routeWith({ session });
+    const params = {
+      scope: { workspaceId: 'ws-1' },
+      expectedRevision: 2,
+      selectedItemIds: ['plugin:acme/tools'],
+      _meta: { idempotencyKey: 'ws-key' },
+    };
+    await expect(
+      route.daemonCatalogSelectionUpdate(
+        {
+          ...params,
+          // Host-reserved: a caller's own preimage never reaches the daemon.
+          _meta: { ...params._meta, pluginDefaultsPreimage: 'cd'.repeat(32) },
+        },
+        context('principal-a') as never,
+      ),
+    ).resolves.toMatchObject({ revision: 3 });
+    // CAN-9912's handshake: main normalizes the legacy chats first, for
+    // defaults only the daemon derives, and sends that manifest's preimage.
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledWith('ws-1', null);
+    expect(session.instruction).toHaveBeenCalledWith(
+      'core.catalog.selection.update',
+      {
+        ...params,
+        _meta: {
+          idempotencyKey: route.daemonCatalogSelectionKey(
+            'principal-a',
+            'ws-key',
+          ),
+          pluginDefaultsPreimage: T05_PREIMAGE,
+        },
+      },
+    );
+    expect(dirty).toHaveBeenCalledWith([
+      { kind: 'manifest', workspaceId: 'ws-1' },
+    ]);
+    expect(reconcile).toHaveBeenCalledWith('ws-1');
+  });
+
+  it('reconciles after a workspace change the daemon may have applied, and never after a global one', async () => {
+    // The route loads in this case's fresh module registry, so its error
+    // class must come from that registry too.
+    let ClientError: typeof CanopyClientError = CanopyClientError;
+    const session: T05Session = {
+      signal: new AbortController().signal,
+      query: jest.fn(),
+      instruction: jest.fn(() =>
+        Promise.reject(
+          new ClientError({
+            kind: 'unavailable',
+            message: 'This change is still being saved.',
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        ),
+      ),
+    };
+    const { route, dirty, reconcile, prepare } = await routeWith({ session });
+    ({ CanopyClientError: ClientError } = await import('@canopy/core-client'));
+    const uncertain = {
+      scope: { workspaceId: 'ws-2' },
+      expectedRevision: 1,
+      selectedItemIds: [],
+      _meta: { idempotencyKey: 'k' },
+    };
+    await expect(
+      route.daemonCatalogSelectionUpdate(uncertain, context() as never),
+    ).rejects.toMatchObject(UNAVAILABLE);
+    expect(reconcile).toHaveBeenCalledWith('ws-2');
+    // A retry of the uncertain key reuses its preimage and never re-prepares.
+    prepare.mockResolvedValueOnce('ef'.repeat(32));
+    await expect(
+      route.daemonCatalogSelectionUpdate(uncertain, context() as never),
+    ).rejects.toMatchObject(UNAVAILABLE);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    const sent = session.instruction.mock.calls.map(
+      (call: unknown[]) =>
+        (call[1] as { _meta: Record<string, unknown> })._meta,
+    );
+    expect(sent.map((meta) => meta.pluginDefaultsPreimage)).toEqual([
+      T05_PREIMAGE,
+      T05_PREIMAGE,
+    ]);
+    prepare.mockClear();
+    dirty.mockClear();
+    reconcile.mockClear();
+    await expect(
+      route.daemonCatalogSelectionUpdate(
+        {
+          scope: {},
+          expectedRevision: 1,
+          selectedItemIds: [],
+          _meta: { idempotencyKey: 'g' },
+        },
+        context() as never,
+      ),
+    ).rejects.toMatchObject(UNAVAILABLE);
+    expect(dirty).not.toHaveBeenCalled();
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it('releases the preimage of a change the daemon refused before writing, through its real keyed error normalization, so fresh changes resume once it recovers', async () => {
+    let catalogUp = false;
+    let writeLost = false;
+    const session: T05Session = {
+      signal: new AbortController().signal,
+      query: jest.fn(),
+      // Set below, once this case's fresh registry is loaded.
+      instruction: jest.fn(),
+    };
+    const { route, prepare } = await routeWith({ session });
+    const { CanopyClientError: ClientError } =
+      await import('@canopy/core-client');
+    const {
+      translateCanopyHandlerError,
+      CanopyOperationError: OperationError,
+    } = await import('@canopy/core-runtime');
+    const { createCoreCatalogHandlers } =
+      await import('@canopy/core-runtime/node/catalog');
+    const { CORE_CATALOG_INSTRUCTION_DEFINITIONS, emptyCatalogSelectionRefs } =
+      await import('@canopy/protocol/canopy-core');
+    const read = (revision: number): Record<string, unknown> => ({
+      revision,
+      selections: emptyCatalogSelectionRefs(),
+      tombstones: emptyCatalogSelectionRefs(),
+    });
+    const written: unknown[] = [];
+    // The daemon's own selection handler over a host whose catalog read
+    // fails until it recovers; its W5 write only records the preimage.
+    const { instructions } = createCoreCatalogHandlers({
+      host: {
+        readSelection: () => Promise.resolve(read(3)),
+        snapshot: () =>
+          catalogUp
+            ? Promise.resolve({
+                entries: [],
+                refs: emptyCatalogSelectionRefs(),
+              })
+            : Promise.reject(new Error('catalog read failed')),
+        replaceWorkspaceSelection: (request: {
+          pluginDefaultsPreimage?: string;
+        }) => {
+          written.push(request.pluginDefaultsPreimage);
+          // A lost W5 connection after the write began: outcome unknown.
+          return writeLost
+            ? Promise.reject(
+                new OperationError({
+                  kind: 'unavailable',
+                  message: 'The connection was lost.',
+                  retry: { kind: 'same_request' },
+                }),
+              )
+            : Promise.resolve(read(4));
+        },
+      } as never,
+      runs: {} as never,
+    });
+    const definition =
+      CORE_CATALOG_INSTRUCTION_DEFINITIONS['core.catalog.selection.update'];
+    // What the wire delivers: the dispatcher's keyed normalization of the
+    // handler's error, decoded by the client.
+    session.instruction.mockImplementation(
+      async (
+        _operation: string,
+        params: { _meta: { idempotencyKey: string } },
+      ): Promise<unknown> => {
+        try {
+          return await instructions['core.catalog.selection.update'](
+            params as never,
+            {
+              requestId: 'request',
+              caller: caller('local-desktop'),
+              metadata: { idempotencyKey: params._meta.idempotencyKey },
+              signal: new AbortController().signal,
+            },
+          );
+        } catch (error) {
+          throw new ClientError(
+            translateCanopyHandlerError(definition, error).payload,
+          );
+        }
+      },
+    );
+    const change = (key: string): Record<string, unknown> => ({
+      scope: { workspaceId: 'ws-3' },
+      expectedRevision: 3,
+      selectedItemIds: [],
+      _meta: { idempotencyKey: key },
+    });
+    const update = async (key: string): Promise<unknown> =>
+      route.daemonCatalogSelectionUpdate(
+        change(key) as never,
+        context() as never,
+      );
+    // More abandoned refusals than main keeps preimages for, each arriving
+    // as the keyed `same_idempotency_key` the dispatcher answers.
+    for (let index = 0; index < 129; index += 1)
+      await expect(update(`refused-${index}`)).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+    expect(prepare).toHaveBeenCalledTimes(129);
+    expect(written).toEqual([]);
+    catalogUp = true;
+    const fresh = 'cd'.repeat(32);
+    prepare.mockResolvedValue(fresh);
+    // A new change after recovery reaches the daemon with a fresh preimage.
+    await expect(update('after-recovery')).resolves.toMatchObject({
+      revision: 4,
+    });
+    // A refused key resent after recovery prepares again, never the old one.
+    await expect(update('refused-0')).resolves.toMatchObject({ revision: 4 });
+    expect(prepare).toHaveBeenCalledTimes(131);
+    expect(written).toEqual([fresh, fresh]);
+    // An uncertain outcome keeps its preimage, even when a same-key retry is
+    // then refused before writing: the first send may have written.
+    const uncertain = 'ef'.repeat(32);
+    prepare.mockResolvedValue(uncertain);
+    writeLost = true;
+    await expect(update('uncertain')).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    catalogUp = false;
+    await expect(update('uncertain')).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    catalogUp = true;
+    writeLost = false;
+    prepare.mockResolvedValue('01'.repeat(32));
+    await expect(update('uncertain')).resolves.toMatchObject({ revision: 4 });
+    expect(prepare).toHaveBeenCalledTimes(132);
+    expect(written.slice(2)).toEqual([uncertain, uncertain]);
+  });
+
+  it("keeps an uncertain write's preimage when a later send of its key is refused for good before writing", async () => {
+    let known = true;
+    let writeLost = true;
+    const session: T05Session = {
+      signal: new AbortController().signal,
+      query: jest.fn(),
+      instruction: jest.fn(),
+    };
+    const { route, prepare } = await routeWith({ session });
+    const { CanopyClientError: ClientError } =
+      await import('@canopy/core-client');
+    const {
+      translateCanopyHandlerError,
+      CanopyOperationError: OperationError,
+    } = await import('@canopy/core-runtime');
+    const { createCoreCatalogHandlers } =
+      await import('@canopy/core-runtime/node/catalog');
+    const { CORE_CATALOG_INSTRUCTION_DEFINITIONS, emptyCatalogSelectionRefs } =
+      await import('@canopy/protocol/canopy-core');
+    const read = (revision: number): Record<string, unknown> => ({
+      revision,
+      selections: emptyCatalogSelectionRefs(),
+      tombstones: emptyCatalogSelectionRefs(),
+    });
+    const written: unknown[] = [];
+    // The daemon's own handler: while the Collection is unknown, its id
+    // check refuses with `invalid_argument`, retry `never`, before W5.
+    const { instructions } = createCoreCatalogHandlers({
+      host: {
+        readSelection: () => Promise.resolve(read(3)),
+        snapshot: () =>
+          Promise.resolve({
+            entries: [],
+            refs: {
+              ...emptyCatalogSelectionRefs(),
+              collectionIds: known ? ['col-a'] : [],
+            },
+          }),
+        replaceWorkspaceSelection: (request: {
+          pluginDefaultsPreimage?: string;
+        }) => {
+          written.push(request.pluginDefaultsPreimage);
+          return writeLost
+            ? Promise.reject(
+                new OperationError({
+                  kind: 'unavailable',
+                  message: 'The connection was lost.',
+                  retry: { kind: 'same_request' },
+                }),
+              )
+            : Promise.resolve(read(4));
+        },
+      } as never,
+      runs: {} as never,
+    });
+    const definition =
+      CORE_CATALOG_INSTRUCTION_DEFINITIONS['core.catalog.selection.update'];
+    session.instruction.mockImplementation(
+      async (
+        _operation: string,
+        params: { _meta: { idempotencyKey: string } },
+      ): Promise<unknown> => {
+        try {
+          return await instructions['core.catalog.selection.update'](
+            params as never,
+            {
+              requestId: 'request',
+              caller: caller('local-desktop'),
+              metadata: { idempotencyKey: params._meta.idempotencyKey },
+              signal: new AbortController().signal,
+            },
+          );
+        } catch (error) {
+          throw new ClientError(
+            translateCanopyHandlerError(definition, error).payload,
+          );
+        }
+      },
+    );
+    const update = async (): Promise<unknown> =>
+      route.daemonCatalogSelectionUpdate(
+        {
+          scope: { workspaceId: 'ws-5' },
+          expectedRevision: 3,
+          selectedItemIds: ['collection:col-a'],
+          _meta: { idempotencyKey: 'lost-then-refused' },
+        },
+        context() as never,
+      );
+    // Send A's reply is lost after its write began: outcome unknown.
+    await expect(update()).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    const original = written[0];
+    expect(original).toBe(T05_PREIMAGE);
+    // Send B of the same key is refused for good before W5. That says only
+    // that B wrote nothing; A may still have written.
+    known = false;
+    await expect(update()).rejects.toMatchObject({
+      payload: { kind: 'invalid_argument', retry: { kind: 'never' } },
+    });
+    expect(written).toHaveLength(1);
+    // A's retry sends A's own preimage, with no second preparation.
+    known = true;
+    writeLost = false;
+    prepare.mockRejectedValue(new Error('preparation would fail now'));
+    await expect(update()).resolves.toMatchObject({ revision: 4 });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(written).toEqual([original, original]);
+  });
+
+  it("keeps a committed write's preimage when its reply can't be read, so the same-key retry replays it with no second preparation", async () => {
+    // How the committed write's answer fails: main can't read the daemon's
+    // reply, or the daemon's own reread after W5 fails (an uncoded internal).
+    let failure: 'reply' | 'reread' | null = 'reply';
+    const session: T05Session = {
+      signal: new AbortController().signal,
+      query: jest.fn(),
+      instruction: jest.fn(),
+    };
+    const { route, prepare } = await routeWith({ session });
+    const { CanopyClientError: ClientError, toCanopyClientError } =
+      await import('@canopy/core-client');
+    const { translateCanopyHandlerError } =
+      await import('@canopy/core-runtime');
+    const { createCoreCatalogHandlers } =
+      await import('@canopy/core-runtime/node/catalog');
+    const { CORE_CATALOG_INSTRUCTION_DEFINITIONS, emptyCatalogSelectionRefs } =
+      await import('@canopy/protocol/canopy-core');
+    const read = (revision: number): Record<string, unknown> => ({
+      revision,
+      selections: emptyCatalogSelectionRefs(),
+      tombstones: emptyCatalogSelectionRefs(),
+    });
+    // The W5 receipt of each key: a same-key send replays it only with the
+    // preimage it committed.
+    const receipts = new Map<string, unknown>();
+    const written: unknown[] = [];
+    const { instructions } = createCoreCatalogHandlers({
+      host: {
+        readSelection: () => Promise.resolve(read(3)),
+        snapshot: () =>
+          Promise.resolve({ entries: [], refs: emptyCatalogSelectionRefs() }),
+        replaceWorkspaceSelection: (request: {
+          idempotencyKey: string;
+          pluginDefaultsPreimage?: string;
+        }) => {
+          const receipt = receipts.get(request.idempotencyKey);
+          if (receipt !== undefined)
+            return receipt === request.pluginDefaultsPreimage
+              ? Promise.resolve(read(4))
+              : Promise.reject(new Error('preimage mismatch on replay'));
+          receipts.set(request.idempotencyKey, request.pluginDefaultsPreimage);
+          written.push(request.pluginDefaultsPreimage);
+          // The workspace reread after the committed write fails.
+          return failure === 'reread'
+            ? Promise.reject(new Error('workspace reread failed'))
+            : Promise.resolve(read(4));
+        },
+      } as never,
+      runs: {} as never,
+    });
+    const definition =
+      CORE_CATALOG_INSTRUCTION_DEFINITIONS['core.catalog.selection.update'];
+    session.instruction.mockImplementation(
+      async (
+        _operation: string,
+        params: { _meta: { idempotencyKey: string } },
+      ): Promise<unknown> => {
+        let result: unknown;
+        try {
+          result = await instructions['core.catalog.selection.update'](
+            params as never,
+            {
+              requestId: 'request',
+              caller: caller('local-desktop'),
+              metadata: { idempotencyKey: params._meta.idempotencyKey },
+              signal: new AbortController().signal,
+            },
+          );
+        } catch (error) {
+          throw new ClientError(
+            translateCanopyHandlerError(definition, error).payload,
+          );
+        }
+        // The client's own reading of the reply fails after the commit.
+        if (failure === 'reply')
+          throw toCanopyClientError(new TypeError('Invalid result.'));
+        return result;
+      },
+    );
+    const update = async (key: string): Promise<unknown> =>
+      route.daemonCatalogSelectionUpdate(
+        {
+          scope: { workspaceId: 'ws-9' },
+          expectedRevision: 3,
+          selectedItemIds: [],
+          _meta: { idempotencyKey: key },
+        },
+        context() as never,
+      );
+    const UNCODED_INTERNAL = {
+      payload: { kind: 'internal', retry: { kind: 'never' } },
+    };
+    // Any second preparation fails.
+    prepare.mockRejectedValue(new Error('preparation would fail now'));
+    for (const [key, preimage] of [
+      ['reply-unread', T05_PREIMAGE],
+      ['reread-failed', 'cd'.repeat(32)],
+    ] as const) {
+      failure = key === 'reply-unread' ? 'reply' : 'reread';
+      prepare.mockResolvedValueOnce(preimage);
+      const sent = written.length;
+      const error: unknown = await update(key).catch(
+        (caught: unknown) => caught,
+      );
+      expect(error).toMatchObject(UNCODED_INTERNAL);
+      expect((error as { payload: { code?: string } }).payload.code).toBe(
+        undefined,
+      );
+      expect(written.slice(sent)).toEqual([preimage]);
+      // The write committed: its retry replays that receipt with the
+      // original preimage and never prepares again.
+      failure = null;
+      await expect(update(key)).resolves.toMatchObject({ revision: 4 });
+      const sends = session.instruction.mock.calls.map(
+        (call: unknown[]) =>
+          (call[1] as { _meta: Record<string, unknown> })._meta
+            .pluginDefaultsPreimage,
+      );
+      expect(sends.slice(-2)).toEqual([preimage, preimage]);
+    }
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(written).toHaveLength(2);
+  });
+
+  it('keeps a preimage an overlapping send of its key left uncertain, and releases one every send of the key confirmed not written', async () => {
+    type Send = {
+      catalogUp: boolean;
+      writeLost?: boolean;
+      arrive?: () => void;
+      before?: Promise<void>;
+    };
+    const sends: Send[] = [];
+    const connects: Promise<void>[] = [];
+    let current: Send = { catalogUp: true };
+    const session: T05Session = {
+      signal: new AbortController().signal,
+      query: jest.fn(),
+      instruction: jest.fn(),
+    };
+    const { route, prepare, connectionsGet } = await routeWith({ session });
+    connectionsGet.mockImplementation(async () => {
+      await connects.shift();
+      return { client: session };
+    });
+    let prepared = 0;
+    prepare.mockImplementation(() =>
+      Promise.resolve((prepared += 1).toString(16).padStart(64, '0')),
+    );
+    const { CanopyClientError: ClientError } =
+      await import('@canopy/core-client');
+    const {
+      translateCanopyHandlerError,
+      CanopyOperationError: OperationError,
+    } = await import('@canopy/core-runtime');
+    const { createCoreCatalogHandlers } =
+      await import('@canopy/core-runtime/node/catalog');
+    const { CORE_CATALOG_INSTRUCTION_DEFINITIONS, emptyCatalogSelectionRefs } =
+      await import('@canopy/protocol/canopy-core');
+    const read = (revision: number): Record<string, unknown> => ({
+      revision,
+      selections: emptyCatalogSelectionRefs(),
+      tombstones: emptyCatalogSelectionRefs(),
+    });
+    const written: unknown[] = [];
+    const { instructions } = createCoreCatalogHandlers({
+      host: {
+        readSelection: () => Promise.resolve(read(3)),
+        snapshot: () =>
+          current.catalogUp
+            ? Promise.resolve({
+                entries: [],
+                refs: emptyCatalogSelectionRefs(),
+              })
+            : Promise.reject(new Error('catalog read failed')),
+        replaceWorkspaceSelection: (request: {
+          pluginDefaultsPreimage?: string;
+        }) => {
+          written.push(request.pluginDefaultsPreimage);
+          return current.writeLost
+            ? Promise.reject(
+                new OperationError({
+                  kind: 'unavailable',
+                  message: 'The connection was lost.',
+                  retry: { kind: 'same_request' },
+                }),
+              )
+            : Promise.resolve(read(4));
+        },
+      } as never,
+      runs: {} as never,
+    });
+    const definition =
+      CORE_CATALOG_INSTRUCTION_DEFINITIONS['core.catalog.selection.update'];
+    session.instruction.mockImplementation(
+      async (
+        _operation: string,
+        params: { _meta: { idempotencyKey: string } },
+      ): Promise<unknown> => {
+        const send = sends.shift() ?? { catalogUp: true };
+        send.arrive?.();
+        await send.before;
+        current = send;
+        try {
+          return await instructions['core.catalog.selection.update'](
+            params as never,
+            {
+              requestId: 'request',
+              caller: caller('local-desktop'),
+              metadata: { idempotencyKey: params._meta.idempotencyKey },
+              signal: new AbortController().signal,
+            },
+          );
+        } catch (error) {
+          throw new ClientError(
+            translateCanopyHandlerError(definition, error).payload,
+          );
+        }
+      },
+    );
+    const update = async (key: string): Promise<unknown> =>
+      route.daemonCatalogSelectionUpdate(
+        {
+          scope: { workspaceId: 'ws-4' },
+          expectedRevision: 3,
+          selectedItemIds: [],
+          _meta: { idempotencyKey: key },
+        },
+        context() as never,
+      );
+    const keyed = {
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    };
+    // A second send's connection lookup finishes at every point around the
+    // first send's confirmed refusal. Its write then goes uncertain, so its
+    // retry must send the very preimage that write carried.
+    for (let ticks = 0; ticks < 48; ticks += 1) {
+      let arrived!: () => void;
+      const opened = new Promise<void>((resolve) => {
+        arrived = resolve;
+      });
+      connects.push(
+        Promise.resolve(),
+        opened.then(async () => {
+          for (let tick = 0; tick < ticks; tick += 1) await Promise.resolve();
+        }),
+      );
+      sends.push(
+        { catalogUp: false, arrive: arrived },
+        { catalogUp: true, writeLost: true },
+      );
+      const key = `overlap-${ticks}`;
+      await Promise.all([
+        expect(update(key)).rejects.toMatchObject(keyed),
+        expect(update(key)).rejects.toMatchObject(keyed),
+      ]);
+      const uncertain = written.at(-1);
+      await expect(update(key)).resolves.toMatchObject({ revision: 4 });
+      expect(written.at(-1)).toBe(uncertain);
+    }
+    // Two sends of one key that both confirm not written settle it: more of
+    // them than main keeps preimages for never fill its cache.
+    for (let index = 0; index < 129; index += 1) {
+      let arrived!: () => void;
+      const second = new Promise<void>((resolve) => {
+        arrived = resolve;
+      });
+      sends.push(
+        { catalogUp: false, before: second },
+        { catalogUp: false, arrive: arrived },
+      );
+      const key = `refused-twice-${index}`;
+      await Promise.all([
+        expect(update(key)).rejects.toMatchObject(keyed),
+        expect(update(key)).rejects.toMatchObject(keyed),
+      ]);
+    }
+    const before = written.length;
+    await expect(update('after-refusals')).resolves.toMatchObject({
+      revision: 4,
+    });
+    expect(written).toHaveLength(before + 1);
+  });
+
+  it("answers the daemon's main facts request with a fixed failure when a piece cannot be read, and refuses other actions", async () => {
+    const { route, ownerHandler } = await routeWith({});
+    const host = await import('../core-catalog-host');
+    const facts = jest
+      .spyOn(host, 'readDesktopCatalogMainFacts')
+      .mockRejectedValue(new Error('/private/path/skills unreadable'));
+    route.registerDaemonCatalogOwnerHandler();
+    const handler = ownerHandler() as (envelope: {
+      request: Record<string, unknown>;
+    }) => Promise<{ result: Record<string, unknown> }>;
+    const failed = await handler({
+      request: {
+        action: 'owner.catalog.mainFacts',
+        snapshot: true,
+        accountConnections: false,
+        organization: null,
+      },
+    });
+    expect(failed.result).toEqual({
+      status: 'failure',
+      failureReason: null,
+      message: 'The catalog facts cannot be read right now.',
+      outputs: {},
+    });
+    expect(JSON.stringify(failed)).not.toContain('/private/path');
+    const other = await handler({
+      request: { action: 'owner.bots.share.read' },
+    });
+    expect(other.result).toMatchObject({ status: 'failure' });
+    expect(facts).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers the daemon's snapshot facts with the fixed failure, before any defaults write, when live authorization denies a listed Collection", async () => {
+    const { route, ownerHandler, dirty, reconcile, prepare } = await routeWith(
+      {},
+    );
+    const service = await import('../../services/plugin-catalog-service');
+    const plugins = await import('../../plugins/plugin-service');
+    const policy = await import('../../installed-items/installed-item-policy');
+    // The jest.mock module itself: `await import` hands back a copy, so the
+    // spies go on the object main's own lazy import reads.
+    const store = jest.requireMock<typeof CollectionStoreModule>(
+      '../../collections/collection-store',
+    );
+    jest.spyOn(service, 'readCatalogMainSnapshotRows').mockResolvedValue({
+      skills: [],
+      plugins: [],
+      accountMcpServers: [],
+    });
+    jest.spyOn(plugins, 'loadMarketplacesCacheOnly').mockResolvedValue({
+      success: true,
+      data: { marketplaces: [] },
+    } as never);
+    jest.spyOn(policy, 'readCodexDisabledPluginRefs').mockResolvedValue([]);
+    // Both Collections still have a local snapshot, so the index lists both.
+    jest.spyOn(store, 'readCollectionIndex').mockResolvedValue({
+      collections: [{ id: 'col-mine' }, { id: 'col-denied' }],
+    } as never);
+    const live = jest
+      .spyOn(store, 'readCollectionConfig')
+      .mockImplementation((id) =>
+        id === 'col-denied'
+          ? Promise.reject(new Error('Resource unavailable (access-removed)'))
+          : Promise.resolve({ collection: { id } } as never),
+      );
+    route.registerDaemonCatalogOwnerHandler();
+    const handler = ownerHandler() as (envelope: {
+      request: Record<string, unknown>;
+    }) => Promise<{ result: Record<string, unknown> }>;
+    const answer = await handler({
+      request: {
+        action: 'owner.catalog.mainFacts',
+        snapshot: true,
+        accountConnections: false,
+        organization: null,
+      },
+    });
+    // The daemon refuses the snapshot read and any defaults write on this
+    // answer, writing nothing (daemon.test.ts: 'refuses the whole read when
+    // main fails the facts').
+    expect(answer.result).toEqual({
+      status: 'failure',
+      failureReason: null,
+      message: 'The catalog facts cannot be read right now.',
+      outputs: {},
+    });
+    expect(JSON.stringify(answer)).not.toContain('col-');
+    expect(live).toHaveBeenCalledWith('col-denied');
+    // Main prepared no workspace defaults preimage and reconciled nothing.
+    expect(prepare).not.toHaveBeenCalled();
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(dirty).not.toHaveBeenCalled();
+  });
+
+  it('builds main facts strictly: an unreadable cache or organization layer throws, and the connections read may say none', async () => {
+    const host = await import('../core-catalog-host');
+    const service = await import('../../services/plugin-catalog-service');
+    const organizations =
+      await import('../../organization-capabilities/service');
+    const accounts = await import('../../mcp/account-catalog');
+    jest.spyOn(service, 'readCatalogMainSnapshotRows').mockResolvedValue({
+      skills: [],
+      plugins: [],
+      accountMcpServers: [],
+    });
+    await expect(
+      host.readDesktopCatalogMainFacts(
+        {
+          action: 'owner.catalog.mainFacts',
+          snapshot: true,
+          accountConnections: false,
+          organization: null,
+        },
+        {
+          loadMarketplacesCacheOnly: () =>
+            Promise.resolve({ success: false, error: 'unreadable' }),
+        },
+      ),
+    ).rejects.toThrow('The plugin cache cannot be read right now.');
+    jest
+      .spyOn(organizations, 'organizationLayerForWorkspace')
+      .mockRejectedValue(new Error('project access unavailable'));
+    await expect(
+      host.readDesktopCatalogMainFacts({
+        action: 'owner.catalog.mainFacts',
+        snapshot: false,
+        accountConnections: false,
+        organization: {
+          workspaceId: 'ws-1',
+          connectorScope: { kind: 'org-workspace', organizationId: 'org-1' },
+        },
+      }),
+    ).rejects.toThrow('project access unavailable');
+    jest
+      .spyOn(accounts, 'loadAccountMcpRefConnections')
+      .mockResolvedValue(null);
+    await expect(
+      host.readDesktopCatalogMainFacts({
+        action: 'owner.catalog.mainFacts',
+        snapshot: false,
+        accountConnections: true,
+        organization: null,
+      }),
+    ).resolves.toEqual({
+      kind: 'catalog.mainFacts',
+      accountConnections: null,
+    });
+    // While main owns chats: a read-only projection of the worktree's tabs,
+    // legacy bundle ids merged; a tabs file main can't read throws.
+    const chatRequest = {
+      action: 'owner.catalog.mainFacts' as const,
+      snapshot: false,
+      accountConnections: false,
+      organization: null,
+      chatTabs: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+    };
+    const readChatTabs = jest.fn(() =>
+      Promise.resolve({
+        tabs: [
+          {
+            id: 'chat-1',
+            title: 'not sent',
+            pluginSelections: {
+              collectionIds: [],
+              bundleIds: ['b-1'],
+              skillRefs: [],
+              pluginRefs: [{ marketplaceId: 'acme', pluginName: 'tools' }],
+            },
+            disabledGlobalPluginSelections: { collectionIds: ['c-2'] },
+            inheritedPluginDefaultsVersion: 1,
+          },
+          { id: 'chat-2' },
+        ],
+      } as never),
+    );
+    await expect(
+      host.readDesktopCatalogMainFacts(chatRequest, { readChatTabs }),
+    ).resolves.toEqual({
+      kind: 'catalog.mainFacts',
+      chatTabs: [
+        {
+          id: 'chat-1',
+          pluginSelections: {
+            collectionIds: ['b-1'],
+            skillRefs: [],
+            pluginRefs: [{ marketplaceId: 'acme', pluginName: 'tools' }],
+          },
+          disabledGlobalPluginSelections: { collectionIds: ['c-2'] },
+          inheritedPluginDefaultsVersion: 1,
+        },
+        { id: 'chat-2' },
+      ],
+    });
+    expect(readChatTabs).toHaveBeenCalledWith('ws-1', 'wt-1');
+    await expect(
+      host.readDesktopCatalogMainFacts(chatRequest, {
+        readChatTabs: () => Promise.reject(new Error('tabs unreadable')),
+      }),
+    ).rejects.toThrow('tabs unreadable');
+  });
+
+  it("sends main's Collection allow-list and Codex-disabled plugins with the snapshot facts, and throws when either can't be read", async () => {
+    const host = await import('../core-catalog-host');
+    const service = await import('../../services/plugin-catalog-service');
+    const policy = await import('../../installed-items/installed-item-policy');
+    jest.spyOn(service, 'readCatalogMainSnapshotRows').mockResolvedValue({
+      skills: [],
+      plugins: [],
+      accountMcpServers: [],
+    });
+    // The jest.mock module itself: `await import` hands back a copy, so the
+    // spies go on the object main's own lazy import reads.
+    const store = jest.requireMock<typeof CollectionStoreModule>(
+      '../../collections/collection-store',
+    );
+    // The index main's own resource-context filter returns: only its ids.
+    const index = jest
+      .fn<Promise<{ collections: { id: string }[] }>, []>()
+      .mockResolvedValue({ collections: [{ id: 'col-mine' }] });
+    // Each listed id still goes through the live authorization read
+    // (readCollectionConfig runs assertInstalledResourceContext): a denial
+    // throws, a Collection that is gone reads null.
+    const denial = new Error('Resource unavailable (access-removed)');
+    const live = jest
+      .spyOn(store, 'readCollectionConfig')
+      .mockImplementation((id) =>
+        id === 'col-denied'
+          ? Promise.reject(denial)
+          : Promise.resolve(
+              id === 'col-gone'
+                ? null
+                : ({ collection: { id } } as unknown as Awaited<
+                    ReturnType<typeof store.readCollectionConfig>
+                  >),
+            ),
+      );
+    const cacheOnly = {
+      loadMarketplacesCacheOnly: (): Promise<never> =>
+        Promise.resolve({ success: true, data: { marketplaces: [] } } as never),
+      readCollectionIndex: index,
+    };
+    const request = {
+      action: 'owner.catalog.mainFacts' as const,
+      snapshot: true,
+      accountConnections: false,
+      organization: null,
+    };
+    const codex = jest
+      .spyOn(policy, 'readCodexDisabledPluginRefs')
+      .mockResolvedValue([{ marketplaceId: 'acme', pluginName: 'tools' }]);
+    await expect(
+      host.readDesktopCatalogMainFacts(request, cacheOnly),
+    ).resolves.toMatchObject({
+      snapshot: {
+        allowedCollectionIds: ['col-mine'],
+        codexDisabledPluginRefs: [
+          { marketplaceId: 'acme', pluginName: 'tools' },
+        ],
+      },
+    });
+    expect(live).toHaveBeenCalledWith('col-mine');
+    // A Collection whose config is gone since the index read is left out.
+    index.mockResolvedValueOnce({
+      collections: [{ id: 'col-mine' }, { id: 'col-gone' }],
+    });
+    await expect(
+      host.readDesktopCatalogMainFacts(request, cacheOnly),
+    ).resolves.toMatchObject({
+      snapshot: { allowedCollectionIds: ['col-mine'] },
+    });
+    // Live authorization denies one listed Collection that still has a local
+    // snapshot: the whole read is refused, never a shorter allow-list.
+    live.mockClear();
+    index.mockResolvedValueOnce({
+      collections: [{ id: 'col-mine' }, { id: 'col-denied' }],
+    });
+    await expect(
+      host.readDesktopCatalogMainFacts(request, cacheOnly),
+    ).rejects.toBe(denial);
+    expect(live.mock.calls.map(([id]) => id).sort()).toEqual([
+      'col-denied',
+      'col-mine',
+    ]);
+    // No Codex marketplace, or no Codex: none disabled by Codex.
+    codex.mockResolvedValueOnce(null);
+    await expect(
+      host.readDesktopCatalogMainFacts(request, cacheOnly),
+    ).resolves.toMatchObject({ snapshot: { codexDisabledPluginRefs: [] } });
+    // Workspace context unavailable: the answer fails, never unfiltered.
+    index.mockRejectedValueOnce(new Error('workspace context unavailable'));
+    await expect(
+      host.readDesktopCatalogMainFacts(request, cacheOnly),
+    ).rejects.toThrow('workspace context unavailable');
+    // Codex's plugin state unreadable: the answer fails.
+    codex.mockRejectedValueOnce(
+      new Error('Codex installed plugin state is unavailable.'),
+    );
+    await expect(
+      host.readDesktopCatalogMainFacts(request, cacheOnly),
+    ).rejects.toThrow('Codex installed plugin state is unavailable.');
+  });
+
+  it('reads the account rows strictly for the daemon snapshot: an error, a late answer or an unreadable credential store throws, signed out is none', async () => {
+    const service = await import('../../services/plugin-catalog-service');
+    const skills = await import('../../skills/skill-service');
+    const contexts = await import('../../skills/skill-install-context');
+    const plugins = await import('../../plugins/plugin-service');
+    const paths = await import('../../lib/paths');
+    const accounts = await import('../../mcp/account-catalog');
+    const connections = await import('../../canopy-cloud/mcp-connections');
+    const cloud = await import('../../canopy-cloud/client');
+    jest
+      .spyOn(skills, 'loadSkills')
+      .mockReturnValue({ success: true, data: [] });
+    jest
+      .spyOn(contexts, 'filterStoredSkillContexts')
+      .mockImplementation((value) => Promise.resolve(value));
+    jest.spyOn(plugins, 'loadMarketplacesCacheOnly').mockResolvedValue({
+      success: true,
+      data: { marketplaces: [] },
+    } as never);
+    jest
+      .spyOn(paths, 'getMcpServersIndexFilePath')
+      .mockReturnValue('/nonexistent/t05/mcp-servers/index.json');
+    jest
+      .spyOn(accounts, 'accountMcpConnectionsAvailable')
+      .mockReturnValue(true);
+    const list = jest.spyOn(connections, 'listAccountMcpConnections');
+
+    list.mockRejectedValueOnce(
+      new cloud.CanopyCloudClientError('network-error', 'offline'),
+    );
+    await expect(service.readCatalogMainSnapshotRows()).rejects.toThrow(
+      'offline',
+    );
+    list.mockImplementationOnce(() => new Promise(() => undefined));
+    await expect(
+      service.readCatalogMainSnapshotRows({ accountWaitMs: 10 }),
+    ).rejects.toThrow('The account MCP connections did not answer.');
+    list.mockRejectedValueOnce(
+      new cloud.CanopyCloudClientError('missing-api-key', 'Sign in'),
+    );
+    await expect(service.readCatalogMainSnapshotRows()).resolves.toEqual({
+      skills: [],
+      plugins: [],
+      accountMcpServers: [],
+    });
+
+    // A credential store that can't be read is not a sign-out: the lenient
+    // read collapses it to `missing-api-key`, the strict one keeps the
+    // storage error, so the snapshot facts (and the daemon's read and any
+    // selection write behind them) are refused, never empty account rows.
+    list.mockRestore();
+    const store = await import('../../lib/canopy-cloud-account-store');
+    const { CanopyCloudConfigError } =
+      await import('../../canopy-cloud/config');
+    const storageFailure = new Error('secure storage is locked');
+    const credentials = jest
+      .spyOn(store, 'getCanopyCloudCredentials')
+      .mockImplementation((options) =>
+        Promise.reject(
+          options?.preserveAccountReadErrors
+            ? storageFailure
+            : new CanopyCloudConfigError('api-key-required', 'Sign in'),
+        ),
+      );
+    await expect(connections.listAccountMcpConnections()).rejects.toMatchObject(
+      { code: 'missing-api-key' },
+    );
+    await expect(service.readCatalogMainSnapshotRows()).rejects.toBe(
+      storageFailure,
+    );
+    const host = await import('../core-catalog-host');
+    await expect(
+      host.readDesktopCatalogMainFacts({
+        action: 'owner.catalog.mainFacts',
+        snapshot: true,
+        accountConnections: false,
+        organization: null,
+      }),
+    ).rejects.toBe(storageFailure);
+    expect(credentials).toHaveBeenCalledWith({
+      preserveAccountReadErrors: true,
+    });
+  });
+
+  it('keeps lenient device-inventory fallback and strict fail-closed error separate when a lenient caller overlaps an in-flight strict read', async () => {
+    const service = await import('../../services/plugin-catalog-service');
+    const skills = await import('../../skills/skill-service');
+    const contexts = await import('../../skills/skill-install-context');
+    const plugins = await import('../../plugins/plugin-service');
+    const paths = await import('../../lib/paths');
+    const accounts = await import('../../mcp/account-catalog');
+    const connections = await import('../../canopy-cloud/mcp-connections');
+    const cloud = await import('../../canopy-cloud/client');
+    const store = await import('../../lib/canopy-cloud-account-store');
+    const { CanopyCloudConfigError } =
+      await import('../../canopy-cloud/config');
+
+    jest
+      .spyOn(skills, 'loadSkills')
+      .mockReturnValue({ success: true, data: [] });
+    jest
+      .spyOn(contexts, 'filterStoredSkillContexts')
+      .mockImplementation((value) => Promise.resolve(value));
+    jest.spyOn(plugins, 'loadMarketplacesCacheOnly').mockResolvedValue({
+      success: true,
+      data: { marketplaces: [] },
+    } as never);
+    jest
+      .spyOn(paths, 'getMcpServersIndexFilePath')
+      .mockReturnValue('/nonexistent/t05/mcp-servers/index.json');
+    jest
+      .spyOn(accounts, 'accountMcpConnectionsAvailable')
+      .mockReturnValue(true);
+    jest
+      .spyOn(cloud, 'assertCanopyCloudCapability')
+      .mockResolvedValue(undefined);
+
+    const storageFailure = new Error('secure storage locked on revalidation');
+    const validCredentials = {
+      baseUrl: 'https://cloud.example',
+      apiKey: 'token-1',
+      capabilities: ['mcp-connections-v1'],
+      memorySearchOrganizationExternalIds: [],
+    };
+    let credentialReads = 0;
+    jest
+      .spyOn(store, 'getCanopyCloudCredentials')
+      .mockImplementation((options) => {
+        credentialReads += 1;
+        // First two reads are the strict and lenient callers' initial checks;
+        // subsequent revalidation reads observe the locked credential store.
+        if (credentialReads <= 2) return Promise.resolve(validCredentials);
+        return Promise.reject(
+          options?.preserveAccountReadErrors
+            ? storageFailure
+            : new CanopyCloudConfigError('api-key-required', 'Sign in'),
+        );
+      });
+
+    let resolveCloudList: ((value: unknown) => void) | undefined;
+    const cloudList = new Promise<unknown>((resolve) => {
+      resolveCloudList = resolve;
+    });
+    let markStrictInFlight: (() => void) | undefined;
+    const strictInFlight = new Promise<void>((resolve) => {
+      markStrictInFlight = resolve;
+    });
+    jest.spyOn(cloud, 'requestCanopyCloudJson').mockImplementation(() => {
+      markStrictInFlight?.();
+      return cloudList;
+    });
+
+    const deviceIndex = {
+      version: 1 as const,
+      servers: [
+        {
+          id: 'device-server-1',
+          name: 'Device Server',
+          description: 'Local device MCP server',
+          type: 'command' as const,
+          configs: [],
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    };
+
+    try {
+      connections.invalidateAccountMcpConnections();
+      const strictRead = service.readCatalogMainSnapshotRows();
+      await strictInFlight;
+
+      const lenientRead = accounts.withAccountMcpInventory(deviceIndex);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      resolveCloudList?.({ connections: [] });
+
+      await Promise.all([
+        expect(strictRead).rejects.toBe(storageFailure),
+        expect(lenientRead).resolves.toEqual({
+          ...deviceIndex,
+          accountConnectionsAvailable: false,
+          accountConnectionsUnavailableReason: 'sign-in-required',
+        }),
+      ]);
+    } finally {
+      connections.invalidateAccountMcpConnections();
     }
   });
 });
@@ -8289,6 +13033,10 @@ describe('plugin catalog and component reads fail closed for local windows (CAN-
         jest.dontMock('@canopy/ui-shared/components');
         restoreDomGlobals();
         Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+        // A closed jsdom window outlives the case; drop the closures that
+        // reach this case's scope and its module registry.
+        for (const key of ['plugins', 'appErrors', 'api'])
+          Reflect.deleteProperty(dom.window, key);
         dom.window.close();
       }
     },
@@ -8747,6 +13495,12 @@ describe('CAN-9910 s20v2 archived execution reads (main gate)', () => {
     if (previousDataDir === undefined) delete process.env['CANOPY_DATA_DIR'];
     else process.env['CANOPY_DATA_DIR'] = previousDataDir;
     rmSync(dataDir, { recursive: true, force: true });
+    // Release the case's module registry (~450 MB) before the next one loads.
+    handlers = undefined as never;
+    route = undefined as never;
+    daemonModule = undefined as never;
+    markUnreachable = undefined as never;
+    ClientError = undefined as never;
   });
 
   it('answers all four reads from the daemon with the paths the renderer always got', async () => {
@@ -9527,6 +14281,10 @@ describe('CAN-9910 s20v2 archived execution reads (main gate)', () => {
       } finally {
         await act(() => Promise.resolve(root.unmount()));
         jest.useRealTimers();
+        // A closed jsdom window outlives the case. Its api and appErrors
+        // closures reach this case's scope and so its module registry.
+        Reflect.deleteProperty(dom.window, 'api');
+        Reflect.deleteProperty(dom.window, 'appErrors');
         dom.window.close();
         restoreDomGlobals();
         await drain(held, pending);
@@ -9913,8 +14671,14 @@ import type * as EffectiveInstructions from '@canopy/core-runtime/node/workspace
 describe('worktree effective overrides parity, desktop and daemon (CAN-9912)', () => {
   type Params = EffectiveProtocol.CoreWorktreeEffectiveGetParams;
   type Result = EffectiveProtocol.CoreWorktreeEffectiveGetResult;
-  const { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync } =
-    jest.requireActual<typeof EffectiveNodeFs>('node:fs');
+  const {
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    realpathSync,
+    renameSync,
+  } = jest.requireActual<typeof EffectiveNodeFs>('node:fs');
   const { tmpdir } = jest.requireActual<typeof EffectiveNodeOs>('node:os');
   const { resolveWorktreeEffectiveFor } = jest.requireActual<
     typeof EffectiveSidebarItems
@@ -10157,13 +14921,20 @@ describe('worktree effective overrides parity, desktop and daemon (CAN-9912)', (
     return daemon;
   }
 
+  // The cases add their projects to the data root's index. Earlier cases in
+  // this file need not leave one behind, so start from an empty index then
+  // and remove it again afterwards.
+  let indexSeeded = false;
   beforeEach(() => {
+    indexSeeded = !existsSync(indexPath());
+    if (indexSeeded) replaceFile(indexPath(), { version: 1, workspaces: [] });
     indexBackup = readFileSync(indexPath(), 'utf8');
     source = realpathSync(mkdtempSync(join(tmpdir(), 'can9912-effget-')));
   });
   afterEach(() => {
     jest.restoreAllMocks();
-    replaceFile(indexPath(), indexBackup);
+    if (indexSeeded) rmSync(indexPath(), { force: true });
+    else replaceFile(indexPath(), indexBackup);
     rmSync(source, { recursive: true, force: true });
     for (const dir of touched.splice(0))
       rmSync(dir, { recursive: true, force: true });
@@ -12115,5 +16886,341 @@ describe('I1 installExternal on core-daemon: main fence and post-effects (CAN-99
   });
 });
 
+/*
+ * CAN-9911 I3: main sends the catalog install alias to core-daemon under a
+ * key derived from the caller's, so a daemon decline never replays into
+ * main's own run of that key; identical installs in flight collapse as the
+ * Portal install does; main keeps the companion release, the inventory
+ * refresh and the Portal row, after a routed success only.
+ */
+describe('I3 catalog install alias on core-daemon: main fallback and Portal presentation (CAN-9911)', () => {
+  it('fences, sends a derived key once for identical installs, and runs the Portal effects only after a routed success', async () => {
+    const writeRoute = await import('../../lib/daemon-plugin-write-route');
+    const harness = await import('../../plugins/harness-install-runtime');
+    const inventory = await import('../../plugins/invocable-inventory-service');
+    const portal = await import('../../services/plugin-catalog-service');
+    const results = await import('../catalog-remote-control-results');
+    const { withDaemonCatalogPluginInstall } =
+      await import('../daemon-catalog-plugin-install-route');
+    const { harnessInstallItemKey } = await import('@canopy/protocol/plugins');
+    const TARGET = {
+      entryId: 'plugin:ext-market/hello',
+      marketplaceId: 'ext-market',
+      pluginName: 'hello',
+      install: 'external',
+    } as const;
+    const key = harnessInstallItemKey({
+      kind: 'plugin',
+      marketplaceId: 'ext-market',
+      pluginName: 'hello',
+    });
+    const installed = {
+      entryId: TARGET.entryId,
+      providers: ['claude'],
+      installedProviders: ['claude'],
+      failedProviders: [],
+    };
+    const row = { plugin: { name: 'hello' } };
+    const context = {
+      requestId: 'i3',
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-web-contents:7',
+        authorityId: 'local',
+        interfaceKind: 'desktop',
+        grants: ['core.catalog.write'],
+      },
+      metadata: {},
+      signal: new AbortController().signal,
+    } as unknown as CanopyHandlerContext;
+    const params = (
+      idempotencyKey: string,
+    ): {
+      entryId: string;
+      providers: ['claude'];
+      _meta: { idempotencyKey: string };
+    } => ({
+      entryId: TARGET.entryId,
+      providers: ['claude'],
+      _meta: { idempotencyKey },
+    });
+
+    const steps: string[] = [];
+    const sent: { idempotencyKey?: string; entryId: string }[] = [];
+    let routed = true;
+    let open!: () => void;
+    let gate = Promise.resolve();
+    const spies = [
+      jest
+        .spyOn(writeRoute.daemonPluginWriteRoute, 'catalogInstall')
+        .mockImplementation((async (
+          request: { idempotencyKey?: string; entryId: string },
+          inProcess: () => Promise<unknown>,
+        ) => {
+          sent.push(request);
+          steps.push(
+            `send generation=${harness.directPluginAddGeneration(key)}`,
+          );
+          await gate;
+          return routed
+            ? { routed: true, result: installed }
+            : { routed: false, result: await inProcess() };
+        }) as never),
+      jest
+        .spyOn(harness, 'releasePluginCompanionLinks')
+        .mockImplementation((item) => {
+          steps.push(`release ${harnessInstallItemKey(item)}`);
+          return Promise.resolve();
+        }),
+      jest
+        .spyOn(inventory, 'refreshInvocableInventoryAfterMutation')
+        .mockImplementation((reason) => {
+          steps.push(`inventory ${reason}`);
+        }),
+      jest
+        .spyOn(portal, 'remoteControlPluginRow')
+        .mockImplementation(() => Promise.resolve(row as never)),
+    ];
+    try {
+      const inProcess = jest.fn(() => Promise.resolve(installed));
+      const handler = withDaemonCatalogPluginInstall(inProcess as never, {
+        find: () => Promise.resolve(TARGET),
+      });
+      const before = harness.directPluginAddGeneration(key);
+
+      gate = new Promise<void>((resolve) => (open = resolve));
+      const first = results.captureCatalogRemoteControlResult(async () =>
+        handler(params('k1') as never, context),
+      );
+      const second = results.captureCatalogRemoteControlResult(async () =>
+        handler(params('k2') as never, context),
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      open();
+      for (const outcome of await Promise.all([first, second])) {
+        expect(outcome.result).toEqual(installed);
+        expect(outcome.portal).toEqual(row);
+      }
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        entryId: TARGET.entryId,
+        providers: ['claude'],
+      });
+      const derived = sent[0].idempotencyKey;
+      expect(derived).toEqual(expect.any(String));
+      expect(derived).not.toBe('k1');
+      expect(steps).toEqual([
+        `send generation=${before + 1}`,
+        'inventory core.catalog.plugin.install',
+        `release ${key}`,
+      ]);
+      expect(inProcess).not.toHaveBeenCalled();
+
+      // The same caller key derives the same daemon key (a retry joins it).
+      await handler(params('k1'), context);
+      expect(sent[1].idempotencyKey).toBe(derived);
+
+      // A decline runs main's own handler with the caller's own key and
+      // nothing main owns afterwards.
+      steps.length = 0;
+      routed = false;
+      await expect(handler(params('k3') as never, context)).resolves.toEqual(
+        installed,
+      );
+      expect(inProcess).toHaveBeenCalledWith(params('k3'), context);
+      expect(steps).toEqual([expect.stringMatching(/^send generation=/)]);
+
+      // An entry main's catalog doesn't list stays in process, unsent.
+      const count = sent.length;
+      const unknown = withDaemonCatalogPluginInstall(inProcess as never, {
+        find: () => Promise.resolve(null),
+      });
+      await unknown(params('k4'), context);
+      expect(sent).toHaveLength(count);
+      expect(inProcess).toHaveBeenLastCalledWith(params('k4'), context);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+});
+
 // CAN-9909 PR A: Electron main's PID records on core-daemon.
 registerDaemonProcessPidsRouteSuite();
+
+// CAN-9911 S-E3a: a plugin published without a package is served only by
+// core-daemon, under the catalog-selection route's one session (its
+// core.catalog.write grant and peer marker, unchanged) and a key scoped to the
+// original caller. A skill, a plugin with a package and a collection stay in
+// process; a daemon that can't be reached is unavailable, never in process.
+describe('plugin publish route on the catalog selection session (CAN-9911 S-E3a)', () => {
+  type Session = {
+    signal: AbortSignal;
+    query: jest.Mock;
+    instruction: jest.Mock;
+  };
+  const PUBLISHED = {
+    publicationId: 'mkt-1',
+    remoteEntryId: 'plugin:marketplace:mkt-1/tools',
+    revision: 'rev-1',
+  };
+  const request = (
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> => ({
+    entryId: 'plugin:acme/tools',
+    kind: 'plugin',
+    expectedRevision: 7,
+    visibility: 'private',
+    teamId: null,
+    organizationId: null,
+    _meta: { idempotencyKey: 'publish-key-1' },
+    ...extra,
+  });
+  const publishContext = {
+    caller: {
+      principalId: 'renderer-user',
+      clientInstanceId: 'renderer',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop',
+      grants: ['core.catalog.read', 'core.catalog.write'],
+    } satisfies CanopyCallerDescriptor,
+  };
+
+  async function publishRoute(options: { reachable?: boolean } = {}): Promise<{
+    publish: (params: Record<string, unknown>) => Promise<unknown>;
+    inProcess: jest.Mock;
+    session: Session;
+    connectionsGet: jest.Mock;
+    key: (principalId: string, key: string) => string;
+  }> {
+    const access = await import('../electron-daemon-access');
+    const healthModule = await import('../electron-daemon-health');
+    const owner = await import('../../pipelines/daemon-pipeline-owner');
+    const paths = await import('../../lib/paths');
+    const curated = await import('../../lib/daemon-mcp-curated-route');
+    const route = await import('../../lib/daemon-catalog-selection-route');
+    const session: Session = {
+      signal: new AbortController().signal,
+      query: jest.fn(),
+      instruction: jest.fn(() => Promise.resolve(PUBLISHED)),
+    };
+    const connectionsGet = jest.fn(() => Promise.resolve({ client: session }));
+    jest.spyOn(curated, 'daemonHostPlatform').mockReturnValue('win32');
+    jest.spyOn(healthModule, 'getElectronDaemonHealth').mockReturnValue({
+      isLatched: (): boolean => false,
+      noteFallback: jest.fn(),
+      setConsumerEnabled: jest.fn(),
+    } as unknown as ReturnType<typeof healthModule.getElectronDaemonHealth>);
+    jest
+      .spyOn(access, 'getElectronDaemonFilesContext')
+      .mockImplementation(() =>
+        options.reachable === false
+          ? Promise.reject(new Error('no daemon host'))
+          : Promise.resolve({
+              authorityId: 'local-desktop',
+              canonicalDataRoot: '/data',
+            }),
+      );
+    jest.spyOn(access, 'getElectronDaemonConnections').mockReturnValue({
+      get: connectionsGet,
+    } as unknown as ReturnType<typeof access.getElectronDaemonConnections>);
+    jest
+      .spyOn(owner, 'ensureDaemonPipelineOwnerSettlement')
+      .mockResolvedValue(undefined);
+    jest
+      .spyOn(owner, 'setDaemonPipelineOwnerScopeHandler')
+      .mockImplementation(() => undefined);
+    jest.spyOn(paths, 'isSameDataRoot').mockResolvedValue(true);
+    jest.spyOn(paths, 'getDataDir').mockReturnValue('/data');
+    const inProcess = jest.fn(() => Promise.resolve({ inProcess: true }));
+    const handler = route.withDaemonPluginPublish(inProcess as never);
+    return {
+      publish: async (params) =>
+        handler(params as never, publishContext as never),
+      inProcess,
+      session,
+      connectionsGet,
+      key: route.daemonCatalogSelectionKey,
+    };
+  }
+
+  beforeEach(() => {
+    jest.resetModules();
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('sends a plugin without a package to the daemon under the catalog-selection session, keyed per caller', async () => {
+    const t = await publishRoute();
+    await expect(t.publish(request())).resolves.toEqual(PUBLISHED);
+    expect(t.inProcess).not.toHaveBeenCalled();
+    const [sessionCaller] = t.connectionsGet.mock.calls[0] as [
+      CanopyCallerDescriptor,
+    ];
+    expect(sessionCaller.clientInstanceId).toBe(
+      'electron-main:catalog-selection',
+    );
+    expect(sessionCaller.grants).toEqual([
+      'core.catalog.read',
+      'core.catalog.write',
+      'core.catalog.selection.peer',
+      'core.workspace.plugins.write',
+    ]);
+    expect(t.session.instruction).toHaveBeenCalledWith(
+      'core.catalog.entry.publish',
+      request({
+        _meta: {
+          idempotencyKey: t.key('renderer-user', 'publish-key-1'),
+        },
+      }),
+    );
+  });
+
+  it('keeps a skill, a plugin with a package and a collection in process without a session', async () => {
+    const t = await publishRoute();
+    for (const params of [
+      request({ kind: 'skill' }),
+      request({
+        package: {
+          analysisId: 'analysis-1',
+          selectedOptionalResourceIds: [],
+          keepInStep: false,
+        },
+      }),
+      request({ kind: 'collection' }),
+    ])
+      await expect(t.publish(params)).resolves.toEqual({ inProcess: true });
+    expect(t.inProcess).toHaveBeenCalledTimes(3);
+    expect(t.connectionsGet).not.toHaveBeenCalled();
+  });
+
+  it('answers unavailable, never in process, when the daemon cannot be reached', async () => {
+    const t = await publishRoute({ reachable: false });
+    await expect(t.publish(request())).rejects.toMatchObject({
+      payload: { kind: 'unavailable' },
+    });
+    expect(t.inProcess).not.toHaveBeenCalled();
+    expect(t.connectionsGet).not.toHaveBeenCalled();
+  });
+
+  it("passes the daemon's own refusal through", async () => {
+    const t = await publishRoute();
+    t.session.instruction.mockImplementation(() =>
+      Promise.reject(
+        new CanopyClientError({
+          kind: 'failed_precondition',
+          code: 'core.catalog.accountMismatch',
+          message: 'Another account.',
+          retry: { kind: 'never' },
+        }),
+      ),
+    );
+    await expect(t.publish(request())).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.catalog.accountMismatch',
+      },
+    });
+    expect(t.inProcess).not.toHaveBeenCalled();
+  });
+});

@@ -173,7 +173,7 @@ export function AutomationReadDetail({
                   </p>
                 ) : (
                   <p className="text-s fg-secondary">
-                    No summary for this automation yet.
+                    No summary for this workflow yet.
                   </p>
                 ))}
             </ComponentSection>

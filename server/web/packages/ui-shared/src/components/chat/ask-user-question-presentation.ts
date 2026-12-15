@@ -9,6 +9,7 @@ import {
   isCodexAskUserToolUseId,
   type AnsweredQuestionDisplay,
 } from './AskUserQuestionCard';
+import { redactToolCallInputText } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import { parseAskUserQuestionAnswers } from './ask-user-question-answers';
 import type { ToolCallResult } from './ToolCallCard';
 
@@ -32,9 +33,17 @@ export interface AskUserQuestionBlockIdentity {
   requireExactToolUseId: boolean;
 }
 
+/**
+ * A block's texts come from its stored input, where credentials are masked
+ * (CAN-9834); a record's are raw. Both compare in the masked form.
+ */
 function sameTexts(left: readonly string[], right: readonly string[]): boolean {
   return (
-    left.length === right.length && left.every((text, i) => text === right[i])
+    left.length === right.length &&
+    left.every(
+      (text, i) =>
+        redactToolCallInputText(text) === redactToolCallInputText(right[i]),
+    )
   );
 }
 

@@ -1,6 +1,8 @@
 // ---------------------------------------------------------------------------
-// The first-party OAuth client rows messaging channel connections hang off
-// (CAN-7606 for Slack, CAN-9005 for the channel-table channels).
+// The first-party OAuth client rows channel link connections hang off
+// (CAN-7606 for Slack, CAN-9005 for the channel-table channels, CAN-10227 for
+// a member's Linear account link, which is not a messaging channel: only
+// `isHostedMessagingFirstPartyClient` decides that).
 //
 // Each channel's link owns one agent connection whose client is the
 // channel's own FIRST_PARTY row (`canopy:slack`, `canopy:telegram`). No one
@@ -19,31 +21,32 @@ import type { HostedFirstPartyClient } from '@canopy/protocol/remote-control';
 import { OAuthClientKind } from '../../../generated/client';
 import type { OAuthDb } from '@/lib/oauth-server/contract';
 
-/** Each messaging channel's first-party OAuth client id and display name. */
-export const MESSAGING_FIRST_PARTY_CLIENTS = {
+/** Each link channel's first-party OAuth client id and display name. */
+export const CHANNEL_LINK_FIRST_PARTY_CLIENTS = {
   slack: { clientId: 'canopy:slack', name: 'Slack' },
   telegram: { clientId: 'canopy:telegram', name: 'Telegram' },
+  linear: { clientId: 'canopy:linear', name: 'Linear' },
 } as const satisfies Partial<
   Record<HostedFirstPartyClient, { clientId: string; name: string }>
 >;
 
-export type MessagingFirstPartyChannel =
-  keyof typeof MESSAGING_FIRST_PARTY_CLIENTS;
+export type ChannelLinkFirstPartyChannel =
+  keyof typeof CHANNEL_LINK_FIRST_PARTY_CLIENTS;
 
 function isFirstPartyChannel(
   value: string,
-): value is MessagingFirstPartyChannel {
-  return Object.hasOwn(MESSAGING_FIRST_PARTY_CLIENTS, value);
+): value is ChannelLinkFirstPartyChannel {
+  return Object.hasOwn(CHANNEL_LINK_FIRST_PARTY_CLIENTS, value);
 }
 
 /** The channel whose first-party client this row is, or null. */
-export function messagingFirstPartyChannelOf(client: {
+export function channelLinkFirstPartyChannelOf(client: {
   readonly clientId: string;
   readonly kind: OAuthClientKind;
-}): MessagingFirstPartyChannel | null {
+}): ChannelLinkFirstPartyChannel | null {
   if (client.kind !== OAuthClientKind.FIRST_PARTY) return null;
   for (const [channel, entry] of Object.entries(
-    MESSAGING_FIRST_PARTY_CLIENTS,
+    CHANNEL_LINK_FIRST_PARTY_CLIENTS,
   )) {
     if (entry.clientId === client.clientId && isFirstPartyChannel(channel))
       return channel;
@@ -56,11 +59,11 @@ export function messagingFirstPartyChannelOf(client: {
  * transaction: an insert that ignores a conflict, so two first-ever links
  * can't collide and an operator's `isEnabled = false` is never undone.
  */
-export async function ensureMessagingFirstPartyClient(
+export async function ensureChannelLinkFirstPartyClient(
   db: OAuthDb,
-  channel: MessagingFirstPartyChannel,
+  channel: ChannelLinkFirstPartyChannel,
 ): Promise<void> {
-  const entry = MESSAGING_FIRST_PARTY_CLIENTS[channel];
+  const entry = CHANNEL_LINK_FIRST_PARTY_CLIENTS[channel];
   await db.oAuthClient.createMany({
     data: [
       {

@@ -1,10 +1,15 @@
 'use client';
 
 import type { JSX, ReactNode } from 'react';
-import { Badge, Dot, type BadgeTone } from '../../primitives/Badge';
+import { Dot } from '../../primitives/Badge';
+import { StatusGlyph } from '../../primitives/StatusGlyph';
+import type { StatusGlyphState } from '../../lib/status-glyph';
 import { Button } from '../../primitives/Button';
-import { Fact, FactList } from '../../primitives/FactList';
-import { Surface } from '../../primitives/Surface';
+import {
+  TranscriptCard,
+  TranscriptCardHeader,
+  TranscriptCardHeading,
+} from '../chat/TranscriptCard';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 
 /**
@@ -36,40 +41,84 @@ const STATUS_LABEL: Record<WorkCardStatus, string> = {
   queued: 'Queued',
 };
 
-const STATUS_TONE: Record<WorkCardStatus, BadgeTone> = {
-  working: 'info',
-  waiting: 'neutral',
-  replied: 'neutral',
-  done: 'success',
-  'needs-you': 'warning',
-  failed: 'danger',
-  started: 'neutral',
-  queued: 'neutral',
-};
+/**
+ * The one glyph per state (docs/design/markers.md): a reply not yet read is
+ * `ready`, a read one `done`. Needs you is drawn as the attention dot instead.
+ */
+function statusGlyphState(
+  status: WorkCardStatus,
+  unread: boolean,
+): StatusGlyphState {
+  switch (status) {
+    case 'working':
+    case 'waiting':
+      return 'running';
+    case 'replied':
+      return unread ? 'ready' : 'done';
+    case 'done':
+      return 'done';
+    case 'needs-you':
+      return 'needs-you';
+    case 'failed':
+      return 'failed';
+    case 'started':
+    case 'queued':
+      return 'queued';
+  }
+}
+
+/**
+ * Where the work stands, never a Badge: the word, then a 14px indicator at
+ * its right, flush against the Open button, so the indicators of stacked
+ * cards line up in one column whatever the word's length (the named
+ * deviation from name-after-glyph in docs/design/markers.md). Needs you is the
+ * orange attention dot, the size of the blue unread one.
+ */
+function WorkCardStatusBlock({
+  status,
+  label,
+  unread,
+}: {
+  readonly status: WorkCardStatus;
+  readonly label: string;
+  readonly unread: boolean;
+}): JSX.Element {
+  return (
+    <span className="flex shrink-0 items-center gap-2.5 text-xs font-medium fg-secondary">
+      <span className="whitespace-nowrap">{label}</span>
+      <span className="flex size-3.5 items-center justify-center">
+        {status === 'needs-you' ? (
+          <Dot tone="attention" />
+        ) : (
+          <StatusGlyph
+            state={statusGlyphState(status, unread)}
+            size={14}
+            spinnerSize={12}
+            {...(status === 'replied' && unread ? { label: 'Unread' } : {})}
+          />
+        )}
+      </span>
+    </span>
+  );
+}
 
 export interface WorkCardRow {
   readonly label: string;
   readonly value: string;
-  /** A branch, an id or a path. */
-  readonly mono?: boolean;
 }
 
 export interface WorkCardProps {
-  /** The 14px kind glyph. */
+  /** The kind glyph, drawn at 16px in the card's tile. */
   readonly icon: ReactNode;
   /** "Task", "Worktree", "Workflow run", or a project's name. */
   readonly kind: string;
   readonly title: string;
   readonly status: WorkCardStatus;
-  /**
-   * Replaces the status pill's text, keeping its tone: "Replied ↓" when the
-   * work's result was posted below in this chat.
-   */
-  readonly statusLabel?: string;
   readonly rows?: readonly WorkCardRow[];
-  /** The work has unread chats: a dot after the status pill. */
+  /** The work has unread chats: a reply shows the blue unread dot. */
   readonly unread?: boolean;
-  /** Opens the work. Omit where the host can't open it; no button shows. */
+  /** Opens the work. Omit where the host can't open it; the button shows
+   * disabled, so stacked cards keep their status in one column. */
   readonly onOpen?: () => void;
   /** The button's label: "Open" by default; a host passes "View" when the
    * button scrolls to the work's reply in this chat instead of opening it. */
@@ -78,16 +127,45 @@ export interface WorkCardProps {
 }
 
 /**
+ * The detail line: the kind, then each row's value, joined by `·`. The line
+ * truncates, so one tooltip on the whole line names every part, and a long
+ * project never hides the branch from it.
+ */
+function WorkCardDetail({
+  kind,
+  rows,
+}: {
+  readonly kind: string;
+  readonly rows: readonly WorkCardRow[];
+}): JSX.Element {
+  const full = [kind, ...rows.map((row) => `${row.label}: ${row.value}`)].join(
+    ' · ',
+  );
+  return (
+    <span className={REPLAY_BLOCK_CLASS} title={full}>
+      {kind}
+      {rows.map((row) => (
+        <span key={row.label}>
+          <span aria-hidden="true"> · </span>
+          {row.value}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/**
  * One piece of work a Bot started from this chat (a Task, a chat, a
  * worktree, a workflow run), shown in the transcript where the Bot started
- * it. Pure display: the host reads the status and opens the work.
+ * it, as a changed-files-style card: the kind's tile, the title over its
+ * kind and details, then its status and Open. Pure display: the host reads
+ * the status and opens the work.
  */
 export function WorkCard({
   icon,
   kind,
   title,
   status,
-  statusLabel,
   rows = [],
   unread = false,
   onOpen,
@@ -98,63 +176,39 @@ export function WorkCard({
     // `data-work-card-item` lets the host join back-to-back cards into one
     // stack (desktop: the work card stack rules in globals.css).
     <div className="pt-1" data-work-card-item="">
-      <Surface
-        variant="base"
-        corner="16"
-        padding="compact"
-        data-testid={testId}
-        data-work-card-status={status}
-        className="max-w-xl"
-      >
-        <div className="flex items-end gap-3">
-          <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-            <div className="flex min-w-0 items-center gap-1.5 text-xs fg-tertiary">
-              <span className="flex flex-shrink-0 items-center" aria-hidden>
-                {icon}
+      <TranscriptCard data-testid={testId} data-work-card-status={status}>
+        <TranscriptCardHeader>
+          <TranscriptCardHeading
+            icon={icon}
+            title={
+              <span className={REPLAY_BLOCK_CLASS} title={title}>
+                {title}
               </span>
-              <span className={`truncate ${REPLAY_BLOCK_CLASS}`}>{kind}</span>
-            </div>
-            <div
-              className={`truncate text-s font-medium fg-primary ${REPLAY_BLOCK_CLASS}`}
-              title={title}
-            >
-              {title}
-            </div>
-            <FactList rowGap="0.5" columnGap="3">
-              <Fact label="Status">
-                <span className="inline-flex items-center gap-1.5">
-                  <Badge tone={STATUS_TONE[status]}>
-                    {statusLabel ?? STATUS_LABEL[status]}
-                  </Badge>
-                  {unread ? <Dot tone="unread" label="Unread" /> : null}
-                </span>
-              </Fact>
-              {rows.map((row) => (
-                <Fact
-                  key={row.label}
-                  label={row.label}
-                  mono={row.mono}
-                  title={row.value}
-                  fit="truncate"
-                >
-                  <span className={REPLAY_BLOCK_CLASS}>{row.value}</span>
-                </Fact>
-              ))}
-            </FactList>
-          </div>
-          {onOpen !== undefined ? (
+            }
+            detail={<WorkCardDetail kind={kind} rows={rows} />}
+          />
+          {/* The 28px button centres in the title row: the heading's two
+              lines make it 39px, so the button sits 17.5px from the card's
+              top and bottom. 6px past the row's 12px inset puts its end
+              18px from the edge, so it reads as evenly inset. */}
+          <span className="ml-auto flex shrink-0 items-center gap-6 pr-1.5">
+            <WorkCardStatusBlock
+              status={status}
+              label={STATUS_LABEL[status]}
+              unread={unread}
+            />
             <Button
               variant="secondary"
               size="compact"
-              className="flex-shrink-0"
               data-testid={`${testId}-open`}
+              disabled={onOpen === undefined}
               onClick={onOpen}
             >
               {openLabel}
             </Button>
-          ) : null}
-        </div>
-      </Surface>
+          </span>
+        </TranscriptCardHeader>
+      </TranscriptCard>
     </div>
   );
 }

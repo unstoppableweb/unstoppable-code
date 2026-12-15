@@ -8,7 +8,7 @@ export function sharedArtifactActionCatalog(): readonly AgentActionCatalogEntry[
       type: 'shared_artifact.republish',
       category: 'sharing',
       summary:
-        'Publish new content to the shared artifact this automation run was given. Works only in a run of a local automation that was set up to keep that artifact updated; anywhere else it answers grantRequired. The link stays the same and viewers see the update as made by the automation.',
+        'Publish new content to the shared artifact this scheduled run was given. Works only in a run of a local schedule that was set up to keep that artifact updated; anywhere else it answers grantRequired. The link stays the same and viewers see the update as made by the schedule.',
       fields: [
         {
           name: 'source',
@@ -42,7 +42,7 @@ export function sharedArtifactActionCatalog(): readonly AgentActionCatalogEntry[
       ],
       notes: [
         'Result status published: a new revision is live. Status unchanged: the content equals the latest revision, so nothing was published.',
-        'Error grantRequired: this call holds no grant for that artifact; nothing was read or sent. publicationDisabled: publishing is turned off on the server for now, which is not a problem with this automation.',
+        'Error grantRequired: this call holds no grant for that artifact; nothing was read or sent. publicationDisabled: publishing is turned off on the server for now, which is not a problem with this schedule.',
         'Any failure leaves the last published revision in place. A site refusal names its reason (such as moduleImport or referenceNotFound) and the page that failed.',
         SHARED_ARTIFACT_SITE_GUIDANCE,
       ],
@@ -107,7 +107,7 @@ export function sharedArtifactActionCatalog(): readonly AgentActionCatalogEntry[
       notes: [
         'Before the first publish of a source, ask the person who should be able to open it: only them, one of their teams, their organization, and whether anyone with the link may. Never pick an audience or turn on a public link they did not ask for. In a Slack conversation, ask in the thread.',
         'Result status created, updated or unchanged, with artifactId, url, revisionNumber and access (private, team, organization or public). Give the person the url.',
-        'To keep it updated on a schedule, bind the automation with automation.create or automation.update artifactRepublish: { artifactId }, and have each run call shared_artifact.republish with the same source.',
+        'To keep it updated on a schedule, bind the schedule with automation.create or automation.update artifactRepublish: { artifactId }, and have each run call shared_artifact.republish with the same source.',
         'Error audienceRequired: ask the person and call again with audience. publicSharingDisabled: the content was published but the organization does not allow public links. A refusal that carries result.url means the artifact exists; result.contentPublished true means the new content is live and only the access change failed.',
         SHARED_ARTIFACT_SITE_GUIDANCE,
       ],

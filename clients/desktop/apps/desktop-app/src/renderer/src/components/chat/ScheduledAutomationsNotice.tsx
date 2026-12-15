@@ -38,7 +38,7 @@ const PROMPT_PREVIEW_MAX_CHARS = 240;
 
 /** Shown only when the backend gives no reason of its own. */
 const RUN_FAILED_FALLBACK = "Couldn't start the run.";
-const PAUSE_FAILED_FALLBACK = "Couldn't pause the automation.";
+const PAUSE_FAILED_FALLBACK = "Couldn't pause the schedule.";
 
 interface ScheduledAutomationsNoticeProps {
   /**
@@ -246,7 +246,7 @@ export function ScheduledAutomationsNoticeView({
         intent="neutral"
         role="none"
         icon={<ScheduleIcon size={16} aria-hidden="true" />}
-        title={`${recurring.length} recurring automations`}
+        title={`${recurring.length} recurring schedules`}
         data-testid="chat-input-scheduled-automations-notice"
         onDismiss={dismiss}
         dismissTestId="scheduled-automations-dismiss"
@@ -269,14 +269,14 @@ export function ScheduledAutomationsNoticeView({
   const menuItems: readonly ActionMenuItem[] = [
     {
       key: 'edit',
-      label: 'Edit automation',
+      label: 'Edit schedule',
       icon: <PencilIcon />,
       testId: 'scheduled-automation-edit',
       onSelect: handleEdit,
     },
     {
       key: 'pause',
-      label: 'Pause automation',
+      label: 'Pause schedule',
       icon: <PauseIcon />,
       testId: 'scheduled-automation-pause',
       onSelect: handleRequestPause,
@@ -313,7 +313,7 @@ export function ScheduledAutomationsNoticeView({
             <NoticeButton
               ref={moreButtonRef}
               variant="secondary"
-              aria-label="Automation options"
+              aria-label="Schedule options"
               aria-haspopup="menu"
               aria-expanded={menuOpen}
               onClick={(): void => setMenuOpen((open) => !open)}
@@ -326,7 +326,7 @@ export function ScheduledAutomationsNoticeView({
               onOpenChange={setMenuOpen}
               anchorRef={moreButtonRef}
               placement="top-right"
-              aria-label="Automation options"
+              aria-label="Schedule options"
               data-testid="scheduled-automation-menu"
               className="min-w-44"
             >
@@ -369,8 +369,8 @@ export function ScheduledAutomationsNoticeView({
         <ConfirmDialog
           dataTestId="scheduled-automation-pause-dialog"
           confirmTestId="scheduled-automation-pause-confirm"
-          title="Pause this automation?"
-          message="It won't run again until you turn it back on from Automations."
+          title="Pause this schedule?"
+          message="It won't run again until you turn it back on from Workflows."
           confirmLabel="Pause"
           busy={pauseBusy}
           busyLabel="Pausing…"

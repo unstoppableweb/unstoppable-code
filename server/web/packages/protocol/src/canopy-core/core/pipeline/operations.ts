@@ -18,6 +18,12 @@ import {
   PipelineDefinitionDuplicateResultSchema,
   PipelineDefinitionImportParamsSchema,
   PipelineDefinitionImportResultSchema,
+  PipelineDefinitionReceiptGetParamsSchema,
+  PipelineDefinitionReceiptGetResultSchema,
+  PipelineDefinitionReceiptRecordRecoveredParamsSchema,
+  PipelineDefinitionReceiptRecordRecoveredResultSchema,
+  PipelineDefinitionReceiptUnpinParamsSchema,
+  PipelineDefinitionReceiptUnpinResultSchema,
   PipelineDefinitionRemoteClearParamsSchema,
   PipelineDefinitionRemoteClearResultSchema,
   PipelineDefinitionRemoteSetParamsSchema,
@@ -59,6 +65,15 @@ export const PIPELINE_GRANTS = {
  * main's owner connection; Portal and remote installs go through main.
  */
 export const PIPELINE_DEFINITION_IMPORT_GRANTS = [
+  PIPELINE_GRANTS.ownerImport,
+] as const;
+
+/**
+ * What the owner receipt operations and `ownerReceipt` require (CAN-7524 with
+ * CAN-8244): the import's grant, same CAN-7523 exception, moves with E1
+ * CAN-4729. Only Electron main's own caller and the daemon's owner hold it.
+ */
+export const PIPELINE_DEFINITION_RECEIPT_GRANTS = [
   PIPELINE_GRANTS.ownerImport,
 ] as const;
 
@@ -160,6 +175,17 @@ export const PIPELINE_DEFINITION_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       idempotency: 'inherent',
       requiredGrants: [PIPELINE_GRANTS.read],
     }),
+    'core.pipeline.definition.receipt.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'pipeline',
+      version: 1,
+      placement: 'core-only',
+      params: PipelineDefinitionReceiptGetParamsSchema,
+      result: PipelineDefinitionReceiptGetResultSchema,
+      error: PipelineDefinitionQueryErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: [...PIPELINE_DEFINITION_RECEIPT_GRANTS],
+    }),
   },
 );
 
@@ -209,6 +235,30 @@ export const PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS =
       idempotency: 'keyed',
       requiredGrants: [...PIPELINE_DEFINITION_IMPORT_GRANTS],
     }),
+    'core.pipeline.definition.receipt.unpin': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'pipeline',
+      version: 1,
+      placement: 'core-only',
+      params: PipelineDefinitionReceiptUnpinParamsSchema,
+      result: PipelineDefinitionReceiptUnpinResultSchema,
+      error: PipelineDefinitionInstructionErrorSchema,
+      idempotency: 'keyed',
+      requiredGrants: [...PIPELINE_DEFINITION_RECEIPT_GRANTS],
+    }),
+    'core.pipeline.definition.receipt.recordRecovered': defineCanopyInstruction(
+      {
+        plane: 'core',
+        domain: 'pipeline',
+        version: 1,
+        placement: 'core-only',
+        params: PipelineDefinitionReceiptRecordRecoveredParamsSchema,
+        result: PipelineDefinitionReceiptRecordRecoveredResultSchema,
+        error: PipelineDefinitionInstructionErrorSchema,
+        idempotency: 'keyed',
+        requiredGrants: [...PIPELINE_DEFINITION_RECEIPT_GRANTS],
+      },
+    ),
     'core.pipeline.definition.setEnabled': defineCanopyInstruction({
       plane: 'core',
       domain: 'pipeline',

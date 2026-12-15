@@ -403,7 +403,9 @@
         "attempts": [
           "/custom/bin/git",
           "/Library/Developer/CommandLineTools/usr/bin/git",
-          "/Applications/Xcode.app/Contents/Developer/usr/bin/git"
+          "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+          "/opt/homebrew/bin/git",
+          "/usr/local/bin/git"
         ],
         "status": {
           "ready": true,
@@ -525,7 +527,9 @@
       "expected": {
         "attempts": [
           "/custom/bin/git",
-          "/Library/Developer/CommandLineTools/usr/bin/git"
+          "/Library/Developer/CommandLineTools/usr/bin/git",
+          "/opt/homebrew/bin/git",
+          "/usr/local/bin/git"
         ],
         "status": {
           "ready": true,
@@ -600,7 +604,9 @@
           "/custom/bin/git",
           "/dir/bin/git",
           "/locked/bin/git",
-          "/Library/Developer/CommandLineTools/usr/bin/git"
+          "/Library/Developer/CommandLineTools/usr/bin/git",
+          "/opt/homebrew/bin/git",
+          "/usr/local/bin/git"
         ],
         "status": {
           "ready": true,
@@ -666,6 +672,76 @@
           "source": "auto-detected"
         },
         "savedAfter": "/usr/local/bin/git"
+      }
+    },
+    {
+      "name": "macOS replaces a saved Git older than 2.41 with a discovered newer Git",
+      "environment": {},
+      "os": "darwin",
+      "saved": "/usr/local/Cellar/git/2.36.1/bin/git",
+      "loginPath": "/usr/bin",
+      "developerDir": null,
+      "filesystem": {
+        "/usr/local/Cellar/git/2.36.1/bin/git": {
+          "kind": "executable",
+          "stdout": "git version 2.36.1\n"
+        },
+        "/usr/bin/git": {
+          "kind": "shim"
+        },
+        "/Library/Developer/CommandLineTools/usr/bin/git": {
+          "kind": "executable",
+          "stdout": "git version 2.50.1 (Apple Git-155)\n"
+        }
+      },
+      "expected": {
+        "attempts": [
+          "/usr/local/Cellar/git/2.36.1/bin/git",
+          "/Library/Developer/CommandLineTools/usr/bin/git"
+        ],
+        "status": {
+          "ready": true,
+          "path": "/Library/Developer/CommandLineTools/usr/bin/git",
+          "version": "git version 2.50.1",
+          "source": "auto-detected"
+        },
+        "savedAfter": "/Library/Developer/CommandLineTools/usr/bin/git"
+      }
+    },
+    {
+      "name": "macOS keeps a saved Git older than 2.41 when discovery finds none newer",
+      "environment": {},
+      "os": "darwin",
+      "saved": "/usr/local/Cellar/git/2.36.1/bin/git",
+      "loginPath": "/usr/bin",
+      "developerDir": null,
+      "filesystem": {
+        "/usr/local/Cellar/git/2.36.1/bin/git": {
+          "kind": "executable",
+          "stdout": "git version 2.36.1\n"
+        },
+        "/usr/bin/git": {
+          "kind": "shim"
+        },
+        "/usr/local/bin/git": {
+          "kind": "executable",
+          "stdout": "git version 2.40.1\n"
+        }
+      },
+      "expected": {
+        "attempts": [
+          "/usr/local/Cellar/git/2.36.1/bin/git",
+          "/Library/Developer/CommandLineTools/usr/bin/git",
+          "/opt/homebrew/bin/git",
+          "/usr/local/bin/git"
+        ],
+        "status": {
+          "ready": true,
+          "path": "/usr/local/Cellar/git/2.36.1/bin/git",
+          "version": "git version 2.36.1",
+          "source": "cache"
+        },
+        "savedAfter": "/usr/local/Cellar/git/2.36.1/bin/git"
       }
     },
     {

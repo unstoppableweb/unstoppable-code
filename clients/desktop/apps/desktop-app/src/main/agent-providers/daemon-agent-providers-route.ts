@@ -21,7 +21,6 @@ import {
 } from '../canopy-runtime/electron-daemon-connection';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { resolveReadRoutePlatform } from '../canopy-runtime/daemon-read-route-guard';
-import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
 
 /*
  * Core-daemon route for native worker-plane provider platform support
@@ -70,22 +69,21 @@ async function queryPlatform(
 }
 
 /**
- * Only main's own windows fail closed on an outage. A bridge or a caller
- * without a window keeps the existing fallback, even on a selected host.
+ * Main reads on its own session for every caller it answers (the read needs
+ * no peer grant). An outage refuses every caller typed, with no in-process
+ * read (CAN-9913 L7 S5); only a daemon that does not serve the read stays in
+ * process.
  */
 export async function getProviderPlatformInDaemon(
   params: WorkerAgentProviderPlatformGetParams,
   inProcess: () => Promise<WorkerAgentProviderPlatformGetResult>,
-  options?: { readonly caller?: CanopyCallerDescriptor },
 ): Promise<WorkerAgentProviderPlatformGetResult> {
   const platform = resolveReadRoutePlatform();
   if (platform === null || DAEMON_AGENT_PROVIDERS_PLATFORMS[platform] !== true)
     return inProcess();
 
-  const outage = (): Promise<WorkerAgentProviderPlatformGetResult> => {
-    if (isDaemonRoutableWindowCaller(options?.caller))
-      throw canopyUnavailableError();
-    return inProcess();
+  const outage = (): never => {
+    throw canopyUnavailableError();
   };
   const health = getElectronDaemonHealth();
   if (health.isLatched()) return outage();

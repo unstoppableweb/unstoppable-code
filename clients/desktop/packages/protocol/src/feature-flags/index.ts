@@ -518,6 +518,20 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       "Bot modes shell enforcement: below Autopilot a Bot's shell commands and unknown tools are refused, and its file writes stay in its folder and the temp folder.",
   },
+  // Bot triggers (CAN-9823): the one release switch for every Bot triggers
+  // slice (the Triggers tab and settings CAN-10216, delivery, each source).
+  // Off in every state until the release.
+  canopyDesktopBotTriggers: {
+    key: 'canopy-desktop-bot-triggers',
+    launchDarklyDisabledDefaultValue: false,
+    launchDarklyEnabledUnavailableValue: false,
+    localOnlyDefaultValue: false,
+    // The renderer shows the Triggers tab on it; main refuses a triggers
+    // save while it is off.
+    ownership: 'both',
+    description:
+      "Bot triggers: a Bot's Triggers tab in its settings, where Linear, GitHub and webhook events are set up to start it.",
+  },
   // Live share (CAN-10118, D27): owners invite people by email to watch a
   // worktree or Cowork entry on their computer. On without LaunchDarkly, off
   // when it is configured but unavailable (Aaron Quirk, 2026-12-13). The web
@@ -625,6 +639,7 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]: boolean;
+  [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]: boolean;
 };
 
@@ -769,6 +784,9 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell
         .launchDarklyDisabledDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers
+        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]:
       CLIENT_FEATURE_FLAGS.canopyLiveShare.launchDarklyDisabledDefaultValue,
   };
@@ -899,6 +917,9 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell
         .launchDarklyEnabledUnavailableValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers
+        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]:
       CLIENT_FEATURE_FLAGS.canopyLiveShare.launchDarklyEnabledUnavailableValue,
   };
@@ -1004,6 +1025,8 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.localOnlyDefaultValue,
+    [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]:
+      CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]:
       CLIENT_FEATURE_FLAGS.canopyLiveShare.localOnlyDefaultValue,
   };

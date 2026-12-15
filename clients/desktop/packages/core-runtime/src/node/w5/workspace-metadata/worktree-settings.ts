@@ -28,6 +28,7 @@ import type {
   W5WorkspaceCommandHost,
   W5WorkspaceManifestEditor,
 } from './ports';
+import type { W5WorktreeSidebarGroups } from '../../sidebar-groups/w5-worktree-reconcile';
 
 /*
  * The daemon's decisions of three guarded W5 settings (CAN-9912, W5 PR-B):
@@ -109,7 +110,7 @@ export interface W5WorktreeSettingsListEditor {
     update: (
       rows: W5WorktreeSettingsRow[],
       read: W5WorktreeSettingsListRead,
-    ) => W5WorktreeSettingsRow[],
+    ) => W5WorktreeSettingsRow[] | Promise<W5WorktreeSettingsRow[]>,
   ): Promise<void>;
 }
 
@@ -137,6 +138,11 @@ export interface W5WorktreeSettingsCommandHost extends W5WorkspaceCommandHost<W5
     workspaceId: string,
     worktreeId: string,
   ) => Promise<string | null>;
+  /**
+   * The sidebar group reconcile (CAN-9912, schema revision 3): a save that
+   * changes order, eligibility or branch stacks reconciles the sidecar after its list commits.
+   */
+  sidebarGroups?: W5WorktreeSidebarGroups;
 }
 
 export interface W5WorktreeUpdateRequest extends W5BoundaryOptions {
@@ -201,6 +207,8 @@ export interface W5WorktreeSettingsCommands {
 
 const WORKTREES_UNAVAILABLE_MESSAGE =
   "Couldn't change this worktree because its worktree list couldn't be read. Try again.";
+const PREFERENCES_UNAVAILABLE_MESSAGE =
+  "Couldn't change this worktree's branch grouping because your preferences couldn't be read. Try again.";
 const WORKSPACE_LISTS_UNAVAILABLE_MESSAGE =
   "Couldn't change this project's retention because its worktree list couldn't be read. Try again.";
 
@@ -338,6 +346,56 @@ export function createW5WorktreeSettingsCommands(
     return false;
   }
 
+  // One per decision, including a replay (which never calls edit). The W5
+  // list lock precedes the sidecar lock for both commands and group writes.
+  // The list replacement is staged inside withCommit, so only a successful
+  // settlement of the decision may install the sidecar.
+  function listDecision(): W5WorktreeSettingsListEditor & {
+    committed: <T>(value: T) => Promise<T>;
+    failed: (error: unknown) => Promise<never>;
+  } {
+    let release:
+      | Awaited<ReturnType<W5WorktreeSidebarGroups['hold']>>
+      | undefined;
+    let afterWrite: (() => Promise<void>) | undefined;
+    return {
+      edit(workspaceId, update) {
+        return host.worktrees.edit(workspaceId, async (rows, read) => {
+          const next = await update(rows, read);
+          const groups = host.sidebarGroups;
+          if (!groups || next === rows || !groups.affectsGroups(rows, next))
+            return next;
+          if (read.authority !== 'ok')
+            refuse(
+              'worktrees-unavailable',
+              read.message ?? WORKTREES_UNAVAILABLE_MESSAGE,
+            );
+          release = await groups.hold(workspaceId);
+          const reconciled = await groups.reconcile(
+            workspaceId,
+            rows,
+            next,
+            () =>
+              refuse(
+                'configuration-unavailable',
+                PREFERENCES_UNAVAILABLE_MESSAGE,
+              ),
+          );
+          afterWrite = reconciled.afterWrite;
+          return reconciled.rows;
+        });
+      },
+      async committed(value) {
+        await release?.(afterWrite);
+        return value;
+      },
+      async failed(error) {
+        await release?.();
+        throw error;
+      },
+    };
+  }
+
   async function updateWorktree(
     request: W5WorktreeUpdateRequest,
   ): Promise<W5WorktreeUpdateResult> {
@@ -363,6 +421,7 @@ export function createW5WorktreeSettingsCommands(
     }
     const resource: W5Resource = { kind: 'worktree', workspaceId, worktreeId };
     let live: W5WorktreeSettingsRow | undefined;
+    const list = listDecision();
     const outcome = await run(
       {
         operation: 'core.worktree.update',
@@ -402,7 +461,7 @@ export function createW5WorktreeSettingsCommands(
               changed: boolean;
               read?: W5WorktreeSettingsListRead;
             } = { changed: false };
-            await host.worktrees.edit(workspaceId, (rows, read) => {
+            await list.edit(workspaceId, (rows, read) => {
               decided.read = read;
               // An edit outside the commit log since the verified capture.
               if (fingerprintW5File(read.raw ?? null) !== verified)
@@ -451,7 +510,7 @@ export function createW5WorktreeSettingsCommands(
             });
           },
         ),
-    );
+    ).then(list.committed, list.failed);
     return { outcome, live };
   }
 
@@ -462,6 +521,7 @@ export function createW5WorktreeSettingsCommands(
     host.validateId(activeWorktreeId, 'activeWorktreeId');
     host.validateId(overWorktreeId, 'overWorktreeId');
     const resource: W5Resource = { kind: 'worktrees', workspaceId };
+    const list = listDecision();
     await run(
       {
         operation: 'core.worktree.reorder',
@@ -484,7 +544,7 @@ export function createW5WorktreeSettingsCommands(
             await host.checkExpectedRevision(resource, expectedRevision);
             let found = false;
             let listRead: W5WorktreeSettingsListRead | undefined;
-            await host.worktrees.edit(workspaceId, (rows, read) => {
+            await list.edit(workspaceId, (rows, read) => {
               listRead = read;
               const moved = moveVisibleWorktree(
                 rows,
@@ -501,7 +561,7 @@ export function createW5WorktreeSettingsCommands(
             save(undefined);
           },
         ),
-    );
+    ).then(list.committed, list.failed);
   }
 
   async function updateRetention(

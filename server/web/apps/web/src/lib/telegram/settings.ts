@@ -41,7 +41,7 @@ import {
   type ChannelLinkEvaluation,
   type ChannelLinkForEvaluation,
 } from '@/lib/messaging-channels/core/link-evaluation';
-import { MESSAGING_FIRST_PARTY_CLIENTS } from '@/lib/messaging-channels/first-party-clients';
+import { CHANNEL_LINK_FIRST_PARTY_CLIENTS } from '@/lib/messaging-channels/first-party-clients';
 import { PRISMA_CHANNEL_LINK_ATTEMPT_STORE } from '@/lib/messaging-channels/stores/prisma-channel-stores';
 import { lockAndLoadAgentConnection } from '@/lib/oauth-server/connection-lock';
 import {
@@ -60,7 +60,7 @@ import { telegramBotApi, telegramCredentialOf } from './runtime';
 const log = loggerFor('telegram/link-settings');
 
 const UNNAMED_COMPUTER = 'Computer';
-const CLIENT_ID = MESSAGING_FIRST_PARTY_CLIENTS.telegram.clientId;
+const CLIENT_ID = CHANNEL_LINK_FIRST_PARTY_CLIENTS.telegram.clientId;
 
 /** How long the read waits for Telegram to name an account. */
 const ACCOUNT_NAME_TIMEOUT_MS = 2_000;

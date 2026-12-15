@@ -34,6 +34,7 @@ export const POST = internalRoute(
         failed: 0,
         expiredSessions: 0,
         expiredOwnerDepartureNotices: 0,
+        retiredContainers: 0,
         dryRun: false,
         sharedArtifacts: { disabled: true, objectsExamined: 0 },
       });

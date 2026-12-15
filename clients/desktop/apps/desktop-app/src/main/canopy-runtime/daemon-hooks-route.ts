@@ -15,8 +15,10 @@ import type {
   InspectHookChatPluginDependenciesResponse,
   LoadWorktreeHookRunsRequest,
 } from '@canopy/desktop-shared/types';
+import type { InitiatedWorkRunControl } from '@canopy/core-runtime/node/initiated-work';
 import {
   CanopyHostExecutionSchema,
+  CORE_HOOK_RUN_FIRING_REVISION,
   CORE_HOOK_RUN_GRANTS,
   type CanopyCallerDescriptor,
   type CanopyHostExecution,
@@ -29,13 +31,16 @@ import {
 import {
   getLiveHookRunIds,
   registerExternalLiveHookRunChecker,
+  type HookRunLogRef,
 } from '../lib/hook-log-store';
 import {
   isHooksHeldForShutdown,
   notifyExternalActiveHookRunsChanged,
+  registerDaemonHookExecutor,
   registerDaemonHookTeardown,
   registerExternalActiveHookRunProvider,
   serializeHookTargetExecution,
+  type RunHookOptions,
 } from '../lib/hook-runner';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { readPreferencesFile } from '../lib/preferences-store';
@@ -71,9 +76,13 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
  * hook command processes and streams live `started`, `output` and `complete`
  * frames over `core.initiatedWork.hookRun.events`.
  *
+ * Automatic firings main admitted (PR triggers, pre-commit failure, restart
+ * recovery) whose actions are all non-interactive commands run on the daemon
+ * too, from inside main's engine run (CAN-9909 H1, `runFiredHookInDaemon`).
+ *
  * Safety invariants:
- * - Only local desktop window callers route to the daemon; remote bridges and
- *   internal callers stay in process.
+ * - Only local desktop window callers and admitted automatic firings route to
+ *   the daemon; remote bridges and Portal runs stay in process.
  * - `hook:run` falls back to in-process execution ONLY before the start
  *   instruction is sent when the daemon doesn't offer hook runs to this
  *   desktop (older daemon manifest, attached unproven peer), or on an explicit
@@ -238,6 +247,9 @@ export function ensureDaemonHookRunBindings(): void {
     stopForWorktree: (args) => stopWorktreeHooksInDaemon(args),
     stopAll: () => stopAllDaemonHooks(),
   });
+  registerDaemonHookExecutor((options, control) =>
+    runFiredHookInDaemon(options, control),
+  );
 }
 
 export interface DaemonHookRunsClient {
@@ -245,7 +257,10 @@ export interface DaemonHookRunsClient {
   readonly instruction: ElectronDaemonClient['instruction'];
   readonly openStream: ElectronDaemonClient['openStream'];
   readonly signal: AbortSignal;
-  readonly manifest: Pick<ElectronDaemonClient['manifest'], 'has'>;
+  readonly manifest: Pick<
+    ElectronDaemonClient['manifest'],
+    'has' | 'schemaRevisions'
+  >;
 }
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -274,6 +289,16 @@ function hookRunsUnavailable(): CanopyOperationError {
     message:
       "The app's background service is unavailable. Try again in a moment.",
     retry: { kind: 'same_request' },
+  });
+}
+
+/** The daemon may still be running the hook: never re-run it here. */
+function hookRunOutcomeUnknown(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      'The background service disconnected while the hook was running. Check the hook log before trying again.',
+    retry: { kind: 'never' },
   });
 }
 
@@ -818,12 +843,7 @@ export async function runHookInDaemon(
                 ? { repoId: target.repoId }
                 : {}),
             });
-            throw new CanopyOperationError({
-              kind: 'unavailable',
-              message:
-                'The background service disconnected while the hook was running. Check the hook log before trying again.',
-              retry: { kind: 'never' },
-            });
+            throw hookRunOutcomeUnknown();
           }
           if (daemonUnreachableReason(error) !== null) {
             recordUncertainDaemonHookScope({
@@ -851,6 +871,274 @@ export async function runHookInDaemon(
     return inProcess();
   }
   return outcome.response;
+}
+
+function isCommandOnlyHook(hook: HookDescriptor): boolean {
+  return (
+    hook.actions.length > 0 &&
+    hook.actions.every(
+      (action) => action.type === 'command' && action.interactive !== true,
+    )
+  );
+}
+
+function firedHookTarget(options: RunHookOptions): CoreHookRunTarget {
+  const { projectId: workspaceId, worktreeId, hook } = options;
+  if (hook.target === 'workspace-repo' && hook.repoId !== undefined)
+    return {
+      kind: 'workspace-repo',
+      workspaceId,
+      worktreeId,
+      repoId: hook.repoId,
+    };
+  if (hook.target === 'workspace-repo')
+    throw new Error('A workspace repository hook names no repository.');
+  return { kind: hook.target, workspaceId, worktreeId };
+}
+
+/** The wire timeout, or `undefined` when the wire cannot carry it. */
+function firedHookTimeout(
+  timeoutSeconds: number | null | undefined,
+): { readonly value: number | null | undefined } | undefined {
+  if (timeoutSeconds === undefined || timeoutSeconds === null)
+    return { value: timeoutSeconds };
+  return Number.isInteger(timeoutSeconds) &&
+    timeoutSeconds >= 1 &&
+    timeoutSeconds <= 86_400
+    ? { value: timeoutSeconds }
+    : undefined;
+}
+
+function cancelledFiring(message: string): HookRunResponse {
+  return {
+    success: false,
+    stopped: true,
+    exitCode: null,
+    output: message,
+    timedOut: false,
+    durationMs: 0,
+  };
+}
+
+/**
+ * Runs an automatic firing main's engine already admitted on `core-daemon`
+ * (CAN-9909 H1), inside the target turn main holds. Main keeps the gates,
+ * dedup and the run's operation; the daemon writes the run log under that
+ * operation. Mixed and interactive hooks stay whole in process (OQ-11).
+ *
+ * Failure contract (as manual runs, CAN-9913 PR 7.11d): `null` (run in
+ * process) only before anything is sent and the daemon cannot take it (older
+ * daemon, unrepresentable environment, `hostActionRequired`). A latched or
+ * unreachable daemon fails closed as `unavailable`. A connection lost after
+ * `hookRun.start` was sent fails the run as outcome unknown, never re-run.
+ */
+export async function runFiredHookInDaemon(
+  options: RunHookOptions,
+  control: InitiatedWorkRunControl,
+  deps: DaemonHookRouteDependencies = {},
+): Promise<HookRunResponse | null> {
+  const select = deps.select ?? selectDaemonHookRuns;
+  if (!select() || !isCommandOnlyHook(options.hook)) return null;
+  const timeout = firedHookTimeout(options.timeoutSeconds);
+  if (!timeout) return null;
+  const target = firedHookTarget(options);
+  const { projectId, worktreeId, hook } = options;
+
+  const session = await openFailClosedSession('hookFire', deps);
+  if (
+    !session.manifest.has('operations', 'core.initiatedWork.hookRun.start') ||
+    !session.manifest.has('streams', 'core.initiatedWork.hookRun.events') ||
+    (session.manifest.schemaRevisions?.get(
+      'core.initiatedWork.hookRun.start',
+    ) ?? 1) < CORE_HOOK_RUN_FIRING_REVISION
+  ) {
+    logFallback('hookFire', 'capability_unavailable');
+    return null;
+  }
+  const execution = hostExecutionFromEnv(
+    deps.buildEnv
+      ? { ...deps.buildEnv(projectId, worktreeId), ...options.env }
+      : buildWorktreeDataEnv(projectId, worktreeId, options.env, {
+          runtime: 'canopy',
+        }),
+  );
+  if (!execution) {
+    logFallback('hookFire', 'environment_unrepresentable');
+    return null;
+  }
+  if (control.signal.aborted)
+    return cancelledFiring('Hook run cancelled before start.');
+  // A firing the engine started before the shutdown hold may reach here
+  // afterwards (from the shared target queue, or across the session open)
+  // without being cancelled: start nothing new on the daemon, as manual runs.
+  if (isHooksHeldForShutdown())
+    return cancelledFiring('The app is shutting down.');
+
+  const runId = randomUUID();
+  const ref: HookRunLogRef = { projectId, worktreeId, hook, runId };
+  const stopController = new AbortController();
+  const abortStop = (): void => stopController.abort();
+  control.signal.addEventListener('abort', abortStop, { once: true });
+  activeDaemonHookRuns.set(runId, {
+    runId,
+    projectId,
+    worktreeId,
+    ...(target.kind === 'workspace-repo' ? { repoId: target.repoId } : {}),
+    hookKey: hook.hookKey,
+    abortQueued: abortStop,
+  });
+  notifyExternalActiveHookRunsChanged();
+
+  let startSent = false;
+  let started = false;
+  const markStarted = (): void => {
+    if (started) return;
+    started = true;
+    control.recordArtifact({ kind: 'runLog', id: runId });
+    options.onStarted?.(hook, ref);
+  };
+  const sendStop = (): void => {
+    if (!startSent || session.signal.aborted) return;
+    void session
+      .instruction(
+        'core.initiatedWork.hookRun.stop',
+        {
+          workspaceId: projectId,
+          worktreeId,
+          hookKey: hook.hookKey,
+          _meta: { idempotencyKey: randomUUID() },
+        },
+        { signal: session.signal },
+      )
+      .catch(() => undefined);
+  };
+  stopController.signal.addEventListener('abort', sendStop, { once: true });
+
+  let closeStream = (): void => undefined;
+  let resolveStreamClosed = (): void => undefined;
+  const streamClosed = new Promise<void>((resolve) => {
+    resolveStreamClosed = resolve;
+  });
+  try {
+    try {
+      const handle = await session.openStream(
+        'core.initiatedWork.hookRun.events',
+        { workspaceId: projectId, worktreeId, runId },
+      );
+      const unsubscribe = handle.onFrame((frame) => {
+        if (frame.kind === 'end') {
+          resolveStreamClosed();
+          return;
+        }
+        const event = frame.item;
+        if (event.kind === 'started') markStarted();
+        else if (event.kind === 'output')
+          options.onOutput?.(hook, event.lines, ref, event.activeActionIndex);
+        else resolveStreamClosed();
+      });
+      closeStream = (): void => {
+        unsubscribe();
+        handle.close();
+        resolveStreamClosed();
+      };
+    } catch (error) {
+      // Nothing has been sent yet.
+      const reason = daemonUnreachableReason(error);
+      const payload = errorPayloadOf(error);
+      if (reason !== null || payload?.kind === 'not_found') {
+        if (reason !== null)
+          getElectronDaemonHealth().noteFallback('hook_runs', reason);
+        logUnavailable('hookFire', reason ?? 'not_found', payload?.code);
+        throw hookRunsUnavailable();
+      }
+      if (payload?.kind === 'capability_unavailable') {
+        logFallback('hookFire', payload.kind, payload.code);
+        return null;
+      }
+      throw error instanceof CanopyClientError
+        ? new CanopyOperationError(error.payload, error)
+        : error;
+    }
+
+    if (stopController.signal.aborted)
+      return cancelledFiring('Hook run cancelled before start.');
+    let response: CoreHookRunStartResult;
+    try {
+      startSent = true;
+      response = await session.instruction(
+        'core.initiatedWork.hookRun.start',
+        {
+          runId,
+          target,
+          triggerName: hook.triggerName,
+          ...(timeout.value !== undefined
+            ? { timeoutSeconds: timeout.value }
+            : {}),
+          firing: {
+            invocation: 'automatic',
+            operationId: control.operationId,
+            pullRequest: options.currentSnapshot !== undefined,
+          },
+          _meta: { idempotencyKey: randomUUID() },
+        },
+        { signal: session.signal, execution },
+      );
+    } catch (error) {
+      const payload = errorPayloadOf(error);
+      if (payload?.code === 'core.initiatedWork.hookRun.hostActionRequired') {
+        // Refused before any log or process: the whole hook runs here.
+        logFallback('hookFire', 'host_action_required', payload.code);
+        return null;
+      }
+      if (
+        (session.signal.aborted && !owner.signal.aborted) ||
+        daemonUnreachableReason(error) !== null
+      ) {
+        recordUncertainDaemonHookScope({
+          projectId,
+          worktreeId,
+          ...(target.kind === 'workspace-repo'
+            ? { repoId: target.repoId }
+            : {}),
+        });
+        if (started)
+          options.onComplete?.(
+            hook,
+            {
+              success: false,
+              stopped: false,
+              exitCode: null,
+              output: hookRunOutcomeUnknown().message,
+              timedOut: false,
+              durationMs: 0,
+            },
+            ref,
+          );
+        throw hookRunOutcomeUnknown();
+      }
+      throw error instanceof CanopyClientError
+        ? new CanopyOperationError(error.payload, error)
+        : error;
+    }
+    if (response.runId === null) return response.result;
+    markStarted();
+    // A brief window for the stream's last output before it closes.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      streamClosed,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 250);
+      }),
+    ]);
+    clearTimeout(timer);
+    options.onComplete?.(hook, response.result, ref);
+    return response.result;
+  } finally {
+    closeStream();
+    control.signal.removeEventListener('abort', abortStop);
+    activeDaemonHookRuns.delete(runId);
+    notifyExternalActiveHookRunsChanged();
+  }
 }
 
 /**

@@ -1,7 +1,7 @@
 'use client';
 
 import { reportWebAppError } from '@/lib/web-app-error';
-import { Button } from '@canopy/ui-shared/components';
+import { AuthProviderButton } from '@canopy/ui-shared/components';
 import {
   AuthRouteCard,
   AuthRouteSurface,
@@ -25,16 +25,10 @@ import {
   type LoginButtonProviderId,
   type SocialProviderId,
 } from '@/lib/account-api-contracts';
-import type {
-  SafeWebSignInUiConfig,
-  WebSignInProviderId,
-} from '@/lib/web-signin/ui-config';
+import type { SafeWebSignInUiConfig } from '@/lib/web-signin/ui-config';
 import { buildSsoFailureUrl } from '@/lib/web-signin/entry-policy';
 import { BrandLogo } from '@/components/canopy-logo';
 import { GlyphBackdrop } from '@/components/glyph-field';
-import { GoogleIcon } from '@/components/google-icon';
-import { GitHubIcon } from '@/components/github-icon';
-import { SingleSignOnIcon } from '@/components/single-sign-on-icon';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { useBrand } from '@/components/brand-provider';
 import {
@@ -93,22 +87,6 @@ interface LoginFormProps extends LoginContentProps {
   signUpRefused: boolean;
 }
 
-const SOCIAL_PROVIDER_BUTTONS: Record<
-  SocialProviderId,
-  { testId: string; label: string; icon: JSX.Element }
-> = {
-  google: {
-    testId: 'login-google-signin',
-    label: 'Continue with Google',
-    icon: <GoogleIcon />,
-  },
-  github: {
-    testId: 'login-github-signin',
-    label: 'Continue with GitHub',
-    icon: <GitHubIcon size={18} />,
-  },
-};
-
 /** Code and reset steps hide the provider buttons to keep one task in view. */
 function showsProviderButtons(step: EmailAuthStep): boolean {
   return step === 'signin' || step === 'signup' || step === 'verified';
@@ -146,27 +124,6 @@ function plainIntro(step: EmailAuthStep): string {
   }
 }
 
-interface ProviderButton {
-  testId: string;
-  label: string;
-  icon: JSX.Element;
-}
-
-function resolveProviderButton(
-  providerId: WebSignInProviderId | null,
-): ProviderButton | null {
-  switch (providerId) {
-    case SSO_SERVER_PROVIDER_ID:
-      return {
-        testId: 'login-sso-signin',
-        label: 'Continue with Single Sign-On',
-        icon: <SingleSignOnIcon />,
-      };
-    default:
-      return null;
-  }
-}
-
 function SocialProviderButton({
   provider,
   onClick,
@@ -178,22 +135,13 @@ function SocialProviderButton({
   disabled: boolean;
   marketing: boolean;
 }): JSX.Element {
-  const button = SOCIAL_PROVIDER_BUTTONS[provider];
   return (
-    <Button
-      type="button"
-      data-testid={button.testId}
+    <AuthProviderButton
+      provider={provider}
       onClick={onClick}
       disabled={disabled}
-      variant="secondary"
-      size="lg"
-      leadingIcon
-      data-auth-action="provider"
-      className={marketing ? 'w-full' : 'w-full justify-start'}
-    >
-      {button.icon}
-      {button.label}
-    </Button>
+      align={marketing ? 'center' : 'start'}
+    />
   );
 }
 
@@ -250,9 +198,11 @@ function LoginForm({
   const busy = submitting || socialLoading !== null;
   const providersVisible =
     !emailPasswordAuthEnabled || showsProviderButtons(step);
-  const providerButton = resolveProviderButton(signInUiConfig.providerId);
+  // Only the OIDC single sign-on provider has a chooser button; legacy UD
+  // stays backend-only.
   const showProviderButton =
-    signInUiConfig.signInEnabled && providerButton !== null;
+    signInUiConfig.signInEnabled &&
+    signInUiConfig.providerId === SSO_SERVER_PROVIDER_ID;
   const visibleProviderButtonCount =
     socialProviders.length + Number(showProviderButton);
   const showOtherWaysDivider = visibleProviderButtonCount > 2;
@@ -393,21 +343,13 @@ function LoginForm({
               marketing={marketing}
             />
           ))}
-          {showProviderButton && providerButton !== null && (
-            <Button
-              type="button"
-              data-testid={providerButton.testId}
+          {showProviderButton && (
+            <AuthProviderButton
+              provider={SSO_SERVER_PROVIDER_ID}
               onClick={() => void handleProviderSignIn()}
               disabled={busy}
-              variant="secondary"
-              size="lg"
-              leadingIcon
-              data-auth-action="provider"
-              className={marketing ? 'w-full' : 'w-full justify-start'}
-            >
-              {providerButton.icon}
-              {providerButton.label}
-            </Button>
+              align={marketing ? 'center' : 'start'}
+            />
           )}
         </div>
       )}

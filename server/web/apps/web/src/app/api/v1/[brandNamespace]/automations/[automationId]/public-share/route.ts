@@ -38,8 +38,21 @@ export const POST = v1Route(
   async (request: Request, context: Context): Promise<Response> =>
     authorized(request, context, async (user): Promise<Response> => {
       const { automationId } = await context.params;
+      const ifMatch = request.headers.get('If-Match');
+      const expectedContentHash = ifMatch?.match(/^"([a-f0-9]{64})"$/)?.[1];
+      if (ifMatch !== null && expectedContentHash === undefined) {
+        return Response.json(
+          { error: 'Invalid reviewed content hash' },
+          { status: 400 },
+        );
+      }
       return Response.json({
-        publicShare: await publishAutomationPublicShare(user, automationId),
+        publicShare: await publishAutomationPublicShare(
+          user,
+          automationId,
+          'standard',
+          expectedContentHash,
+        ),
       });
     }),
 );

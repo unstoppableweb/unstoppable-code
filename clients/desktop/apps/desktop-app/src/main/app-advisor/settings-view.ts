@@ -185,8 +185,6 @@ export async function readAppAdvisorSettingsView(): Promise<RemoteControlAppAdvi
       antigravity: false,
     }),
     pluginCatalog,
-    approvalsUpgradeNoticeDismissed:
-      preferences.approvalsUpgradeNoticeDismissed,
     // About the model the row shows: the Default Bot model with Bots on.
     ...(modelFallback ? { modelFallback } : {}),
     // Remote Control names the row the way the desktop dialog does.
@@ -250,8 +248,6 @@ export async function applyAppAdvisorSettingsPatch(
         payload.autoArchiveDays > MAX_ARCHIVE_RETENTION_DAYS)) ||
     (payload.pluginSelections !== undefined &&
       !isRecord(payload.pluginSelections)) ||
-    (payload.approvalsUpgradeNoticeDismissed !== undefined &&
-      typeof payload.approvalsUpgradeNoticeDismissed !== 'boolean') ||
     (payload.projectAgentAccess !== undefined && projectAgentAccess === null)
   ) {
     return {
@@ -311,12 +307,6 @@ export async function applyAppAdvisorSettingsPatch(
           appAdvisorPluginSelections: normalizePluginSelections(
             payload.pluginSelections,
           ),
-        }
-      : {}),
-    ...(typeof payload.approvalsUpgradeNoticeDismissed === 'boolean'
-      ? {
-          approvalsUpgradeNoticeDismissed:
-            payload.approvalsUpgradeNoticeDismissed,
         }
       : {}),
     ...(projectAgentAccess !== undefined && projectAgentAccess !== null

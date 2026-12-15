@@ -85,7 +85,10 @@ export const DirectComputerSchema = z.object({
    * or from an owner that predates it.
    */
   botsArchive: z.enum(['supported', 'unsupported', 'unknown']).optional(),
+  /** It lists the organization's suggested Bots (CAN-9877). */
+  suggestedBots: z.boolean().optional(),
   archiveScheduleImpact: z.boolean().optional(),
+  codexPersistentEffort: z.boolean().optional(),
   /** The computer serves a chat's workflow run by its ids (CAN-9286). */
   chatWorkflowRuns: z.boolean().optional(),
   /** It also serves a run agent's transcript by those ids (CAN-9286). */
@@ -94,6 +97,8 @@ export const DirectComputerSchema = z.object({
   slackInterestTerms: z.boolean().optional(),
   /** The computer takes a plan approval's revision guard (CAN-9483). */
   planApprovalRevision: z.boolean().optional(),
+  /** The computer reads a file by its root and path alone (CAN-8398). */
+  rootRelativeFiles: z.boolean().optional(),
   /** The computer serves voice calls to this browser (CAN-8620). */
   voiceCall: z.boolean().optional(),
   /**

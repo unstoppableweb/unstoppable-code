@@ -1373,11 +1373,11 @@ export function getPipelineModelAliasBlockingError(
   switch (block.kind) {
     case 'unconfigured':
     case 'missing_base':
-      return `Configure the ${label} model alias before saving this automation.`;
+      return `Configure the ${label} model alias before saving this workflow.`;
     case 'missing_plugin_collection':
       return `Choose an existing plugin collection for the ${label} model alias.`;
     case 'missing_agent':
-      return `Choose a model preset for the ${label} model alias before saving this automation.`;
+      return `Choose a model preset for the ${label} model alias before saving this workflow.`;
     case 'agent_model':
       return `Choose a concrete model for the ${label} model alias.`;
   }
@@ -1796,7 +1796,7 @@ export function buildAutomationMutationRequest(
       mode: 'create',
       request: {
         ...createArtifactRepublishField(state),
-        name: state.name.trim() || 'Untitled automation',
+        name: state.name.trim() || 'Untitled workflow',
         schedule: triggerResult.trigger,
         action: actionResult.action,
         ...(state.targetRequirement
@@ -1816,7 +1816,7 @@ export function buildAutomationMutationRequest(
     // instead of asserting.
     return {
       ok: false,
-      error: 'This automation could not be saved. Close it and try again.',
+      error: 'This workflow could not be saved. Close it and try again.',
       section: 'definition',
     };
   }

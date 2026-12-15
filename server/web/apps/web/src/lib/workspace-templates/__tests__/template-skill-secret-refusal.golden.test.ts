@@ -16,6 +16,7 @@ const SENTINEL = `gh${'p'}_${'Q'.repeat(30)}`;
 const db = {
   calls: [] as string[],
   updates: [] as unknown[],
+  created: [] as unknown[],
   share: null as Record<string, unknown> | null,
 };
 
@@ -43,12 +44,24 @@ jest.mock('@/lib/prisma', () => {
             db.calls.push(`${name}.${method}`);
             if (name === 'workspaceTemplateShare' && method === 'findFirst')
               return Promise.resolve(db.share);
+            // CAN-10044 slice 4c: a publication without a key creates a row.
+            if (name === 'workspaceTemplateShare' && method === 'create') {
+              db.created.push(args);
+              return Promise.resolve({
+                externalId: '5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b',
+                pinnedContentHash: 'f'.repeat(64),
+              });
+            }
             if (
               name === 'cloudWorkspace' &&
               (method === 'upsert' || method === 'findUnique')
             )
               return Promise.resolve(reservation);
-            if (name === 'cloudWorkspace' && method === 'updateMany') {
+            if (
+              (name === 'cloudWorkspace' ||
+                name === 'workspaceTemplateShare') &&
+              method === 'updateMany'
+            ) {
               db.updates.push(args);
               return Promise.resolve({ count: 1 });
             }
@@ -64,6 +77,12 @@ jest.mock('@/lib/prisma', () => {
           return (work: (tx: unknown) => Promise<unknown>) => {
             db.calls.push('$transaction');
             return work(client);
+          };
+        // A publication key's advisory lock and row lock (CAN-10044 4c).
+        if (key === '$executeRaw' || key === '$queryRaw')
+          return (): Promise<unknown[]> => {
+            db.calls.push(key);
+            return Promise.resolve([]);
           };
         return model(key);
       },
@@ -90,7 +109,12 @@ jest.mock('@/lib/share-analytics/share-analytics-service', () => ({
   recordShareEvent: jest.fn(),
 }));
 
-import type { SharedWorkspaceTemplateDocument } from '@canopy/protocol';
+import {
+  serializeSharedWorkspaceTemplateForHash,
+  SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER,
+  validateSharedWorkspaceTemplateDocument,
+  type SharedWorkspaceTemplateDocument,
+} from '@canopy/protocol';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { lockCloudWorkspace } from '@/lib/cloud/cloud-lifecycle-service';
 import {
@@ -102,8 +126,13 @@ import {
   removeWorkspaceTemplateCloudInstall,
   upsertWorkspaceTemplateCloudInstall,
 } from '@/lib/shared-item-updates/subscription-service';
-import { hashWorkspaceTemplateDocument } from '../workspace-template-core';
 import {
+  hashWorkspaceTemplateDocument,
+  workspaceTemplateReaderVersion,
+} from '../workspace-template-core';
+import {
+  createWorkspaceTemplateShare,
+  getPublicWorkspaceTemplateShare,
   installWorkspaceTemplateShare,
   WorkspaceTemplateServiceError,
 } from '../workspace-template-service';
@@ -166,6 +195,7 @@ let spies: jest.SpyInstance[] = [];
 beforeEach(() => {
   db.calls = [];
   db.updates = [];
+  db.created = [];
   jest.mocked(ensureAccount).mockResolvedValue({ id: 11 } as never);
   jest
     .mocked(completeClaimedWorkspaceTemplateInstallation)
@@ -308,5 +338,172 @@ describe('template install refuses a stored skill holding a bare npm token (CAN-
     const error = await install(hash);
     expect(error).not.toMatchObject({ status: 422 });
     expect(db.calls).toContain('customSkill.findFirst');
+  });
+});
+
+describe('a project template keeps plugin pins and serves them to reader 2 (CAN-10044 slice 4c)', () => {
+  const PIN = 'a'.repeat(40);
+  const unpinnedRef = {
+    type: 'plugin' as const,
+    marketplace: { type: 'github' as const, repo: 'acme/tools' },
+    plugin_name: 'lint',
+  };
+  const skillRef = {
+    type: 'skill' as const,
+    source: { type: 'github' as const, repo: 'acme/tools' },
+    skill_name: 'review',
+  };
+  const unpinned: SharedWorkspaceTemplateDocument = {
+    version: 2,
+    name: 'Ops',
+    description: 'Ops kit',
+    instructions: '',
+    plugins: [unpinnedRef, skillRef],
+    customSkills: [],
+    starterPrompts: [],
+  };
+  const pinned: SharedWorkspaceTemplateDocument = {
+    ...unpinned,
+    plugins: [{ ...unpinnedRef, revision: PIN }, skillRef],
+  };
+  const storedRow = (document: unknown): Record<string, unknown> => ({
+    id: 31,
+    externalId: SHARE_ID,
+    pinnedDocument: document,
+    pinnedContentHash: hashWorkspaceTemplateDocument(unpinned),
+    audience: 'PUBLIC',
+    createdByUserId: 99,
+    ownerOrganizationTeamId: null,
+    ownerOrganizationId: null,
+    updatedAt: new Date('2026-12-13T00:00:00Z'),
+  });
+
+  it('W1/W2: keeps a valid pin only when asked, refuses an invalid one, and hashes without pins', () => {
+    const kept = validateSharedWorkspaceTemplateDocument(pinned, {
+      keepPluginPins: true,
+    });
+    expect(kept.ok && kept.document.plugins).toEqual(pinned.plugins);
+    const dropped = validateSharedWorkspaceTemplateDocument(pinned);
+    expect(dropped.ok && dropped.document.plugins).toEqual(unpinned.plugins);
+    for (const bad of [
+      { ...unpinnedRef, revision: 'abc123' },
+      { ...skillRef, revision: PIN },
+    ]) {
+      const refused = validateSharedWorkspaceTemplateDocument(
+        { ...unpinned, plugins: [bad] },
+        { keepPluginPins: true },
+      );
+      expect(refused).toEqual({
+        ok: false,
+        error: 'Workspace template plugins must all be shareable plugin refs.',
+      });
+    }
+    // An unpinned document's bytes are unchanged; a pin never moves the hash.
+    expect(serializeSharedWorkspaceTemplateForHash(unpinned)).toBe(
+      JSON.stringify(unpinned),
+    );
+    expect(hashWorkspaceTemplateDocument(pinned)).toBe(
+      hashWorkspaceTemplateDocument(unpinned),
+    );
+  });
+
+  it('W4: a desktop publication stores the pin and refuses an invalid one', async () => {
+    await createWorkspaceTemplateShare(user, pinned);
+    expect(db.created).toHaveLength(1);
+    expect(db.created[0]).toMatchObject({
+      data: {
+        pinnedDocument: { plugins: pinned.plugins },
+        pinnedContentHash: hashWorkspaceTemplateDocument(unpinned),
+      },
+    });
+    const refused = await createWorkspaceTemplateShare(user, {
+      ...unpinned,
+      plugins: [{ ...unpinnedRef, revision: 'not-a-commit' }],
+    }).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(WorkspaceTemplateServiceError);
+    expect(refused).toMatchObject({
+      status: 400,
+      message: 'Workspace template plugins must all be shareable plugin refs.',
+    });
+    expect(db.created).toHaveLength(1);
+    // Desktop publishes under its publication key: an existing row is
+    // updated in place, and keeps the pin too.
+    db.share = {
+      ...storedRow(unpinned),
+      curated: false,
+      createdByUserId: USER_ID,
+    };
+    await createWorkspaceTemplateShare(user, pinned, {
+      clientPublicationKey: '6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c',
+    });
+    expect(db.created).toHaveLength(1);
+    expect(db.updates).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({
+          pinnedDocument: expect.objectContaining({ plugins: pinned.plugins }),
+          pinnedContentHash: hashWorkspaceTemplateDocument(unpinned),
+        }),
+      }),
+    ]);
+  });
+
+  it('W4: serves the pin to reader 2 only, with one hash for every reader', async () => {
+    db.share = storedRow(pinned);
+    const reader2 = await getPublicWorkspaceTemplateShare(SHARE_ID, {
+      readerVersion: 2,
+    });
+    expect(reader2?.template.plugins).toEqual(pinned.plugins);
+    for (const options of [{ readerVersion: 1 }, {}]) {
+      const reader1 = await getPublicWorkspaceTemplateShare(SHARE_ID, options);
+      expect(reader1?.template.plugins).toEqual(unpinned.plugins);
+      // One hash, which each reader's own copy hashes to.
+      expect(reader1?.contentHash).toBe(
+        reader1 && hashWorkspaceTemplateDocument(reader1.template),
+      );
+      expect(reader1?.contentHash).toBe(
+        reader2 && hashWorkspaceTemplateDocument(reader2.template),
+      );
+    }
+    // A stored pin reader 2 can't read hides the share from it only.
+    db.share = storedRow({
+      ...unpinned,
+      plugins: [{ ...unpinnedRef, revision: 'bad' }],
+    });
+    expect(
+      await getPublicWorkspaceTemplateShare(SHARE_ID, { readerVersion: 2 }),
+    ).toBeNull();
+    expect(
+      (await getPublicWorkspaceTemplateShare(SHARE_ID))?.template.plugins,
+    ).toEqual([unpinnedRef]);
+  });
+
+  it('reads the reader version from its header, capped at this build', () => {
+    const versionOf = (value?: string): number =>
+      workspaceTemplateReaderVersion(
+        new Request('https://example.test/', {
+          headers:
+            value === undefined
+              ? {}
+              : { [SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER]: value },
+        }),
+      );
+    expect(versionOf('2')).toBe(2);
+    expect(versionOf('9')).toBe(2);
+    expect(versionOf('x')).toBe(1);
+    expect(versionOf('02')).toBe(1);
+    expect(versionOf()).toBe(1);
+  });
+
+  it('U1 (slice 4f): says it served reader 2, and a reader-1 copy is unchanged', async () => {
+    db.share = storedRow(pinned);
+    // A reader compares pins only when the web says it served them.
+    expect(
+      await getPublicWorkspaceTemplateShare(SHARE_ID, { readerVersion: 2 }),
+    ).toMatchObject({ readerVersion: 2, template: pinned });
+    for (const options of [{ readerVersion: 1 }, {}]) {
+      const reader1 = await getPublicWorkspaceTemplateShare(SHARE_ID, options);
+      expect(reader1?.template).toEqual(unpinned);
+      expect(reader1 && 'readerVersion' in reader1).toBe(false);
+    }
   });
 });

@@ -577,6 +577,17 @@ export const CORE_CHAT_TRANSCRIPT_PAGE_SCHEMA_REVISION = 2;
 export const CORE_CHAT_EVENTS_SCHEMA_REVISION = 2;
 
 /**
+ * Revision 2 of `core.chat.transcript.search` (CAN-9199): same params and
+ * result as revision 1, and the core honors the cancel below, so an aborted
+ * search stops scanning and frees its chat scope instead of running to the
+ * end for nobody.
+ */
+export const CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION = 2;
+/** Revision 2 connection-local JSON-RPC notification `{ requestId }`, never an instruction. */
+export const CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL =
+  'core.chat.transcript.search.cancel';
+
+/**
  * Revision 3 of `core.chat.events` (CAN-6766): revision 2's output plus
  * `sandbox.changed`. Readers before it reject that change type, so only a
  * subscription that asks for revision 3 gets it; a sandbox change reaches
@@ -697,7 +708,7 @@ export const CoreChatTranscriptMessageSchema = z
     'A row with omitted blocks carries none.',
   );
 
-function containsHostPath(value: unknown): boolean {
+export function containsHostPath(value: unknown): boolean {
   if (typeof value === 'string') return false;
   if (Array.isArray(value)) return value.some(containsHostPath);
   if (typeof value === 'object' && value !== null) {
@@ -795,20 +806,45 @@ export type CoreChatTranscriptPageParams = z.output<
   typeof CoreChatTranscriptPageParamsSchema
 >;
 
+function isSummaryRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** File evidence on a turn or its tools-loaded continuations stays host-local. */
+export function turnCarriesFiles(turn: unknown): boolean {
+  if (!isSummaryRecord(turn) || 'files' in turn) return true;
+  const { continuations } = turn;
+  return (
+    continuations !== undefined &&
+    (!isSummaryRecord(continuations) ||
+      Object.values(continuations).some(
+        (entry) => !isSummaryRecord(entry) || 'files' in entry,
+      ))
+  );
+}
+
+/** The page window fields a transcript page and an archived tab share. */
+export const CORE_CHAT_TRANSCRIPT_WINDOW_FIELDS = {
+  runTruncated: z.literal(true).optional(),
+  view: z.literal('turns').optional(),
+  turnId: z.string().optional(),
+  messageOrdinals: z.record(z.string(), ordinal).optional(),
+  before: ordinal.optional(),
+  totalMessages: ordinal,
+  transcriptRevision: ordinal,
+  latestHumanMessage: CoreChatTranscriptMessageSchema.optional(),
+};
+
 export const CoreChatTranscriptPageResultSchema = z
   .object({
     messages: z.array(CoreChatTranscriptMessageSchema),
-    runTruncated: z.literal(true).optional(),
-    view: z.literal('turns').optional(),
-    turnId: z.string().optional(),
-    messageOrdinals: z.record(z.string(), ordinal).optional(),
+    ...CORE_CHAT_TRANSCRIPT_WINDOW_FIELDS,
     turns: z.array(z.unknown()).optional(),
-    before: ordinal.optional(),
-    totalMessages: ordinal,
-    transcriptRevision: ordinal,
     /** A child stream's cursor for the next older page; absent at its start. */
     cursor: z.string().min(1).max(2048).optional(),
-    latestHumanMessage: CoreChatTranscriptMessageSchema.optional(),
     /** Revision 2: the chat's latest compaction, when it had one. */
     latestCompaction: CoreChatLatestCompactionSchema.optional(),
   })
@@ -816,6 +852,7 @@ export const CoreChatTranscriptPageResultSchema = z
     (result) =>
       !result.messages.some((message) => message.hidden === true) &&
       result.latestHumanMessage?.hidden !== true &&
+      !result.turns?.some(turnCarriesFiles) &&
       !containsHostPath(result),
     'Host-local paths are not portable.',
   );

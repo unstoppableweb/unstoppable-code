@@ -3,6 +3,7 @@ import { Button } from '@canopy/ui-shared';
 import {
   PANEL_LAYOUT_ANIMATION_EVENT,
   PANEL_LAYOUT_ANIMATION_MS,
+  PANEL_LAYOUT_ANIMATION_SETTLED_EVENT,
 } from '@canopy/ui-shared/panels';
 import { LoadingSpinner } from '@/components/shared/loading';
 import {
@@ -396,6 +397,9 @@ export function BrowserPane({
   const freezeFramePaintedRef = useRef(false);
   useEffect(() => {
     let settleTimer: number | null = null;
+    // When a window resize stops needing the hold, which an early end to a
+    // panel slide must not cut short.
+    let resizeSettlesAt = 0;
     const hold = (settleMs: number): void => {
       // The page area's observer runs later in this same frame and drops a
       // frame that no longer fits; holding it here keeps it to stand in for
@@ -408,17 +412,40 @@ export function BrowserPane({
         setWindowResizing(false);
       }, settleMs);
     };
-    const onResize = (): void => hold(RESIZE_SETTLED_REPORT_MS);
+    const onResize = (): void => {
+      resizeSettlesAt = performance.now() + RESIZE_SETTLED_REPORT_MS;
+      hold(RESIZE_SETTLED_REPORT_MS);
+    };
     // The panels slide to their places; the live view returns once there.
     const onLayoutAnimation = (): void =>
       hold(PANEL_LAYOUT_ANIMATION_MS + RESIZE_SETTLED_REPORT_MS / 2);
+    // A slide ended early (a chat switch laid the panels out at once): the
+    // live view returns once the new bounds report, unless a resize still
+    // holds it.
+    const onLayoutAnimationSettled = (): void => {
+      if (settleTimer === null) return;
+      hold(
+        Math.max(
+          resizeSettlesAt - performance.now(),
+          RESIZE_SETTLED_REPORT_MS / 2,
+        ),
+      );
+    };
     window.addEventListener('resize', onResize);
     window.addEventListener(PANEL_LAYOUT_ANIMATION_EVENT, onLayoutAnimation);
+    window.addEventListener(
+      PANEL_LAYOUT_ANIMATION_SETTLED_EVENT,
+      onLayoutAnimationSettled,
+    );
     return (): void => {
       window.removeEventListener('resize', onResize);
       window.removeEventListener(
         PANEL_LAYOUT_ANIMATION_EVENT,
         onLayoutAnimation,
+      );
+      window.removeEventListener(
+        PANEL_LAYOUT_ANIMATION_SETTLED_EVENT,
+        onLayoutAnimationSettled,
       );
       if (settleTimer !== null) window.clearTimeout(settleTimer);
     };

@@ -2,6 +2,7 @@ import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
 import { getPublicWorkspaceTemplateShare } from '@/lib/workspace-templates/workspace-template-service';
 import { readPipelinePackageClientVersion } from '@/lib/pipelines/pipeline-package-auth';
+import { workspaceTemplateReaderVersion } from '@/lib/workspace-templates/workspace-template-core';
 
 interface Context {
   params: Promise<{ brandNamespace: string; externalId: string }>;
@@ -17,6 +18,7 @@ export const GET = v1Route(
     const { externalId } = await params;
     const share = await getPublicWorkspaceTemplateShare(externalId, {
       clientPackageVersion: readPipelinePackageClientVersion(request),
+      readerVersion: workspaceTemplateReaderVersion(request),
     });
     if (!share) {
       return Response.json(

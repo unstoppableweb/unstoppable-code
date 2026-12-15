@@ -26,7 +26,6 @@ import {
   resolveLocalMemoryScope,
   type ResolvedLocalMemoryScope,
 } from '../memory/local/scope-resolver';
-import { requestLocalMemoryConsolidation } from '../memory/local/consolidation-scheduler';
 import {
   confirmDeviceLocalRouting,
   localMemoryRoutingSettled,
@@ -318,7 +317,6 @@ export async function learnFromChatsInDaemon(
     const result = await Promise.race([rpc, aborted]);
     if (result.status === 'learned' && result.notes > 0) {
       onCommitted?.(scope);
-      await requestLocalMemoryConsolidation(scope);
     }
     return result;
   } catch (error) {

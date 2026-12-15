@@ -21,6 +21,7 @@ import type {
   WorkerPipelineHostRequest,
   WorkerPipelineLaunchEvent,
 } from '@canopy/protocol/canopy-core';
+import { unionStoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { getTriggerTypes } from '@canopy/execution-engine/types/pipeline';
 import type {
@@ -40,6 +41,7 @@ import {
   type DaemonPipelineClassifierOptions,
 } from '../daemon-eligibility';
 import { createChildCapabilityStore } from './child-capabilities';
+import { admitLocalChild, admittedParent } from './local-children';
 import { CHILD_REFUSED_MESSAGE, childAdmissionFor } from './child-pipelines';
 import { normalizeExecutionModelAliasPreferences } from '../executor/model-alias-preferences';
 import { normalizePipelinePluginCollectionPreferences } from '../plugin-collection-store';
@@ -111,6 +113,7 @@ import {
 } from './isolated-jobs';
 import {
   createDaemonPipelineOwnerPorts,
+  createDaemonBotModeStepPort,
   createDaemonPipelinePlanPorts,
   createDaemonPrecommitReporter,
 } from './owner-ports';
@@ -606,9 +609,9 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     };
     if (!admissionOpen || fenced()) return refuse('closed');
     const { params, launch, processEnvironment } = hostLaunch;
-    // The daemon sends only worktree runs it verified (D6, D17); a cloud
-    // runner also sends global and directory runs (CAN-6173). A worktree run
-    // names its workspace and worktree; the others name neither.
+    // The daemon and a cloud runner send only runs they verified (D6, D17,
+    // CAN-6173). A worktree run names its workspace and worktree; a global or
+    // directory run may name them as its context (CAN-9910 P1-G1).
     const worktree =
       params.runScope === 'worktree' &&
       params.workspaceId !== null &&
@@ -619,11 +622,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             path: launch.cwd,
           }
         : null;
-    if (
-      params.runScope === 'worktree'
-        ? worktree === null
-        : params.workspaceId !== null || params.worktreeId !== null
-    )
+    if (params.runScope === 'worktree' && worktree === null)
       return refuse('start_failed');
     const target: ResolvedPipelineExecutionTarget = worktree
       ? {
@@ -642,9 +641,11 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     // or an owner deadline (CAN-6422).
     const remoteOwner =
       leaseFence !== null || ownerRequestDeadlineMs !== undefined;
-    // Same-target child workflows run here only for a cloud runner's owner,
-    // which records them; each is checked as it starts (CAN-6868).
+    // Cloud delegation and owner capabilities stay separate from a desktop
+    // run's preauthorized, same-target children (CAN-9910).
     const runsChildren = isOwnerBound && remoteOwner;
+    const localChildren =
+      !remoteOwner && launch.childPipelineAuthorizations !== undefined;
     let childAdmission:
       | ((
           request: ChildPipelineAdmissionRequest,
@@ -730,7 +731,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             );
           },
         }),
-      ...(runsChildren && {
+      ...((runsChildren || localChildren) && {
         admitChildPipeline: async (
           request: ChildPipelineAdmissionRequest,
         ): Promise<ChildPipelineAdmission> => {
@@ -761,6 +762,16 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
           }),
         }),
       ...(isOwnerBound && hostSteps && { pipelineHostActions: hostSteps }),
+      // A desktop owner decides each step of a run Bots started (CAN-10162
+      // R5); a remote owner keeps no Bot modes.
+      ...(isOwnerBound &&
+        ownerRequests &&
+        !remoteOwner && {
+          pipelineBotModeSteps: createDaemonBotModeStepPort(ownerRequests, {
+            executionId: params.executionId,
+            owner: params.owner,
+          }),
+        }),
       // A brokered run's pre-commit failures go to its owner (CAN-6739).
       ...(isOwnerBound &&
         ownerRequests &&
@@ -815,6 +826,18 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     let pipeline: Pipeline;
     try {
       pipeline = parsePipelineText(JSON.stringify(launch.pipeline));
+      if (
+        launch.parent &&
+        (remoteOwner ||
+          !worktree ||
+          !(await admittedParent(
+            hostLaunch,
+            dir,
+            pipeline,
+            parsePreferenceLocator(launch.pipelinePreferenceLocator),
+          )))
+      )
+        throw new Error('Invalid child workflow lineage.');
     } catch (error) {
       return refuse('start_failed', error);
     }
@@ -843,7 +866,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       // A remote owner gets a copy of each file a message attaches
       // (CAN-6857), so a cloud runner takes `attachments`.
       hostAttachments: isOwnerBound && remoteOwner ? 'copy' : 'refuse',
-      childPipelines: runsChildren ? 'host' : 'refuse',
+      childPipelines: runsChildren || localChildren ? 'host' : 'refuse',
       // Cloud model preflight checked a matrix axis model's values, and the
       // owner admits each model as its step asks for a route (CAN-7018).
       matrixModels: runsChildren ? 'owner' : 'refuse',
@@ -927,7 +950,10 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       launch.providerBinaries !== undefined &&
       useProviderBinaries(launch.providerBinaries);
     const modelsReady = classification.modelSteps > 0 || childModels;
-    if (children)
+    if (children && localChildren)
+      childAdmission = (request): Promise<ChildPipelineAdmission> =>
+        admitLocalChild(request, runtime, launch.repoPath ?? launch.cwd);
+    else if (children)
       childAdmission = childAdmissionFor({
         runtime,
         repoPath: launch.repoPath ?? launch.cwd,
@@ -977,6 +1003,10 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
               }),
         }),
       cwd: launch.cwd,
+      ...launch.parent,
+      ...(localChildren && {
+        childPipelineAuthorizations: launch.childPipelineAuthorizations,
+      }),
       pipelineId: params.pipelineId,
       scope: params.runScope,
       target,
@@ -1014,10 +1044,8 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         ),
       }),
       executionId,
-      ...(worktree && {
-        projectId: worktree.workspaceId,
-        worktreeId: worktree.worktreeId,
-      }),
+      ...(params.workspaceId !== null && { projectId: params.workspaceId }),
+      ...(params.worktreeId !== null && { worktreeId: params.worktreeId }),
       pipelinePreferenceLocator: parsePreferenceLocator(
         launch.pipelinePreferenceLocator,
       ),
@@ -1034,13 +1062,15 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
           : params.initiationSource,
       initiator: normalizeExecutionInitiator(launch.initiator),
       agentOrigin: normalizeAgentChatAddress(launch.agentOrigin),
+      // Kept as sent, validated where read; garbled reads as the floor.
+      botModeOrigins: unionStoredBotModeOrigins(launch.botModeOrigins),
       onEvent: (event): void => {
         if (event.executionId !== executionId) {
           // A child this run started here, at any depth (CAN-6868): its
           // owner records it as the run's child.
           const parent = event.state.parent_execution_id;
           if (
-            runsChildren &&
+            (runsChildren || localChildren) &&
             parent !== undefined &&
             (parent === executionId || childIds.has(parent))
           ) {

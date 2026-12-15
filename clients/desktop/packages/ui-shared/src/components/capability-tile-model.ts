@@ -93,7 +93,7 @@ const IMPORT_OPERATION = /\.import_shared$/i;
 const ITEM_KIND_LABELS: Record<CapabilityItemKind, string> = {
   skill: 'Skill',
   pipeline: WORKFLOW_ITEM_LABEL,
-  automation: 'Automation',
+  automation: WORKFLOW_ITEM_LABEL,
   agent: MODEL_PRESET_LABEL,
   plugin: 'Plugin',
   'mcp-server': 'MCP server',
@@ -139,6 +139,7 @@ const SKIP_REASONS: Record<
   if_command_exit: 'If Command skipped this run',
   idempotency: 'Already ran for this schedule',
   already_running: 'Previous run still in progress',
+  host_unavailable: 'App was not running when this was due',
 };
 
 const REFERENCE_STATES: Record<
@@ -247,7 +248,7 @@ function automationRunModel(
         : 'Scheduled run';
   return {
     iconKind: 'automation',
-    kindLabel: 'Automation run',
+    kindLabel: 'Scheduled run',
     operationLabel: 'Triggered',
     name: receipt.name,
     summary: joinSummary(
@@ -298,7 +299,7 @@ function baseModel(
     case 'automation':
       return {
         iconKind: 'automation',
-        kindLabel: 'Automation',
+        kindLabel: WORKFLOW_ITEM_LABEL,
         operationLabel: mutationLabel(receipt.operation),
         name: receipt.name,
         summary: joinSummary(
@@ -374,7 +375,7 @@ export function capabilityTileModel(
     ...(changeSummary ? { changeSummary } : {}),
     ...removedState,
     ...(removed && receipt.kind === 'automation_run'
-      ? { removedNote: 'Automation deleted' }
+      ? { removedNote: 'Workflow deleted' }
       : {}),
     external,
     removed,

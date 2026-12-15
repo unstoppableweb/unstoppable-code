@@ -2408,7 +2408,7 @@ const renderPipelineEditorGetActionDefinition: ToolDisplayRenderer = (
 
 const renderPipelineEditorListAutomations: ToolDisplayRenderer = () => ({
   icon: <ScheduleIcon />,
-  label: 'List automations',
+  label: 'List schedules',
 });
 
 const renderPipelineEditorGetAutomation: ToolDisplayRenderer = (parsed) => {
@@ -2417,7 +2417,7 @@ const renderPipelineEditorGetAutomation: ToolDisplayRenderer = (parsed) => {
     icon: <ScheduleIcon />,
     label: (
       <>
-        Read automation
+        Read schedule
         {id && (
           <>
             {' '}
@@ -2435,7 +2435,7 @@ const renderPipelineEditorCreateAutomation: ToolDisplayRenderer = (parsed) => {
     icon: <ScheduleIcon />,
     label: (
       <>
-        Create automation
+        Create schedule
         {name && (
           <>
             {' '}
@@ -2454,7 +2454,7 @@ const renderPipelineEditorUpdateAutomation: ToolDisplayRenderer = (parsed) => {
     icon: <ScheduleIcon />,
     label: (
       <>
-        Update automation
+        Update schedule
         {(name || id) && (
           <>
             {' '}

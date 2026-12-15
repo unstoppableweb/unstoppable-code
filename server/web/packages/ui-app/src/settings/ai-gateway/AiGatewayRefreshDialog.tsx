@@ -138,6 +138,7 @@ export function AiGatewayRefreshDialog({
         adapter.organizationId,
         result.baseUrl,
         config.gatewayKind,
+        adapter.reservedModelIds,
       );
       setSelected(
         new Set(

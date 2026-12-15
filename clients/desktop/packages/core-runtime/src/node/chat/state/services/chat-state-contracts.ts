@@ -8,6 +8,7 @@ import type { DelegationChildRow } from '@canopy/agent-transcript';
 import type { PersistedToolOutputReference } from '@canopy/agent-transcript/types';
 import type { TranscriptStreamDescriptor } from '@canopy/protocol/canopy-core';
 import type { CanonicalChatState } from './chat-state-reducer';
+import type { ChatTurnLaunchAttemptsView } from '../../storage/chat-turn-launch-attempts';
 
 declare function writeSyncedJsonTemp(
   targetPath: string,
@@ -288,6 +289,11 @@ export interface ChatStateTransactionContext {
   hasRemovedArchiveEntry(archiveEntryId: string): boolean;
   /** Omitting chatId retains the legacy scope-wide fence. */
   hasRemovedMessage(messageId: string, chatId?: string): boolean;
+  /**
+   * The scope's chat turn launch attempts (CAN-9909 8-C D2), staged into this
+   * transaction's commit; absent in repositories that do not keep them.
+   */
+  readonly turnLaunchAttempts?: ChatTurnLaunchAttemptsView;
   /**
    * Format 4 scopes only; absent otherwise and in older repositories. Lets
    * ingest publish a final body from chunks inside the transaction, under its

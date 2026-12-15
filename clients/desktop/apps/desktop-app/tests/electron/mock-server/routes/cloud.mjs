@@ -3795,7 +3795,7 @@ export async function handleCloudRequest(request, response, url) {
     const key = decodeURIComponent(encodedKey);
     const entry = entries.find((candidate) => candidate.key === key);
     if (!entry) {
-      jsonResponse(response, 404, { error: 'Curated automation not found.' });
+      jsonResponse(response, 404, { error: 'Curated workflow not found.' });
       return true;
     }
     const isPackageRequest = pathname.includes('/package');
@@ -4078,7 +4078,7 @@ export async function handleCloudRequest(request, response, url) {
     ) {
       response.setHeader('Cache-Control', 'private, no-store');
       jsonResponse(response, 409, {
-        error: 'This shared automation changed.',
+        error: 'This shared workflow changed.',
         code: 'automation_share_changed',
       });
       return true;

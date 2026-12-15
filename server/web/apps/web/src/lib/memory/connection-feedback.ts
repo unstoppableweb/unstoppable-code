@@ -33,29 +33,39 @@ function successful(
   };
 }
 
-/** Records feedback only for the connection user and an eligible organization. */
-export async function recordConnectionFactFeedback(
-  context: ServerAuthorizedToolContext,
-  input: ConnectionFactFeedbackInput,
-): Promise<ToolServiceOutcome<RecordFactFeedbackResult>> {
+/**
+ * The user's membership when they may give memory feedback in the
+ * organization (a member, with memory search allowed), or null.
+ */
+export async function memoryFeedbackMembership(
+  userId: number,
+  organizationExternalId: string,
+): Promise<Awaited<ReturnType<typeof requireMembership>> | null> {
   let membership: Awaited<ReturnType<typeof requireMembership>>;
   try {
-    membership = await requireMembership(
-      context.user.id,
-      input.organizationExternalId,
-    );
+    membership = await requireMembership(userId, organizationExternalId);
   } catch (error) {
-    if (error instanceof TeamServiceError && error.status === 404) {
-      return successful({ recorded: false });
-    }
+    if (error instanceof TeamServiceError && error.status === 404) return null;
     throw error;
   }
+  return (await isMemorySearchAllowed(
+    membership.orgId,
+    membership.orgExternalId,
+  ))
+    ? membership
+    : null;
+}
 
-  if (
-    !(await isMemorySearchAllowed(membership.orgId, membership.orgExternalId))
-  ) {
-    return successful({ recorded: false });
-  }
+/** Records feedback only for the connection user and an eligible organization. */
+export async function recordConnectionFactFeedback(
+  context: Pick<ServerAuthorizedToolContext, 'user'>,
+  input: ConnectionFactFeedbackInput,
+): Promise<ToolServiceOutcome<RecordFactFeedbackResult>> {
+  const membership = await memoryFeedbackMembership(
+    context.user.id,
+    input.organizationExternalId,
+  );
+  if (membership === null) return successful({ recorded: false });
 
   const rateLimit = consumeMemoryFeedbackRateLimit(context.user.id);
   if (rateLimit.limited) {

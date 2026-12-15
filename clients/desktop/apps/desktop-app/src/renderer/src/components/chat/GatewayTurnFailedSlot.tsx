@@ -1,3 +1,4 @@
+import { FAILED_TURN_RETRY_PREFIX } from '@canopy/protocol/remote-control';
 import { useCallback, useEffect, useRef, type JSX } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { computeUsageLimitResumePrompt } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
@@ -159,6 +160,7 @@ export function GatewayTurnFailedSlot({
             target,
             prompt.inputMode ?? 'typed',
             {
+              userMessageId: `${FAILED_TURN_RETRY_PREFIX}-${crypto.randomUUID()}`,
               ...(pairedFence ? { pairedFence } : {}),
               ...(prompt.attachmentPaths?.length
                 ? { attachmentPaths: prompt.attachmentPaths }

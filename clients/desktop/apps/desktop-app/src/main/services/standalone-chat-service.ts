@@ -596,12 +596,15 @@ function buildStandaloneChatSummary(
       }))
     : [];
   return {
+    // Remote Control shows a Cowork chat's queue from this row alone
+    // (CAN-9939), so even a compact row carries it. Only the delivery ledger
+    // needs the full tab.
+    queuedMessages,
+    steeringCapabilities: capabilities,
     ...(options?.includeDelivery === false
       ? {}
       : {
-          queuedMessages,
           inputDelivery: inputDeliveryViews(tab.inputDelivery, capabilities),
-          steeringCapabilities: capabilities,
         }),
     projectLocalId: projectId,
     projectId,

@@ -10,10 +10,12 @@ import {
   type JSX,
   type ReactNode,
 } from 'react';
-import type {
-  WorkspaceContext,
-  WorkspaceContextOrganization,
+import {
+  serializeWorkspaceContext,
+  type WorkspaceContext,
+  type WorkspaceContextOrganization,
 } from '@canopy/protocol/workspace-context';
+import { webMcpSignInPlacements } from '@/lib/remote-control/mcp-sign-in-placement';
 import {
   PERSONAL_CONTEXT_SENTINEL,
   readPersistedWorkspaceOrganizationId,
@@ -91,6 +93,21 @@ export function WorkspaceContextOrganizationsProvider({
       ),
     [availableOrganizations, selectedId],
   );
+  // The one place this tab learns of context changes (CAN-8552): a sign-in's
+  // "All projects" choice ends once another account or scope settles. Only
+  // the selection restored for this account counts, never the first render's
+  // Personal before it.
+  const restored = loaded && selection?.accountId === accountId;
+  const settledScopeKey = restored
+    ? serializeWorkspaceContext(workspaceContext)
+    : null;
+  useEffect(() => {
+    if (settledScopeKey === null) return;
+    webMcpSignInPlacements.noteContext({
+      accountKey: String(accountId),
+      scopeKey: settledScopeKey,
+    });
+  }, [accountId, settledScopeKey]);
   const cancelPending = useRef<(() => void) | null>(null);
   const contextChoiceListeners = useRef(new Set<() => void>());
   const subscribeToContextChoice = useCallback(
@@ -185,6 +202,7 @@ export function WorkspaceContextOrganizationsProvider({
       organizations: availableOrganizations,
       personalOrganizationId,
       workspaceContext,
+      settledScopeKey,
       setWorkspaceContext,
       subscribeToContextChoice,
       selectOrganizationWhenListed,
@@ -199,6 +217,7 @@ export function WorkspaceContextOrganizationsProvider({
       availableOrganizations,
       personalOrganizationId,
       workspaceContext,
+      settledScopeKey,
       setWorkspaceContext,
       subscribeToContextChoice,
       selectOrganizationWhenListed,

@@ -15,7 +15,6 @@ import type {
   ClaudeModsChatContext,
 } from '@canopy/protocol/claude-mods';
 import {
-  AgentSentTitle,
   useAgentSentBotTint,
   useAgentSentReceivingContext,
   type AgentSentReceivingContext,
@@ -84,6 +83,8 @@ import {
   TranscriptReadHostContext,
   useTranscriptProseOptions,
   type AskUserQuestionInteraction,
+  AgentSentRunFrame,
+  chatAgentSentRunMessage,
 } from '@canopy/ui-app';
 import { ClaudeLogo, DotIcon, FailedIcon } from '@canopy/ui-shared/icons';
 import { LightbulbIcon } from '@canopy/ui-shared/icons/AppIcons';
@@ -98,7 +99,10 @@ import {
   readChatWatcherFired,
   type RemoteControlChatMessageAttachment,
 } from '@canopy/protocol/remote-control/shell';
-import { filterRemoteControlChatParts } from '@/lib/canopy-client/remote-control-chat-validation';
+import {
+  filterRemoteControlChatParts,
+  viewToRemoteControlChatMessage,
+} from '@/lib/canopy-client/remote-control-chat-validation';
 import { isRecord } from '@/lib/api-utils';
 import { BrandLogo } from '@/components/canopy-logo';
 import { useBrandOptional } from '@/components/brand-provider';
@@ -333,13 +337,8 @@ function UserBubble({
     'block',
     watcherFired,
   );
-  const header = agentSent ? (
-    <AgentSentTitle
-      agentSent={agentSent}
-      receivingContext={receivingContext}
-      steering={isSteering}
-    />
-  ) : steeringRequest?.title ? (
+  // An agent-sent message's run decides its title row (`AgentSentRunFrame`).
+  const header = agentSent ? undefined : steeringRequest?.title ? (
     steeringRequest.title
   ) : isSteering ? (
     <SteeringTitle />
@@ -388,52 +387,73 @@ function UserBubble({
       </div>
     );
   }
+  const bubble = (bubbleHeader: ReactNode): ReactNode => (
+    <SharedUserBubble
+      copyText={body}
+      dataTestId="remote-control-chat-message"
+      dataStatus={message.status}
+      variant={
+        watcher
+          ? 'transcript-row'
+          : (steeringRequest?.variant ??
+            (botTint ? 'bot' : autoResume ? 'muted' : 'default'))
+      }
+      botColor={botTint}
+      // An agent-sent message names its sender on the line above, never
+      // "Sent automatically".
+      {...(!watcher &&
+      !autoResume &&
+      (bubbleHeader || (automaticallySent && !agentSent))
+        ? { header: bubbleHeader ?? <span>Sent automatically</span> }
+        : {})}
+      {...(attachments.media.length > 0
+        ? {
+            media: (
+              <ChatMessageMedia
+                media={attachments.media}
+                onMediaFailed={attachments.onMediaFailed}
+                alone={body.trim() === ''}
+              />
+            ),
+          }
+        : {})}
+    >
+      {watcher ? (
+        <div data-chat-message-id={message.localMessageId}>
+          <WakeTurnBoundary
+            watcher={watcher}
+            followUp={body}
+            timestamp={Date.parse(message.occurredAt)}
+          />
+        </div>
+      ) : (
+        <div className={PROSE_CLASSES}>
+          <Markdown options={USER_MARKDOWN_OPTIONS}>{body}</Markdown>
+        </div>
+      )}
+    </SharedUserBubble>
+  );
   return (
     <>
       {autoResumeMarker}
       {reference ? (
         <SubagentReferenceAttachment title={reference.title} />
       ) : null}
-      <SharedUserBubble
-        copyText={body}
-        dataTestId="remote-control-chat-message"
-        dataStatus={message.status}
-        variant={
-          watcher
-            ? 'transcript-row'
-            : (steeringRequest?.variant ??
-              (botTint ? 'bot' : autoResume ? 'muted' : 'default'))
-        }
-        botColor={botTint}
-        {...(!watcher && !autoResume && (header || automaticallySent)
-          ? { header: header ?? <span>Sent automatically</span> }
-          : {})}
-        {...(attachments.media.length > 0
-          ? {
-              media: (
-                <ChatMessageMedia
-                  media={attachments.media}
-                  onMediaFailed={attachments.onMediaFailed}
-                  alone={body.trim() === ''}
-                />
-              ),
-            }
-          : {})}
-      >
-        {watcher ? (
-          <div data-chat-message-id={message.localMessageId}>
-            <WakeTurnBoundary
-              watcher={watcher}
-              followUp={body}
-              timestamp={Date.parse(message.occurredAt)}
-            />
-          </div>
-        ) : (
-          <div className={PROSE_CLASSES}>
-            <Markdown options={USER_MARKDOWN_OPTIONS}>{body}</Markdown>
-          </div>
-        )}
-      </SharedUserBubble>
+      {agentSent ? (
+        <AgentSentRunFrame
+          message={chatAgentSentRunMessage(
+            viewToRemoteControlChatMessage(message),
+          )}
+          agentSent={agentSent}
+          receivingContext={receivingContext}
+          timestamp={Date.parse(message.occurredAt)}
+          steering={isSteering}
+          text={body}
+          bubble={bubble}
+        />
+      ) : (
+        bubble(header)
+      )}
     </>
   );
 }
@@ -466,7 +486,7 @@ function AssistantMessage({
 
   const body = (
     /* A visual takes the message width, as in the shared ChatMessageView. */
-    <div className="min-w-0 max-w-full flex flex-col gap-1 text-s fg-primary has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full">
+    <div className="min-w-0 max-w-full flex flex-col gap-1 text-s fg-primary has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full has-[[data-transcript-card]]:w-full">
       {/* Parts render ABOVE the text. Live events merge a provider
             message's thinking/tool blocks (earlier events) and its final
             text (last event) into one row; the desktop transcript shows

@@ -19,11 +19,7 @@ import {
   toShareOperationResult,
   withShareStage,
 } from '../sharing/share-operation-result';
-import {
-  assertInstalledResourceContext,
-  assertInstalledResourceShare,
-} from '../lib/resource-install-context';
-import { listAutomationRunsInDaemon } from '../lib/daemon-automation-run-route';
+import { assertInstalledResourceShare } from '../lib/resource-install-context';
 import { assertResourceShareDestination } from '../lib/resource-share-context';
 import {
   assertResourceContextSnapshot,
@@ -140,10 +136,7 @@ const MoveModelsSchema = z.strictObject({
   choices: CloudModelChoicesSchema,
 });
 import { desktopWebCoreBindingOptions, signedInAccountId } from './cloud-chats';
-import {
-  getAutomationsService,
-  getAutomationRunArchive,
-} from '../automations/service';
+import { getAutomationsService } from '../automations/service';
 import { logMainProcessError } from '../lib/main-process-logging';
 import {
   createSharedAutomation,
@@ -290,7 +283,7 @@ function validateInstallSharedRequest(request: unknown): string | null {
     (request.leaveDisabled !== undefined &&
       typeof request.leaveDisabled !== 'boolean')
   )
-    return 'The shared automation install request is invalid.';
+    return 'The shared workflow install request is invalid.';
   if (request.existingAutomationId === undefined) return null;
   return validateIdRequest({ id: request.existingAutomationId });
 }
@@ -562,7 +555,7 @@ export async function updateSharedAutomationForCaller(
         if (remote?.remoteId !== updateRequest.automationId) {
           throw new ShareOperationError(
             'unavailable',
-            'The local automation is no longer linked to this share.',
+            'The local workflow is no longer linked to this share.',
           );
         }
         return remote;
@@ -735,24 +728,7 @@ export function registerAutomationsHandlers(
     AutomationRunHistoryResponse
   >(IPC_CHANNELS.automationsListRuns, async (_event, request) => {
     const safeRequest = validateRunHistoryRequest(request);
-    if (resourceContextEnabled()) {
-      const existing = await service.findActivityForBackgroundAuthorization(
-        safeRequest.activityId,
-      );
-      if (existing) {
-        await service.assertActivityResourceContext(safeRequest.activityId);
-      } else {
-        await assertInstalledResourceContext(
-          'automations',
-          safeRequest.activityId,
-          (remoteId) => getSharedAutomation(remoteId),
-        );
-      }
-    }
-    await getAutomationRunArchive().waitForPendingWrites(
-      safeRequest.activityId,
-    );
-    const response = await listAutomationRunsInDaemon(safeRequest);
+    const response = await service.listRuns(safeRequest);
     return JSON.parse(JSON.stringify(response)) as AutomationRunHistoryResponse;
   });
 
@@ -985,7 +961,7 @@ export function registerAutomationsHandlers(
     IPC_CHANNELS.automationsCuratedGet,
     async (_event, key) => {
       if (!isCuratedCatalogKey(key)) {
-        throw new Error('Invalid curated automation key.');
+        throw new Error('Invalid curated workflow key.');
       }
       await assertCanopyCloudCapability(AUTOMATION_CATALOG_CAPABILITY);
       return getCuratedAutomation(key);
@@ -1090,7 +1066,7 @@ export function registerAutomationsHandlers(
         )
           throw new ShareOperationError(
             'unavailable',
-            'This automation can’t share its installed package as a workflow.',
+            'This schedule can’t share its installed package as a workflow.',
           );
         return createReboundAutomationCapabilityPackage(
           request,

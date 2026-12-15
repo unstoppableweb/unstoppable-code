@@ -149,7 +149,6 @@ export const COMPOSER_NOTICE_ORDER = [
   waits('status', 'subscription-availability'),
   waits('status', 'unlock-pending'),
   waits('status', 'unlock-confirmed'),
-  waits('status', 'approvals-upgrade'),
   waits('status', 'secrets-restart'),
   // Web cloud chat: capabilities a save or turn removed for good.
   waits('status', 'capabilities-pruned'),

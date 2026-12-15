@@ -3090,12 +3090,15 @@ describe('the adapter sends eligible window updates to the daemon route (CAN-990
     expect(stuck.reads()).toBe(41);
   });
 
-  it('keeps Remote Control bridges and agent updates off the daemon route', async () => {
+  // CAN-9913 L7 S5 (Ruling 15:41 Q3 + R1): a bridge and a relay take the
+  // daemon route for a routed namespace; the live-model agent namespace stays
+  // in main for every caller.
+  it('keeps agent-namespace updates off the daemon route and sends bridge and relay accountProxy updates to it', async () => {
     await withDaemonPreferences(async () => {
       const daemonRoute = jest.fn<
         ReturnType<DaemonConfigUpdate>,
         Parameters<DaemonConfigUpdate>
-      >();
+      >((_params, _context, inProcess) => inProcess());
       const adapter = createCoreConfigAdapter({}, { daemonRoute });
       const get = adapter.queries?.['core.config.get'];
       const update = adapter.instructions?.['core.config.update'];
@@ -3164,7 +3167,15 @@ describe('the adapter sends eligible window updates to the daemon route (CAN-990
         },
         relayCaller,
       );
-      expect(daemonRoute).not.toHaveBeenCalled();
+      expect(
+        daemonRoute.mock.calls.map(
+          ([params, context]) =>
+            `${params.namespace} ${context.caller.clientInstanceId}`,
+        ),
+      ).toEqual([
+        'accountProxy remote-bridge:1',
+        'accountProxy renderer-relay:1',
+      ]);
     });
   });
 
@@ -4003,6 +4014,42 @@ describe('approval authority after an unadopted rule commit: queued saves and re
           globalApprovalRules: [],
           approvalDefaults: ask,
         });
+      });
+    } finally {
+      timers.restore();
+    }
+  });
+
+  it('a retry armed or in flight before a store reset never confirms authority after it', async () => {
+    const store = await import('../../lib/preferences-store');
+    const revisions = await import('../../approvals/rule-revisions');
+    const timers = holdRetryTimers();
+    const unconfirmed = {
+      globalApprovalRules: [],
+      approvalDefaults: ask,
+    };
+    try {
+      await withDaemonPreferences(async (daemon) => {
+        await daemon.commit({ approvalDefaults: ask });
+        daemon.restart();
+        await mockSelected.port?.read('persisted');
+        // Armed, then reset: the stale timer never re-reads.
+        revisions.markPreferencesAuthorityUnconfirmed(unconfirmed);
+        store.retryAdopt();
+        expect(timers.held()).toBe(1);
+        store.resetPreferencesLoadErrorForTests();
+        revisions.markPreferencesAuthorityUnconfirmed(unconfirmed);
+        timers.fire();
+        await flushPreferencesWrites();
+        expect(await latchedAuthority()).toEqual(unconfirmed);
+        // Fired, then reset before its re-read lands: it confirms nothing.
+        store.retryAdopt();
+        timers.fire();
+        store.resetPreferencesLoadErrorForTests();
+        revisions.markPreferencesAuthorityUnconfirmed(unconfirmed);
+        await flushPreferencesWrites();
+        expect(await latchedAuthority()).toEqual(unconfirmed);
+        expect(timers.held()).toBe(0);
       });
     } finally {
       timers.restore();
@@ -4959,6 +5006,47 @@ describe('core.config.get fails closed on a daemon outage for a local window (CA
 });
 
 describe('core.config.update outage matrix for window and agent callers (CAN-9913 PR 7.11ak)', () => {
+  // CAN-9913 L7 S5: every caller main admits for core.config.update, one
+  // shape per caller kind.
+  const callers = {
+    window: {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:7',
+      interfaceKind: 'desktop',
+    },
+    agent: {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'agent-action:advisor',
+      interfaceKind: 'mcp',
+    },
+    relay: {
+      principalId: 'local-desktop-renderer:main',
+      clientInstanceId: 'renderer-relay:main-1',
+      interfaceKind: 'desktop',
+    },
+    'app advisor relay': {
+      principalId: 'local-desktop-renderer:app-advisor',
+      clientInstanceId: 'renderer-relay:app-advisor-1',
+      interfaceKind: 'desktop',
+    },
+    'Remote Control bridge': {
+      principalId: 'remote-device:controller-1',
+      clientInstanceId: 'remote-bridge:4',
+      interfaceKind: 'desktop',
+    },
+    'wire CLI': {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'cli:1',
+      interfaceKind: 'cli',
+    },
+    'main feature': {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'desktop-main:settings-sync',
+      interfaceKind: 'desktop',
+    },
+  } as const;
+  type CallerKind = keyof typeof callers;
+
   const routed = [
     { namespace: 'ledger', patch: { agentRecordingEnabled: false } },
     { namespace: 'profile', patch: { role: 'other' } },
@@ -4970,9 +5058,9 @@ describe('core.config.update outage matrix for window and agent callers (CAN-991
     | (typeof routed)[number]
     | { namespace: 'appAdvisor'; patch: { autoArchiveDays: number } };
   async function harness(
-    outage: 'latched' | 'unreachable' | 'writes held',
+    outage: 'latched' | 'unreachable' | 'writes held' | 'reachable',
   ): Promise<{
-    run: (caller: 'window' | 'agent', change: Change) => Promise<unknown>;
+    run: (caller: CallerKind, change: Change) => Promise<unknown>;
     session: jest.Mock;
     instruction: jest.Mock;
     onFallback: jest.Mock;
@@ -4984,16 +5072,19 @@ describe('core.config.update outage matrix for window and agent callers (CAN-991
       await import('../../canopy-runtime/daemon-config-update-route');
     const unreachable = new Error('daemon unavailable');
     const onFallback = jest.fn();
+    let committed: unknown;
     const instruction = jest.fn(
       (): Promise<never> =>
-        Promise.reject(
-          new CanopyClientError({
-            kind: 'unavailable',
-            message: 'Settings are still loading.',
-            details: { reason: 'core.config.writesHeld' },
-            retry: { kind: 'same_idempotency_key' },
-          }),
-        ),
+        outage === 'reachable'
+          ? Promise.resolve(committed as never)
+          : Promise.reject(
+              new CanopyClientError({
+                kind: 'unavailable',
+                message: 'Settings are still loading.',
+                details: { reason: 'core.config.writesHeld' },
+                retry: { kind: 'same_idempotency_key' },
+              }),
+            ),
     );
     const session = jest.fn(() => {
       if (outage === 'unreachable') return Promise.reject(unreachable);
@@ -5039,19 +5130,14 @@ describe('core.config.update outage matrix for window and agent callers (CAN-991
     const update = adapter.instructions?.['core.config.update'];
     if (!get || !update) throw new Error('config namespace handlers missing');
     const run = async (
-      caller: 'window' | 'agent',
+      caller: CallerKind,
       change: Change,
     ): Promise<unknown> => {
       const idempotencyKey = randomUUID();
       const context: CanopyHandlerContext = {
         caller: {
-          principalId: 'local-desktop-user',
-          clientInstanceId:
-            caller === 'window'
-              ? 'electron-web-contents:7'
-              : 'agent-action:advisor',
+          ...callers[caller],
           authorityId: 'local-desktop',
-          interfaceKind: caller === 'window' ? 'desktop' : 'mcp',
           grants: ['core.config.read', 'core.config.write'],
         },
         requestId: randomUUID(),
@@ -5062,6 +5148,8 @@ describe('core.config.update outage matrix for window and agent callers (CAN-991
         { namespace: change.namespace, scope: {} },
         context,
       );
+      // A reachable daemon commits at the revision main then reads.
+      committed = { ...before, value: { ...before.value, ...change.patch } };
       return update(
         {
           ...change,
@@ -5113,17 +5201,52 @@ describe('core.config.update outage matrix for window and agent callers (CAN-991
         else expect(h.onFallback).not.toHaveBeenCalled();
       });
 
-      it('keeps the in-process fallback for routed agent actions', async () => {
-        const h = await harness(outage);
-        for (const change of routed) {
-          await expect(h.run('agent', change)).resolves.toMatchObject({
-            namespace: change.namespace,
-            value: change.patch,
-          });
-        }
-        expect(h.daemonRoute).toHaveBeenCalledTimes(routed.length);
-        expect(h.savePreferences).toHaveBeenCalledTimes(routed.length);
-      });
+      // CAN-9913 L7 S5: no caller keeps an in-process fallback on an outage.
+      it.each(Object.keys(callers) as CallerKind[])(
+        'refuses a keyed %s update typed unavailable without saving in main',
+        async (caller) => {
+          const { CanopyOperationError } = await import('@canopy/core-runtime');
+          const h = await harness(outage);
+          for (const change of routed) {
+            const result = h.run(caller, change);
+            await expect(result).rejects.toBeInstanceOf(CanopyOperationError);
+            await expect(result).rejects.toMatchObject({
+              payload: {
+                kind: 'unavailable',
+                retry: { kind: 'same_idempotency_key' },
+              },
+            });
+          }
+          expect(h.daemonRoute).toHaveBeenCalledTimes(routed.length);
+          expect(h.savePreferences).not.toHaveBeenCalled();
+        },
+      );
+    },
+  );
+
+  // CAN-9913 L7 S5 (Ruling 15:41 Q3 + R1): with the daemon reachable, every
+  // caller main admits takes the one daemon route for a routed namespace.
+  it.each(Object.keys(callers) as CallerKind[])(
+    'sends a %s update to the daemon with its key and never saves in main',
+    async (caller) => {
+      const h = await harness('reachable');
+      for (const change of routed) {
+        await expect(h.run(caller, change)).resolves.toMatchObject({
+          namespace: change.namespace,
+          value: change.patch,
+        });
+      }
+      expect(h.daemonRoute).toHaveBeenCalledTimes(routed.length);
+      expect(h.instruction).toHaveBeenCalledTimes(routed.length);
+      for (const [operation, , options] of h.instruction.mock.calls as [
+        string,
+        { _meta: { idempotencyKey: string } },
+        { metadata: { idempotencyKey: string } },
+      ][]) {
+        expect(operation).toBe('core.config.update');
+        expect(options.metadata.idempotencyKey).toEqual(expect.any(String));
+      }
+      expect(h.savePreferences).not.toHaveBeenCalled();
     },
   );
 

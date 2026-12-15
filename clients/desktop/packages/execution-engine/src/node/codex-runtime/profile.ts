@@ -13,7 +13,12 @@ export function resolveCodexHomeFromEnvironment(
   return env.CODEX_HOME?.trim() || join(env.HOME ?? homedir(), '.codex');
 }
 
-export type CodexSpawnEnvironmentPolicy = 'inherit' | 'restricted';
+/**
+ * `agent`: the worker's env is the supplied one and the host's home values,
+ * nothing else of the process env (CAN-9909 G0-3a: a core daemon's agent
+ * host passes its filtered agent env, never the daemon's own).
+ */
+export type CodexSpawnEnvironmentPolicy = 'inherit' | 'restricted' | 'agent';
 
 export interface CodexSpawnProfileRequest {
   /** Restricted workers capture a fixed allowlist instead of the enhanced host environment. */
@@ -92,6 +97,16 @@ const RESTRICTED_RUNTIME_ENVIRONMENT_KEYS = new Set([
   'WINDIR',
 ]);
 
+/** The host's home values; a profile never overrides them. */
+function hostHomeEnvironment(): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(process.env).filter(
+      (entry): entry is [string, string] =>
+        entry[1] !== undefined && isForbiddenCodexSpawnEnvironmentKey(entry[0]),
+    ),
+  );
+}
+
 function restrictedEnvironment(
   overrides: Record<string, string>,
 ): Record<string, string> {
@@ -132,28 +147,33 @@ export function resolveCodexSpawnProfile(
     }
   }
   const environmentPolicy = request.environmentPolicy ?? 'inherit';
-  if (environmentPolicy !== 'inherit' && environmentPolicy !== 'restricted') {
+  if (
+    environmentPolicy !== 'inherit' &&
+    environmentPolicy !== 'restricted' &&
+    environmentPolicy !== 'agent'
+  ) {
     throw new Error('Unsupported Codex runtime environment policy');
   }
   if (
-    environmentPolicy === 'restricted' &&
+    environmentPolicy !== 'inherit' &&
     request.includeCanopySecrets === true
   ) {
     throw new Error('Restricted Codex workers cannot inherit managed secrets');
   }
   const includeCanopySecrets =
-    environmentPolicy !== 'restricted' &&
-    request.includeCanopySecrets !== false;
+    environmentPolicy === 'inherit' && request.includeCanopySecrets !== false;
   const environment = Object.fromEntries(
     Object.entries(
       environmentPolicy === 'restricted'
         ? restrictedEnvironment(request.environment ?? {})
-        : (request.environment ?? {}),
+        : environmentPolicy === 'agent'
+          ? { ...hostHomeEnvironment(), ...request.environment }
+          : (request.environment ?? {}),
     ).sort(([left], [right]) => left.localeCompare(right)),
   );
   const environmentDigest = codexProfileDigest(JSON.stringify(environment));
   const identity = {
-    ...(environmentPolicy === 'restricted' ? { environmentPolicy } : {}),
+    ...(environmentPolicy !== 'inherit' ? { environmentPolicy } : {}),
     binaryVersion: request.binaryVersion ?? 'bundled',
     logicalWorkspaceEnvironmentId:
       request.logicalWorkspaceEnvironmentId ?? 'default',

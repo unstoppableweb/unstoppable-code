@@ -22,7 +22,7 @@ described in [the configuration reference](configuration.md).
 | Breached-password check                                   | Off unless you set it up      | A Pwned Passwords range API in `PWNED_PASSWORDS_API_URL`.                                         |
 | Cloud chats                                               | Unavailable                   | They run on our hosted service. The server answers that the feature isn't available.              |
 | Push notifications to the mobile app                      | Unavailable                   | The mobile app connects only to our hosted service.                                               |
-| Email digests and shared containers                       | Unavailable                   | Off on self-hosted servers.                                                                       |
+| Email digests                                             | Unavailable                   | Off on self-hosted servers.                                                                       |
 | Plans, billing and AI credits                             | Unavailable                   | Part of our hosted service only.                                                                  |
 
 Visitors' browsers load the public website's artwork from our Google Cloud

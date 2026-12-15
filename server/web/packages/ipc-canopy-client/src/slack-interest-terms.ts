@@ -52,9 +52,14 @@ export function createChannelSlackInterestTermsClient(
       }
       const parsed = SlackInterestTermsListReplySchema.safeParse(reply);
       if (!parsed.success) return { kind: 'failed' };
-      return parsed.data.state === 'terms'
-        ? { kind: 'terms', terms: parsed.data.terms }
-        : { kind: parsed.data.state };
+      switch (parsed.data.state) {
+        case 'terms':
+          return { kind: 'terms', terms: parsed.data.terms };
+        case 'off':
+          return { kind: 'off', offered: parsed.data.offered === true };
+        case 'unreadable':
+          return { kind: 'unreadable' };
+      }
     },
     async remove(agent, text): Promise<SlackInterestTermRemoveOutcome> {
       if (!supported()) return 'unsupported';

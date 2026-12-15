@@ -131,6 +131,7 @@ export function createDaemonPipelinePackagesModule(
       bundledPipelinesDir: daemonBundledPipelinesDir(),
       lock: { ensurePrivateLockDirectorySync, withOwnerLockFileSync },
       flushDirectorySync,
+      platform: hostOperatingSystem(),
     }),
     withWriterLock: refuseDefinitionWrite,
     installUserFile: refuseDefinitionWrite,

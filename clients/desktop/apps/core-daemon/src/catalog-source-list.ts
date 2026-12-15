@@ -19,6 +19,12 @@ import {
  * supplies the running operation for each source in the active plan.
  */
 
+/**
+ * The GitHub repository parser the source projection uses; the marketplace
+ * host checks a source upsert's repository with it too (CAN-9911 L5).
+ */
+export const parseCatalogSourceRepo = parseGitHubRepo;
+
 /** The plugin cache's sources under `dataRoot`; a legacy cache is refused as in Electron main. */
 export async function listDaemonCatalogSources(
   dataRoot: string,

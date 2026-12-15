@@ -238,7 +238,7 @@ export function SharedAutomationPreview({
           >
             {automation.runCondition
               ? 'The author included a run-condition command. You review it when installing.'
-              : 'The author gated this automation with a run-condition command; the command itself stays on their machine.'}
+              : 'The author gated this workflow with a run-condition command; the command itself stays on their machine.'}
           </p>
         )}
 
@@ -297,7 +297,7 @@ export function SharedAutomationPreview({
             className="text-xs fg-secondary"
             data-testid="shared-automation-preview-lineage"
           >
-            Forked from another shared automation.
+            Forked from another shared workflow.
           </p>
         )}
       </div>

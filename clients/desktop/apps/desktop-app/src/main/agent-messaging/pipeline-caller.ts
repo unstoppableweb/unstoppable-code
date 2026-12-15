@@ -32,5 +32,8 @@ export function pipelineTrustedCaller(
     ...(caller.agentOrigin !== undefined
       ? { agentOrigin: caller.agentOrigin }
       : {}),
+    ...(caller.botModeOrigins !== undefined
+      ? { botModeOrigins: caller.botModeOrigins }
+      : {}),
   };
 }

@@ -1,5 +1,6 @@
 import {
   CanopyClientError,
+  createCanopyEventSubscription,
   runAgentHostRead,
   type AgentHostReadAttempt,
 } from '@canopy/core-client';
@@ -20,7 +21,9 @@ import {
   type AgentHostRoute,
 } from '@canopy/desktop-shared/node/agent-host-route/selector';
 import {
+  CORE_SEARCH_EVENT_FAMILY,
   CORE_SEARCH_GRANTS,
+  CORE_SEARCH_INDEX_CHANGED_EVENT,
   type CanopyQueryParams,
   type CanopyQueryRequestMetadata,
   type CanopyQueryResult,
@@ -155,6 +158,78 @@ const electronDaemonSearchReads: DaemonSearchReads = {
     }
   },
 };
+
+/** How long a lost search update stream waits before it is followed again. */
+const SEARCH_UPDATES_RETRY_MS = 5_000;
+
+/**
+ * CAN-9199 B2: follows the daemon's `core.search.indexChanged` events and
+ * calls `notify` (the windows' chat-search-updated notice) once per event,
+ * and once per resync, when the index may have moved unseen. Under the
+ * in-process route it attaches nothing: main's own index broadcasts then.
+ * Returns the stop.
+ */
+export function followDaemonSearchUpdates(
+  notify: () => void,
+  route: () => AgentHostRoute = () => selectDaemonSearchRoute(),
+): () => void {
+  const stop = new AbortController();
+  const subscription = createCanopyEventSubscription({
+    families: [CORE_SEARCH_EVENT_FAMILY],
+    signal: stop.signal,
+    snapshot: () => {
+      notify();
+      return Promise.resolve(null);
+    },
+    handle: (delivery) => {
+      if (
+        delivery.kind === 'gap' ||
+        delivery.event.name === CORE_SEARCH_INDEX_CHANGED_EVENT
+      )
+        notify();
+      return Promise.resolve();
+    },
+  });
+  let attached: ElectronDaemonClient | null = null;
+  const follow = async (): Promise<void> => {
+    if (stop.signal.aborted || route() !== 'daemon') return;
+    const authority = attached?.identity.authorityId;
+    if (
+      attached &&
+      !attached.signal.aborted &&
+      authority &&
+      subscription.state(authority) === 'open'
+    )
+      return;
+    try {
+      const { authorityId } = await getElectronDaemonFilesContext();
+      const client = (
+        await getElectronDaemonConnections().get(
+          {
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'electron-main:search-updates',
+            authorityId,
+            interfaceKind: 'desktop',
+            grants: ['core.events.read'],
+          },
+          stop.signal,
+        )
+      ).client;
+      attached = client;
+      await subscription.attach(client);
+    } catch {
+      // Followed again below: search still answers, only the notice waits.
+    }
+  };
+  const timer = setInterval(() => void follow(), SEARCH_UPDATES_RETRY_MS);
+  timer.unref?.();
+  void follow();
+  return () => {
+    clearInterval(timer);
+    stop.abort();
+    void subscription.close();
+  };
+}
 
 /** Wraps the in-process `core.search.query` adapter with the daemon search route. */
 export function routeCoreSearchQueries(

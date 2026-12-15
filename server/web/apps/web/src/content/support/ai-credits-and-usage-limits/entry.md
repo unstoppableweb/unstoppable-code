@@ -62,6 +62,8 @@ The chat shows **Claude usage limit reached** or **Codex usage limit reached** a
 
 When the chat moves to credits you already have, your interrupted message is sent again on credits right away. If you have no credits, the credits row offers **Buy credits**. When your credits arrive, the chat switches to them if its model can use them, and a card confirms it, such as "500 AI Credits added." Select **Continue** on that card to send your interrupted message again.
 
+The card also says how long the chat uses credits. When you choose credits for the chat, the card says **This chat stays on AI Credits until you switch back.** Your provider's limit resetting doesn't change that. To go back to your subscription, select **Switch to subscription** on the card, or turn off **Use AI Credits** in the chat's model menu. When the chat uses credits only until your limit resets, the card names the plan and time it goes back to instead, such as **Back to Claude Pro at 5:30 PM**.
+
 To use credits automatically whenever you reach a provider limit, open **Settings**, select **Models**, and under **Usage limits** set **When a usage limit is reached** to **Use credits automatically**. Choose **Wait** to go back to waiting for your limit to reset.
 
 ## Related articles

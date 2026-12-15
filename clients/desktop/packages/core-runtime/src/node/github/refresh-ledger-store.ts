@@ -1,0 +1,372 @@
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import {
+  CORE_PULL_REQUEST_WATCH_LEDGER_INSTRUCTION_DEFINITIONS,
+  CORE_PULL_REQUEST_WATCH_LEDGER_QUERY_DEFINITIONS,
+  type CorePullRequestWatchLedgerEntry,
+  type CorePullRequestWatchLedgerOutcome,
+} from '@canopy/protocol/canopy-core';
+import {
+  defineRuntimeModule,
+  type RuntimeModule,
+} from '../../kernel/runtime-profile-graph';
+import { CanopyOperationError } from '../../runtime/errors';
+import { isDesktopPeerCaller } from '../../runtime/dispatch-tag-scope';
+import {
+  assertStorageWriteAllowed,
+  STORAGE_OWNERSHIP,
+  type StorageOwnershipRow,
+} from '../../storage';
+import { renameReplacing } from '../rename-replacing';
+import { worktreeSavedReferences } from '../w5/worktree-storage-keys';
+
+/*
+ * The pull request watcher's refresh ledger (`github_refresh_ledger`,
+ * CAN-9912), owned by core-daemon: its only reader and writer. One entry per
+ * worktree records when the poller last tried, last succeeded and should
+ * next look at GitHub. The ledger is advisory: a missing or damaged file
+ * reads as empty and the poller falls back to its steady interval.
+ */
+
+export const GITHUB_REFRESH_LEDGER_FILE_NAME = 'github-refresh-ledger.json';
+
+const LEDGER_VERSION = 1;
+const MAX_LEDGER_ENTRIES = 2_000;
+const FAILURE_BACKOFF_BASE_MS = 2_000;
+const FAILURE_BACKOFF_MAX_MS = 20_000;
+
+type Entry = CorePullRequestWatchLedgerEntry;
+
+export interface RefreshLedgerTarget {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly createdAt?: string;
+}
+
+export interface RefreshLedgerStore {
+  read(target: RefreshLedgerTarget): Promise<Entry | null>;
+  record(
+    target: RefreshLedgerTarget,
+    outcome: CorePullRequestWatchLedgerOutcome,
+  ): Promise<Entry>;
+  remove(projectId: string, worktreeId: string): Promise<boolean>;
+}
+
+export interface RefreshLedgerStoreOptions {
+  readonly dataRoot: string;
+  /** The compiled rows by default; writes refuse unless they name the daemon. */
+  readonly ownership?: readonly StorageOwnershipRow[];
+  /** The host operating system, for Windows rename retries. */
+  readonly platform: string | null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function timestamp(value: unknown): string | undefined {
+  return typeof value === 'string' &&
+    value.length <= 64 &&
+    Number.isFinite(Date.parse(value))
+    ? value
+    : undefined;
+}
+
+function parseEntry(value: unknown): Entry | null {
+  if (!isRecord(value)) return null;
+  const failures = value.consecutiveFailures;
+  const entry: Record<string, unknown> = {};
+  if (
+    typeof value.createdAt === 'string' &&
+    value.createdAt.length > 0 &&
+    value.createdAt.length <= 128
+  )
+    entry.createdAt = value.createdAt;
+  for (const key of [
+    'lastAttemptAt',
+    'lastSuccessAt',
+    'dataUpdatedAt',
+    'nextDueAt',
+    'lastFailureAt',
+    'retryAfterAt',
+  ] as const) {
+    const at = timestamp(value[key]);
+    if (at) entry[key] = at;
+  }
+  entry.consecutiveFailures =
+    typeof failures === 'number' &&
+    Number.isSafeInteger(failures) &&
+    failures >= 0 &&
+    failures <= 1_000_000
+      ? failures
+      : 0;
+  return entry as unknown as Entry;
+}
+
+function parseLedger(text: string): Record<string, Entry> {
+  const entries: Record<string, Entry> = {};
+  const parsed: unknown = JSON.parse(text);
+  if (!isRecord(parsed) || parsed.version !== LEDGER_VERSION) return entries;
+  if (!isRecord(parsed.entries)) return entries;
+  for (const [key, raw] of Object.entries(parsed.entries)) {
+    const entry = parseEntry(raw);
+    if (entry) entries[key] = entry;
+  }
+  return entries;
+}
+
+/** Keeps the newest entries by last attempt (or success). */
+function pruneEntries(entries: Record<string, Entry>): void {
+  const keys = Object.keys(entries);
+  if (keys.length <= MAX_LEDGER_ENTRIES) return;
+  const at = (key: string): number =>
+    Date.parse(
+      entries[key]?.lastAttemptAt ?? entries[key]?.lastSuccessAt ?? '',
+    ) || 0;
+  keys
+    .sort((left, right) => at(left) - at(right))
+    .slice(0, keys.length - MAX_LEDGER_ENTRIES)
+    .forEach((key) => delete entries[key]);
+}
+
+function ledgerKey(projectId: string, worktreeId: string): string {
+  return `${projectId}/${worktreeId}`;
+}
+
+/** The stored key for a worktree, in any saved form of its id. */
+function findKey(
+  entries: Record<string, Entry>,
+  projectId: string,
+  worktreeId: string,
+): string | undefined {
+  return worktreeSavedReferences(projectId, worktreeId)
+    .map((saved) => ledgerKey(projectId, saved))
+    .find((key) => entries[key] !== undefined);
+}
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+/** The entry after one poll outcome; a failure backs off exponentially. */
+export function applyRefreshOutcome(
+  entry: Entry,
+  outcome: CorePullRequestWatchLedgerOutcome,
+): Entry {
+  if (outcome.kind === 'attempt')
+    return { ...entry, lastAttemptAt: iso(outcome.at) };
+  if (outcome.kind === 'success') {
+    const rest: Entry = { ...entry };
+    delete rest.lastFailureAt;
+    delete rest.retryAfterAt;
+    return {
+      ...rest,
+      lastAttemptAt: entry.lastAttemptAt ?? iso(outcome.at),
+      lastSuccessAt: iso(outcome.at),
+      dataUpdatedAt:
+        outcome.dataChanged || !entry.dataUpdatedAt
+          ? iso(outcome.at)
+          : entry.dataUpdatedAt,
+      nextDueAt: iso(outcome.nextDueAt),
+      consecutiveFailures: 0,
+    };
+  }
+  const consecutiveFailures = entry.consecutiveFailures + 1;
+  const backoffMs = Math.min(
+    FAILURE_BACKOFF_BASE_MS * 2 ** (consecutiveFailures - 1),
+    FAILURE_BACKOFF_MAX_MS,
+  );
+  return {
+    ...entry,
+    lastAttemptAt: entry.lastAttemptAt ?? iso(outcome.at),
+    lastFailureAt: iso(outcome.at),
+    retryAfterAt: iso(outcome.at + backoffMs),
+    consecutiveFailures,
+  };
+}
+
+export function createRefreshLedgerStore(
+  options: RefreshLedgerStoreOptions,
+): RefreshLedgerStore {
+  const rows = options.ownership ?? STORAGE_OWNERSHIP;
+  const file = join(options.dataRoot, GITHUB_REFRESH_LEDGER_FILE_NAME);
+  let loaded: Record<string, Entry> | null = null;
+  let queue: Promise<unknown> = Promise.resolve();
+
+  // The daemon is the only writer, so the file is read once per process.
+  const load = async (): Promise<Record<string, Entry>> => {
+    if (loaded) return loaded;
+    try {
+      const info = await lstat(file);
+      loaded = info.isFile() ? parseLedger(await readFile(file, 'utf8')) : {};
+    } catch {
+      // A missing or corrupt advisory ledger is a cold-cache miss.
+      loaded = {};
+    }
+    return loaded;
+  };
+
+  // Reads and writes run one at a time, so retiring a worktree never loses
+  // a neighbor's record.
+  const serial = <T>(run: () => Promise<T>): Promise<T> => {
+    const next = queue.then(run, run);
+    queue = next.catch(() => undefined);
+    return next;
+  };
+
+  const persist = async (entries: Record<string, Entry>): Promise<void> => {
+    assertStorageWriteAllowed('github_refresh_ledger', 'daemon', rows);
+    try {
+      if (!(await lstat(file)).isFile())
+        throw new Error('Refusing to replace a ledger that is not a file.');
+    } catch (error) {
+      if (!isRecord(error) || error.code !== 'ENOENT') throw error;
+    }
+    pruneEntries(entries);
+    await mkdir(options.dataRoot, { recursive: true });
+    const temp = join(
+      options.dataRoot,
+      `.${GITHUB_REFRESH_LEDGER_FILE_NAME}.${randomUUID()}.tmp`,
+    );
+    try {
+      await writeFile(
+        temp,
+        `${JSON.stringify({ version: LEDGER_VERSION, entries }, null, 2)}\n`,
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      await renameReplacing(temp, file, { platform: options.platform });
+    } catch (error) {
+      await unlink(temp).catch(() => undefined);
+      throw error;
+    }
+  };
+
+  return {
+    read: (target) =>
+      serial(async () => {
+        const entries = await load();
+        const key = findKey(entries, target.projectId, target.worktreeId);
+        const entry = key ? entries[key] : undefined;
+        if (
+          !entry ||
+          (target.createdAt &&
+            entry.createdAt &&
+            entry.createdAt !== target.createdAt)
+        )
+          return null;
+        return { ...entry };
+      }),
+    record: (target, outcome) =>
+      serial(async () => {
+        const entries = await load();
+        const found = findKey(entries, target.projectId, target.worktreeId);
+        // A found key keeps its saved form.
+        const key = found ?? ledgerKey(target.projectId, target.worktreeId);
+        const stored = found ? entries[found] : undefined;
+        const current: Entry =
+          stored &&
+          (!target.createdAt ||
+            !stored.createdAt ||
+            stored.createdAt === target.createdAt)
+            ? stored
+            : { consecutiveFailures: 0 };
+        const next = applyRefreshOutcome(
+          {
+            ...current,
+            ...(target.createdAt ? { createdAt: target.createdAt } : {}),
+          },
+          outcome,
+        );
+        const updated = { ...entries, [key]: next };
+        await persist(updated);
+        loaded = updated;
+        return { ...next };
+      }),
+    remove: (projectId, worktreeId) =>
+      serial(async () => {
+        const entries = await load();
+        const key = ledgerKey(projectId, worktreeId);
+        if (!(key in entries)) return false;
+        const rest = { ...entries };
+        delete rest[key];
+        await persist(rest);
+        loaded = rest;
+        return true;
+      }),
+  };
+}
+
+/** The operations the module serves, for the daemon's composition. */
+export const CORE_PULL_REQUEST_WATCH_LEDGER_OPERATIONS: readonly string[] = [
+  ...Object.keys(CORE_PULL_REQUEST_WATCH_LEDGER_QUERY_DEFINITIONS),
+  ...Object.keys(CORE_PULL_REQUEST_WATCH_LEDGER_INSTRUCTION_DEFINITIONS),
+];
+
+function refuseUnlessDesktopPeer(
+  caller: Parameters<typeof isDesktopPeerCaller>[0],
+): void {
+  if (!isDesktopPeerCaller(caller))
+    throw new CanopyOperationError({
+      kind: 'permission_denied',
+      message:
+        'Only the launching desktop reads or records its PR watch ledger.',
+      retry: { kind: 'never' },
+    });
+}
+
+function unavailable(cause: unknown): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'unavailable',
+      code: 'core.pullRequest.watchLedger.unavailable',
+      message: 'The PR watch ledger could not be written.',
+      retry: { kind: 'same_request' },
+    },
+    cause,
+  );
+}
+
+/** `core.pullRequest.watchLedger.*` for the launching desktop's proven peer. */
+export function createCorePullRequestWatchLedgerModule(
+  store: RefreshLedgerStore,
+): RuntimeModule {
+  return defineRuntimeModule({
+    name: 'core.pullRequest.watchLedger',
+    plane: 'core',
+    definitions: {
+      queries: CORE_PULL_REQUEST_WATCH_LEDGER_QUERY_DEFINITIONS,
+      instructions: CORE_PULL_REQUEST_WATCH_LEDGER_INSTRUCTION_DEFINITIONS,
+      streams: {},
+    },
+    handlers: {
+      queries: {
+        'core.pullRequest.watchLedger.read': async (params, context) => {
+          refuseUnlessDesktopPeer(context.caller);
+          return { entry: await store.read(params) };
+        },
+      },
+      instructions: {
+        'core.pullRequest.watchLedger.record': async (params, context) => {
+          refuseUnlessDesktopPeer(context.caller);
+          try {
+            return { entry: await store.record(params, params.outcome) };
+          } catch (error) {
+            throw unavailable(error);
+          }
+        },
+        'core.pullRequest.watchLedger.remove': async (params, context) => {
+          refuseUnlessDesktopPeer(context.caller);
+          try {
+            return {
+              removed: await store.remove(params.projectId, params.worktreeId),
+            };
+          } catch (error) {
+            throw unavailable(error);
+          }
+        },
+      },
+      streams: {},
+    },
+  });
+}

@@ -67,6 +67,14 @@ const sleep = (ms: number): Promise<void> =>
  */
 const LAPSED_CALL_DEADLINE_MS = 200;
 
+/**
+ * For a stream that must open before its deadline lapses: room for the open's
+ * round trip on a slow runner (200 ms was not enough over the split-worker
+ * socket), while what remains after the open still lapses inside `drain()`'s
+ * one second.
+ */
+const OPEN_STREAM_DEADLINE_MS = 500;
+
 /** Bounded, so a missed settle fails the assertion instead of the Jest timeout. */
 function within<T>(promise: Promise<T>): Promise<T | 'timeout'> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1249,7 +1257,7 @@ export function describeCanopyClientConformance(
       const abort = new AbortController();
       const aborted = await openHeld(client, { signal: abort.signal });
       const deadlineAt = new Date(
-        Date.now() + LAPSED_CALL_DEADLINE_MS,
+        Date.now() + OPEN_STREAM_DEADLINE_MS,
       ).toISOString();
       const expiring = await openHeld(client, { metadata: { deadlineAt } });
       abort.abort();

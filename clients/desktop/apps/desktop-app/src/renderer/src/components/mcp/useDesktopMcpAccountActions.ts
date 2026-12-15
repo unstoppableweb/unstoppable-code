@@ -4,8 +4,12 @@ import {
   type AccountMcpConnection,
 } from '@canopy/protocol/mcp-servers';
 import { AccountMcpConnectionError } from '@canopy/execution-engine/types/mcp-servers';
-import type { McpAccountActionsPort } from '@canopy/ui-app/capability';
+import type {
+  McpAccountActionsPort,
+  McpSignInPlacementChoice,
+} from '@canopy/ui-app/capability';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { desktopMcpSignInPlacements } from '@/lib/mcpSignInPlacement';
 import {
   useAccountMcpSignIn,
   type AccountMcpSignIn,
@@ -75,12 +79,21 @@ export function useDesktopMcpAccountActions({
   serverKey,
   firstOpen,
   refresh,
+  placement = null,
 }: {
   /** The curated key; null when the detail is not a curated account server. */
   serverKey: string | null;
   /** The detail last saw no cloud account beside a device copy. */
   firstOpen: boolean;
   refresh: () => Promise<void>;
+  /** Records where an added account goes, as its sign-in starts (CAN-8552). */
+  placement?: {
+    readonly begin: (
+      configId: string,
+      choice: McpSignInPlacementChoice,
+      contextRevision?: number,
+    ) => string | null;
+  } | null;
 }): {
   actions: McpAccountActionsPort | null;
   signIn: AccountMcpSignIn;
@@ -98,6 +111,8 @@ export function useDesktopMcpAccountActions({
   const mounted = useRef(true);
   // The cloud account the Add dialog opened under, read as it opens.
   const openedUnder = useRef<Promise<string | undefined> | null>(null);
+  const placementRef = useRef(placement);
+  placementRef.current = placement;
   useEffect(() => {
     mounted.current = true;
     return (): void => {
@@ -176,7 +191,15 @@ export function useDesktopMcpAccountActions({
       beginAddAccount: (): void => {
         openedUnder.current = cloudAccountId();
       },
-      addAccount: async (label: string): Promise<string | null> => {
+      addAccount: async (
+        label: string,
+        choice?: McpSignInPlacementChoice,
+      ): Promise<string | null> => {
+        // Where it goes is the offer the dialog showed as Continue was
+        // clicked; any context change from here on, even one switched back,
+        // ends it (CAN-8552).
+        const placementShown = placementRef.current;
+        const contextRevision = desktopMcpSignInPlacements.contextRevision();
         // The account the name was typed under, read as its dialog opened: an
         // unknown one can't be bound, a switch since then (or during the
         // lookup) stops the Add, and every start of its sign-in is bound to it.
@@ -204,10 +227,19 @@ export function useDesktopMcpAccountActions({
         // another sign-in's. Add waits until this sign-in settles, so a retry
         // can't start a second one under the same name.
         if (running.current) return SIGN_IN_UNDERWAY;
+        const placementAttemptId =
+          choice === undefined
+            ? null
+            : (placementShown?.begin(
+                target.configId,
+                choice,
+                contextRevision,
+              ) ?? null);
         start(
           target.configId,
           target,
           {
+            ...(placementAttemptId === null ? {} : { placementAttemptId }),
             label,
             expectedAccountId: accountId,
             discardOnAbandon: true,

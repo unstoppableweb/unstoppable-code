@@ -1,0 +1,1196 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
+import {
+  CanopyOperationError,
+  defineRuntimeModule,
+  type CanopyHandlerContext,
+  type RuntimeModule,
+} from '@canopy/core-runtime';
+import type { ChatStateTransactionContext } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
+import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import {
+  evaluateStorageWrite,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
+import {
+  CORE_CHAT_TURN_LAUNCH_REFUSALS,
+  CORE_INSTRUCTION_DEFINITIONS,
+  CoreChatTurnLaunchIntentSchema,
+  type CoreChatTurnCancelAttempt,
+  type CoreChatTurnLaunchIntent,
+  type CoreChatTurnLaunchParams,
+  type CoreChatTurnLaunchReceipt,
+  type CoreChatTurnLaunchRefusal,
+  type CoreChatTurnLaunchResult,
+} from '@canopy/protocol/canopy-core';
+import { stableStringify } from '@canopy/protocol/plans';
+import type { DaemonChatFileRoots } from './chat-host-file-roots';
+import {
+  resolveLaunchLiveShareQuote,
+  type DaemonLiveShareQuotes,
+} from './chat-live-share-quotes';
+import {
+  ChatTurnLaunchAttemptsSaturatedError,
+  ChatTurnLaunchAttemptsView,
+  type ChatTurnLaunchAttemptRecord,
+  type ChatTurnRunOutcome,
+} from './chat-host-ports';
+
+/*
+ * The daemon chat turn attempt port (CAN-9909 8-C S31b + D2, step0-d2d5 §3.2
+ * as amended by Ruling 09:03 OQ-1/OQ-2). One per chat host; the ONLY path
+ * that may start a daemon chat turn. D5a composes it in production only
+ * where the ownership rows hand the daemon every agent namespace.
+ */
+
+export interface DaemonChatTurnAttemptKey {
+  readonly scope: { readonly projectId: string; readonly worktreeId: string };
+  readonly chatId: string;
+  readonly messageId: string;
+  readonly eventNamespace: string;
+  readonly admissionGeneration: number;
+}
+
+export type DaemonChatTurnLaunchReceipt = CoreChatTurnLaunchReceipt;
+
+export type DaemonChatTurnLaunchResult = CoreChatTurnLaunchResult;
+
+/** What D4-Stop / stopQueued answer: exact, idempotent, attempt-bound. */
+export type DaemonChatTurnAttemptStopOutcome =
+  | 'stopped'
+  | 'already_settled'
+  | 'not_found';
+
+/**
+ * What a send mints with its prompt (Ruling 09:03 OQ-2): the key, and for a
+ * send that queued behind a running turn, its queue entry. `intent` is the
+ * launch settings stored on the attempt record so a queue drain needs only
+ * the key; absent, a queued launch refuses `not_admitted`.
+ */
+export interface DaemonChatTurnAttemptMint {
+  readonly key: DaemonChatTurnAttemptKey;
+  readonly intent?: CoreChatTurnLaunchIntent;
+  readonly queueEntryId?: string;
+}
+
+/** D5c-L: the run of one accepted attempt, exactly. */
+export interface DaemonChatTurnRun {
+  readonly scope: DaemonChatTurnAttemptKey['scope'];
+  readonly chatId: string;
+  readonly attemptRef: string;
+  readonly admissionGeneration: number;
+  readonly turnRunId: string;
+}
+
+/** What `settleRun` answers: exact, idempotent, attempt-bound. */
+export type DaemonChatTurnRunEnd = 'ended' | 'already_settled' | 'not_found';
+
+export interface DaemonChatTurnAttempts {
+  /** D2: inside the send's own transactWith; durable with the prompt or not at all. */
+  mint(
+    tx: ChatStateTransactionContext,
+    mint: DaemonChatTurnAttemptMint,
+  ): DaemonChatTurnLaunchReceipt;
+  /** S31b: authenticate → bind cwd → secrets/ambient/auth gates → single-use claim → handoff. */
+  launch(
+    params: CoreChatTurnLaunchParams,
+    ctx: CanopyHandlerContext,
+  ): Promise<DaemonChatTurnLaunchResult>;
+  /**
+   * OQ-1, internal only (no wire op, no caller id, no grant): a queue drain's
+   * launch of an attempt a proven-peer send minted, with the intent stored on
+   * its record and `launchRequestId` `queue:<queueEntryId>`. Gates 3-9 of
+   * §3.5 run unchanged; only the peer gate is replaced by the minted origin.
+   */
+  launchQueued(
+    key: DaemonChatTurnAttemptKey,
+    queueEntryId: string,
+  ): Promise<DaemonChatTurnLaunchResult>;
+  /** Lookup-only replay; never claims, never executes on a miss. */
+  lookup(
+    key: DaemonChatTurnAttemptKey,
+    ctx: CanopyHandlerContext,
+  ): Promise<DaemonChatTurnLaunchResult | undefined>;
+  /** D5c-L: the scope's accepted runs, read from the ledger (no memory index). */
+  running(
+    scope: DaemonChatTurnAttemptKey['scope'],
+  ): Promise<readonly DaemonChatTurnRun[]>;
+  /**
+   * D5c-L: `accepted` -> `ended`, only for the exact run; a replay answers
+   * `ended` again. Any other state is `already_settled`, a mismatch
+   * `not_found`. Writes no chat mutation; the spent floor is unchanged.
+   */
+  settleRun(
+    run: DaemonChatTurnRun,
+    outcome: ChatTurnRunOutcome,
+  ): Promise<DaemonChatTurnRunEnd>;
+  /**
+   * D3: park a claimed, unsent attempt behind a waking turn, once: the
+   * record moves to `parked` and its queue row commits first in line in ONE
+   * transaction. A parked attempt replays `parked`; a Stop or hand-off that
+   * won first answers its own disposition and never requeues.
+   */
+  park(
+    key: DaemonChatTurnAttemptKey,
+    blockingTurnId: string,
+  ): Promise<DaemonChatTurnLaunchResult>;
+  /** D4-Stop: exact, idempotent, attempt-bound; proven desktop peer only. */
+  stop(
+    exact: CoreChatTurnCancelAttempt,
+    ctx: CanopyHandlerContext,
+  ): Promise<DaemonChatTurnAttemptStopOutcome>;
+  /** OQ-1, internal only: a queue cancel's exact stop of a drained attempt. */
+  stopQueued(
+    key: DaemonChatTurnAttemptKey,
+    stopRequestId: string,
+  ): Promise<DaemonChatTurnAttemptStopOutcome>;
+  /** D5a: this process's closed-bucket attempt counts, for chat host health. */
+  counts(): DaemonChatTurnAttemptCounts;
+}
+
+/**
+ * D5a (R4 D5): closed buckets, no IDs, no persistence. `dispatched` counts
+ * once per claim winner that reaches the hand-off; never a park, a refusal,
+ * a replay, a duplicate or a revalidation. `refused` is keyed by the closed
+ * launch refusals, anything else as `other`.
+ */
+export type DaemonChatTurnAttemptCounts = {
+  readonly minted: number;
+  readonly claimed: number;
+  readonly dispatched: number;
+  readonly parked: number;
+  readonly stopped: number;
+  /** Keyed by `CoreChatTurnLaunchRefusal` or `other`. */
+  readonly refused: Readonly<Record<string, number>>;
+};
+
+/** The launch instructions this module registers, sorted. */
+export const DAEMON_CHAT_TURN_LAUNCH_OPERATIONS = [
+  'core.chat.turn.launch',
+] as const;
+
+export const DAEMON_CHAT_TURN_LAUNCH_MODULE = 'core.daemon.chat-turn-launch';
+
+const REFUSED_CODE = 'core.chat.turn.launch.refused';
+
+/** A typed refusal: nothing was claimed, written or posted. */
+export function chatTurnLaunchRefused(
+  reason: CoreChatTurnLaunchRefusal,
+): CanopyOperationError {
+  return new CanopyOperationError({
+    kind:
+      reason === 'peer_required'
+        ? 'permission_denied'
+        : reason === 'receipt_spent' ||
+            reason === 'intent_changed' ||
+            reason === 'generation_superseded'
+          ? 'conflict'
+          : 'failed_precondition',
+    code: REFUSED_CODE,
+    message: 'The chat turn launch was refused.',
+    details: { reason },
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * D4-Stop: an attempt Stop of a run the worker accepted. Stopping it needs
+ * the agent host's provider stop port, which the daemon lacks (as the
+ * turnId arm's `provider_stop`): never answered as if it stopped.
+ */
+export function providerStopUnserved(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'The daemon does not serve this chat turn cancel.',
+    details: {
+      reason: 'action_unserved',
+      requires: 'provider_stop',
+      liveRun: 'daemon',
+    },
+    retry: { kind: 'never' },
+  });
+}
+
+/** D4-Stop: only the launching desktop's proven peer sends an attempt Stop. */
+export function attemptStopPeerRequired(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'permission_denied',
+    message: 'Only the launching desktop may stop a launch attempt.',
+    details: { reason: 'peer_required' },
+    retry: { kind: 'never' },
+  });
+}
+
+function uncomposed(message: string): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message,
+    details: { reason: 'execution_uncomposed' },
+    retry: { kind: 'never' },
+  });
+}
+
+type FactState = 'absent' | 'present' | 'unknown';
+type AttemptRef = DaemonChatTurnAttemptKey & { readonly attemptRef: string };
+
+/**
+ * The daemon-trusted facts §3.5 gates 5-7 read, each bound to one attempt
+ * and given its launch intent. The daemon composes them from its own reads
+ * (`chat-turn-facts.ts`, CAN-9909 G0-1); absent, every launch refuses
+ * `secret_guards_unavailable`. Main's or a peer's assertion is never one.
+ */
+export interface DaemonChatTurnAttemptFacts {
+  readonly noSecrets?: (
+    attempt: AttemptRef,
+    intent: CoreChatTurnLaunchIntent,
+  ) => Promise<
+    | {
+        readonly attemptRef: string;
+        readonly current: FactState;
+        readonly allChats: FactState;
+        readonly files: FactState;
+        readonly ambient: FactState;
+      }
+    | undefined
+  >;
+  readonly ambient?: (
+    attempt: AttemptRef,
+    intent: CoreChatTurnLaunchIntent,
+  ) => Promise<
+    | {
+        readonly attemptRef: string;
+        readonly ambientTurn: 'no' | 'yes' | 'unknown';
+      }
+    | undefined
+  >;
+  /** D4-cred: an owner-backed, value-free source proof. */
+  readonly credential?: (
+    attempt: AttemptRef,
+    intent: CoreChatTurnLaunchIntent,
+  ) => Promise<
+    | {
+        readonly attemptRef: string;
+        readonly defaultProfile: boolean;
+        readonly equivalentCredentials: boolean;
+      }
+    | undefined
+  >;
+}
+
+/** Hands a claimed attempt to the worker; none is composed in this build. */
+export type DaemonChatTurnHandoff = (claimed: {
+  readonly key: DaemonChatTurnAttemptKey;
+  readonly attemptRef: string;
+  readonly turnRunId: string;
+  readonly intent: CoreChatTurnLaunchIntent;
+  /**
+   * CAN-10172: the live share message the person attached, read by comment
+   * id from this chat's own store and wrapped as attributed, untrusted data
+   * (or a notice that it isn't available); null without one. The turn must
+   * add it as `live-share-quote` hidden context, never drop it.
+   */
+  readonly liveShareQuote: string | null;
+}) => Promise<
+  'accepted' | 'accept_failed' | 'harness_unavailable' | 'outcome_unknown'
+>;
+
+export interface DaemonChatTurnAttemptsOptions {
+  readonly getRepository: () => ChatStateV2Repository | undefined;
+  readonly fileRoots?: DaemonChatFileRoots;
+  readonly facts?: DaemonChatTurnAttemptFacts;
+  readonly handoff?: DaemonChatTurnHandoff;
+  /** CAN-10172: the comments an attached live share message is read from. */
+  readonly liveShareQuotes?: DaemonLiveShareQuotes;
+  /**
+   * D3 (OQ-4): the waking turn a claimed, unsent attempt must park behind,
+   * from the daemon queue's own turn ownership. Absent: nothing parks.
+   */
+  readonly wakeBlocker?: (
+    key: DaemonChatTurnAttemptKey,
+  ) => { readonly turnId: string } | undefined;
+  /**
+   * D3 wiring: hydrates the scope's turn ownership before `wakeBlocker`
+   * reads it. False (unknown) never proceeds: a claim settles
+   * `harness_unavailable`, a parked row stays parked.
+   */
+  readonly ownershipKnown?: (key: DaemonChatTurnAttemptKey) => Promise<boolean>;
+  /**
+   * D3: the queue row a park commits in its own transaction, first in line
+   * ahead of later sends. Absent, or no row: the park refuses
+   * `execution_uncomposed` and nothing moves (fail closed).
+   */
+  readonly handBack?: (
+    current: Awaited<ReturnType<ChatStateV2Repository['getState']>>,
+    record: ChatTurnLaunchAttemptRecord,
+    scope: DaemonChatTurnAttemptKey['scope'],
+  ) =>
+    | { readonly queueEntryId: string; readonly mutations: ChatMutationList }
+    | undefined;
+  /**
+   * The unaccepted turn end an attempt records, as main does: `failed` for a
+   * refused claim (a failed dispatch), `cancelled` for a Stop (D4-Stop).
+   */
+  readonly endTurn: (
+    current: Awaited<ReturnType<ChatStateV2Repository['getState']>>,
+    chatId: string,
+    messageId: string,
+    outcome: 'failed' | 'cancelled',
+  ) => ChatMutationList;
+  readonly now?: () => number;
+}
+
+type ChatMutationList = Parameters<ChatStateV2Repository['transact']>[1];
+type LaunchInput = {
+  readonly scope: { readonly projectId: string; readonly worktreeId: string };
+  readonly chatId: string;
+  readonly messageId: string;
+  readonly attemptRef: string;
+  readonly admissionGeneration: number;
+  readonly launchRequestId: string;
+  readonly intent: CoreChatTurnLaunchIntent;
+};
+
+/**
+ * The prompt the attempt launches: the committed user message's text, or a
+ * send queued behind a running turn (AQ-6), whose text only its queue row
+ * holds. Neither found: the attempt names no prompt in this chat.
+ */
+async function userText(
+  repository: ChatStateV2Repository,
+  input: Pick<LaunchInput, 'scope' | 'chatId' | 'messageId'>,
+): Promise<string> {
+  const state = await repository.getState(input.scope, {
+    chatIds: [input.chatId],
+  });
+  const message = state.tabsFile.tabs
+    .find((tab) => tab.id === input.chatId)
+    ?.messages.find(
+      (candidate) =>
+        candidate.id === input.messageId && candidate.role === 'user',
+    );
+  if (message) {
+    const block = message.blocks.find((candidate) => candidate.type === 'text');
+    return block?.type === 'text' ? block.text : '';
+  }
+  const queued = state.runtimeByChatId[input.chatId]?.queuedMessages?.find(
+    ({ request }) => request.userMessageId === input.messageId,
+  );
+  if (queued) return queued.request.text;
+  throw chatTurnLaunchRefused('not_admitted');
+}
+
+/** The intent's stable digest; the replay key binds it. */
+export function chatTurnLaunchIntentDigest(
+  intent: CoreChatTurnLaunchIntent,
+): string {
+  return createHash('sha256').update(stableStringify(intent)).digest('hex');
+}
+
+async function readAttempts(
+  repository: ChatStateV2Repository,
+  scope: LaunchInput['scope'],
+): Promise<ChatTurnLaunchAttemptsView> {
+  return new ChatTurnLaunchAttemptsView(
+    await repository.getTurnLaunchAttempts(scope),
+    0,
+  );
+}
+
+/** A committed send's launch receipt, for a replayed send. */
+export async function readChatTurnLaunchReceipt(
+  repository: ChatStateV2Repository,
+  scope: LaunchInput['scope'],
+  chatId: string,
+  messageId: string,
+): Promise<DaemonChatTurnLaunchReceipt | undefined> {
+  const record = (await readAttempts(repository, scope)).forMessage(
+    chatId,
+    messageId,
+  );
+  return (
+    record && {
+      attemptRef: record.attemptRef,
+      admissionGeneration: record.admissionGeneration,
+    }
+  );
+}
+
+/**
+ * D5c-L: the run end step, pure over a transaction's ledger view, so a frame
+ * commit may also take it inside its own transaction.
+ */
+export function endChatTurnRun(
+  view: ChatTurnLaunchAttemptsView,
+  run: DaemonChatTurnRun,
+  outcome: ChatTurnRunOutcome,
+): DaemonChatTurnRunEnd {
+  const record = view.find(run.attemptRef);
+  if (
+    !record ||
+    record.chatId !== run.chatId ||
+    record.admissionGeneration !== run.admissionGeneration ||
+    record.claim?.turnRunId !== run.turnRunId
+  )
+    return 'not_found';
+  if (record.state === 'ended') return 'ended';
+  if (record.state !== 'accepted') return 'already_settled';
+  view.put({ ...record, state: 'ended', outcome });
+  return 'ended';
+}
+
+/**
+ * The chat host's turn attempts (§3.2, §3.5). Every gate fails closed and
+ * throws before any write, client, worker post or count; only the atomic
+ * claim (gate 8) and the settle after it write. A Stop (D4-Stop) and the
+ * hand-off after a claim run one at a time per attempt, so a Stop either
+ * lands before the hand-off (which then never runs) or sees its outcome.
+ * D3: a waking turn seen after the claim, or just before the hand-off,
+ * parks the attempt instead; only a g+1 queue drain after it settles runs it.
+ */
+export function createDaemonChatTurnAttempts(
+  options: DaemonChatTurnAttemptsOptions,
+): DaemonChatTurnAttempts {
+  const facts = options.facts ?? {};
+  const inFlight = new Set<string>();
+  const tally = { minted: 0, claimed: 0, dispatched: 0, parked: 0, stopped: 0 };
+  const refused: Record<string, number> = {};
+  const countRefused = (reason: unknown): void => {
+    const key =
+      typeof reason === 'string' &&
+      (CORE_CHAT_TURN_LAUNCH_REFUSALS as readonly string[]).includes(reason)
+        ? reason
+        : 'other';
+    refused[key] = (refused[key] ?? 0) + 1;
+  };
+  /** Counts a launch's typed refusal once, at the public entry. */
+  const counted = async (
+    launch: Promise<DaemonChatTurnLaunchResult>,
+  ): Promise<DaemonChatTurnLaunchResult> => {
+    try {
+      return await launch;
+    } catch (error) {
+      if (
+        error instanceof CanopyOperationError &&
+        error.payload.code === REFUSED_CODE
+      )
+        countRefused(
+          (error.payload.details as { reason?: unknown } | undefined)?.reason,
+        );
+      throw error;
+    }
+  };
+  const turns = new Map<string, Promise<unknown>>();
+
+  /** Runs `run` after every earlier turn of this attempt settles. */
+  const exclusive = <T>(
+    attemptRef: string,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    const next = (turns.get(attemptRef) ?? Promise.resolve()).then(run, run);
+    const tail = next.catch(() => undefined);
+    turns.set(attemptRef, tail);
+    void tail.then(() => {
+      if (turns.get(attemptRef) === tail) turns.delete(attemptRef);
+    });
+    return next;
+  };
+
+  const requireRepository = (): ChatStateV2Repository => {
+    const repository = options.getRepository();
+    if (!repository)
+      throw uncomposed('The chat host has not started on this daemon.');
+    return repository;
+  };
+
+  /** Gate 4: one ordinary root of the scope, by its physical identity. */
+  const bindCwd = async (
+    scope: LaunchInput['scope'],
+    cwdRootId: string,
+  ): Promise<string> => {
+    const roots = options.fileRoots;
+    const path = await Promise.resolve(
+      roots?.resolveFileRoot(scope, cwdRootId),
+    ).catch(() => null);
+    if (!roots || !path || !isAbsolute(path))
+      throw chatTurnLaunchRefused('cwd_unbound');
+    const attachments = await Promise.resolve(
+      roots.resolveAttachmentsRoot?.(scope),
+    ).catch(() => null);
+    const stat = await lstat(path).catch(() => undefined);
+    if (
+      attachments === path ||
+      !stat?.isDirectory() ||
+      (await realpath(path).catch(() => undefined)) !== path
+    )
+      throw chatTurnLaunchRefused('cwd_unbound');
+    return `${stat.dev}:${stat.ino}`;
+  };
+
+  /** Gates 5-7, in order, each bound to this attempt. */
+  const requireFacts = async (
+    attempt: AttemptRef,
+    intent: CoreChatTurnLaunchIntent,
+  ): Promise<void> => {
+    const secrets = await facts.noSecrets?.(attempt, intent);
+    if (!secrets || secrets.attemptRef !== attempt.attemptRef)
+      throw chatTurnLaunchRefused('secret_guards_unavailable');
+    const states = [
+      secrets.current,
+      secrets.allChats,
+      secrets.files,
+      secrets.ambient,
+    ];
+    if (states.includes('unknown'))
+      throw chatTurnLaunchRefused('secret_guards_unavailable');
+    if (states.includes('present'))
+      throw chatTurnLaunchRefused('secrets_present');
+    // Before any approval-client factory: the launch composes none.
+    const ambient = await facts.ambient?.(attempt, intent);
+    if (
+      ambient?.attemptRef !== attempt.attemptRef ||
+      ambient.ambientTurn !== 'no'
+    )
+      throw chatTurnLaunchRefused('approval_clients_without_ambient_fact');
+    const credential = await facts.credential?.(attempt, intent);
+    if (
+      credential?.attemptRef !== attempt.attemptRef ||
+      !credential.defaultProfile ||
+      !credential.equivalentCredentials
+    )
+      throw chatTurnLaunchRefused('native_auth');
+  };
+
+  const disposition = (
+    record: ChatTurnLaunchAttemptRecord,
+  ): DaemonChatTurnLaunchResult => {
+    const claim = record.claim;
+    if (!claim) throw chatTurnLaunchRefused('not_admitted');
+    const binding = {
+      attemptRef: record.attemptRef,
+      admissionGeneration: record.admissionGeneration,
+      turnRunId: claim.turnRunId,
+      durableRevision: record.revision,
+    };
+    // An ended run was accepted (D5c-L); the wire has no `ended` disposition.
+    if (record.state === 'accepted' || record.state === 'ended')
+      return { disposition: 'accepted', ...binding };
+    if (record.state === 'accept_failed')
+      return { disposition: record.state, ...binding };
+    if (record.state === 'parked')
+      return {
+        disposition: 'parked',
+        ...binding,
+        queueEntryId: record.queueEntryId ?? '',
+        blockingTurnId: record.blockingTurnId ?? '',
+        queueRevision: record.queueRevision ?? 0,
+      };
+    if (record.state === 'rejected' || record.state === 'stopped')
+      return {
+        disposition: record.state,
+        ...binding,
+        reason: (CORE_CHAT_TURN_LAUNCH_REFUSALS as readonly string[]).includes(
+          record.reason ?? '',
+        )
+          ? (record.reason as CoreChatTurnLaunchRefusal)
+          : 'harness_unavailable',
+      };
+    return {
+      disposition: inFlight.has(record.attemptRef)
+        ? 'pending'
+        : 'outcome_unknown',
+      ...binding,
+    };
+  };
+
+  /** One serialized transaction over the record; undefined when it moved. */
+  const transition = async (
+    repository: ChatStateV2Repository,
+    input: Pick<LaunchInput, 'scope' | 'chatId' | 'messageId' | 'attemptRef'>,
+    next: (
+      record: ChatTurnLaunchAttemptRecord,
+    ) => Omit<ChatTurnLaunchAttemptRecord, 'revision'> | undefined,
+    end?: 'failed' | 'cancelled',
+  ): Promise<ChatTurnLaunchAttemptRecord | undefined> => {
+    let staged: ChatTurnLaunchAttemptRecord | undefined;
+    await repository.transactWith(
+      input.scope,
+      (current, _revision, transaction) => {
+        const view = transaction.turnLaunchAttempts;
+        const record = view?.find(input.attemptRef);
+        const change = record && next(record);
+        if (!view || !change) return [];
+        staged = view.put(change);
+        return end
+          ? [...options.endTurn(current, input.chatId, input.messageId, end)]
+          : [];
+      },
+      {
+        source: 'renderer-command',
+        mutationId: `turn-launch:${input.attemptRef}:${randomUUID()}`,
+        chatIds: [input.chatId],
+      },
+    );
+    return staged;
+  };
+
+  /**
+   * D3: claimed -> parked with its queue row, in ONE transaction; a record
+   * that moved meanwhile answers its own disposition.
+   */
+  const parkClaimed = async (
+    repository: ChatStateV2Repository,
+    scope: LaunchInput['scope'],
+    claimed: ChatTurnLaunchAttemptRecord,
+    blockingTurnId: string,
+    intent?: CoreChatTurnLaunchIntent,
+  ): Promise<DaemonChatTurnLaunchResult> => {
+    const handBack = options.handBack;
+    if (!handBack)
+      throw uncomposed('Parking a launch attempt is not composed.');
+    let staged: ChatTurnLaunchAttemptRecord | undefined;
+    let refused = false;
+    await repository.transactWith(
+      scope,
+      (current, _revision, transaction) => {
+        const view = transaction.turnLaunchAttempts;
+        const record = view?.find(claimed.attemptRef);
+        if (!view || record?.state !== 'claimed') return [];
+        const back = handBack(current, record, scope);
+        if (!back) {
+          refused = true;
+          return [];
+        }
+        const parked = {
+          ...record,
+          state: 'parked' as const,
+          ...(intent && { intent }),
+          queueEntryId: back.queueEntryId,
+          blockingTurnId,
+        };
+        // queueRevision is this very commit's revision.
+        staged = view.put({
+          ...parked,
+          queueRevision: view.put({ ...parked, queueRevision: 0 }).revision,
+        });
+        return [...back.mutations];
+      },
+      {
+        source: 'renderer-command',
+        mutationId: `turn-park:${claimed.attemptRef}:${randomUUID()}`,
+        chatIds: [claimed.chatId],
+      },
+    );
+    if (refused) throw uncomposed('This attempt has no queue row to park.');
+    if (staged) tally.parked += 1;
+    const record =
+      staged ??
+      (await readAttempts(repository, scope)).find(claimed.attemptRef);
+    if (!record) throw chatTurnLaunchRefused('receipt_spent');
+    return disposition(record);
+  };
+
+  /**
+   * D3: mints the g+1 attempt of a parked row (same message, row and
+   * intent); the parked generation stays spent. Idempotent: a row whose
+   * newer generation exists answers that one.
+   */
+  const drainParked = async (
+    repository: ChatStateV2Repository,
+    scope: LaunchInput['scope'],
+    parked: ChatTurnLaunchAttemptRecord,
+  ): Promise<ChatTurnLaunchAttemptRecord | undefined> => {
+    let staged: ChatTurnLaunchAttemptRecord | undefined;
+    await repository.transactWith(
+      scope,
+      (_current, _revision, transaction) => {
+        const view = transaction.turnLaunchAttempts;
+        const newest = view?.forMessage(parked.chatId, parked.messageId);
+        if (
+          !view ||
+          newest?.attemptRef !== parked.attemptRef ||
+          newest.state !== 'parked'
+        )
+          return [];
+        staged = view.put({
+          attemptRef: randomUUID(),
+          admissionGeneration: view.nextGeneration(),
+          chatId: parked.chatId,
+          messageId: parked.messageId,
+          eventNamespace: parked.eventNamespace,
+          state: 'admitted',
+          ...(parked.intent && { intent: parked.intent }),
+          ...(parked.queueEntryId && { queueEntryId: parked.queueEntryId }),
+        });
+        return [];
+      },
+      {
+        source: 'renderer-command',
+        mutationId: `turn-drain:${parked.attemptRef}:${randomUUID()}`,
+        chatIds: [parked.chatId],
+      },
+    );
+    return (
+      staged ??
+      (await readAttempts(repository, scope)).forMessage(
+        parked.chatId,
+        parked.messageId,
+      )
+    );
+  };
+
+  const settle = async (
+    repository: ChatStateV2Repository,
+    input: LaunchInput,
+    state: 'accepted' | 'accept_failed' | 'rejected',
+    reason?: CoreChatTurnLaunchRefusal,
+  ): Promise<DaemonChatTurnLaunchResult> => {
+    const settled = await transition(
+      repository,
+      input,
+      (record) =>
+        record.state === 'claimed'
+          ? { ...record, state, ...(reason && { reason }) }
+          : undefined,
+      state === 'rejected' ? 'failed' : undefined,
+    );
+    if (settled && state === 'rejected') countRefused(reason);
+    const record =
+      settled ??
+      (await readAttempts(repository, input.scope)).find(input.attemptRef);
+    if (!record) throw chatTurnLaunchRefused('receipt_spent');
+    return disposition(record);
+  };
+
+  const launchAttempt = async (
+    input: LaunchInput,
+    claimRace = false,
+  ): Promise<DaemonChatTurnLaunchResult> => {
+    const repository = requireRepository();
+    // Gate 3: lookup only; a miss never reaches the claim.
+    const view = await readAttempts(repository, input.scope);
+    const record = view.find(input.attemptRef);
+    if (!record)
+      throw chatTurnLaunchRefused(
+        input.admissionGeneration <= view.floor
+          ? 'receipt_spent'
+          : 'not_admitted',
+      );
+    if (record.chatId !== input.chatId || record.messageId !== input.messageId)
+      throw chatTurnLaunchRefused('not_admitted');
+    if (
+      record.admissionGeneration !== input.admissionGeneration ||
+      view.forMessage(input.chatId, input.messageId)?.attemptRef !==
+        record.attemptRef
+    )
+      throw chatTurnLaunchRefused('generation_superseded');
+    const digest = chatTurnLaunchIntentDigest(input.intent);
+    if (record.claim) {
+      if (record.claim.launchRequestId !== input.launchRequestId)
+        throw chatTurnLaunchRefused('receipt_spent');
+      if (record.claim.intentDigest !== digest)
+        throw chatTurnLaunchRefused('intent_changed');
+      return disposition(record);
+    }
+    if (record.state === 'stopped')
+      throw chatTurnLaunchRefused('stopped_before_handoff');
+    if (record.state !== 'admitted' || claimRace)
+      throw chatTurnLaunchRefused('receipt_spent');
+    const attempt = {
+      scope: input.scope,
+      chatId: input.chatId,
+      messageId: input.messageId,
+      eventNamespace: record.eventNamespace,
+      admissionGeneration: record.admissionGeneration,
+      attemptRef: record.attemptRef,
+    };
+    const identity = await bindCwd(input.scope, input.intent.cwdRootId);
+    await requireFacts(attempt, input.intent);
+    // CAN-10172: the prompt, read before the claim, for its attached live
+    // share message; a failed read, or no prompt, leaves it unclaimed.
+    const text = options.handoff ? await userText(repository, input) : '';
+    // Gate 8: admitted -> claimed, once; the losing racer rereads.
+    const turnRunId = randomUUID();
+    const claimed = await transition(repository, input, (current) =>
+      current.state === 'admitted' && !current.claim
+        ? {
+            ...current,
+            state: 'claimed',
+            claim: {
+              launchRequestId: input.launchRequestId,
+              intentDigest: digest,
+              turnRunId,
+            },
+          }
+        : undefined,
+    );
+    if (!claimed) return launchAttempt(input, true);
+    tally.claimed += 1;
+    inFlight.add(record.attemptRef);
+    try {
+      return await exclusive(record.attemptRef, async () => {
+        // A Stop that landed first ends the attempt: no hand-off.
+        const current = (await readAttempts(repository, input.scope)).find(
+          record.attemptRef,
+        );
+        if (current?.state !== 'claimed')
+          return disposition(current ?? claimed);
+        // D3: unknown ownership never reaches the wake check (fail closed).
+        if (options.ownershipKnown && !(await options.ownershipKnown(attempt)))
+          return await settle(
+            repository,
+            input,
+            'rejected',
+            'harness_unavailable',
+          );
+        // D3: a wake turn seen at the claim parks it behind that turn.
+        const woken = options.wakeBlocker?.(attempt);
+        if (woken)
+          return await parkClaimed(
+            repository,
+            input.scope,
+            current,
+            woken.turnId,
+            input.intent,
+          );
+        // Gate 9: the identity is rechecked before the handoff.
+        const recheck = await bindCwd(
+          input.scope,
+          input.intent.cwdRootId,
+        ).catch(() => undefined);
+        if (recheck !== identity)
+          return await settle(repository, input, 'rejected', 'cwd_unbound');
+        const handoff = options.handoff;
+        // CAN-10172: an attached live share message, read again by id.
+        const liveShareQuote = handoff
+          ? await resolveLaunchLiveShareQuote(options.liveShareQuotes, {
+              scope: input.scope,
+              chatId: input.chatId,
+              text,
+            })
+          : null;
+        // D3: and once more, immediately before the hand-off.
+        const late = options.wakeBlocker?.(attempt);
+        if (late)
+          return await parkClaimed(
+            repository,
+            input.scope,
+            current,
+            late.turnId,
+            input.intent,
+          );
+        if (handoff) tally.dispatched += 1;
+        const outcome = handoff
+          ? await handoff({
+              key: attempt,
+              attemptRef: record.attemptRef,
+              turnRunId,
+              intent: input.intent,
+              liveShareQuote,
+            })
+          : 'harness_unavailable';
+        // AQ-5b2: a spent permission with no known end stays claimed, so it
+        // answers outcome_unknown and is never granted again.
+        if (outcome === 'outcome_unknown') {
+          inFlight.delete(record.attemptRef);
+          return disposition(current);
+        }
+        return outcome === 'harness_unavailable'
+          ? await settle(repository, input, 'rejected', outcome)
+          : await settle(repository, input, outcome);
+      });
+    } finally {
+      inFlight.delete(record.attemptRef);
+    }
+  };
+
+  /**
+   * D4-Stop (§4): tombstones an admitted attempt or invalidates a claimant
+   * that has not handed off, with the `cancelled` end, once. The record
+   * keeps `stopRequestId`, so the same Stop replays `stopped`; any other
+   * settled attempt is `already_settled`; a run the worker accepted refuses
+   * `provider_stop`.
+   */
+  const stopAttempt = async (
+    scope: LaunchInput['scope'],
+    locate: (
+      view: ChatTurnLaunchAttemptsView,
+    ) => ChatTurnLaunchAttemptRecord | undefined,
+    matches: (record: ChatTurnLaunchAttemptRecord) => boolean,
+    stopRequestId: string,
+  ): Promise<DaemonChatTurnAttemptStopOutcome> => {
+    const repository = requireRepository();
+    const located = locate(await readAttempts(repository, scope));
+    if (!located) return 'not_found';
+    return exclusive(located.attemptRef, async () => {
+      const record = (await readAttempts(repository, scope)).find(
+        located.attemptRef,
+      );
+      if (!record || !matches(record)) return 'not_found';
+      if (record.state === 'stopped' && record.stopRequestId === stopRequestId)
+        return 'stopped';
+      if (record.state === 'accepted') throw providerStopUnserved();
+      if (record.state !== 'admitted' && record.state !== 'claimed')
+        return 'already_settled';
+      const stopped = await transition(
+        repository,
+        { scope, ...record },
+        (current) =>
+          current.state === record.state
+            ? {
+                ...current,
+                state: 'stopped',
+                reason: 'stopped_before_handoff',
+                stopRequestId,
+              }
+            : undefined,
+        'cancelled',
+      );
+      if (stopped) tally.stopped += 1;
+      return stopped ? 'stopped' : 'already_settled';
+    });
+  };
+
+  const attempts: Omit<DaemonChatTurnAttempts, 'counts'> = {
+    mint: (transaction, { key, intent, queueEntryId }) => {
+      const view = transaction.turnLaunchAttempts;
+      if (!view)
+        throw uncomposed('This chat repository keeps no launch attempts.');
+      const record = view.put({
+        attemptRef: randomUUID(),
+        admissionGeneration: Math.max(
+          key.admissionGeneration,
+          view.nextGeneration(),
+        ),
+        chatId: key.chatId,
+        messageId: key.messageId,
+        eventNamespace: key.eventNamespace,
+        state: 'admitted',
+        ...(intent && { intent }),
+        ...(queueEntryId !== undefined && { queueEntryId }),
+      });
+      tally.minted += 1;
+      return {
+        attemptRef: record.attemptRef,
+        admissionGeneration: record.admissionGeneration,
+      };
+    },
+    launch: async (params, context) => {
+      // Gate 1: only the launching desktop's proven peer holds core.chat.write.
+      if (!context.caller.grants.includes('core.chat.write'))
+        throw chatTurnLaunchRefused('peer_required');
+      return launchAttempt({
+        scope: {
+          projectId: params.scope.workspaceId,
+          worktreeId: params.scope.worktreeId,
+        },
+        chatId: params.chatId,
+        messageId: params.messageId,
+        attemptRef: params.receipt.attemptRef,
+        admissionGeneration: params.receipt.admissionGeneration,
+        launchRequestId: params.launchRequestId,
+        intent: params.intent,
+      });
+    },
+    launchQueued: async (key, queueEntryId) => {
+      // OQ-1: no peer; the attempt must have been minted by a peer's send.
+      const repository = requireRepository();
+      let record = (await readAttempts(repository, key.scope)).forMessage(
+        key.chatId,
+        key.messageId,
+      );
+      // D3: a g+1 drained from this row answers under the row's own key.
+      if (
+        !record ||
+        record.admissionGeneration < key.admissionGeneration ||
+        record.queueEntryId !== queueEntryId
+      )
+        throw chatTurnLaunchRefused('not_admitted');
+      if (record.state === 'parked') {
+        // D3: a parked row drains only as g+1, once its wake turn settled.
+        if (
+          (options.ownershipKnown && !(await options.ownershipKnown(key))) ||
+          options.wakeBlocker?.(key)
+        )
+          return disposition(record);
+        record = await drainParked(repository, key.scope, record);
+      }
+      const intent = CoreChatTurnLaunchIntentSchema.safeParse(record?.intent);
+      if (!record || !intent.success)
+        throw chatTurnLaunchRefused('not_admitted');
+      return launchAttempt({
+        scope: key.scope,
+        chatId: key.chatId,
+        messageId: key.messageId,
+        attemptRef: record.attemptRef,
+        admissionGeneration: record.admissionGeneration,
+        launchRequestId: `queue:${queueEntryId}`,
+        intent: intent.data,
+      });
+    },
+    lookup: async (key) => {
+      const record = (
+        await readAttempts(requireRepository(), key.scope)
+      ).forMessage(key.chatId, key.messageId);
+      return record?.claim &&
+        record.admissionGeneration === key.admissionGeneration
+        ? disposition(record)
+        : undefined;
+    },
+    running: async (scope) =>
+      (await readAttempts(requireRepository(), scope))
+        .toLedger()
+        .records.flatMap(({ state, claim, chatId, attemptRef, ...record }) =>
+          state === 'accepted' && claim
+            ? [
+                {
+                  scope,
+                  chatId,
+                  attemptRef,
+                  admissionGeneration: record.admissionGeneration,
+                  turnRunId: claim.turnRunId,
+                },
+              ]
+            : [],
+        ),
+    settleRun: (run, outcome) =>
+      exclusive(run.attemptRef, async () => {
+        let ended: DaemonChatTurnRunEnd = 'not_found';
+        await requireRepository().transactWith(
+          run.scope,
+          (_current, _revision, transaction) => {
+            const view = transaction.turnLaunchAttempts;
+            if (view) ended = endChatTurnRun(view, run, outcome);
+            return [];
+          },
+          {
+            source: 'renderer-command',
+            mutationId: `turn-run-end:${run.attemptRef}:${randomUUID()}`,
+            chatIds: [run.chatId],
+          },
+        );
+        return ended;
+      }),
+    park: async (key, blockingTurnId) => {
+      const repository = requireRepository();
+      const located = (await readAttempts(repository, key.scope)).forMessage(
+        key.chatId,
+        key.messageId,
+      );
+      if (
+        !located ||
+        located.admissionGeneration !== key.admissionGeneration ||
+        located.eventNamespace !== key.eventNamespace
+      )
+        throw chatTurnLaunchRefused('not_admitted');
+      return exclusive(located.attemptRef, async () => {
+        const record = (await readAttempts(repository, key.scope)).find(
+          located.attemptRef,
+        );
+        if (!record) throw chatTurnLaunchRefused('receipt_spent');
+        return record.state === 'claimed'
+          ? parkClaimed(repository, key.scope, record, blockingTurnId)
+          : disposition(record);
+      });
+    },
+    stop: async (exact, context) => {
+      if (!context.caller.grants.includes('core.chat.write'))
+        throw attemptStopPeerRequired();
+      return stopAttempt(
+        {
+          projectId: exact.scope.workspaceId,
+          worktreeId: exact.scope.worktreeId,
+        },
+        (view) => view.find(exact.attemptRef),
+        (record) =>
+          record.messageId === exact.messageId &&
+          record.eventNamespace === exact.eventNamespace &&
+          record.admissionGeneration === exact.admissionGeneration &&
+          (!record.claim || record.claim.turnRunId === exact.turnRunId),
+        exact.stopRequestId,
+      );
+    },
+    stopQueued: (key, stopRequestId) =>
+      stopAttempt(
+        key.scope,
+        (view) => view.forMessage(key.chatId, key.messageId),
+        (record) =>
+          record.eventNamespace === key.eventNamespace &&
+          record.admissionGeneration === key.admissionGeneration,
+        stopRequestId,
+      ),
+  };
+  return {
+    ...attempts,
+    launch: (params, context) => counted(attempts.launch(params, context)),
+    launchQueued: (key, queueEntryId) =>
+      counted(attempts.launchQueued(key, queueEntryId)),
+    counts: () => ({ ...tally, refused: { ...refused } }),
+  };
+}
+
+/**
+ * Registers `core.chat.turn.launch` on the chat host. Without composed
+ * attempts (every production build until D5a) it refuses
+ * `execution_uncomposed` after the peer and ownership gates.
+ */
+export function createDaemonChatTurnLaunchModule(options: {
+  readonly attempts?: DaemonChatTurnAttempts;
+  readonly ownership: readonly StorageOwnershipRow[];
+  readonly admit?: (module: RuntimeModule) => RuntimeModule;
+}): RuntimeModule {
+  const module = defineRuntimeModule({
+    name: DAEMON_CHAT_TURN_LAUNCH_MODULE,
+    plane: 'core',
+    definitions: {
+      queries: {},
+      instructions: {
+        'core.chat.turn.launch':
+          CORE_INSTRUCTION_DEFINITIONS['core.chat.turn.launch'],
+      },
+      streams: {},
+    },
+    handlers: {
+      queries: {},
+      instructions: {
+        'core.chat.turn.launch': async (params, context) => {
+          if (!context.caller.grants.includes('core.chat.write'))
+            throw chatTurnLaunchRefused('peer_required');
+          for (const namespace of [
+            'chat_storage_v2',
+            'chat_storage_manifests',
+          ] as const)
+            if (
+              !evaluateStorageWrite(namespace, 'daemon', options.ownership)
+                .allowed
+            )
+              throw new CanopyOperationError({
+                kind: 'capability_unavailable',
+                message:
+                  'The daemon does not write chat storage under the current ownership rows.',
+                details: { reason: 'ownership' },
+                retry: { kind: 'never' },
+              });
+          if (!options.attempts)
+            throw uncomposed(
+              'Chat turn launches require live turn execution, which is not composed on this daemon.',
+            );
+          try {
+            return await options.attempts.launch(params, context);
+          } catch (error) {
+            if (error instanceof ChatTurnLaunchAttemptsSaturatedError)
+              throw new CanopyOperationError({
+                kind: 'unavailable',
+                code: 'core.chat.turn.launch.saturated',
+                message: 'This chat scope holds too many launch attempts.',
+                retry: { kind: 'never' },
+              });
+            throw error;
+          }
+        },
+      },
+      streams: {},
+    },
+  });
+  return options.admit ? options.admit(module) : module;
+}

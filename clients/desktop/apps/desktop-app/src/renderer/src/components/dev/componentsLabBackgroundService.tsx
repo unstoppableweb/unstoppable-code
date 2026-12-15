@@ -110,6 +110,30 @@ const dataFolderShared: BackgroundServiceStatus = {
 // Sample text; the desktop host supplies this computer's real folder.
 const DATA_FOLDER = 'C:\\Users\\Sample\\.canopy';
 
+const securityPolicyBlocked: BackgroundServiceStatus = {
+  state: 'unavailable',
+  reason: 'security_policy_blocked',
+  retry: 'idle',
+  securityTools: ['crowdstrike_falcon'],
+  sequence: 5,
+};
+// Killed before ready with no tool recognized: a likely block, hedged.
+const securityPolicyLikely: BackgroundServiceStatus = {
+  state: 'unavailable',
+  reason: 'security_policy_blocked',
+  retry: 'idle',
+  securityPolicyLikely: true,
+  sequence: 7,
+};
+// Sample text; the desktop host reads the real details from main.
+const IT_DETAILS =
+  'Sample: a security policy is blocking its background service\nObserved error: macOS ended it with SIGKILL before it was ready';
+const IT_HELP = {
+  helpUrl:
+    'https://example.com/support/troubleshooting/allow-the-app-on-a-managed-computer',
+  onOpenHelp: (): void => undefined,
+};
+
 const blocked: W5RecoveryStatus = {
   state: 'blocked',
   canRecover: false,
@@ -325,6 +349,64 @@ const desktopCases: readonly Case[] = [
     },
   },
   {
+    label:
+      'Security policy blocks the service: likely tool, Copy details for IT',
+    props: {
+      service: {
+        ...local,
+        ...IT_HELP,
+        itDetails: IT_DETAILS,
+        status: securityPolicyBlocked,
+      },
+    },
+  },
+  {
+    label:
+      'Security policy likely: killed at launch, no tool recognized, Try again first',
+    props: {
+      service: {
+        ...local,
+        ...IT_HELP,
+        itDetails: IT_DETAILS,
+        status: securityPolicyLikely,
+      },
+    },
+  },
+  {
+    label: "Security policy blocks the service: Santa's own verdict",
+    props: {
+      service: {
+        ...local,
+        ...IT_HELP,
+        itDetails: IT_DETAILS,
+        status: {
+          ...securityPolicyBlocked,
+          securityTools: ['santa'],
+          securityToolCertain: true,
+          retry: 'failed',
+        },
+      },
+    },
+  },
+  {
+    label: 'Security policy blocked the startup handoff: then Restart app',
+    props: {
+      service: {
+        ...local,
+        ...IT_HELP,
+        itDetails: IT_DETAILS,
+        status: {
+          state: 'unavailable',
+          reason: 'security_policy_blocked',
+          retry: 'idle',
+          recovery: 'restart_app',
+          handoff: 'security_policy_blocked',
+          sequence: 6,
+        },
+      },
+    },
+  },
+  {
     label: 'Data folder shared after a degraded handoff: then Restart app',
     props: {
       service: {
@@ -372,6 +454,18 @@ const remoteControlCases: readonly Case[] = [
         ...remote,
         status: { ...outage, operationTrackingLost: true },
       },
+    },
+  },
+  {
+    label: 'Security policy likely on the paired computer: no tool recognized',
+    props: {
+      service: { ...remote, ...IT_HELP, status: securityPolicyLikely },
+    },
+  },
+  {
+    label: "Security policy blocks the paired computer's service",
+    props: {
+      service: { ...remote, ...IT_HELP, status: securityPolicyBlocked },
     },
   },
   {

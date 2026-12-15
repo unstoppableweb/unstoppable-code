@@ -54,6 +54,12 @@ export interface CapabilityPackageSharePort {
   readonly hasContent?: (
     manifest: PipelinePackageManifestV1 | undefined,
   ) => boolean;
+  /**
+   * Main deletes an analysis once a share used it (workflows, CAN-10122).
+   * The dialog then never sends that id again: it analyzes afresh before
+   * the next share. Hosts whose analyses outlive a share leave this unset.
+   */
+  readonly singleUseAnalyses?: boolean;
 }
 
 /**
@@ -102,6 +108,11 @@ export interface CapabilityPackageShareState {
   readonly hasContent: boolean;
   /** True while Share must wait: analyzing, failed, or blocked. */
   readonly blocked: boolean;
+  /**
+   * A share sent the current analysis and may have landed, so main may have
+   * deleted it; a fresh one is on its way. Share waits meanwhile.
+   */
+  readonly consumed: boolean;
   /** Not blocked. Pressing Share is the publication decision. */
   readonly ready: boolean;
   readonly toggleOptionalResource: (resourceId: string) => void;
@@ -120,6 +131,11 @@ export interface CapabilityPackageShareState {
   /** Includes or leaves out an optional pipeline; re-runs the analysis. */
   readonly togglePipeline: (key: string) => void;
   readonly retry: () => void;
+  /**
+   * A share sent this analysis and may have landed. With a single-use port,
+   * the id is never selected again and a fresh analysis starts.
+   */
+  readonly consume: (analysisId: string) => void;
   readonly resetProgress: () => void;
   /** The selection to commit, or null when there is nothing to package. */
   readonly selection: () => CapabilityPackageSelection | null;
@@ -182,6 +198,13 @@ export function useCapabilityPackageShare({
   const [failed, setFailed] = useState(false);
   const [failureReason, setFailureReason] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  // Ids a share may have consumed. A ref, so `selection()` and `blocked`
+  // refuse one in the very render that recorded it; the tick re-renders.
+  const consumedIds = useRef(new Set<string>());
+  const [, setConsumedTick] = useState(0);
+  const singleUse = port?.singleUseAnalyses === true;
+  // The analysis on screen now; a share's `consume` arrives after an await.
+  const currentAnalysisId = useRef<string | null>(null);
   const [selectedOptionalResourceIds, setSelectedOptionalResourceIds] =
     useState<string[]>([]);
   const [progress, setProgress] = useState<PipelinePackageProgressEvent | null>(
@@ -356,9 +379,16 @@ export function useCapabilityPackageShare({
       analysis !== null ||
       dismissedInvocations.length > 0 ||
       dismissedReferences.length > 0);
+  currentAnalysisId.current = analysis?.analysisId ?? null;
+  const consumed =
+    active &&
+    singleUse &&
+    analysis !== null &&
+    consumedIds.current.has(analysis.analysisId);
   const blocked =
     active &&
-    (analyzing ||
+    (consumed ||
+      analyzing ||
       failed ||
       analysis === null ||
       analysis.state !== 'ready' ||
@@ -436,6 +466,17 @@ export function useCapabilityPackageShare({
     setAttempt((value) => value + 1);
   }, []);
 
+  const consume = useCallback(
+    (analysisId: string): void => {
+      if (!singleUse || consumedIds.current.has(analysisId)) return;
+      consumedIds.current.add(analysisId);
+      setConsumedTick((value) => value + 1);
+      if (currentAnalysisId.current === analysisId)
+        setAttempt((value) => value + 1);
+    },
+    [singleUse],
+  );
+
   const resetProgress = useCallback((): void => {
     setProgress(null);
   }, []);
@@ -444,13 +485,14 @@ export function useCapabilityPackageShare({
     if (!active || analysis === null || analysis.state !== 'ready') {
       return null;
     }
+    if (singleUse && consumedIds.current.has(analysis.analysisId)) return null;
     if (!hasContent) return null;
     return {
       analysisId: analysis.analysisId,
       selectedOptionalResourceIds,
       analysis,
     };
-  }, [active, analysis, hasContent, selectedOptionalResourceIds]);
+  }, [active, analysis, hasContent, selectedOptionalResourceIds, singleUse]);
 
   return {
     active,
@@ -466,6 +508,7 @@ export function useCapabilityPackageShare({
     relevant,
     hasContent,
     blocked,
+    consumed,
     ready,
     toggleOptionalResource,
     dismissInvocation,
@@ -474,6 +517,7 @@ export function useCapabilityPackageShare({
     restoreReference,
     togglePipeline,
     retry,
+    consume,
     resetProgress,
     selection,
   };

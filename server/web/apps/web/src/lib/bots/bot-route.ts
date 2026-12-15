@@ -4,6 +4,10 @@ import {
   type CurrentCanopyApiUser,
 } from '@/lib/canopy-api-auth';
 import { readBoundedRequestText } from '@/lib/read-bounded-request-text';
+import {
+  parseSharedBotReaderVersion,
+  SHARED_BOT_READER_VERSION_HEADER,
+} from '@canopy/protocol/bots';
 import { MAX_SHARED_BOT_REQUEST_BYTES, serializeBotError } from './bot-service';
 
 /**
@@ -57,4 +61,14 @@ export async function botApiRoute(
 /** A create or update body, refused with a 413 past the shared Bot cap. */
 export function readBotRequestBody(request: Request): Promise<string> {
   return readBoundedRequestText(request, MAX_SHARED_BOT_REQUEST_BYTES);
+}
+
+/**
+ * The shared Bot reader version a request reads (CAN-9947): every reply
+ * that carries a Bot document is served at it.
+ */
+export function botReaderVersion(request: Request): number {
+  return parseSharedBotReaderVersion(
+    request.headers.get(SHARED_BOT_READER_VERSION_HEADER),
+  );
 }

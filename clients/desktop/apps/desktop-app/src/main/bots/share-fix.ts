@@ -100,7 +100,6 @@ export const callShareFixModel: ShareFixModelCall = async (
       label: 'Bot Share Fix',
       systemPrompt: SYSTEM_PROMPT,
       userMessage: prompt,
-      codexPrompt: `${SYSTEM_PROMPT}\n\n${prompt}`,
       schema: FIX_SCHEMA,
       isResult: isFixResponse,
       timeoutMs: 65_000,

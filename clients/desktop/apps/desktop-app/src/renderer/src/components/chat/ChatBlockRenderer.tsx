@@ -1,3 +1,4 @@
+import { LiveShareCommentRow } from '@/live-share/LiveShareCommentRow';
 import { CodeBlock } from '@canopy/ui-shared/components';
 import { ImageThumbnail } from '@canopy/ui-shared/components';
 import { StepRow } from '@canopy/ui-shared/components';
@@ -2018,6 +2019,9 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
 
     case 'voice_turn':
       return <ChatVoiceTurn speaker={block.speaker} text={block.text} />;
+
+    case 'live_share_comment':
+      return <LiveShareCommentRow block={block} />;
 
     case 'claude_terminal_sync_warning':
       return (

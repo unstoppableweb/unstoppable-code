@@ -732,7 +732,7 @@ export function WorkspaceSectionHeader({
       <ControlButton
         type="button"
         presentation="workspace-header-badge"
-        appearance={{ clickable: !!onSelectBadge && !!disableDrag }}
+        appearance={{ clickable: true }}
         aria-label={iconToggleLabel}
         onClick={onToggleCollapse}
       >

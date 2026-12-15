@@ -7,9 +7,27 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { CanopyClient } from '@canopy/app-core';
+import type { BotsClient, CanopyClient } from '@canopy/app-core';
 import { CanopyClientProvider } from '@canopy/app-state';
 import { BotRecordSchema } from '@canopy/protocol/canopy-core/core';
+import {
+  useBotsSidebarActions,
+  type BotsSidebarActions,
+} from '@canopy/app-state/bots';
+import {
+  BotSidebarRow,
+  botRowMenuItems,
+  type BotRowStatus,
+  type BotsSidebarSuggestions,
+} from '@canopy/ui-app/bots';
+import {
+  useWebSuggestedBots,
+  type WebSuggestedBotsInput,
+} from '@/components/bots/use-web-suggested-bots';
+import {
+  WEB_CORE_CLIENT_DEFINITIONS,
+  type WebCoreConnection,
+} from '@/lib/web-core-client/web-core-connection';
 import { RemoteControlBotChat } from '../remote-control-bot-chat';
 import type { RemoteControlCommandResult } from '../remote-control-panel-stub';
 import { EMPTY_REMOTE_CONTROL_SHELL_STATE } from '../remote-control-types';
@@ -207,4 +225,389 @@ it("keeps a custom Bot's Primary chat and composer after more than 100 transcrip
       payload: expect.objectContaining({ botId: BOT_ID, chatId: 'chat-1' }),
     }),
   );
+});
+
+type SuggestedRow = { readonly botId: string; readonly name: string };
+
+/** A paired computer that holds each suggested Bots read until answered. */
+function suggestingComputer(): {
+  readonly bots: BotsClient;
+  readonly reads: {
+    readonly request: unknown;
+    readonly answer: (rows: readonly SuggestedRow[] | null) => Promise<void>;
+  }[];
+  readonly cue: () => void;
+} {
+  const reads: ReturnType<typeof suggestingComputer>['reads'] = [];
+  const listeners = new Set<() => void>();
+  const bots: Pick<BotsClient, 'suggestedBots' | 'subscribe'> = {
+    suggestedBots: (request) =>
+      new Promise((resolve) => {
+        reads.push({
+          request,
+          answer: (rows) =>
+            act(async () => {
+              // A new object per reply, as a decoded one is.
+              resolve(rows === null ? null : rows.map((row) => ({ ...row })));
+            }),
+        });
+      }),
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+  };
+  return {
+    bots: bots as BotsClient,
+    reads,
+    cue: () => act(() => listeners.forEach((listener) => listener())),
+  };
+}
+
+it("shows the organization's suggested Bots only for the account, organization and computer that answered (CAN-9877)", async () => {
+  const docs = { botId: '00000000-0000-4000-8000-00000000e003', name: 'Docs' };
+  const notes = {
+    botId: '00000000-0000-4000-8000-00000000e002',
+    name: 'Notes',
+  };
+  const acme = { id: 'org-1', name: 'Acme' };
+  const first = suggestingComputer();
+  const second = suggestingComputer();
+  const opened: string[] = [];
+  const hides: { method: string; params: unknown }[] = [];
+  let hideAnswer: () => Promise<unknown> = () =>
+    Promise.resolve({ ok: true, value: {} });
+  const webCore = {
+    subscribe: () => () => undefined,
+    serves: (method: string) => method === 'core.catalog.suggestedBots.hide',
+    invoker: {
+      request: (method: string, params: unknown) => {
+        // As the real client: it sends only what its own table lists, in
+        // the operation's shape.
+        const definition = WEB_CORE_CLIENT_DEFINITIONS.instructions[method];
+        if (definition === undefined)
+          return Promise.reject(new Error(`not in the client: ${method}`));
+        definition.params.parse(params);
+        hides.push({ method, params });
+        return hideAnswer();
+      },
+    },
+  } as unknown as WebCoreConnection;
+  let shown: BotsSidebarSuggestions | undefined;
+  function Probe(props: WebSuggestedBotsInput): null {
+    shown = useWebSuggestedBots(props);
+    return null;
+  }
+  let props: WebSuggestedBotsInput = {
+    enabled: true,
+    bots: first.bots,
+    accountId: 'account-1',
+    organization: acme,
+    webCore,
+    openPath: (path) => opened.push(path),
+  };
+  const render = (change: Partial<WebSuggestedBotsInput> = {}): void => {
+    props = { ...props, ...change };
+    act(() => root.render(<Probe {...props} />));
+  };
+  const names = (): string[] | undefined => shown?.bots.map((bot) => bot.name);
+
+  render();
+  expect(first.reads[0].request).toEqual({
+    organizationId: 'org-1',
+    expectedAccountId: 'account-1',
+  });
+  expect(shown).toBeUndefined();
+  // The Bot is added while the list loads: the older answer never shows.
+  first.cue();
+  await first.reads[0].answer([docs, notes]);
+  expect(shown).toBeUndefined();
+  await first.reads[1].answer([docs]);
+  expect(names()).toEqual(['Docs']);
+  expect(shown?.organizationName).toBe('Acme');
+  shown?.onTurnOn(docs.botId);
+  expect(opened).toEqual([`/portal/bots/${docs.botId}`]);
+
+  // Another organization: the rows go in the same render, and the answer
+  // for the one left behind is dropped.
+  first.cue();
+  render({ organization: { id: 'org-2', name: 'Other' } });
+  expect(shown).toBeUndefined();
+  await first.reads[2].answer([docs]);
+  expect(shown).toBeUndefined();
+  await first.reads[3].answer([notes]);
+  expect(names()).toEqual(['Notes']);
+  // Another computer, then another account, then Personal, then Bots off.
+  render({ bots: second.bots });
+  expect(shown).toBeUndefined();
+  await second.reads[0].answer([docs]);
+  expect(names()).toEqual(['Docs']);
+  render({ accountId: 'account-2' });
+  expect(shown).toBeUndefined();
+  render({ organization: null });
+  render({ accountId: undefined, organization: acme });
+  render({ accountId: 'account-1', enabled: false });
+  expect(shown).toBeUndefined();
+  expect(second.reads).toHaveLength(2);
+
+  // Hide: the browser's own web core, then the list is read again.
+  render({ enabled: true, bots: first.bots });
+  await first.reads[4].answer([docs, notes]);
+  hideAnswer = () => Promise.reject(new Error('lost'));
+  await act(async () => shown?.onHide?.(docs.botId));
+  expect(hides).toEqual([
+    {
+      method: 'core.catalog.suggestedBots.hide',
+      params: {
+        organizationId: 'org-1',
+        botId: docs.botId,
+        hidden: true,
+        _meta: { idempotencyKey: expect.any(String) },
+      },
+    },
+  ]);
+  expect(shown?.hideStateFor?.(docs.botId)).toBe('failed');
+  expect(names()).toEqual(['Docs', 'Notes']);
+  // The lost Hide had committed: the read after it takes the row away.
+  await first.reads[5].answer([notes]);
+  expect(names()).toEqual(['Notes']);
+  hideAnswer = () => Promise.resolve({ ok: true, value: {} });
+  await act(async () => shown?.onHide?.(notes.botId));
+  expect(shown).toBeUndefined();
+  await first.reads[6].answer([docs]);
+  expect(names()).toEqual(['Docs']);
+  // The link drops while a read hangs: the newer read, which can't reach the
+  // computer, takes the rows away, and the hung one never brings them back.
+  first.cue();
+  first.cue();
+  await first.reads[8].answer(null);
+  expect(shown).toBeUndefined();
+  await first.reads[7].answer([docs]);
+  expect(shown).toBeUndefined();
+  // No web core that serves Hide: the row offers only Turn on.
+  render({ webCore: null });
+  first.cue();
+  await first.reads[9].answer([docs]);
+  expect(names()).toEqual(['Docs']);
+  expect(shown?.onHide).toBeUndefined();
+});
+
+it('shows only the actions on a hovered or focused Bot row and keeps its status for assistive tech (CAN-10096)', () => {
+  const actions: BotsSidebarActions = {
+    writable: true,
+    placementWritable: true,
+    setPinnedToTop: () => undefined,
+    hideFromSidebar: () => undefined,
+    archive: null,
+    showInSidebar: () => undefined,
+    togglePin: () => undefined,
+    unpinFromProject: () => undefined,
+    pendingBotIds: new Set(),
+  };
+  const rowId = (suffix: string): string => `bot-row-${BOT_ID}${suffix}`;
+  function renderRow(status: BotRowStatus): HTMLElement {
+    act(() => {
+      root.render(
+        <BotSidebarRow
+          bot={bot}
+          selected={false}
+          status={status}
+          onOpenBot={() => undefined}
+          testIdPrefix="bot-row-"
+          touch={false}
+          actions={actions}
+          onOpenBotSettings={() => undefined}
+        />,
+      );
+    });
+    const slot = container.querySelector<HTMLElement>(
+      `[data-testid="${rowId('-status-slot')}"]`,
+    );
+    if (slot === null) throw new Error('no status slot');
+    return slot;
+  }
+  function expectYieldsToActions(slot: HTMLElement): void {
+    // At rest the status shows; a hovered or focused row (fine pointer)
+    // moves it to sr-only, out of sight but still announced, so only the
+    // revealed Settings, Pin and ••• show.
+    expect(slot.classList).not.toContain('hidden');
+    expect(slot.classList).not.toContain('sr-only');
+    expect(slot.classList).toContain(
+      'pointer-fine:group-hover/sidebar-item:sr-only',
+    );
+    expect(slot.classList).toContain(
+      'pointer-fine:group-focus-within/sidebar-item:sr-only',
+    );
+    const row = slot.closest<HTMLElement>('.group\\/sidebar-item');
+    if (row === null) throw new Error('no row group');
+    // The title keeps clear of the revealed buttons while the status is out
+    // of the flow.
+    const title = [...row.querySelectorAll('span')].find(
+      (span) => span.textContent === 'Helper' && span.children.length === 0,
+    );
+    expect(title?.classList).toContain(
+      'pointer-fine:group-hover/sidebar-item:pr-21.5',
+    );
+    expect(title?.classList).toContain(
+      'pointer-fine:group-focus-within/sidebar-item:pr-21.5',
+    );
+    const buttons = [
+      container.querySelector(`[data-testid="${rowId('-settings-button')}"]`),
+      container.querySelector(`[data-testid="${rowId('-pin-button')}"]`),
+      row.querySelector('button[aria-label="More actions"]'),
+    ];
+    for (const button of buttons) {
+      // Its tooltip wrapper reveals it on the same hover or focus.
+      expect(
+        button?.closest(
+          '[class*="group-hover/sidebar-item:opacity-100"][class*="group-focus-within/sidebar-item:opacity-100"]',
+        ),
+      ).not.toBeNull();
+    }
+  }
+
+  const running = renderRow({ working: true });
+  expect(
+    running.querySelector(`[data-testid="${rowId('-thinking')}"]`),
+  ).not.toBeNull();
+  expect(
+    running.querySelector('[role="img"]')?.getAttribute('aria-label'),
+  ).toBeTruthy();
+  expectYieldsToActions(running);
+
+  const unread = renderRow({ hasUnread: true });
+  const dot = unread.querySelector(`[data-testid="${rowId('-unread')}"]`);
+  expect(dot?.getAttribute('aria-label')).toBe('Unread messages');
+  // It opens no preview here, so it is no tab stop that would vanish.
+  expect(dot?.hasAttribute('tabindex')).toBe(false);
+  expectYieldsToActions(unread);
+});
+
+it("offers a web Bot row only what Remote Control serves, and keeps a pinned row's pin on hover (CAN-10099)", () => {
+  // The web's Remote Control client serves Archive but no placement writes.
+  const archived: string[] = [];
+  const actions: BotsSidebarActions = {
+    writable: true,
+    placementWritable: false,
+    setPinnedToTop: () => undefined,
+    hideFromSidebar: () => undefined,
+    archive: (target) => archived.push(target.botId),
+    showInSidebar: () => undefined,
+    togglePin: () => undefined,
+    unpinFromProject: () => undefined,
+    pendingBotIds: new Set(),
+  };
+  const settingsOpened: string[] = [];
+  const pinned = BotRecordSchema.parse({ ...bot, pinnedToTop: true });
+  const rowId = (suffix: string): string => `bot-row-${BOT_ID}${suffix}`;
+  act(() => {
+    root.render(
+      <BotSidebarRow
+        bot={pinned}
+        selected={false}
+        status={undefined}
+        onOpenBot={() => undefined}
+        testIdPrefix="bot-row-"
+        touch={false}
+        actions={actions}
+        onOpenBotSettings={(botId) => settingsOpened.push(botId)}
+        canOpenBotSettings={(shown) => shown.kind === 'custom'}
+      />,
+    );
+  });
+  const find = (suffix: string): Element | null =>
+    container.querySelector(`[data-testid="${rowId(suffix)}"]`);
+  // Settings and ••• on hover; no Pin button, since the web can't pin.
+  const settings = find('-settings-button');
+  expect(settings).not.toBeNull();
+  expect(find('-pin-button')).toBeNull();
+  expect(
+    container.querySelector('button[aria-label="More actions"]'),
+  ).not.toBeNull();
+  // The pinned Bot keeps its pin: at rest in the row, and on hover as a
+  // read-only mark in the Pin slot, never an empty slot.
+  expect(find('-pinned')?.classList).toContain(
+    'group-hover/sidebar-item:hidden',
+  );
+  const mark = find('-pinned-slot');
+  expect(mark?.getAttribute('aria-label')).toBe('Pinned');
+  expect(mark?.classList).toContain('invisible');
+  expect(mark?.classList).toContain('group-hover/sidebar-item:visible');
+  expect(mark?.classList).toContain('group-focus-within/sidebar-item:visible');
+  expect(mark?.tagName).not.toBe('BUTTON');
+  act(() => {
+    settings?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  expect(settingsOpened).toEqual([BOT_ID]);
+
+  // The menu holds Settings and Archive only: no Pin to top, Pin to project
+  // or Hide from sidebar the computer would refuse.
+  const items = botRowMenuItems({
+    bot: pinned,
+    actions,
+    projects: [{ id: 'project-1', name: 'Project' }],
+    testIdFor: rowId,
+    onOpenSettings: () => undefined,
+  });
+  expect(items.map((item) => item.key)).toEqual(['settings', 'archive']);
+  items.find((item) => item.key === 'archive')?.onSelect?.();
+  expect(archived).toEqual([BOT_ID]);
+
+  // A host that serves placement writes keeps desktop's full menu.
+  expect(
+    botRowMenuItems({
+      bot: pinned,
+      actions: { ...actions, placementWritable: true },
+      projects: [{ id: 'project-1', name: 'Project' }],
+      testIdFor: rowId,
+    }).map((item) => item.key),
+  ).toEqual(['pin-to-top', 'pin-to-project', 'hide-from-sidebar', 'archive']);
+
+  // The gate itself: placement follows the client's servesPlacement, which
+  // only a host that routes placement writes (desktop) sets.
+  const ready = { status: 'ready', bots: [pinned], writable: true } as const;
+  function PlacementProbe({ client }: { readonly client: BotsClient }) {
+    const shown = useBotsSidebarActions(client, ready);
+    return (
+      <span data-testid="placement">{`${shown.writable}/${shown.placementWritable}`}</span>
+    );
+  }
+  const remoteBots: Pick<BotsClient, 'list'> = {
+    list: () => Promise.resolve(ready),
+  };
+  const placement = (): string | null | undefined =>
+    container.querySelector('[data-testid="placement"]')?.textContent;
+  act(() => {
+    root.render(<PlacementProbe client={remoteBots as BotsClient} />);
+  });
+  expect(placement()).toBe('true/false');
+  const desktopBots: Pick<BotsClient, 'list' | 'servesPlacement'> = {
+    ...remoteBots,
+    servesPlacement: true,
+  };
+  act(() => {
+    root.render(<PlacementProbe client={desktopBots as BotsClient} />);
+  });
+  expect(placement()).toBe('true/true');
+
+  // No settings view and no archive (the default Bot here): no ••• at all.
+  act(() => {
+    root.render(
+      <BotSidebarRow
+        bot={pinned}
+        selected={false}
+        status={undefined}
+        onOpenBot={() => undefined}
+        testIdPrefix="bot-row-"
+        touch={false}
+        actions={{ ...actions, archive: null }}
+        onOpenBotSettings={() => undefined}
+        canOpenBotSettings={() => false}
+      />,
+    );
+  });
+  expect(find('-settings-button')).toBeNull();
+  expect(
+    container.querySelector('button[aria-label="More actions"]'),
+  ).toBeNull();
 });

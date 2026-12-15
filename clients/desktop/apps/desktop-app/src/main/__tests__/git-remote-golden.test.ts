@@ -1122,7 +1122,7 @@ it('leaves every repository configuration unchanged', () => {
  * process: an unreachable, latched or unadvertising daemon or a lapsed lease
  * is refused as unavailable, and a daemon refusal is the answer.
  */
-describe('repo:default-clone-dir, repo:list-default-repos, repo:probe-clone-destination and canopy-json:read on the daemon (CAN-9912)', () => {
+describe('repo:default-clone-dir, repo:list-default-repos, repo:probe-clone-destination and the canopy.json read on the daemon (CAN-9912)', () => {
   const access = localRepositoryAccess;
   const daemonHealth = localRepositoryHealth;
   const platform = localRepositoryPlatform;
@@ -1260,10 +1260,10 @@ describe('repo:default-clone-dir, repo:list-default-repos, repo:probe-clone-dest
         json: '{"repoName":"widget","candidateExists":true,"reusablePath":"/clones/widget"}',
       });
       expect(
-        await invoke(IPC_CHANNELS.canopyJsonRead, {
-          repoPath: '/clones/widget',
-        }),
-      ).toEqual({ json: '{"manifest":{"version":1}}' });
+        await settle(() =>
+          route.readRepositoryConfigInDaemon('/clones/widget'),
+        ),
+      ).toEqual({ json: '{"version":1}' });
     }
     expect(query.mock.calls).toEqual(
       Array.from({ length: 3 }).flatMap(() => [
@@ -1318,7 +1318,7 @@ describe('repo:default-clone-dir, repo:list-default-repos, repo:probe-clone-dest
 
     mockFilesContext.mockRejectedValueOnce(new Error('no host'));
     expect(
-      await invoke(IPC_CHANNELS.canopyJsonRead, { repoPath: '/repo' }),
+      await settle(() => route.readRepositoryConfigInDaemon('/repo')),
     ).toMatchObject(unavailable);
 
     const unadvertised = jest.fn();
@@ -1367,7 +1367,7 @@ describe('repo:default-clone-dir, repo:list-default-repos, repo:probe-clone-dest
         ),
       );
       expect(
-        await invoke(IPC_CHANNELS.canopyJsonRead, { repoPath: 'relative' }),
+        await settle(() => route.readRepositoryConfigInDaemon('relative')),
       ).toMatchObject({ error: { name: 'CanopyOperationError', message } });
     }
   });

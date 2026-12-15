@@ -2,6 +2,7 @@ import type { BotsSnapshot } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { isBotLive } from '@canopy/protocol/bot-liveness';
+import { botNamesFor } from '@canopy/protocol/ui-labels';
 
 /**
  * Pure projections of one Bot registry snapshot for the Bots section, the
@@ -271,8 +272,10 @@ export function deriveBotsArchived(
 
 function matchesQuery(bot: BotRecord, query: string): boolean {
   if (query === '') return true;
+  // Every name it answers to: the renamed Orchestrator still finds as
+  // "Orchestrator" (CAN-10062).
   return (
-    bot.name.toLocaleLowerCase().includes(query) ||
+    botNamesFor(bot).some((name) => name.toLocaleLowerCase().includes(query)) ||
     (bot.description ?? '').toLocaleLowerCase().includes(query)
   );
 }

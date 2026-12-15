@@ -660,13 +660,13 @@ export async function sendDirectWriteCommand(
       }
       case 'portal.chat.queue.cancel': {
         const payload = queueEntryPayload.parse(input.payload);
-        return queueCall(session, payload, null, () =>
+        return await queueCall(session, payload, null, () =>
           session.host.cancelQueued(payload),
         );
       }
       case 'portal.chat.queue.force': {
         const payload = queueEntryPayload.parse(input.payload);
-        return queueCall(session, payload, null, () =>
+        return await queueCall(session, payload, null, () =>
           session.host.forceQueued(payload),
         );
       }
@@ -678,7 +678,7 @@ export async function sendDirectWriteCommand(
           chatId: payload.chatId,
           entryId: payload.entryId,
         };
-        return queueCall(session, entry, payload.text, () =>
+        return await queueCall(session, entry, payload.text, () =>
           session.host.editQueued(entry, payload.text),
         );
       }

@@ -70,6 +70,7 @@ export function slackReplyRowOf(
     finalReservedAt: row.finalReservedAt,
     finalPostedAt: row.finalPostedAt,
     finalMessageRef: row.finalMessageTs,
+    finalCardBase: row.finalCardBase,
     approvalReservedAt: row.approvalReservedAt,
     pendingMarkedAt: row.pendingMarkedAt,
     resultExpectedAt: row.resultExpectedAt,
@@ -132,8 +133,8 @@ export function slackReplyBinding(
       reserveAmbientFinal: (key, token, limits, now) =>
         store.reserveAmbientFinal(key, token, limits, now),
       restampFinal: (key, token, now) => store.restampFinal(key, token, now),
-      confirmFinal: (key, token, ref, now) =>
-        store.confirmFinal(key, token, ref, now),
+      confirmFinal: (key, token, ref, now, base) =>
+        store.confirmFinal(key, token, ref, now, base),
       clearFinal: (key, token, reservedAt) =>
         store.clearFinal(key, token, reservedAt),
       reserveApproval: (key, token, now) =>

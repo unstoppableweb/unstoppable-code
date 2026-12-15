@@ -195,7 +195,7 @@ export const libraryItemRemove = defineTool({
   server: 'account',
   title: 'Delete a library item',
   description:
-    'Removes a skill, agent, pipeline, plugin, collection, or automation that you can delete.',
+    'Removes a skill, agent, pipeline, plugin, collection, or automation (a scheduled workflow) that you can delete.',
   group: 'library',
   access: 'destructive',
   requiredScope: 'library:destructive',

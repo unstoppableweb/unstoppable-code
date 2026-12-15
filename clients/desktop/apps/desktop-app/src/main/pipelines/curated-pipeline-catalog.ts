@@ -68,7 +68,10 @@ import {
   getPipelinePackageInstallStorePath,
   getPipelinePackagesDir,
 } from '../lib/paths';
-import { deletePipeline, savePipeline } from './pipeline-service';
+import {
+  removeInstalledDefinition,
+  writeInstalledDefinition,
+} from './installed-definition-writes';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { recordUserPipelineOwner } from './pipeline-local-metadata-store';
 import { selectedOwnerContext } from './pipeline-owner-policy';
@@ -443,7 +446,7 @@ export async function readCuratedPipelineRemote(
           change: 'created',
           contentHash: hashPipelinePackageYaml(write.text),
         });
-        const result = savePipeline(
+        const result = await writeInstalledDefinition(
           {
             name: write.name,
             description: write.description,
@@ -477,7 +480,8 @@ export async function readCuratedPipelineRemote(
               record,
             );
           } catch (error) {
-            deletePipeline(saved.id);
+            if (saved.revision !== undefined)
+              await removeInstalledDefinition(saved.id, saved.revision);
             throw error;
           }
         }

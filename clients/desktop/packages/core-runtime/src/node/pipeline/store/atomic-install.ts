@@ -13,6 +13,7 @@ import {
   STORAGE_OWNERSHIP,
   StorageOutcomeUnknownError,
   assertAdmittedWriter,
+  type StorageHostPlatform,
   type StorageOwnershipRow,
   type StorageWriterPrincipal,
 } from '../../../storage';
@@ -28,6 +29,8 @@ export interface DurableInstallClaim {
   readonly writer: StorageWriterPrincipal;
   readonly module: string;
   readonly ownership?: readonly StorageOwnershipRow[];
+  /** The writing host's own OS, which decides the platform-scoped rows. */
+  readonly platform?: StorageHostPlatform;
 }
 
 const RENAME_RETRY_DELAYS_MS = [10, 20, 40, 80] as const;
@@ -84,6 +87,7 @@ export function createDurableAtomicInstall(
       claim.writer,
       claim.module,
       claim.ownership ?? STORAGE_OWNERSHIP,
+      claim.platform,
     );
     const tempPath = join(
       dirname(filePath),

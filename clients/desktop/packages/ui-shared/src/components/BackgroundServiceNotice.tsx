@@ -6,6 +6,7 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import {
   BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL,
+  BACKGROUND_SERVICE_IT_HELP_LABEL,
   BACKGROUND_SERVICE_RESTART_LABEL,
   BACKGROUND_SERVICE_RESTARTING_LABEL,
   STARTUP_BACKUP_NOTICE_TITLE,
@@ -19,14 +20,16 @@ import {
   OPERATION_TRACKING_LOST_NOTICE_DISMISS_LABEL,
   OPERATION_TRACKING_LOST_NOTICE_MESSAGE,
   OPERATION_TRACKING_LOST_NOTICE_TITLE,
+  backgroundServiceCopyAction,
   backgroundServiceDiagnostics,
-  backgroundServiceNoticeCopy,
+  backgroundServiceUnavailableCopy,
 } from '../lib/background-service-copy';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { useDelayedFlag } from '../lib/useDelayedFlag';
 import { CopyButton } from '../primitives/CopyButton';
 import { InlineCode } from '../primitives/InlineCode';
 import { Button } from '../primitives/Button';
+import { TextLink } from '../primitives/TextLink';
 import { ToastCardNotice } from '../primitives/ToastNotice';
 import { TRY_AGAIN_LABEL, TRYING_AGAIN_LABEL } from '../primitives/useRetry';
 
@@ -40,6 +43,17 @@ export interface BackgroundServiceNoticeProps {
    * host supplies, never part of the status Portal receives.
    */
   readonly dataFolder?: string;
+  /**
+   * For `security_policy_blocked`: what IT needs to write an allow rule
+   * (paths, signing identity, the observed error). Local text the host
+   * supplies, never part of the status Portal receives. With it, Copy
+   * details for IT replaces Copy diagnostics and includes them.
+   */
+  readonly itDetails?: string;
+  /** For `security_policy_blocked`: the page that tells IT what to allow. */
+  readonly helpUrl?: string;
+  /** Opens `helpUrl` where the host opens links; defaults to the anchor. */
+  readonly onOpenHelp?: (url: string) => void;
   /**
    * Try again, where this host can run it. Without it, the copy points to
    * the app on the computer that runs the service.
@@ -218,6 +232,9 @@ function BackgroundServiceUnavailableNotice({
   status,
   repairCommand,
   dataFolder,
+  itDetails,
+  helpUrl,
+  onOpenHelp,
   onRetry,
   onRestart,
   recovery,
@@ -235,16 +252,20 @@ function BackgroundServiceUnavailableNotice({
   const action = restartApp ? onRestart : onRetry;
   const elsewhere = action === undefined;
   const dataFolderShared = status.reason === 'data_folder_shared';
+  const securityPolicyBlocked = status.reason === 'security_policy_blocked';
   const includesRepairCommand =
     status.reason === 'endpoint_repair_required' && repairCommand !== undefined;
-  const copy = backgroundServiceNoticeCopy(
-    status.retry,
-    status.recovery,
+  const copy = backgroundServiceUnavailableCopy(status, {
     restartUnavailable,
-    includesRepairCommand ? repairCommand : undefined,
     elsewhere,
-    dataFolderShared,
-  );
+    ...(repairCommand !== undefined && { repairCommand }),
+  });
+  const copyAction = backgroundServiceCopyAction({
+    status,
+    ...(recovery && { recovery }),
+    place: elsewhere ? 'remote-control' : 'this-computer',
+    ...(itDetails !== undefined && { itDetails }),
+  });
   const retry = (): void => {
     if (!onRetry || retrying) return;
     setRetrying(true);
@@ -274,16 +295,16 @@ function BackgroundServiceUnavailableNotice({
       actions={
         <>
           <CopyButton
-            value={backgroundServiceDiagnostics({
-              status,
-              recovery,
-              place: elsewhere ? 'remote-control' : 'this-computer',
-            })}
-            label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
+            value={copyAction.value}
+            label={copyAction.label}
             variant="secondary"
             // The toast's 28px action row, like the buttons beside it.
             size="sm"
-            dataTestId="background-service-notice-copy-diagnostics"
+            dataTestId={
+              copyAction.forIt
+                ? 'background-service-notice-copy-it-details'
+                : 'background-service-notice-copy-diagnostics'
+            }
             {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
           />
           {restartApp && onRestart ? (
@@ -334,6 +355,25 @@ function BackgroundServiceUnavailableNotice({
           data-testid="background-service-notice-data-folder"
         >
           <InlineCode>{dataFolder}</InlineCode>
+        </p>
+      ) : null}
+      {securityPolicyBlocked && helpUrl ? (
+        <p>
+          <TextLink
+            href={helpUrl}
+            variant="inline"
+            target="_blank"
+            rel="noreferrer"
+            data-testid="background-service-notice-it-help"
+            {...(onOpenHelp && {
+              onClick: (event): void => {
+                event.preventDefault();
+                onOpenHelp(helpUrl);
+              },
+            })}
+          >
+            {BACKGROUND_SERVICE_IT_HELP_LABEL}
+          </TextLink>
         </p>
       ) : null}
       {/* The outage's own copy and action say what to do next. */}

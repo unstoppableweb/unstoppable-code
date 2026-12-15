@@ -41,7 +41,7 @@ export function assertAutomationAgentReference(
       detail.owner.type !== 'organization')
   ) {
     throw new AutomationAgentNotShareableError(
-      'The shared Agent is unavailable or has changed. Refresh it before sharing or installing this automation.',
+      'The shared Agent is unavailable or has changed. Refresh it before sharing or installing this workflow.',
     );
   }
 }
@@ -70,7 +70,7 @@ export async function resolveAutomationSharedAgent(
   );
   if (detail.package && !port.packageMatches) {
     throw new AutomationAgentNotShareableError(
-      `Couldn't share this automation because packaged Agent "${detail.name}" can't be verified here. Choose an Agent without packaged resources.`,
+      `Couldn't share this workflow because packaged Agent "${detail.name}" can't be verified here. Choose an Agent without packaged resources.`,
     );
   }
   if (
@@ -87,7 +87,7 @@ export async function resolveAutomationSharedAgent(
     ))
   ) {
     throw new AutomationAgentNotShareableError(
-      'The Agent has local changes or its shared snapshot could not be verified. Share or refresh the Agent from Agents before sharing this automation.',
+      'The Agent has local changes or its shared snapshot could not be verified. Share or refresh the Agent from Agents before sharing this workflow.',
     );
   }
   return { ...reference, localAgentId: local.id, agentId: detail.agent.id };
@@ -131,7 +131,7 @@ export async function findInstalledAutomationAgent(
   assertAutomationAgentReference(model, reference, detail);
   if (detail.package && !packageMatches) {
     throw new Error(
-      `Couldn't install this automation because packaged Agent "${detail.name}" can't be verified here. Choose an Agent without packaged resources.`,
+      `Couldn't install this workflow because packaged Agent "${detail.name}" can't be verified here. Choose an Agent without packaged resources.`,
     );
   }
   for (const local of installed) {
@@ -150,6 +150,6 @@ export async function findInstalledAutomationAgent(
       return { ...reference, localAgentId: local.id };
   }
   throw new Error(
-    `Couldn't install this automation. Install or refresh Agent "${detail.name}" from Agents first, then try again.`,
+    `Couldn't install this workflow. Install or refresh Agent "${detail.name}" from Agents first, then try again.`,
   );
 }

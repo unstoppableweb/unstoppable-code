@@ -326,9 +326,9 @@ async function run(
     // A lost reply: settle it from a live read of the chat, never a resend.
     if (stepWasSubmitted(progress)) {
       const projectId = savedProjectId(progress);
-      if (projectId === null) return release(unknownError());
+      if (projectId === null) return await release(unknownError());
       const active = resolveActiveRemoteForWrite(remote);
-      if (!active.ok) return release(active.error);
+      if (!active.ok) return await release(active.error);
       const live = await loadConnectedChat(
         context,
         active.remote,
@@ -339,9 +339,11 @@ async function run(
         new Date(Date.now() + CONNECTED_WRITE_DEADLINE_MS),
       );
       if (live.ok)
-        return release(toolError('failed_precondition', ARCHIVE_NOT_APPLIED));
-      if (live.error.code !== 'not_found') return release(unknownError());
-      return complete(projectId);
+        return await release(
+          toolError('failed_precondition', ARCHIVE_NOT_APPLIED),
+        );
+      if (live.error.code !== 'not_found') return await release(unknownError());
+      return await complete(projectId);
     }
 
     const resolved = await resolveConnectedChatWriteTarget(
@@ -351,18 +353,20 @@ async function run(
     );
     if (!resolved.ok) {
       return claim.kind === 'new'
-        ? abandon(resolved.error)
-        : release(unknownError());
+        ? await abandon(resolved.error)
+        : await release(unknownError());
     }
     const target = resolved.target;
     const refusal = refusalFor(target.loaded);
     if (refusal !== null) {
-      return claim.kind === 'new' ? abandon(refusal) : release(refusal);
+      return claim.kind === 'new'
+        ? await abandon(refusal)
+        : await release(refusal);
     }
     const address = connectedChatAddress(target.loaded);
     if (address === null) {
       const error = toolError('not_found', 'The chat could not be found.');
-      return claim.kind === 'new' ? abandon(error) : release(error);
+      return claim.kind === 'new' ? await abandon(error) : await release(error);
     }
     const projectId = target.loaded.task.projectId;
     await writeCloudWriteReceiptProgress(context, {
@@ -387,9 +391,9 @@ async function run(
     });
     switch (step.kind) {
       case 'completed':
-        return complete(projectId);
+        return await complete(projectId);
       case 'pending':
-        return release(
+        return await release(
           step.outcomeUnknown
             ? unknownError()
             : connectedChatWriteInProgressError(
@@ -400,7 +404,7 @@ async function run(
               ),
         );
       case 'undelivered':
-        return abandon(
+        return await abandon(
           toolError(
             'unavailable',
             'The computer could not be reached to archive the chat. Try again.',
@@ -410,9 +414,9 @@ async function run(
       case 'failed': {
         // An older computer refuses `chat.archive_tab` before anything ran.
         if (step.delivered && step.response === null)
-          return release(directReadError(DIRECT_STATUS.hostOutdated));
+          return await release(directReadError(DIRECT_STATUS.hostOutdated));
         if (!step.delivered)
-          return abandon(
+          return await abandon(
             toolError(
               'unavailable',
               'The computer could not be reached to archive the chat. Try again.',
@@ -420,7 +424,7 @@ async function run(
             ),
           );
         const outcome = isRecord(step.response) ? step.response.outcome : null;
-        return abandon(
+        return await abandon(
           outcome === 'not_found'
             ? toolError('not_found', 'The chat could not be found.')
             : toolError('failed_precondition', ARCHIVE_REFUSED),

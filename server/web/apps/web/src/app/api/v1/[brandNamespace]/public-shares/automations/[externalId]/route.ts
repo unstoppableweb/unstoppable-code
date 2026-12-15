@@ -1,3 +1,4 @@
+import { automationReaderVersion } from '@/lib/automations/automation-parser';
 import { getPublicAutomationShare } from '@/lib/automations/automation-service';
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
@@ -18,7 +19,10 @@ export const GET = v1Route(
     const brand = await requireBrandForRoute(request, params);
     if (brand instanceof Response) return brand;
     const { externalId } = await params;
-    const share = await getPublicAutomationShare(externalId);
+    const share = await getPublicAutomationShare(
+      externalId,
+      automationReaderVersion(request),
+    );
     if (!share) {
       return Response.json(
         { error: 'Share not found' },
@@ -38,7 +42,7 @@ export const GET = v1Route(
       return Response.json(
         {
           error:
-            'This shared automation changed. Refresh the share page to review the updated contents.',
+            'This shared workflow changed. Refresh the share page to review the updated contents.',
           code: 'automation_share_changed',
         },
         { status: 409, headers: NO_STORE },

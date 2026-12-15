@@ -307,6 +307,7 @@ enum DigestVariant {
 
 model User {
   recommendedConnectorDismissals RecommendedConnectorDismissal[]
+  suggestedBotHides              SuggestedBotHide[]
   cloudChatHistoryMatches        CloudChatHistoryMatch[]
   cloudDelegationTreeBudgets     CloudDelegationTreeBudget[]
   cloudDelegationTreeMembers     CloudDelegationTreeMember[]
@@ -366,6 +367,7 @@ model User {
   invitedUsers    User[] @relation("UserInvitedByUser")
 
   mcpConnections                    McpConnection[]                             @relation("McpConnectionOwnerUser")
+  mcpScopeAccounts                  McpScopeAccount[]
   /// Organization connections this person signed in for (CAN-6244), for
   /// "Connected by"; deleting the person leaves the connection.
   mcpConnectionsConnected           McpConnection[]                             @relation("McpConnectionConnectedBy")
@@ -475,6 +477,7 @@ model User {
   ownerDepartureNotices             SharedContainerOwnerDepartureNotice[]
   sharedContainerDismissals         SharedContainerDismissal[]                  @relation("SharedContainerDismissalRecipientUser")
   sentSharedContainerInvites        SharedContainerPendingInvite[]              @relation("SharedContainerPendingInviteInviter")
+  liveShareInviteAttempts           LiveShareInviteAttempt[]                    @relation("LiveShareInviteAttemptOwner")
   createdSharedContainerLinks       SharedContainerLink[]                       @relation("SharedContainerLinkCreatedByUser")
   pipelinePackages                  PipelinePackage[]                           @relation("PipelinePackageCreatedByUser")
   pipelinePackageUploads            PipelinePackageUpload[]
@@ -519,6 +522,8 @@ model User {
   coworkSessionPendingDebits             CoworkSessionPendingDebit[]
   desktopOAuthCodes                      DesktopOAuthCode[]                  @relation("DesktopOAuthCodeUser")
   guestDesktopOAuthCodes                 DesktopOAuthCode[]                  @relation("DesktopOAuthCodeGuestUser")
+  desktopAuthFlows                       DesktopAuthFlow[]                   @relation("DesktopAuthFlowUser")
+  guestDesktopAuthFlows                  DesktopAuthFlow[]                   @relation("DesktopAuthFlowGuestUser")
   guestDevice                            GuestDevice?
   guestLinkTickets                       GuestLinkTicket[]
   mobileOAuthCodes                       MobileOAuthCode[]
@@ -899,6 +904,64 @@ model DesktopOAuthCode {
   @@map("desktop_oauth_codes")
 }
 
+// One in-app desktop sign-in attempt (CAN-10018). The desktop creates the row
+// over a direct HTTPS request, so its PKCE challenge, loopback callback and
+// guest identity are bound server-side before any browser is involved. The
+// browser leg (start -> identity provider -> complete) then runs against the
+// single-use start code, bound to the browser that ran start by a per-flow
+// nonce cookie. Completion never reads an earlier browser session: the session
+// must be created by this flow's provider callback. A successful completion
+// mints an ordinary `DesktopOAuthCode`, so the desktop credential contract and
+// token exchange are unchanged.
+//
+// Email-password sign-ins that need a second factor reuse the row with
+// `provider = "email"`, no browser leg, and only the challenge columns set.
+model DesktopAuthFlow {
+  id                     Int       @id @default(autoincrement())
+  externalId             String    @unique @default(uuid()) @map("external_id") @db.Uuid
+  startCodeHash          String    @unique @map("start_code_hash") @db.VarChar(64)
+  challengeCodeHash      String?   @unique @map("challenge_code_hash") @db.VarChar(64)
+  provider               String    @db.VarChar(64)
+  // The desktop's loopback `state`, encrypted with the flow key. It only lets
+  // the desktop match the callback to its own attempt.
+  state                  String    @db.Text
+  codeChallenge          String    @map("code_challenge") @db.VarChar(128)
+  redirectUri            String    @map("redirect_uri") @db.VarChar(512)
+  clientName             String    @map("client_name") @db.VarChar(256)
+  clientDeviceId         String?   @map("client_device_id") @db.VarChar(256)
+  clientVersion          String?   @map("client_version") @db.VarChar(128)
+  clientHostname         String?   @map("client_hostname") @db.VarChar(256)
+  createdIp              String?   @map("created_ip") @db.VarChar(128)
+  userAgent              String?   @map("user_agent") @db.VarChar(512)
+  browserNonceHash       String?   @map("browser_nonce_hash") @db.VarChar(64)
+  // Hash of the OAuth `state` Better Auth put in this flow's provider URL,
+  // and the session its successful callback created. Completion accepts only
+  // that session (see desktop-auth/callback-binding-plugin.ts).
+  providerStateHash      String?   @unique @map("provider_state_hash") @db.VarChar(64)
+  sessionId              String?   @map("session_id") @db.VarChar(64)
+  sessionTokenCiphertext String?   @map("session_token_ciphertext") @db.Text
+  startedAt              DateTime? @map("started_at")
+  completedAt            DateTime? @map("completed_at")
+  cancelledAt            DateTime? @map("cancelled_at")
+  expiresAt              DateTime  @map("expires_at")
+  createdAt              DateTime  @default(now()) @map("created_at")
+  updatedAt              DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  // The account the browser leg authenticated; set at completion.
+  userId Int?  @map("user_id")
+  user   User? @relation("DesktopAuthFlowUser", fields: [userId], references: [id], onDelete: Cascade)
+
+  // Resolved from the guest-link ticket the desktop presented at creation.
+  // Copied to the minted `DesktopOAuthCode`, so the merge still happens only
+  // at token exchange, behind the desktop-held PKCE verifier.
+  guestUserId Int?  @map("guest_user_id")
+  guestUser   User? @relation("DesktopAuthFlowGuestUser", fields: [guestUserId], references: [id], onDelete: SetNull)
+
+  @@index([expiresAt])
+  @@index([userId, expiresAt])
+  @@map("desktop_auth_flows")
+}
+
 model MobileOAuthCode {
   id                     Int       @id @default(autoincrement())
   externalId             String    @unique @default(uuid()) @map("external_id") @db.Uuid
@@ -1122,6 +1185,7 @@ model PushNotificationLog {
 
 model Organization {
   recommendedConnectorDismissals             RecommendedConnectorDismissal[]
+  suggestedBotHides                          SuggestedBotHide[]
   ownerDepartureNotices                      SharedContainerOwnerDepartureNotice[]
   cloudEnvironments                          CloudEnvironment[]
   automaticPersonalProjectConversionExcluded Boolean                               @default(false) @map("automatic_personal_project_conversion_excluded")
@@ -1294,7 +1358,7 @@ model OrganizationUser {
   receivedContainerGrants    SharedContainerGrant[]            @relation("SharedContainerRecipientMembership")
   containerDismissals        SharedContainerDismissal[]        @relation("SharedContainerDismissalRecipientMembership")
   trackedWorkspaceUserGrants TrackedWorkspaceUserGrant[]       @relation("TrackedWorkspaceUserGrantMembership")
-  cloudAiGatewayKey          CloudAiGatewayKey?
+  cloudAiGatewayKeys         CloudAiGatewayKey[]
 
   @@id([organizationId, userId])
   @@index([userId])
@@ -1309,9 +1373,14 @@ model CloudAiGatewayKey {
   id             Int       @id @default(autoincrement())
   organizationId Int       @map("organization_id")
   userId         Int       @map("user_id")
-  // encryptSecret envelope, AAD bound to purpose, user and organization.
-  // Null after removal (a removal with no key creates a cleared row), so
-  // `revision` keeps advancing.
+  // The gateway the key is for (CAN-10011): an `ai_gateways.external_id` of
+  // this organization. Rows predating gateway lists were backfilled to the
+  // default gateway. Cloud chats still use only the default's key.
+  gatewayId      String    @map("gateway_id") @db.Uuid
+  // encryptSecret envelope. AAD binds purpose, user and organization, and the
+  // gateway when `keyVersion` ends in `:g` (every row saved since CAN-10011);
+  // older rows keep their AAD and are never re-encrypted. Null after removal
+  // (a removal with no key creates a cleared row), so `revision` keeps advancing.
   apiKeyEnc      String?   @map("api_key_enc")
   keyVersion     String?   @map("key_version") @db.VarChar(16)
   // Bumped by every save and removal; saves compare it across their probe.
@@ -1324,7 +1393,7 @@ model CloudAiGatewayKey {
 
   membership OrganizationUser @relation(fields: [organizationId, userId], references: [organizationId, userId], onDelete: Cascade)
 
-  @@unique([organizationId, userId])
+  @@unique([organizationId, userId, gatewayId])
   @@index([userId])
   @@map("cloud_ai_gateway_keys")
 }
@@ -1368,6 +1437,40 @@ model OrganizationCapabilityDefaults {
   @@map("organization_capability_defaults")
 }
 
+/// One AI gateway of a Personal account or organization (CAN-10011). An owner
+/// holds up to 10; `position` 0 is the default, which the owner's
+/// `organization_configs.model_gateway_*` columns mirror in the same
+/// transaction for older clients. Owner-level switches (only-mode, Offer to
+/// members, prompt cache passthrough, Use in cloud chats) stay on
+/// `OrganizationConfig`. Holds no secret, but deliberately not published to
+/// Datastream (decision 10): `20261211_exclude_ai_gateways` asserts it.
+model AiGateway {
+  id         Int    @id @default(autoincrement())
+  // The stable gateway ID clients key routes, keys and picker tabs by.
+  externalId String @unique @default(uuid()) @map("external_id") @db.Uuid
+
+  organizationId Int                @map("organization_id")
+  config         OrganizationConfig @relation(fields: [organizationId], references: [organizationId], onDelete: Cascade)
+
+  // Order in the owner's list; 0 is the default. Kept dense by the service
+  // under the organization lock, so it is indexed rather than unique.
+  position    Int
+  displayName String?  @map("display_name") @db.VarChar(64)
+  baseUrl     String   @map("base_url")
+  // The preset an editable or user-supplied URL belongs to (`ibm-bob`,
+  // `litellm`). Null: the URL alone decides.
+  kind        String?  @db.VarChar(32)
+  models      Json     @default("[]")
+  // Per-gateway on/off. An organization's gateway reaches members only while
+  // the owner-level Offer to members is on too.
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@index([organizationId, position])
+  @@map("ai_gateways")
+}
+
 model OrganizationConfig {
   id         Int      @id @default(autoincrement())
   externalId String   @unique @default(uuid()) @map("external_id") @db.Uuid
@@ -1390,6 +1493,10 @@ model OrganizationConfig {
   // containers. Direct grants remain stored while disabled and are suspended
   // by authorization checks until an admin enables this again.
   allowExternalContainerSharing Boolean  @default(false) @map("allow_external_container_sharing")
+  // Live share (CAN-10166, D21): owners may invite people outside the
+  // organization to watch its entries. On by default; turning it off revokes
+  // outside viewers and every pending invite on the organization's shares.
+  allowExternalLiveSharing      Boolean  @default(true) @map("allow_external_live_sharing")
   // Public artifact links (CAN-8015) are opt-in for artifacts this
   // organization governs: an Owner/Admin enables them. Turning it off pauses
   // existing public links without clearing them. Personal artifacts are not
@@ -1422,6 +1529,9 @@ model OrganizationConfig {
   // as its only switch. Each desktop keeps its own "this computer" choice
   // locally. "Use only my AI gateway" applies everywhere, so it keeps this on.
   useModelGatewayInCloudChats        Boolean @default(true) @map("use_model_gateway_in_cloud_chats")
+  // Every gateway of this owner, the default first (CAN-10011). The
+  // `modelGateway*` columns above mirror the default in the same transaction.
+  aiGateways                         AiGateway[]
 
   // Org-enforced telemetry sync, three-state (nullable) per scope:
   //   true  = REQUIRED   — forced to Organization visibility, locked on.
@@ -1456,6 +1566,13 @@ model OrganizationConfig {
   // this organization's projects may sync to the cloud. BLOCKED keeps those
   // notes on the saving device. A missing row is ALLOWED.
   personalMemoryOriginSync OrganizationPersonalMemorySync @default(ALLOWED) @map("personal_memory_origin_sync")
+
+  // Bot modes (CAN-10152): "Default mode for Bots in <org>" and "Highest mode
+  // members can use". A `BotMode` id from `@canopy/protocol/bots`, or NULL
+  // when not set. Plain strings validated at read time (an unknown maximum
+  // reads as the lowest mode); Owner/Admin writes keep default <= maximum.
+  botDefaultMode String? @map("bot_default_mode") @db.VarChar(32)
+  botMaxMode     String? @map("bot_max_mode") @db.VarChar(32)
 
   @@map("organization_configs")
 }
@@ -1653,6 +1770,12 @@ enum SharedContainerType {
   CODE_WORKTREE
   COWORK_WORK_ENTRY
   CLOUD_CHAT
+  /// Live share (CAN-10166): a worktree on its owner's computer, watched over
+  /// the device relay. Never the retired CODE_WORKTREE.
+  LIVE_WORKTREE
+  /// Live share (CAN-10166): a Cowork work entry on its owner's computer.
+  /// Never the retired COWORK_WORK_ENTRY.
+  LIVE_COWORK_ENTRY
 }
 
 enum SharedContainerCapability {
@@ -1715,6 +1838,16 @@ model SharedContainer {
   cloudChatId Int?       @unique @map("cloud_chat_id")
   cloudChat   CloudChat? @relation(fields: [cloudChatId], references: [id], onDelete: Cascade)
 
+  /// Live share only (CAN-10166): the owner's relay device that hosts the
+  /// entry and the entry's host-local id (worktree or Cowork work entry).
+  /// Both set exactly for LIVE_* types and immutable once set.
+  hostDeviceId String? @map("host_device_id") @db.VarChar(22)
+  hostEntryId  String? @map("host_entry_id") @db.VarChar(256)
+  /// Live share only (CAN-10169): the entry's workspace on the host, its
+  /// local workspace id. The share's organization is derived from the
+  /// owner's project binding for it. Null only on rows created before it.
+  hostWorkspaceId String? @map("host_workspace_id") @db.VarChar(128)
+
   organizationId  Int?              @map("organization_id")
   ownerUserId     Int               @map("owner_user_id")
   ownerUser       User              @relation("SharedContainerOwnerUser", fields: [ownerUserId], references: [id], onDelete: Cascade)
@@ -1725,6 +1858,7 @@ model SharedContainer {
   dismissals                  SharedContainerDismissal[]       @relation("SharedContainerDismissalContainer")
   organizationDismissals      SharedContainerDismissal[]       @relation("SharedContainerDismissalOrganization")
   pendingInvites              SharedContainerPendingInvite[]
+  liveShareBindingRecheck     LiveShareBindingRecheck?
   turnAttributions            SharedContainerTurnAttribution[]
   revisions                   SharedContainerRevision[]
   stagingSessions             SharedContainerStagingSession[]  @relation("SharedContainerStagingContainer")
@@ -1737,6 +1871,7 @@ model SharedContainer {
   updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
 
   @@unique([id, organizationId])
+  @@unique([ownerUserId, hostDeviceId, hostEntryId])
   @@index([organizationId, ownerUserId, updatedAt])
   @@map("shared_containers")
 }
@@ -1879,6 +2014,62 @@ model SharedContainerPendingInvite {
   @@index([normalizedEmail, createdAt])
   @@index([invitedByUserId, createdAt])
   @@map("shared_container_pending_invites")
+}
+
+/// Live share invitation attempts (CAN-10166): one row per email an owner
+/// added, kept 24 h. Append-only, so removing people never resets the hourly
+/// limit or the per-address email cooldown. Not published to Datastream.
+model LiveShareInviteAttempt {
+  id              Int      @id @default(autoincrement())
+  ownerUserId     Int      @map("owner_user_id")
+  ownerUser       User     @relation("LiveShareInviteAttemptOwner", fields: [ownerUserId], references: [id], onDelete: Cascade)
+  normalizedEmail String   @map("normalized_email") @db.VarChar(256)
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@index([ownerUserId, createdAt])
+  @@index([ownerUserId, normalizedEmail])
+  @@map("live_share_invite_attempts")
+}
+
+/// Revoked live-share grants (CAN-10166), pulled by the device relay so it
+/// closes a revoked viewer's sockets and refuses tokens minted at or before
+/// `revokedAt`. A trigger writes one row for every deleted grant, whatever
+/// deleted it (removal, a cascade, an organization setting, deactivation).
+/// Listed to the relay until 24 h after `revokedAt`. Authorization state:
+/// excluded from Datastream publication.
+model LiveShareGrantRevocation {
+  id              Int      @id @default(autoincrement())
+  grantExternalId String   @unique @map("grant_external_id") @db.Uuid
+  revokedAt       DateTime @map("revoked_at")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@index([revokedAt])
+  @@map("live_share_grant_revocations")
+}
+
+/// Live shares whose workspace's project binding changed (CAN-10177): one
+/// row per share, queued by triggers on `workspace_instances` and
+/// `tracked_workspaces` whatever changed the binding. The relay's revocation
+/// pull and the viewer's list rederive each share's organization and revoke
+/// its grants and invites when it no longer stands. Authorization state:
+/// excluded from Datastream publication.
+model LiveShareBindingRecheck {
+  id             Int             @id @default(autoincrement())
+  containerId    Int             @unique @map("container_id")
+  container      SharedContainer @relation(fields: [containerId], references: [id], onDelete: Cascade)
+  /// Bumped each time the share is queued again; a backoff applies only to
+  /// the version its recheck read (CAN-10197).
+  version        Int             @default(0)
+  /// Failures in a row since the share was last queued (CAN-10197).
+  failedAttempts Int             @default(0) @map("failed_attempts")
+  /// Not due before this; null is due now. Cleared when the share is queued again.
+  retryAt        DateTime?       @map("retry_at")
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @default(now()) @updatedAt @map("updated_at")
+
+  @@map("live_share_binding_rechecks")
 }
 
 /// Immutable revision lineage and artifact metadata. Artifact bytes are stored
@@ -2439,6 +2630,9 @@ model SharedPlugin {
   externalId        String   @unique @default(uuid()) @map("external_id") @db.Uuid
   refKey            String   @map("ref_key")
   ref               Json
+  /// CAN-10044 rule L2: the ref with the commit the sharer reviewed, beside
+  /// `ref`; served only while its key equals `refKey` (rule L3).
+  reviewedRef       Json?    @map("reviewed_ref")
   name              String   @db.VarChar(256)
   description       String?
   marketplaceOrigin String   @map("marketplace_origin")
@@ -2481,6 +2675,8 @@ model SharedPluginPublicShare {
   externalId              String   @unique @default(uuid()) @map("external_id") @db.Uuid
   pinnedRef               Json     @map("pinned_ref")
   pinnedRefKey            String   @map("pinned_ref_key")
+  /// CAN-10044 rule L4: the reviewed ref the link was published with.
+  pinnedReviewedRef       Json?    @map("pinned_reviewed_ref")
   pinnedName              String   @map("pinned_name") @db.VarChar(256)
   pinnedDescription       String?  @map("pinned_description")
   pinnedMarketplaceOrigin String   @map("pinned_marketplace_origin")
@@ -3129,7 +3325,9 @@ model CustomBot {
   /// it was approved under.
   shareVersion Int @default(1) @map("share_version")
 
-  publicShare CustomBotPublicShare?
+  publicShare       CustomBotPublicShare?
+  /// Members who hid this Bot among their organization's suggestions (CAN-9818).
+  suggestedBotHides SuggestedBotHide[]
 
   @@index([createdByUserId, updatedAt])
   @@index([sharedByUserId])
@@ -3225,6 +3423,8 @@ model Automation {
   name          String   @db.VarChar(200)
   description   String   @default("")
   rawAutomation Json     @map("raw_automation")
+  /// CAN-10044 rule B1: a workflow share's plugin pins, beside the document.
+  pipelinePluginPins Json? @map("pipeline_plugin_pins")
   contentHash   String   @map("content_hash") @db.VarChar(64)
   triggerKind   String   @map("trigger_kind") @db.VarChar(20)
   actionType    String   @map("action_type") @db.VarChar(40)
@@ -3300,6 +3500,8 @@ model AutomationPublicShare {
   id                Int      @id @default(autoincrement())
   externalId        String   @unique @default(uuid()) @map("external_id") @db.Uuid
   pinnedAutomation  Json     @map("pinned_automation")
+  /// CAN-10044 rule B1: the workflow plugin pins published with the link.
+  pinnedPipelinePluginPins Json? @map("pinned_pipeline_plugin_pins")
   pinnedContentHash String   @map("pinned_content_hash") @db.VarChar(64)
   pinnedName        String   @map("pinned_name") @db.VarChar(200)
   pinnedDescription String   @default("") @map("pinned_description")
@@ -3332,6 +3534,8 @@ model SkillCollection {
   name             String   @db.VarChar(256)
   description      String   @default("")
   rawCollection    String   @map("raw_collection")
+  /// CAN-10044 rule C3: `{ contentHash, pins }`, the plugin commits the sharer reviewed for that raw.
+  reviewedPins     Json?    @map("reviewed_plugin_pins")
   skillCount       Int      @default(0) @map("skill_count")
   pluginCount      Int      @default(0) @map("plugin_count")
   customSkillCount Int      @default(0) @map("custom_skill_count")
@@ -3383,6 +3587,8 @@ model SkillCollectionPublicShare {
   pinnedPluginCount      Int      @default(0) @map("pinned_plugin_count")
   pinnedCustomSkillCount Int      @default(0) @map("pinned_custom_skill_count")
   pinnedCustomSkills     Json     @map("pinned_custom_skills")
+  /// CAN-10044 rule C5: the row's valid pins at publish, keyed to pinnedContentHash.
+  pinnedReviewedPins     Json?    @map("pinned_reviewed_plugin_pins")
   createdAt              DateTime @default(now()) @map("created_at")
   updatedAt              DateTime @default(now()) @updatedAt @map("updated_at")
   viewCount              Int      @default(0) @map("view_count")
@@ -6832,6 +7038,10 @@ model CloudWorkspace {
   /// its next turn.
   defaultPluginSelectionsRevision Int @default(0) @map("default_plugin_selections_revision")
 
+  /// What this project took from "All projects" account choices (CAN-7661):
+  /// one `McpScopeFill` per server key. Null until a choice reaches it.
+  mcpScopeFills Json? @map("mcp_scope_fills")
+
   /// Ordered composer suggestions. Null means use the generic pool; an empty
   /// array explicitly disables starter prompts for this workspace.
   starterPrompts Json? @map("starter_prompts")
@@ -9764,6 +9974,7 @@ model McpConnection {
   usageEvents            SharedConnectionUsageEvent[]
   adminNotices           SharedConnectionAdminNotice[]
   pendingFlows           McpOAuthPendingFlow[]
+  scopeAccounts          McpScopeAccount[]
   /// The desktop key that serves a DESKTOP connection; revoking it removes the row.
   hostApiKeyId           Int?                          @map("host_api_key_id")
   hostApiKey             UserApiKey?                   @relation(fields: [hostApiKeyId], references: [id], onDelete: Cascade)
@@ -10019,6 +10230,33 @@ model McpPlatformOAuthClient {
   updatedAt             DateTime                     @default(now()) @updatedAt @map("updated_at")
 
   @@map("mcp_platform_oauth_clients")
+}
+
+/// The account a person chose for "All projects" of one connector in one scope
+/// (CAN-7661): `personal` or `org:<organization external id>`. Changed only by
+/// `claimMcpScopeAccount`, which compares `claimId`; no API names a row, so it
+/// has no external id. Removing the account removes its choices.
+model McpScopeAccount {
+  id Int @id @default(autoincrement())
+
+  userId Int  @map("user_id")
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  serverKey String @map("server_key")
+  scopeKey  String @map("scope_key")
+
+  connectionId Int           @map("connection_id")
+  connection   McpConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+
+  /// Made by the client for each choice; projects record the one they took.
+  claimId String @map("claim_id") @db.Uuid
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([userId, serverKey, scopeKey])
+  @@index([connectionId])
+  @@map("mcp_scope_accounts")
 }
 
 model McpOAuthPendingFlow {
@@ -13300,6 +13538,37 @@ model SlackBotInstall {
   @@map("slack_bot_installs")
 }
 
+/// The "Unstoppable" Linear app installed in one Linear workspace (CAN-10228),
+/// saved by `/api/v1/linear/install/callback` after a Linear admin's consent
+/// (`actor=app`). One row per Linear organization and OAuth app; no
+/// `externalId`: no API addresses a row. The organization id is the one the
+/// app token itself reports, never the one the flow expected. Tokens are
+/// `encryptSecret` envelopes, AAD bound to purpose, organization, client and
+/// token kind. A refresh replaces the pair while holding the row `FOR UPDATE`
+/// (`apps/web/src/lib/linear-app/app-token.ts`). Disabling clears the token
+/// fields and keeps the row, so a reinstall re-enables it.
+model LinearAppInstall {
+  id              Int       @id @default(autoincrement())
+  organizationId  String    @map("organization_id") @db.VarChar(64)
+  clientId        String    @map("client_id") @db.VarChar(64)
+  /// The app's own Linear user in this workspace.
+  appUserId       String    @map("app_user_id") @db.VarChar(64)
+  accessTokenEnc  String?   @map("access_token_enc") @db.Text
+  refreshTokenEnc String?   @map("refresh_token_enc") @db.Text
+  keyVersion      String?   @map("key_version") @db.VarChar(16)
+  tokenExpiresAt  DateTime? @map("token_expires_at") @db.Timestamptz(3)
+  scopes          String[]  @default([])
+  installedAt     DateTime  @map("installed_at") @db.Timestamptz(3)
+  disabledAt      DateTime? @map("disabled_at") @db.Timestamptz(3)
+  /// `app_revoked` or `refresh_token_invalid`.
+  disabledReason  String?   @map("disabled_reason") @db.VarChar(32)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([organizationId, clientId])
+  @@map("linear_app_installs")
+}
+
 /// Fixed-window counter for provider-key saves (10 per hour per person,
 /// failed probes included). One row per person; no identifier beyond it.
 model CloudProviderKeySaveRateLimit {
@@ -13865,6 +14134,27 @@ model RecommendedConnectorDismissal {
   @@map("recommended_connector_dismissals")
 }
 
+/// A member's own Hide of a Bot their organization suggests (CAN-9818). Kept
+/// per Bot, not per version or share version, so it outlasts the
+/// organization's updates and a new approval. Readers list only hides of Bots
+/// suggested now; a hide grants and removes nothing.
+model SuggestedBotHide {
+  id             Int          @id @default(autoincrement())
+  userId         Int          @map("user_id")
+  organizationId Int          @map("organization_id")
+  customBotId    Int          @map("custom_bot_id")
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @default(now()) @updatedAt @map("updated_at")
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  customBot      CustomBot    @relation(fields: [customBotId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId, customBotId], map: "suggested_bot_hides_member_bot_key")
+  @@index([organizationId])
+  @@index([customBotId])
+  @@map("suggested_bot_hides")
+}
+
 // ---------------------------------------------------------------------------
 // Messaging channels (CAN-9003): the channel-neutral tables the shared channel
 // core reads and writes through its store ports
@@ -14070,6 +14360,11 @@ model ChannelDispatch {
   finalPostedAt           DateTime?               @map("final_posted_at") @db.Timestamptz(3)
   // The posted message's id on the app.
   finalMessageRef         String?                 @map("final_message_ref") @db.VarChar(128)
+  // The final post's text as an encryptSecret envelope, AAD bound to the
+  // row's event, so a card edit makes no read-back (CAN-10212). Null when the
+  // post was confirmed by a read-back, and once the row completes.
+  finalCardBaseEnc        String?                 @map("final_card_base_enc") @db.Text
+  finalCardBaseKeyVersion String?                 @map("final_card_base_key_version") @db.VarChar(16)
   approvalReservedAt      DateTime?               @map("approval_reserved_at") @db.Timestamptz(3)
   approvalPostedAt        DateTime?               @map("approval_posted_at") @db.Timestamptz(3)
   // When the reply worker added a follow-up's pending mark (CAN-9846): once

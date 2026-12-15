@@ -7,27 +7,25 @@ import {
   MAX_SHARED_CONTAINER_MEMBER_SEARCH_LIMIT,
   MAX_SHARED_CONTAINER_MEMBER_SEARCH_QUERY_LENGTH,
   isSharedContainerCreateRequest,
-  SHARED_CONTAINER_LINK_AUDIENCES,
-  isSharedContainerStageRevisionRequest,
   type SharedContainerErrorCode,
   type SharedContainerCreateRequest,
-  type CreateSharedContainerLinkRequest,
-  type SharedContainerCommitRevisionRequest,
-  type SharedContainerDownloadUrlsRequest,
-  type SharedContainerLinkAudience,
-  type SharedContainerStageRevisionRequest,
 } from '@canopy/protocol/shared-containers';
 import { SharedContainerParseError } from './shared-container-parse-error';
+import type { SHARED_CONTAINER_RETIRED_CODE } from './retired';
 
 export { SharedContainerParseError } from './shared-container-parse-error';
 
+type SharedContainerServiceErrorCode =
+  | SharedContainerErrorCode
+  | typeof SHARED_CONTAINER_RETIRED_CODE;
+
 export class SharedContainerServiceError extends Error {
-  public readonly code?: SharedContainerErrorCode;
+  public readonly code?: SharedContainerServiceErrorCode;
 
   constructor(
     public readonly status: number,
     message: string,
-    codeOrOptions?: SharedContainerErrorCode | ErrorOptions,
+    codeOrOptions?: SharedContainerServiceErrorCode | ErrorOptions,
   ) {
     super(
       message,
@@ -139,21 +137,6 @@ export function parseSharedContainerList(request: Request): {
   };
 }
 
-export function parseSharedContainerOwnerList(request: Request): {
-  organizationId?: string;
-  limit: number;
-  cursor?: string;
-  worktreeId?: string;
-} {
-  const page = parseSharedContainerList(request);
-  const worktreeId =
-    new URL(request.url).searchParams.get('worktreeId')?.trim() || undefined;
-  if (worktreeId && !isUuid(worktreeId)) {
-    throw new SharedContainerParseError('worktreeId must be a UUID');
-  }
-  return { ...page, ...(worktreeId ? { worktreeId } : {}) };
-}
-
 export function parseCreateRequest(
   body: unknown,
 ): SharedContainerCreateRequest {
@@ -180,93 +163,4 @@ export function parseCreateRequest(
         capabilities: body.capabilities,
       }
     : body;
-}
-
-export function parseSharedContainerLinkAudience(
-  body: unknown,
-): SharedContainerLinkAudience {
-  if (
-    !isRecord(body) ||
-    Object.keys(body).length !== 1 ||
-    typeof body.audience !== 'string'
-  ) {
-    throw new SharedContainerParseError(
-      'Invalid shared-container link request',
-    );
-  }
-  const audience = SHARED_CONTAINER_LINK_AUDIENCES.find(
-    (candidate) => candidate === body.audience,
-  );
-  if (audience === undefined) {
-    throw new SharedContainerParseError(
-      'Invalid shared-container link request',
-    );
-  }
-  return audience;
-}
-
-export function parseCreateSharedContainerLinkRequest(
-  body: unknown,
-): CreateSharedContainerLinkRequest {
-  if (
-    !isRecord(body) ||
-    Object.keys(body).some(
-      (key) => !['worktreeId', 'organizationId', 'audience'].includes(key),
-    ) ||
-    typeof body.worktreeId !== 'string' ||
-    (body.organizationId !== undefined &&
-      typeof body.organizationId !== 'string')
-  ) {
-    throw new SharedContainerParseError(
-      'Invalid shared-container link creation request',
-    );
-  }
-  return {
-    worktreeId: body.worktreeId,
-    ...(body.organizationId !== undefined
-      ? { organizationId: body.organizationId }
-      : {}),
-    audience: parseSharedContainerLinkAudience({ audience: body.audience }),
-  };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-export function parseStageRevisionRequest(
-  body: unknown,
-): SharedContainerStageRevisionRequest {
-  // The shared protocol guard owns the structural shape so publishers and this
-  // route cannot drift; per-field value rules stay in the service as 422s.
-  if (!isSharedContainerStageRevisionRequest(body)) {
-    throw new SharedContainerParseError('Invalid revision stage request');
-  }
-  return body;
-}
-
-export function parseCommitRevisionRequest(
-  body: unknown,
-): SharedContainerCommitRevisionRequest {
-  if (
-    !isRecord(body) ||
-    Object.keys(body).length !== 1 ||
-    typeof body.stagingSessionId !== 'string'
-  ) {
-    throw new SharedContainerParseError('Invalid revision commit request');
-  }
-  return { stagingSessionId: body.stagingSessionId };
-}
-
-export function parseDownloadUrlsRequest(
-  body: unknown,
-): SharedContainerDownloadUrlsRequest {
-  if (
-    !isRecord(body) ||
-    !Array.isArray(body.artifactIds) ||
-    !body.artifactIds.every((value) => typeof value === 'string')
-  ) {
-    throw new SharedContainerParseError('Invalid artifact download request');
-  }
-  return { artifactIds: body.artifactIds };
 }

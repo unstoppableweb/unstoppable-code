@@ -7,8 +7,7 @@ import {
   markExternalProjectInviteShown,
   readExternalProjectImportLedger,
 } from './ledger';
-import { detectProviderStorePresenceByProvider } from './provider-presence';
-import { readSidebarItemsViaRuntime } from './workspace-reads';
+import { readExternalProviderPresenceInDaemon } from '../canopy-runtime/electron-daemon-external-provider-presence-access';
 
 /**
  * One-time invitation for installs that finished onboarding before the bulk
@@ -17,65 +16,22 @@ import { readSidebarItemsViaRuntime } from './workspace-reads';
  * checklist) retires the invite because the user has already seen the flow.
  *
  * The invite only fires when a provider store holds evidence that did not
- * come from Canopy itself (see `provider-presence.ts`), so a user who never
+ * come from Canopy itself (core-daemon's `core.workspace.externalProviderPresence.get`, CAN-9912), so a user who never
  * ran Claude Code or Codex on their own is not nudged toward an empty scan.
  */
 
-/**
- * Presence is asked for by every entry point that mounts (the invite host,
- * Home's Getting started module, the onboarding wizard), often at the same
- * moment. One bounded probe per process every few minutes is plenty: a
- * provider store appearing mid-session is picked up on the next window.
- */
-const PRESENCE_TTL_MS = 5 * 60 * 1000;
-
 type ProviderPresence = Record<ExternalProjectProvider, boolean>;
 
-let presenceCache: { value: ProviderPresence; checkedAt: number } | null = null;
-let presenceInFlight: Promise<ProviderPresence> | null = null;
-
-export function readProviderPresenceByProvider(): Promise<ProviderPresence> {
-  if (presenceCache && Date.now() - presenceCache.checkedAt < PRESENCE_TTL_MS) {
-    return Promise.resolve(presenceCache.value);
-  }
-  if (presenceInFlight) return presenceInFlight;
-  presenceInFlight = attachedCoworkFolders()
-    .then((extraExcludedRoots) =>
-      detectProviderStorePresenceByProvider({ extraExcludedRoots }),
-    )
-    .then((value) => {
-      presenceCache = { value, checkedAt: Date.now() };
-      return value;
-    })
-    .finally(() => {
-      presenceInFlight = null;
-    });
-  return presenceInFlight;
+/**
+ * core-daemon reads the provider stores and memoizes the probe; Electron main
+ * only asks. An unanswered probe is no evidence, so the invite stays down.
+ */
+export async function readProviderPresenceByProvider(): Promise<ProviderPresence> {
+  return (await readExternalProviderPresenceInDaemon()).providers;
 }
 
 export async function hasAnyProviderStore(): Promise<boolean> {
-  return Object.values(await readProviderPresenceByProvider()).some(Boolean);
-}
-
-/**
- * External folders attached as Cowork projects are Canopy's own cwd, so a
- * Claude project directory created for one is not evidence of provider use.
- */
-async function attachedCoworkFolders(): Promise<string[]> {
-  try {
-    const items = await readSidebarItemsViaRuntime('external-project-invite');
-    return items.flatMap((item) =>
-      item.type === 'cowork' && item.externalPath ? [item.externalPath] : [],
-    );
-  } catch {
-    return [];
-  }
-}
-
-/** Test-only: forget the memoized probe result. */
-export function resetProviderPresenceCacheForTests(): void {
-  presenceCache = null;
-  presenceInFlight = null;
+  return (await readExternalProviderPresenceInDaemon()).providerStoresPresent;
 }
 
 export async function readExternalProjectImportInvite(): Promise<ExternalProjectImportInviteState> {

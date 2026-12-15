@@ -237,6 +237,10 @@ import {
   IconSidebarHiddenLeftWide,
   IconSidebarHiddenRightWide,
   IconSparkle,
+  IconBotModeAsksFirst,
+  IconBotModeAutopilot,
+  IconBotModeDecides,
+  IconBotModeReadOnly,
   IconSpeaker,
   IconVoiceMode,
   IconSplit,
@@ -951,6 +955,20 @@ export const StarSquareIcon = /* @__PURE__ */ createAppIcon(IconReviewFilled);
 
 /** Sparkle: free daily AI Credits and AI assistance actions such as "Edit with AI". */
 export const SparkleIcon = /* @__PURE__ */ createAppIcon(IconSparkle);
+
+/**
+ * A Bot's mode (CAN-10158), as Sergii picked them in the CAN-10149
+ * prototype: Lucide `book-search`, `person-walking-stick`, `person-walking`
+ * and `cpu-ai`, unmodified. Autopilot is drawn in the danger tone.
+ */
+export const BotModeReadOnlyIcon =
+  /* @__PURE__ */ createAppIcon(IconBotModeReadOnly);
+export const BotModeAsksFirstIcon =
+  /* @__PURE__ */ createAppIcon(IconBotModeAsksFirst);
+export const BotModeDecidesIcon =
+  /* @__PURE__ */ createAppIcon(IconBotModeDecides);
+export const BotModeAutopilotIcon =
+  /* @__PURE__ */ createAppIcon(IconBotModeAutopilot);
 
 export const AllModelsIcon = /* @__PURE__ */ createAppIcon(IconAllModels);
 export const AllModelsFilledIcon =

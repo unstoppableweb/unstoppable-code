@@ -1,7 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import {
   CanopyOperationError,
   type PlatformOperatingSystem,
@@ -24,8 +32,11 @@ import {
   type MarketplaceProviderOutcome,
   type StoredPluginCatalog,
 } from '@canopy/core-runtime/node/catalog/marketplace-service';
+import type { MarketplaceProgressHub } from '@canopy/core-runtime/node/catalog/marketplace-progress';
 import type { PluginCacheStore } from '@canopy/core-runtime/node/catalog/plugin-cache-store';
 import type { CoreCatalogPluginWriteHost } from '@canopy/core-runtime/node/catalog/plugin-write-host';
+import type { CoreCatalogHost } from '@canopy/core-runtime/node/catalog';
+import { createCatalogSourceDeleteHost } from '@canopy/core-runtime/node/catalog/catalog-source-delete-host';
 import { isBuiltInPluginMarketplaceId } from '@canopy/core-runtime/node/catalog/plugin-write-security';
 import {
   PROVIDER_CLI_TIMEOUT_MS,
@@ -49,6 +60,10 @@ import {
 import { createMarketplaceDiskScan } from '@canopy/execution-engine/node/plugins/marketplace-scan';
 import type { ShareAdmissionGate } from './catalog-cache-writes';
 import {
+  listDaemonCatalogSources,
+  parseCatalogSourceRepo,
+} from './catalog-source-list';
+import {
   createDaemonMarketplaceRemove,
   createMarketplaceProviderUnregister,
   marketplaceRemovalPorts,
@@ -59,6 +74,7 @@ import {
   type MarketplaceScanRow,
   type MarketplaceScanSource,
 } from '@canopy/protocol/canopy-core';
+import { declineBeforeWrite, handBack } from './marketplace-host-declines';
 import { createMarketplaceProviderUpdate } from './marketplace-provider-update';
 import { createMarketplaceUpdateScan } from './marketplace-update-scan';
 import type {
@@ -79,10 +95,27 @@ export {
  * host that cannot run a bundled CLI, is declined before any effect.
  */
 
-/** Off until the token slice after CAN-6997 (Ruling 16:12 UK). */
+/**
+ * CAN-9911 L5: the catalog source writes' host. Add and delete take the same
+ * admission as a marketplace add and remove: a host that cannot run the CLIs
+ * or a source a share may name is declined before any effect.
+ */
+export type DaemonCatalogSourceHost = Pick<
+  CoreCatalogHost,
+  'listSources' | 'addGitSource' | 'deleteSource'
+> & {
+  /** Throws `hostUnattached` when the bundled CLIs cannot run here. */
+  readonly assertRuns: () => void;
+};
+
+/**
+ * On everywhere (CAN-9911 BF1). A credential refusal before any write hands
+ * that one request back to main (TRANSITIONAL, Ruling 20:30 Q1). Windows
+ * without a job object declines every add, refresh and update to main.
+ */
 export const DAEMON_MARKETPLACE_ADD_SELECTION: Readonly<
   Record<PlatformOperatingSystem, boolean>
-> = { darwin: false, linux: false, win32: false };
+> = { darwin: true, linux: true, win32: true };
 
 export interface MarketplaceAddLauncher extends ProviderLaunchPort {
   sourceRevision?(target: string, remote: boolean): Promise<string | null>;
@@ -109,6 +142,16 @@ type Environment = Readonly<Record<string, string | undefined>>;
 
 const notServed = (): never => {
   throw new Error('Not served by the background service yet.');
+};
+
+/** Official Codex catalogs: main merges `plugin/installed` into their update. */
+const OFFICIAL_CODEX_CATALOGS: ReadonlySet<string> = new Set([
+  'openai-curated',
+  'openai-api-curated',
+]);
+
+const throwIf = (decline: CanopyOperationError | null): void => {
+  if (decline) throw decline;
 };
 
 /**
@@ -259,8 +302,8 @@ function mergePreserved(
     };
   });
   // Enablement debt (CAN-9911): routed refresh carries managed rows forward
-  // unscanned. Main's curated sync, managed provider nudges, managed rescans
-  // and retired-copy sweep do not run for it; selection stays off until then.
+  // unscanned. Main retains curated sync, managed nudges and rescans.
+  // The daemon sweeps retired copies after the refresh releases D3.
   return [
     ...merged,
     ...previous.marketplaces.filter((row) =>
@@ -319,12 +362,15 @@ export function createDaemonMarketplaceAddHost(options: {
   readonly shareGate: ShareAdmissionGate;
   /** The daemon's plugin write host: update and remove attach themselves (CAN-9911 S3, S4). */
   readonly writeHost?: Partial<CoreCatalogPluginWriteHost>;
+  /** Where add and refresh frames go, keyed by the write's key (CAN-9911 S1b). */
+  readonly progress?: MarketplaceProgressHub;
 }): Pick<
   CoreCatalogPluginWriteHost,
   'addMarketplace' | 'refreshMarketplaces' | 'updateMarketplace'
 > & {
   /** CAN-9911 I2: the provider calls a built-in install makes. */
   readonly builtIn: Omit<DaemonPluginBuiltIn, 'bundledPluginsDir'>;
+  readonly sourceHost: DaemonCatalogSourceHost;
 } {
   const { dataRoot, launcher } = options;
   const codex = createCodexAdminClient({
@@ -450,6 +496,55 @@ export function createDaemonMarketplaceAddHost(options: {
       };
     }
   };
+  // Main's resolveCodexPluginInstallRoots (CAN-9911 BF1, Ruling 22:25 Q2): a
+  // registration `plugin/list` omits is read from `plugin/installed`; only a
+  // local plugin inside its marketplace root with a Codex manifest counts.
+  const withInstalled = async (
+    listing: Awaited<ReturnType<typeof list>>,
+    names: readonly (string | undefined)[],
+  ): Promise<Awaited<ReturnType<typeof list>>> => {
+    const missing = new Set(
+      names.filter(
+        (name): name is string =>
+          !!name && !listing.entries.some((entry) => entry.name === name),
+      ),
+    );
+    if (missing.size === 0 || listing.error) return listing;
+    const value: unknown = await pinnedCodex()
+      .request('plugin/installed', {
+        cwds: null,
+        installSuggestionPluginNames: null,
+      })
+      .catch(() => null);
+    const found =
+      isRecord(value) && Array.isArray(value.marketplaces)
+        ? value.marketplaces.filter(isListing)
+        : [];
+    const added = await Promise.all(
+      found
+        .filter(({ name }) => missing.has(name))
+        .map(async (entry): Promise<CodexListing> => {
+          const root = listingRoot(entry.path);
+          const plugins = await Promise.all(
+            entry.plugins.map(async (plugin) => {
+              if (!root || plugin.source.type !== 'local') return [];
+              const path = resolve(root, plugin.source.path ?? '');
+              const rel = relative(root, path);
+              if (!rel || rel === '..' || rel.startsWith(`..${sep}`)) return [];
+              const manifest = join(path, '.codex-plugin', 'plugin.json');
+              return (await access(manifest).then(
+                () => true,
+                () => false,
+              ))
+                ? [{ ...plugin, source: { type: 'local', path } }]
+                : [];
+            }),
+          );
+          return { ...entry, plugins: plugins.flat() };
+        }),
+    );
+    return { ...listing, entries: [...listing.entries, ...added] };
+  };
   // The service serializes discovery through assembly under one mutation lock.
   let snapshot: Awaited<ReturnType<typeof list>>;
   let discovered: Map<string, MarketplaceScanSource>;
@@ -511,6 +606,7 @@ export function createDaemonMarketplaceAddHost(options: {
     store: options.store,
     lock: options.lock,
     platform: options.os,
+    ...(options.progress && { progress: options.progress }),
     providers: {
       register: (provider, repo) =>
         provider === 'claude' ? claudeCommand('add', repo) : codexAdd(repo),
@@ -544,11 +640,15 @@ export function createDaemonMarketplaceAddHost(options: {
         sourceUrl: normalizeMarketplaceSourceUrl(repo),
       }),
       assemble: async ({ id, sourceUrl, outcomes }) => {
+        // TRANSITIONAL (S1 Q1/Q3): before the catalog publish.
+        throwIf(declineBeforeWrite([outcomes]));
         const known = await claudeKnown(options.environment);
         const knownEntry = known.find((entry) => entry.sourceUrl === sourceUrl);
         const name = outcomes.codex.marketplaceName;
         const listing =
-          name && outcomes.codex.accepted ? await list() : undefined;
+          name && outcomes.codex.accepted
+            ? await withInstalled(await list(), [name])
+            : undefined;
         const codexRow = listingFacts(
           outcomes.codex,
           listing?.entries.find((item) => item.name === name),
@@ -587,7 +687,10 @@ export function createDaemonMarketplaceAddHost(options: {
           throw updateDeclined();
         return facts;
       },
-      assembleUpdated: updateScan.assembleUpdated,
+      assembleUpdated: (input) => {
+        throwIf(declineBeforeWrite([input.outcomes]));
+        return updateScan.assembleUpdated(input);
+      },
       scanBuiltIn: notServed,
       withoutProviders: removal.withoutProviders,
       async discoverSources() {
@@ -677,11 +780,21 @@ export function createDaemonMarketplaceAddHost(options: {
         );
       },
       async scanAll({ rechecked, includeCodexOfficialStatus }) {
+        throwIf(declineBeforeWrite(rechecked.map((check) => check.outcomes)));
         const known = await claudeKnown(options.environment);
-        const current = rechecked.some(
+        const touched = rechecked.filter(
           (check) => !check.codexUntouched && check.outcomes.codex.accepted,
-        )
-          ? await list()
+        );
+        const current = touched.length
+          ? await withInstalled(
+              await list(),
+              touched.map(
+                ({ source, outcomes }) =>
+                  outcomes.codex.marketplaceName ??
+                  discovered.get(source.id)?.codexMarketplaceName ??
+                  source.id,
+              ),
+            )
           : snapshot;
         const official = new Map<string, CodexListing>();
         const inputs = rechecked.map(
@@ -718,7 +831,7 @@ export function createDaemonMarketplaceAddHost(options: {
               entry &&
               entry.name === id &&
               listingRoot(entry.path) &&
-              (id === 'openai-curated' || id === 'openai-api-curated') &&
+              OFFICIAL_CODEX_CATALOGS.has(id) &&
               listing.entries.filter((item) => item.name === id).length === 1
             )
               official.set(id, entry);
@@ -771,8 +884,9 @@ export function createDaemonMarketplaceAddHost(options: {
     identities: removal.identities,
     readIndex: removal.readIndex,
     prune: removal.prune,
-    parseGitHubRepo: () => null,
-    listSources: notServed,
+    parseGitHubRepo: parseCatalogSourceRepo,
+    listSources: () =>
+      listDaemonCatalogSources(dataRoot, (id) => service.refreshState(id)),
   });
   // A share may name it (CAN-9985): main fetches those without Git LFS.
   const shareMayName = async (repo?: string): Promise<boolean> => {
@@ -828,15 +942,17 @@ export function createDaemonMarketplaceAddHost(options: {
         return work();
       }),
     );
+  const removeMarketplace = createDaemonMarketplaceRemove({
+    remove: (request) => service.pluginWriteHost().removeMarketplace(request),
+    assertAvailable: () => launcher.assertAvailable(['claude', 'codex']),
+    readCatalog,
+    shareMayName,
+    lock: options.lock,
+    shareGate: options.shareGate,
+  });
   if (options.writeHost)
-    options.writeHost.removeMarketplace = createDaemonMarketplaceRemove({
-      remove: (request) => service.pluginWriteHost().removeMarketplace(request),
-      assertAvailable: () => launcher.assertAvailable(['claude', 'codex']),
-      readCatalog,
-      shareMayName,
-      lock: options.lock,
-      shareGate: options.shareGate,
-    });
+    options.writeHost.removeMarketplace = removeMarketplace;
+  const sources = service.sourceHost();
   const host: Pick<
     CoreCatalogPluginWriteHost,
     'addMarketplace' | 'refreshMarketplaces' | 'updateMarketplace'
@@ -858,6 +974,9 @@ export function createDaemonMarketplaceAddHost(options: {
       );
     },
     updateMarketplace: async ({ id, operation }) => {
+      // TRANSITIONAL (S1 Q3): main merges `plugin/installed` for these.
+      if (OFFICIAL_CODEX_CATALOGS.has(id))
+        throw handBack('codexOfficialCatalog');
       // Main scans the bundled built-in marketplace.
       const runs =
         !isBuiltInPluginMarketplaceId(id) &&
@@ -885,6 +1004,23 @@ export function createDaemonMarketplaceAddHost(options: {
     options.writeHost.updateMarketplace = host.updateMarketplace;
   return {
     ...host,
+    // CAN-9911 L5: the source op's add and delete under add's and remove's
+    // admission; the delete's guard runs in the lock before the remove.
+    sourceHost: {
+      assertRuns,
+      listSources: sources.listSources,
+      addGitSource: async (repository) => {
+        assertRuns();
+        return admitted(repository, () => sources.addGitSource(repository));
+      },
+      ...createCatalogSourceDeleteHost({
+        lock: options.lock,
+        listSources: sources.listSources,
+        readCatalog,
+        remove: ({ id, providers }) =>
+          removeMarketplace({ id, providers: [...providers] }),
+      }),
+    },
     builtIn: {
       // Main's execPluginCli: Claude's own words, bounded.
       claude: async (args) => {

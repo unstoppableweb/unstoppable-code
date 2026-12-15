@@ -22,6 +22,7 @@ import {
   CANOPY_INSTRUCTION_DEFINITIONS,
   WORKER_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
+  type CanopyGrantName,
   type CanopyInstructionHandlerMap,
   type CanopyQueryHandlerMap,
   type CanopyQueryParams,
@@ -448,6 +449,112 @@ describe('createCanopyDispatcher', () => {
     expect(seen[1]?.lease).not.toBe(lease);
     expect(Object.isFrozen(seen[1]?.lease)).toBe(true);
   });
+
+  it('refuses a Ledger caller binding from any caller without core.ledger.host, before the handler (CAN-9905 LG-3a SEC)', async () => {
+    const seen: CanopyHandlerContext[] = [];
+    const dispatcher = createDispatcher((_params, context) => {
+      seen.push(context);
+      return rootsResult;
+    });
+    const forged = { ledgerCallerBinding: '{"binding":{"role":"owner"}}' };
+    await expect(
+      dispatcher.query('worker.filesystem.roots.list', rootsParams, {
+        caller,
+        metadata: forged,
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    expect(seen).toHaveLength(0);
+    // Main's Ledger connection holds the host grant and may forward one.
+    await dispatcher.query('worker.filesystem.roots.list', rootsParams, {
+      caller: { ...caller, grants: [...caller.grants, 'core.ledger.host'] },
+      metadata: forged,
+    });
+    expect(seen[0]?.metadata.ledgerCallerBinding).toBe(
+      forged.ledgerCallerBinding,
+    );
+  });
+
+  type ReservedKey = (typeof canopyCore.CANOPY_HOST_RESERVED_METADATA)[number];
+  const expectedGrants: Record<ReservedKey, CanopyGrantName | null> = {
+    dispatchId: null,
+    hookExecutionContext: null,
+    repositorySelectionPath: null,
+    pluginDefaultsPreimage: null,
+    expectedCloudAccountId: null,
+    ledgerCallerBinding: 'core.ledger.host',
+  };
+
+  it('lists a dispatcher grant (or none) for every host-reserved metadata key (CAN-9905 LG-3a n2)', () => {
+    expect(Object.keys(expectedGrants).sort()).toEqual(
+      [...canopyCore.CANOPY_HOST_RESERVED_METADATA].sort(),
+    );
+    expect(canopyCore).toHaveProperty(
+      'CANOPY_HOST_RESERVED_METADATA_GRANTS',
+      expectedGrants,
+    );
+  });
+
+  const reservedSamples: Record<ReservedKey, string> = {
+    dispatchId: 'dispatch-1',
+    hookExecutionContext: 'host-context',
+    repositorySelectionPath: '/repo',
+    pluginDefaultsPreimage: 'a'.repeat(64),
+    expectedCloudAccountId: 'account-1',
+    ledgerCallerBinding: '{"binding":{"role":"owner"}}',
+  };
+
+  it.each([...canopyCore.CANOPY_HOST_RESERVED_METADATA])(
+    'gates host-reserved %s on its table grant before the handler (CAN-9905 LG-3a n2)',
+    async (key) => {
+      const seen: unknown[] = [];
+      const dispatcher = createChatSendDispatcher((_params, context) => {
+        seen.push(context.metadata[key]);
+        // Reaching the handler is the admission under test.
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'admitted',
+          retry: { kind: 'never' },
+        });
+      });
+      const admitted = { payload: { message: 'admitted' } };
+      const send = (grants: readonly CanopyGrantName[]): Promise<unknown> =>
+        dispatcher.instruction(
+          'core.chat.message.send',
+          {
+            scope: rootsParams.scope,
+            commandId: 'command-1',
+            _meta: { idempotencyKey: 'command-1' },
+            chatId: 'chat-1',
+            messageId: 'message-1',
+            text: 'hello',
+          },
+          {
+            caller: { ...caller, grants: ['core.chat.write', ...grants] },
+            metadata: {
+              idempotencyKey: 'command-1',
+              [key]: reservedSamples[key],
+            },
+          },
+        );
+      const grant = expectedGrants[key];
+      expect(canopyCore).toHaveProperty(
+        ['CANOPY_HOST_RESERVED_METADATA_GRANTS', key],
+        grant,
+      );
+      if (grant === null) {
+        // No dispatcher grant: the handler or host that reads it gates it.
+        await expect(send([])).rejects.toMatchObject(admitted);
+        expect(seen).toEqual([reservedSamples[key]]);
+        return;
+      }
+      await expect(send([])).rejects.toMatchObject({
+        payload: { kind: 'permission_denied' },
+      });
+      expect(seen).toHaveLength(0);
+      await expect(send([grant])).rejects.toMatchObject(admitted);
+      expect(seen).toEqual([reservedSamples[key]]);
+    },
+  );
 
   it('rejects idempotency keys on inherently idempotent read queries', async () => {
     const handler = jest.fn(() => rootsResult);

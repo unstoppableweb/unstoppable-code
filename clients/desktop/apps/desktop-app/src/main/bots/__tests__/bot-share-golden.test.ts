@@ -4,6 +4,7 @@
  * its routines (CAN-9528), and installing the skills and plugins it needs
  * (CAN-9774).
  */
+import { registerPluginImportInstallSuite } from './plugin-import-install-golden-suite';
 import {
   DIGEST_WORKFLOW,
   catalogLoads,
@@ -49,6 +50,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -117,6 +119,10 @@ import {
 } from '@canopy/protocol/bots';
 import { EventEmitter } from 'node:events';
 import type * as BotShareFixRoute from '../../ipc/bot-share-fix';
+import type * as AvatarGeneration from '../avatar-generation';
+import type * as ShareFix from '../share-fix';
+import type * as SlackRelevance from '../slack-relevance-triage';
+import type * as SlackAgentTriage from '../slack-agent-triage';
 import type * as DeepLinkModule from '../../ipc/deep-link';
 import type * as DaemonAgentSharingRoute from '../../canopy-runtime/daemon-agent-sharing-route';
 import type * as CoreClient from '@canopy/core-client';
@@ -332,10 +338,7 @@ import type {
   PluginProvider,
   PluginsCache,
 } from '@canopy/execution-engine/types/plugins';
-import {
-  deleteStoredPipeline,
-  saveStoredPipeline,
-} from '@canopy/execution-engine/pipelines/store';
+import { daemonDefinitionStore } from '../../pipelines/__tests__/fixtures/daemon-store-definition-route';
 import { getStoredPipelineBySource } from '../../pipelines/pipeline-service';
 import {
   recordUserPipelineMarkerUnconfirmed,
@@ -10554,7 +10557,8 @@ describe("Sharing a Bot's routines (CAN-9528)", () => {
         triggers === undefined ? {} : { triggers },
       );
       const content = edit ? edit(converted.pipeline) : converted.pipeline;
-      const saved = saveStoredPipeline({
+      // The daemon writes the definitions on every platform (CAN-9910).
+      const saved = daemonDefinitionStore().saveStoredPipeline({
         name: content.name,
         description: '',
         icon: '',
@@ -10623,7 +10627,8 @@ describe("Sharing a Bot's routines (CAN-9528)", () => {
     ];
 
     it('CAN-9550: a workflow carries the text its authorized read returned; one whose read is refused stays behind', async () => {
-      const saved = saveStoredPipeline({
+      // The daemon writes the definitions on every platform (CAN-9910).
+      const saved = daemonDefinitionStore().saveStoredPipeline({
         name: 'Daily digest',
         description: '',
         icon: '',
@@ -10725,7 +10730,9 @@ describe("Sharing a Bot's routines (CAN-9528)", () => {
       const missingId = missing.action.pipelineId;
       // Deleted after the target read named the Bot, before the projection.
       shareSchedules.afterTargets = (): void => {
-        expect(deleteStoredPipeline(missingId).success).toBe(true);
+        expect(
+          daemonDefinitionStore().deleteStoredPipeline(missingId).success,
+        ).toBe(true);
       };
       shareSchedules.context = 'org:6f1c2a5e-0b7d-4c1e-9a43-2f8d6b0c7e11';
       const shared = await buildMainSharedBotDocument(OWN_BOT, routinesOn);
@@ -13869,7 +13876,7 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
           // A share changed since review (hash or plugin list) is refused
           // before any install.
           const CHANGED =
-            'The shared automation changed. Refresh and review it before installing.';
+            'The shared workflow changed. Refresh and review it before installing.';
           for (const fetched of [
             {
               contentHash: 'e'.repeat(64),
@@ -16322,6 +16329,78 @@ describe('A Claude config folder outside the admitted roots (CAN-9911 T03)', () 
     for (const file of ['plugins-cache.json', 'plugin-cache-index.json'])
       expect(existsSync(join(root, file))).toBe(false);
   });
+
+  // CAN-10198: Codex reports its marketplaces where they really are, so a
+  // Codex home spelled through a symlink (`/var` → `/private/var`) still
+  // crosses, and one listing outside every root is left out instead of
+  // failing the whole refresh.
+  it('discovers a Codex listing under the real path of a symlinked Codex home, leaving out one outside every root', async () => {
+    const real = realpathSync(mkdtempSync(join(tmpdir(), 'c10198-codex-')));
+    const linked = join(root, 'codex-home');
+    symlinkSync(real, linked);
+    try {
+      process.env.CODEX_HOME = linked;
+      const curated = join(real, '.tmp', 'plugins');
+      mkdirSync(join(curated, 'tool', '.codex-plugin'), { recursive: true });
+      writeFileSync(
+        join(curated, 'tool', '.codex-plugin', 'plugin.json'),
+        JSON.stringify({ name: 'tool' }),
+      );
+      const { scanMarketplaceDisk, publishPluginCatalog } = await store();
+      const result = await scanMarketplaceDisk({
+        phase: 'discover',
+        known: [],
+        listings: [
+          { name: 'stray', index: 0, installedRoot: join(elsewhere, 'stray') },
+          { name: 'openai-curated', index: 1, installedRoot: curated },
+        ],
+      });
+      expect(result).toMatchObject({
+        phase: 'discover',
+        sources: [
+          {
+            id: 'openai-curated',
+            listingIndex: 1,
+            codexInstalledRoot: curated,
+          },
+        ],
+      });
+      expect(JSON.stringify(result)).not.toContain(elsewhere);
+      // Install and enabled status attach by comparing a facet's install
+      // location with the root Codex reported, so assembly and the saved
+      // catalog keep Codex's spelling, not the Codex home's.
+      const tool = join(curated, 'tool');
+      const assembled = await scanMarketplaceDisk({
+        phase: 'assemble',
+        known: [],
+        rows: [
+          {
+            id: 'openai-curated',
+            sourceUrl: 'openai-curated',
+            codexInstalledRoot: curated,
+            claude: { accepted: false },
+            codex: {
+              accepted: true,
+              locations: [{ pluginName: 'tool', installRoot: tool }],
+            },
+          },
+        ],
+      });
+      if (assembled.phase !== 'assemble') throw new Error('expected assemble');
+      const [row] = assembled.marketplaces;
+      if (!row) throw new Error('expected a marketplace');
+      expect(row.plugins[0]?.facets.codex?.installLocation).toBe(tool);
+      await publishPluginCatalog(catalog([row]));
+      const disk = JSON.parse(
+        readFileSync(join(root, 'plugins-cache.json'), 'utf8'),
+      ) as PluginsCache;
+      expect(
+        disk.marketplaces[0]?.plugins[0]?.facets.codex?.installLocation,
+      ).toBe(tool);
+    } finally {
+      rmSync(real, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   const codexPlugin = (): string => {
     const pluginRoot = join(root, 'local');
@@ -19634,5 +19713,462 @@ describe("a Collection from someone else's public link offers Update (CAN-10145)
     expect(entry?.sharedSource?.latestContentHash).toBe('hash-new');
     expect(entry?.sharedSource?.latestItemCounts).toBeUndefined();
     expect(entry?.sharedSource?.updatedAt).toBeUndefined();
+  });
+});
+
+registerPluginImportInstallSuite();
+
+/*
+ * CAN-9909 H (Ruling 19:45): Bot avatar generation and share fix are in
+ * HELPER_DAEMON_KINDS. Main sends each as a portable request on its owner
+ * connection; a daemon that cannot run it fails the call typed, with no
+ * in-process fallback. On an account proxy, model gateway or AI Credits
+ * route, whose loopback env stays in main (QR-4), main runs the same request
+ * on its own structured helper host and sends nothing.
+ */
+describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN-9909 H)', () => {
+  const OWNER = '../../canopy-runtime/electron-daemon-owner';
+  const MAIN_HELPER_PATHS = [
+    '../../helper-runs/helper-runs',
+    '../../integration/structured-helper-dispatch',
+  ];
+  const MOCKED = [
+    OWNER,
+    '../../lib/preferences-store',
+    '../../lib/model-policy-state',
+    '../../ollama/helper-invocation',
+    '@canopy/core-platform',
+    ...MAIN_HELPER_PATHS,
+  ];
+
+  interface Sent {
+    readonly name: string;
+    readonly params: Record<string, unknown>;
+  }
+
+  interface LoadOptions {
+    readonly reply?: (params: Record<string, unknown>) => Promise<unknown>;
+    readonly routed?: Record<string, boolean>;
+    readonly os?: string;
+    /** Main's structured helper host, for a route only main can run. */
+    readonly mainRun?: (request: MainRequest) => Promise<unknown>;
+  }
+
+  interface MainRequest extends Record<string, unknown> {
+    readonly isResult: (value: unknown) => boolean;
+  }
+
+  /** What one load() call's mocks saw; a later load() gets a fresh one. */
+  interface Calls {
+    readonly options: LoadOptions;
+    readonly sent: Sent[];
+    settled: number;
+    mainHelperCalls: number;
+    readonly mainRequests: MainRequest[];
+    disposed: number;
+  }
+
+  interface Helpers {
+    readonly avatar: typeof AvatarGeneration;
+    readonly shareFix: typeof ShareFix;
+    readonly slack: typeof SlackRelevance;
+    readonly routing: typeof SlackAgentTriage;
+  }
+
+  /*
+   * One isolated load of the bot helpers serves every test here. Each
+   * isolated load keeps a whole main module graph, and eleven of them took
+   * this file's heap past CI's Jest heap. The mocks read the current Calls at
+   * call time, and none of these modules keeps state between calls.
+   */
+  const current: { calls?: Calls } = {};
+  let helpers: Helpers | undefined;
+  afterAll(() => {
+    helpers = undefined;
+    current.calls = undefined;
+  });
+
+  function calls(): Calls {
+    if (!current.calls) throw new Error('no load() is current');
+    return current.calls;
+  }
+
+  async function loadHelpers(): Promise<Helpers> {
+    let avatar: typeof AvatarGeneration | undefined;
+    let shareFix: typeof ShareFix | undefined;
+    let slack: typeof SlackRelevance | undefined;
+    let routing: typeof SlackAgentTriage | undefined;
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock(OWNER, () => ({
+        ensureDaemonAgentOwnerSettlement: (
+          hosts: () => boolean,
+        ): Promise<void> => {
+          if (hosts()) calls().settled += 1;
+          return Promise.resolve();
+        },
+        getDaemonPipelineOwnerClient: (): Promise<unknown> =>
+          Promise.resolve({
+            instruction: (name: string, params: Record<string, unknown>) => {
+              const seen = calls();
+              seen.sent.push({ name, params });
+              return (
+                seen.options.reply?.(params) ??
+                Promise.resolve({
+                  kind: params.kind,
+                  candidates: [],
+                  usage: {},
+                })
+              );
+            },
+          }),
+      }));
+      jest.doMock('../../lib/preferences-store', () => ({
+        readPreferencesFile: (): Promise<unknown> =>
+          Promise.resolve({
+            branchNamingModel: 'haiku',
+            branchNamingThinkingLevel: 'low',
+          }),
+        readLocalMemoryEnabledPreference: (): Promise<boolean> =>
+          Promise.resolve(false),
+      }));
+      jest.doMock('../../lib/model-policy-state', () => ({
+        isModelBlockedByStoredPolicy: (): Promise<boolean> =>
+          Promise.resolve(false),
+      }));
+      jest.doMock('../../ollama/helper-invocation', () => ({
+        resolveHelperWorkOwner: (): Promise<unknown> =>
+          Promise.resolve({ kind: 'personal' }),
+        resolveHelperInvocation: (): Promise<unknown> =>
+          Promise.resolve({
+            providerType: 'claude',
+            harness: 'claude',
+            source: 'claude-subscription',
+            aiCreditsRouted: false,
+            ...calls().options.routed,
+            dispose: () => {
+              calls().disposed += 1;
+            },
+          }),
+      }));
+      jest.doMock('@canopy/core-platform', () => ({
+        ...jest.requireActual<object>('@canopy/core-platform'),
+        hostPlatformOperatingSystem: (): string =>
+          calls().options.os ?? 'linux',
+      }));
+      for (const path of MAIN_HELPER_PATHS)
+        jest.doMock(
+          path,
+          () =>
+            new Proxy(
+              {},
+              {
+                get:
+                  (_target, name): ((request: MainRequest) => unknown) =>
+                  (request: MainRequest): unknown => {
+                    const seen = calls();
+                    const mainRun = seen.options.mainRun;
+                    if (
+                      path === '../../helper-runs/helper-runs' &&
+                      name === 'runStructuredHelperThroughWorker' &&
+                      mainRun
+                    ) {
+                      seen.mainRequests.push(request);
+                      return mainRun(request);
+                    }
+                    seen.mainHelperCalls += 1;
+                    throw new Error('main ran a daemon-only helper kind');
+                  },
+              },
+            ),
+        );
+      avatar = await import('../avatar-generation');
+      shareFix = await import('../share-fix');
+      slack = await import('../slack-relevance-triage');
+      routing = await import('../slack-agent-triage');
+    });
+    for (const path of MOCKED) forgetDoMock(path);
+    if (!avatar || !shareFix || !slack || !routing)
+      throw new Error('bot helpers did not load');
+    return { avatar, shareFix, slack, routing };
+  }
+
+  async function load(options: LoadOptions): Promise<
+    Helpers & {
+      readonly sent: Sent[];
+      readonly settled: () => number;
+      readonly mainHelperCalls: () => number;
+      readonly mainRequests: MainRequest[];
+      readonly disposed: () => number;
+    }
+  > {
+    helpers ??= await loadHelpers();
+    const seen: Calls = {
+      options,
+      sent: [],
+      settled: 0,
+      mainHelperCalls: 0,
+      mainRequests: [],
+      disposed: 0,
+    };
+    current.calls = seen;
+    return {
+      ...helpers,
+      sent: seen.sent,
+      settled: () => seen.settled,
+      mainHelperCalls: () => seen.mainHelperCalls,
+      mainRequests: seen.mainRequests,
+      disposed: () => seen.disposed,
+    };
+  }
+
+  const TERMS = [{ text: 'canopy', kind: 'name' as const }];
+
+  it('scores a Slack post on the daemon and never in main; a daemon failure is no score', async () => {
+    const f = await load({
+      os: 'win32',
+      reply: (params) =>
+        Promise.resolve({
+          kind: params.kind,
+          candidates: [{ score: 'high' }, { score: 87 }],
+          usage: {},
+        }),
+    });
+    await expect(
+      f.slack.scoreSlackRelevance('can someone review the canopy PR?', TERMS),
+    ).resolves.toBe(87);
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]).toMatchObject({
+      name: 'worker.agent.helper.request',
+      params: {
+        version: 1,
+        kind: 'slack_relevance',
+        model: 'haiku',
+        timeoutMs: 10_000,
+        routing: { onDeviceOnly: false },
+      },
+    });
+    expect(f.sent[0]?.params).not.toHaveProperty('cwd');
+    expect(f.mainHelperCalls()).toBe(0);
+    const down = await load({
+      reply: () => Promise.reject(new Error('gone')),
+    });
+    await expect(
+      down.slack.scoreSlackRelevance('anything about canopy?', TERMS),
+    ).resolves.toBeNull();
+    expect(down.sent).toHaveLength(1);
+    expect(down.mainHelperCalls()).toBe(0);
+  });
+
+  const BOTS = [
+    { botId: 'bot-a' as BotId, name: 'Reviewer', description: 'Reviews PRs' },
+    { botId: 'bot-b' as BotId, name: 'Planner', description: null },
+  ];
+
+  it('scores Slack Bot routing on the daemon and never in main; a daemon failure is no score', async () => {
+    const f = await load({
+      os: 'win32',
+      reply: (params) =>
+        Promise.resolve({
+          kind: params.kind,
+          candidates: [
+            { scores: [{ id: 'a1', score: 101 }] },
+            {
+              scores: [
+                { id: 'a1', score: 90 },
+                { id: 'a2', score: 10 },
+                { id: 'a9', score: 50 },
+              ],
+            },
+          ],
+          usage: {},
+        }),
+    });
+    const scores = await f.routing.scoreSlackBots('review my PR?', BOTS);
+    expect(scores && [...scores]).toEqual([
+      ['bot-a', 90],
+      ['bot-b', 10],
+    ]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]).toMatchObject({
+      name: 'worker.agent.helper.request',
+      params: {
+        version: 1,
+        kind: 'slack_agent_routing',
+        label: 'Slack Bot Routing',
+        model: 'haiku',
+        maxTurns: 2,
+        timeoutMs: 8_000,
+        routing: { onDeviceOnly: false },
+      },
+    });
+    expect(f.sent[0]?.params).not.toHaveProperty('cwd');
+    expect(f.mainHelperCalls()).toBe(0);
+    const down = await load({
+      reply: () => Promise.reject(new Error('gone')),
+    });
+    await expect(
+      down.routing.scoreSlackBots('anything?', BOTS),
+    ).resolves.toBeNull();
+    expect(down.sent).toHaveLength(1);
+    expect(down.mainHelperCalls()).toBe(0);
+  });
+
+  it('sends avatar generation and share fix to the daemon as plain data and checks the answers in main', async () => {
+    for (const os of ['darwin', 'linux', 'win32']) {
+      const f = await load({
+        os,
+        reply: (params) =>
+          Promise.resolve({
+            kind: params.kind,
+            candidates:
+              params.kind === 'bot_avatar_generation'
+                ? [{ nope: 1 }, { svg: '<svg viewBox="0 0 1 1"/>' }]
+                : [{ lines: [{ id: 2, text: 'Read the plan first.' }] }],
+            usage: { inputTokens: 1 },
+          }),
+      });
+      await expect(
+        f.avatar.runAvatarHelper('a small tree', new AbortController()),
+      ).resolves.toEqual({ svg: '<svg viewBox="0 0 1 1"/>' });
+      await expect(
+        f.shareFix.callShareFixModel(
+          [{ id: 2, text: 'Read /Users/ana/plan.md first.' }],
+          new AbortController(),
+        ),
+      ).resolves.toEqual(new Map([[2, 'Read the plan first.']]));
+      expect(f.sent.map(({ name, params }) => [name, params.kind])).toEqual([
+        ['worker.agent.helper.request', 'bot_avatar_generation'],
+        ['worker.agent.helper.request', 'bot_share_fix'],
+      ]);
+      for (const { params } of f.sent) {
+        expect(params).toMatchObject({
+          version: 1,
+          model: 'haiku',
+          thinkingLevel: 'low',
+          workOwner: { kind: 'personal' },
+          localMemoryEnabled: false,
+          maxTurns: 2,
+          routing: { onDeviceOnly: false },
+        });
+        for (const key of ['cwd', 'envOverride', 'codexConfig', 'route'])
+          expect(params).not.toHaveProperty(key);
+      }
+      expect(f.settled()).toBe(2);
+      expect(f.disposed()).toBe(2);
+      expect(f.mainHelperCalls()).toBe(0);
+    }
+  });
+
+  it('fails typed with no in-process fallback when the daemon cannot run it', async () => {
+    const down = await load({
+      reply: () =>
+        Promise.reject(new Error('the background service went away')),
+    });
+    await expect(
+      down.avatar.runAvatarHelper('a small tree', new AbortController()),
+    ).rejects.toMatchObject({
+      reason: 'daemon-unreachable',
+      payload: {
+        kind: 'capability_unavailable',
+        code: 'worker.agent.helperUnavailable',
+      },
+    });
+    expect(down.mainHelperCalls()).toBe(0);
+  });
+
+  it('scores a Slack post in main, on its own route, when the account proxy, a model gateway or AI Credits routes the helper model', async () => {
+    // Main's structured helper host answers with the first answer the
+    // caller's predicate accepts, as the daemon's candidates are picked.
+    const mainRun = (request: MainRequest): Promise<unknown> =>
+      Promise.resolve({
+        value:
+          [
+            { score: 'high' },
+            { score: 87 },
+            { lines: [{ id: 2, text: 'Read the plan first.' }] },
+            { svg: '<svg viewBox="0 0 1 1"/>' },
+            { scores: [{ id: 'a1', score: 90 }] },
+          ].find((answer) => request.isResult(answer)) ?? null,
+        usage: {},
+      });
+    for (const flag of [
+      'accountProxyRouted',
+      'modelGatewayRouted',
+      'aiCreditsRouted',
+    ]) {
+      const proxied = await load({ routed: { [flag]: true }, mainRun });
+      await expect(
+        proxied.slack.scoreSlackRelevance(
+          'can someone review the canopy PR?',
+          TERMS,
+        ),
+      ).resolves.toBe(87);
+      await expect(
+        proxied.shareFix.callShareFixModel(
+          [{ id: 2, text: 'Read /Users/ana/plan.md first.' }],
+          new AbortController(),
+        ),
+      ).resolves.toEqual(new Map([[2, 'Read the plan first.']]));
+      await expect(
+        proxied.avatar.runAvatarHelper('a small tree', new AbortController()),
+      ).resolves.toEqual({ svg: '<svg viewBox="0 0 1 1"/>' });
+      const bots = await proxied.routing.scoreSlackBots('review my PR?', BOTS);
+      expect(bots && [...bots]).toEqual([['bot-a', 90]]);
+      expect(proxied.sent).toEqual([]);
+      expect(proxied.settled()).toBe(0);
+      expect(proxied.mainHelperCalls()).toBe(0);
+      expect(proxied.disposed()).toBe(4);
+      expect(proxied.mainRequests.map(({ kind }) => kind)).toEqual([
+        'slack_relevance',
+        'bot_share_fix',
+        'bot_avatar_generation',
+        'slack_agent_routing',
+      ]);
+      expect(proxied.mainRequests[0]).toMatchObject({
+        kind: 'slack_relevance',
+        runnerKind: 'slack_relevance',
+        model: 'haiku',
+        thinkingLevel: 'low',
+        maxTurns: 2,
+        timeoutMs: 10_000,
+        localMemoryEnabled: false,
+        routing: { onDeviceOnly: false },
+      });
+      for (const request of proxied.mainRequests) {
+        // Isolated: a Claude helper launches as the daemon's does.
+        expect(request).toMatchObject({ isolated: true });
+        for (const key of ['envOverride', 'codexConfig', 'route'])
+          expect(request).not.toHaveProperty(key);
+      }
+    }
+    const failed = await load({
+      routed: { accountProxyRouted: true },
+      mainRun: () => Promise.reject(new Error('provider went away')),
+    });
+    await expect(
+      failed.slack.scoreSlackRelevance('anything about canopy?', TERMS),
+    ).resolves.toBeNull();
+    expect(failed.sent).toEqual([]);
+    // A stored policy refusal in main fails typed, as the daemon's does.
+    const blocked = await load({
+      routed: { modelGatewayRouted: true },
+      mainRun: () => {
+        const refusal = new Error('blocked');
+        refusal.name = 'HelperPolicyBlockedError';
+        return Promise.reject(refusal);
+      },
+    });
+    await expect(
+      blocked.shareFix.callShareFixModel(
+        [{ id: 2, text: 'x' }],
+        new AbortController(),
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'permission_denied',
+        code: 'worker.agent.helperPolicyBlocked',
+      },
+    });
+    expect(blocked.sent).toEqual([]);
   });
 });

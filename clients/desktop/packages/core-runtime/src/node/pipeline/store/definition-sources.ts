@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { parsePipelineText } from '@canopy/pipeline-interop/parse-pipeline';
+import type { Pipeline } from '@canopy/pipeline-interop/document';
 import type {
   PipelineIndexEntry,
   PipelineInfo,
@@ -8,6 +11,7 @@ import {
   PipelineDefinitionSourceError,
   type PipelineDefinitionSourceDocument,
   type PipelineDefinitionSourceEntry,
+  type PipelineDefinitionPin,
   type PipelineDefinitionSourcePort,
   type PipelineDefinitionWritePort,
 } from '../definitions';
@@ -193,12 +197,54 @@ function refusalError(
   return new PipelineDefinitionSourceError(code, result.message, result);
 }
 
+/**
+ * The stored bytes of a copy's package-installed source (CAN-7590), only
+ * while they hash to the pin the owner answered for that source.
+ */
+function pinnedSourceText(
+  store: PipelineDefinitionStore,
+  sourceId: string,
+  pinned: PipelineDefinitionPin,
+): string {
+  if (pinned.definitionId !== sourceId)
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      'The package pin names another workflow than the one copied.',
+    );
+  const source = store.getStoredPipelineText(sourceId);
+  if (!source.success || source.data === undefined)
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      source.error ?? 'Failed to read the source workflow',
+    );
+  if (sha256(source.data) !== pinned.contentHash)
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      'Source workflow no longer matches its installed package',
+    );
+  return source.data;
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+/** The document the store keeps for `text`, without a read-only marker. */
+function storedDocument(text: string): Pipeline {
+  const pipeline = { ...parsePipelineText(text) };
+  delete pipeline.readonly;
+  return pipeline;
+}
+
 /** The store's writer, which always keeps share links. */
 export type StoredPipelineDefinitionWriter = PipelineDefinitionWritePort &
   Required<
     Pick<
       PipelineDefinitionWritePort,
-      'setRemoteLink' | 'clearRemoteLinks' | 'remoteLinks'
+      | 'setRemoteLink'
+      | 'clearRemoteLinks'
+      | 'remoteLinks'
+      | 'remoteLinkedDefinitions'
     >
   >;
 
@@ -234,6 +280,7 @@ export function createStoredPipelineDefinitionWriter(
             icon: write.icon,
             content: write.pipeline,
             rawContent: write.text,
+            ...(write.curatedOrigin && { curatedOrigin: write.curatedOrigin }),
           },
           {
             ...(write.definitionId === null
@@ -261,8 +308,13 @@ export function createStoredPipelineDefinitionWriter(
         return Promise.reject(asError(error));
       }
     },
-    copy: (copy): Promise<PipelineDefinitionSourceDocument> => {
+    copy: (copy, context): Promise<PipelineDefinitionSourceDocument> => {
       try {
+        // A package-installed source's copy holds the source's own bytes,
+        // the ones its install record pins, checked before they commit.
+        const text = context.pinned
+          ? pinnedSourceText(store, copy.origin.definitionId, context.pinned)
+          : copy.text;
         // A stored copy keeps the curated catalog entry its source came from.
         const curatedOrigin =
           copy.origin.source === 'user' || copy.origin.source === 'bundled'
@@ -276,8 +328,8 @@ export function createStoredPipelineDefinitionWriter(
             name: copy.name,
             description: copy.description,
             icon: copy.icon,
-            content: copy.pipeline,
-            rawContent: copy.text,
+            content: context.pinned ? storedDocument(text) : copy.pipeline,
+            rawContent: text,
             ...(curatedOrigin ? { curatedOrigin } : {}),
           },
           {
@@ -290,8 +342,63 @@ export function createStoredPipelineDefinitionWriter(
         return Promise.resolve({
           ...storedEntry(saved.value, 'user', options, () => null),
           format: 'yaml',
-          text: copy.text,
+          text,
         });
+      } catch (error) {
+        return Promise.reject(asError(error));
+      }
+    },
+    copiedText: (copy, context): Promise<string> => {
+      try {
+        return Promise.resolve(
+          context.pinned
+            ? pinnedSourceText(store, copy.origin.definitionId, context.pinned)
+            : copy.text,
+        );
+      } catch (error) {
+        return Promise.reject(asError(error));
+      }
+    },
+    // A resent copy whose record pins other bytes than it holds is given
+    // the pinned bytes, refused if it was edited since it was matched.
+    finishCopy: (copy, context): Promise<void> => {
+      try {
+        const { pinned } = context;
+        if (!pinned) return Promise.resolve();
+        const held = store.getStoredPipelineText(copy.definitionId);
+        if (
+          held.success &&
+          held.data !== undefined &&
+          sha256(held.data) === pinned.contentHash
+        )
+          return Promise.resolve();
+        const text = pinnedSourceText(store, copy.origin.definitionId, pinned);
+        const entry = store
+          .listStoredPipelines()
+          .data?.find((info) => info.id === copy.definitionId);
+        if (!entry)
+          throw new PipelineDefinitionSourceError(
+            'core.pipeline.definitionNotFound',
+            `Workflow not found: ${copy.definitionId}`,
+          );
+        const saved = store.writeStoredPipeline(
+          {
+            id: copy.definitionId,
+            name: entry.name,
+            description: entry.description,
+            icon: entry.icon,
+            content: storedDocument(text),
+            rawContent: text,
+          },
+          {
+            expectedRevision: copy.expectedRevision ?? entry.revision ?? null,
+            requireExisting: true,
+            prepare: options.prepare,
+            finalize: options.finalize,
+          },
+        );
+        if (!saved.ok) throw refusalError(saved);
+        return Promise.resolve();
       } catch (error) {
         return Promise.reject(asError(error));
       }
@@ -321,6 +428,25 @@ export function createStoredPipelineDefinitionWriter(
         });
         if (!deleted.ok) throw refusalError(deleted);
         return Promise.resolve(deleted.value.revision);
+      } catch (error) {
+        return Promise.reject(asError(error));
+      }
+    },
+    removeUnlisted: (definitionId, contentSha256): Promise<boolean> => {
+      try {
+        const removed = store.removeUnlistedStoredPipelineDocument(
+          definitionId,
+          contentSha256,
+        );
+        if (removed.ok) return Promise.resolve(removed.value.removed);
+        // Changed bytes, a listed copy or a damaged list: never removed.
+        if (removed.reason === 'invalid')
+          throw new PipelineDefinitionSourceError(
+            'core.pipeline.revisionConflict',
+            removed.message,
+            removed,
+          );
+        throw refusalError(removed);
       } catch (error) {
         return Promise.reject(asError(error));
       }
@@ -356,6 +482,24 @@ export function createStoredPipelineDefinitionWriter(
       } catch (error) {
         return Promise.reject(asError(error));
       }
+    },
+    remoteLinkedDefinitions: (remoteId): Promise<readonly string[]> => {
+      const listed = store.listStoredPipelines();
+      if (!listed.success || !listed.data)
+        return Promise.reject(
+          new PipelineDefinitionSourceError(
+            'core.pipeline.sourceUnavailable',
+            listed.error || 'Failed to list pipelines',
+          ),
+        );
+      return Promise.resolve(
+        listed.data
+          .filter(
+            (info) =>
+              info.source === 'user' && info.remote?.remoteId === remoteId,
+          )
+          .map((info) => info.id),
+      );
     },
   };
 }

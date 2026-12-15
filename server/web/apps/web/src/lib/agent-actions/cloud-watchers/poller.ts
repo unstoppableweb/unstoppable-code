@@ -967,7 +967,7 @@ async function observeTarget(
         // A reply can be attributed only once the session is idle: while a
         // turn runs, rows after the bound message may be a subagent's or
         // the reply of a message posted before it.
-        return observeSettled(
+        return await observeSettled(
           claim,
           {
             before,
@@ -997,7 +997,7 @@ async function observeTarget(
           },
         );
       }
-      return observeSettled(
+      return await observeSettled(
         claim,
         { before, closing, hold: { kind: 'wait' } },
         async (): Promise<Observation> => {
@@ -1052,7 +1052,7 @@ async function observeTarget(
         ...finalMessageOf(search.messages, search.turn),
       });
     }
-    return observeSettled(
+    return await observeSettled(
       claim,
       {
         before: conversationMark(session, conversation),
@@ -1331,6 +1331,9 @@ async function deliver(
     (await releaseCloudAgentWatcher(claim, now, data))
       ? disposition
       : 'superseded';
+  // Settled after the try: a delivered watcher whose release fails is never
+  // reported as a failed delivery.
+  let delivered: Prisma.CloudAgentWatcherUpdateManyMutationInput;
   try {
     const receipt = await deliverCloudAgentWatcher({
       watcherId: claim.externalId,
@@ -1358,16 +1361,11 @@ async function deliver(
       queued: receipt.queued,
       attempts,
     });
-    if (
+    delivered =
       fired.trigger === CLOUD_PIPELINE_WATCHER_TRIGGER &&
       fired.event.status === 'paused'
-    ) {
-      return settle('delivered', rearmedAfterPause(now));
-    }
-    return settle('delivered', {
-      status: CloudAgentWatcherStatus.DELIVERED,
-      attempts,
-    });
+        ? rearmedAfterPause(now)
+        : { status: CloudAgentWatcherStatus.DELIVERED, attempts };
   } catch (error) {
     if (options.signal?.aborted === true) throw error;
     // An Add repository combine holds the worktree's turns only until it
@@ -1402,6 +1400,7 @@ async function deliver(
       ),
     });
   }
+  return settle('delivered', delivered);
 }
 
 /** The label a delivery shows for a watcher stored without one. */

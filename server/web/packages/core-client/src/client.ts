@@ -1,5 +1,6 @@
 // Browser-safe: protocol values plus transport types only.
 import { isCanopyLostReply } from '@canopy/core-transport/lost-reply';
+import { markCanopyAnswer } from './outcome';
 import type { CanopyFramedConnection } from '@canopy/core-transport/types';
 import {
   CANOPY_HOST_EXECUTION_MEMBER,
@@ -10,6 +11,10 @@ import {
   CanopyStreamEndSchema,
   CORE_CLIENT_LEASE_EVICTED,
   CORE_ERROR_REFERENCE_CAPABILITY,
+  WORKER_GIT_BRANCH_LIST_CANCEL,
+  CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
+  WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION,
   CoreClientLeaseEvictedSchema,
   composeCanopyOperationEnvelopes,
   safeParseCanopySchema,
@@ -571,12 +576,71 @@ class ClientSession {
         releaseDeadline();
         spec.signal?.removeEventListener('abort', onAbort);
       };
-      const abandon = (error: CanopyClientError): void => {
-        if (!this.pending.delete(id)) return;
+      // CAN-9912: the cancel a revision-2 branch list waits on the core for.
+      let draining: CanopyClientError | null = null;
+      const abandon = (error: CanopyClientError, expired = false): void => {
+        if (!this.pending.has(id)) return;
+        // Keep the connection and sibling requests alive. Only this revision
+        // admits remote-default effects and understands their cancellation.
+        if (
+          !draining &&
+          method === 'worker.git.branch.list' &&
+          this.accepted?.manifest.schemaRevisions?.get(method) ===
+            WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION
+        ) {
+          void this.connection
+            .send({
+              jsonrpc: CANOPY_JSON_RPC_VERSION,
+              method: WORKER_GIT_BRANCH_LIST_CANCEL,
+              params: { requestId: id },
+            })
+            .catch((failure: unknown) =>
+              this.failClosed(toCanopyClientError(failure)),
+            );
+          if (!expired) {
+            // Settle once the core answers this id. It answers after the
+            // handler ends, so the cancel has reached it, each write it
+            // started has drained, and none can start later. The deadline
+            // still bounds the wait, and connection loss still settles it.
+            draining = error;
+            this.pending.set(id, {
+              respond: () => {
+                release();
+                reject(error);
+              },
+              fail: () => {
+                release();
+                reject(error);
+              },
+            });
+            spec.signal?.removeEventListener('abort', onAbort);
+            spec.abandoned?.(id);
+            return;
+          }
+        }
+        // CAN-9199: a revision-2 search is told to stop scanning. A read has
+        // no writes to drain, so the call settles now; the core's late answer
+        // is retired as abandoned, and a lost cancel never fails the
+        // connection (the core's own limits bound the scan).
+        if (
+          !draining &&
+          method === 'core.chat.transcript.search' &&
+          this.accepted?.manifest.schemaRevisions?.get(method) ===
+            CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION
+        )
+          void this.connection
+            .send({
+              jsonrpc: CANOPY_JSON_RPC_VERSION,
+              method: CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+              params: { requestId: id },
+            })
+            .catch(() => undefined);
+        // Expired or not opted in: a late answer is retired as abandoned.
+        this.pending.delete(id);
         this.rememberAbandoned(id);
-        spec.abandoned?.(id);
+        if (!draining) spec.abandoned?.(id);
         release();
-        reject(error);
+        reject(draining ?? error);
       };
       const onAbort = (): void => abandon(interrupted(cancelled()));
       // Registered before sending, so no reply can outrun its call.
@@ -597,7 +661,7 @@ class ClientSession {
       spec.signal?.addEventListener('abort', onAbort, { once: true });
       if (spec.deadlineAt !== undefined)
         releaseDeadline = onDeadline(spec.deadlineAt, () =>
-          abandon(local(deadlineExceeded())),
+          abandon(local(deadlineExceeded()), true),
         );
       this.connection
         .send(
@@ -883,7 +947,7 @@ class ClientSession {
   ): CanopyClientError {
     return isCanopyLostReply(response)
       ? forDefinition(this.decodeError(response.error), definition)
-      : this.operationError(definition, response.error);
+      : markCanopyAnswer(this.operationError(definition, response.error));
   }
 
   /** A reply's error, without a reference this connection did not ask for. */

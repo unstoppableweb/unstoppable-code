@@ -10,6 +10,8 @@ import {
   stat,
 } from 'node:fs/promises';
 import * as path from 'node:path';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import type { StorageHostPlatform } from '@canopy/core-runtime/storage';
 import {
   flushDirectory,
   flushDirectorySync,
@@ -99,6 +101,8 @@ const MAX_PROJECT_PIPELINE_FILE_BYTES = 1_048_576;
 export interface DaemonPipelineExecutionReadsOptions {
   readonly dataRoot: string;
   readonly bundledPipelinesDir?: string;
+  /** The daemon's own OS, which decides the definitions row (CAN-7524). */
+  readonly platform?: StorageHostPlatform;
   readonly resolveScope?: FilesystemScopeResolver;
   readonly workspaceReads?: CoreWorkspaceReadsLoader;
   readonly canopyJson?: Pick<CanopyJsonSourcePort, 'candidates'>;
@@ -576,6 +580,10 @@ export function createDaemonPipelineExecutionReadHost(
             options.bundledPipelinesDir ?? daemonBundledPipelinesDir(),
           lock: { ensurePrivateLockDirectorySync, withOwnerLockFileSync },
           flushDirectorySync,
+          platform:
+            options.platform === undefined
+              ? hostOperatingSystem()
+              : options.platform,
         }),
       );
     }

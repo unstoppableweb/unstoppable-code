@@ -407,6 +407,29 @@ const LucideBlocks = /* @__PURE__ */ React.memo(function LucideBlocks(
   );
 });
 
+const LucideBookSearch = /* @__PURE__ */ React.memo(function LucideBookSearch(
+  props: AppIconBaseProps,
+): JSX.Element {
+  return (
+    <AppIconBase
+      {...props}
+      viewBox="0 0 24 24"
+      artworkFamily="lucide"
+      fill={props.fill ?? 'none'}
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      data-glyph="book-search"
+    >
+      <path d="M11 22H5.5a1 1 0 0 1 0-5h4.501" />
+      <path d="m21 22-1.879-1.878" />
+      <path d="M3 19.5v-15A2.5 2.5 0 0 1 5.5 2H18a1 1 0 0 1 1 1v8" />
+      <circle cx="17" cy="18" r="3" />
+    </AppIconBase>
+  );
+});
+
 const LucideBot = /* @__PURE__ */ React.memo(function LucideBot(
   props: AppIconBaseProps,
 ): JSX.Element {
@@ -1315,6 +1338,41 @@ const LucideCpu = /* @__PURE__ */ React.memo(function LucideCpu(
       <path d="M7 2v2" />
       <rect x="4" y="4" width="16" height="16" rx="2" />
       <rect x="8" y="8" width="8" height="8" rx="1" />
+    </AppIconBase>
+  );
+});
+
+const LucideCpuAi = /* @__PURE__ */ React.memo(function LucideCpuAi(
+  props: AppIconBaseProps,
+): JSX.Element {
+  return (
+    <AppIconBase
+      {...props}
+      viewBox="0 0 24 24"
+      artworkFamily="lucide"
+      fill={props.fill ?? 'none'}
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      data-glyph="cpu-ai"
+    >
+      <path d="M12 20v2" />
+      <path d="M12 2v2" />
+      <path d="M16 9v6" />
+      <path d="M17 20v2" />
+      <path d="M17 2v2" />
+      <path d="M2 12h2" />
+      <path d="M2 17h2" />
+      <path d="M2 7h2" />
+      <path d="M20 12h2" />
+      <path d="M20 17h2" />
+      <path d="M20 7h2" />
+      <path d="M7 20v2" />
+      <path d="M7 2v2" />
+      <path d="M8 13h4" />
+      <path d="M8 15v-4a2 2 0 014 0v4" />
+      <rect x="4" y="4" width="16" height="16" rx="2" />
     </AppIconBase>
   );
 });
@@ -3137,6 +3195,53 @@ const LucideNetwork = /* @__PURE__ */ React.memo(function LucideNetwork(
   );
 });
 
+const LucideNextPersonWalking = /* @__PURE__ */ React.memo(
+  function LucideNextPersonWalking(props: AppIconBaseProps): JSX.Element {
+    return (
+      <AppIconBase
+        {...props}
+        viewBox="0 0 24 24"
+        artworkFamily="lucide"
+        fill={props.fill ?? 'none'}
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        data-glyph="person-walking"
+      >
+        <path d="m17 21-1.774-4.119a2 2 0 0 0-.694-.85l-2.275-1.584a2 2 0 0 1-.74-2.317L13 8" />
+        <path d="m6 21 2.429-1.62a2 2 0 0 0 .788-1.031l.442-1.325" />
+        <path d="m7 12 1.16-2.32a2 2 0 0 1 1.046-.962l1.436-.575A2 2 0 0 1 11.385 8h2.174a2 2 0 0 1 1.897 1.367l.282.847a2 2 0 0 0 1.003 1.156L18 12" />
+        <circle cx="14" cy="4" r="1" fill="currentColor" />
+      </AppIconBase>
+    );
+  },
+);
+
+const LucideNextPersonWalkingStick = /* @__PURE__ */ React.memo(
+  function LucideNextPersonWalkingStick(props: AppIconBaseProps): JSX.Element {
+    return (
+      <AppIconBase
+        {...props}
+        viewBox="0 0 24 24"
+        artworkFamily="lucide"
+        fill={props.fill ?? 'none'}
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        data-glyph="person-walking-stick"
+      >
+        <path d="m15 21-1.774-4.119a2 2 0 0 0-.694-.85l-2.275-1.584a2 2 0 0 1-.74-2.317L11 8" />
+        <path d="M19 21v-9" />
+        <path d="m4 21 2.429-1.62a2 2 0 0 0 .788-1.031l.442-1.325" />
+        <path d="m5 12 1.16-2.32a2 2 0 0 1 1.046-.962l1.436-.575A2 2 0 0 1 9.385 8h2.379a2 2 0 0 1 1.789 1.106l1.036 2.071a2 2 0 0 0 1.303 1.046L19 13" />
+        <circle cx="12" cy="4" r="1" fill="currentColor" />
+      </AppIconBase>
+    );
+  },
+);
+
 const LucideOrbit = /* @__PURE__ */ React.memo(function LucideOrbit(
   props: AppIconBaseProps,
 ): JSX.Element {
@@ -4811,6 +4916,10 @@ export const IconBarsTwo: AppGlyph = LucideMenu;
 export const IconBell: AppGlyph = LucideBell;
 export const IconBell2: AppGlyph = LucideBell;
 export const IconBoard: AppGlyph = LucideLayoutDashboard;
+export const IconBotModeAsksFirst: AppGlyph = LucideNextPersonWalkingStick;
+export const IconBotModeAutopilot: AppGlyph = LucideCpuAi;
+export const IconBotModeDecides: AppGlyph = LucideNextPersonWalking;
+export const IconBotModeReadOnly: AppGlyph = LucideBookSearch;
 export const IconBottombarHiddenBottomWide: AppGlyph = LucidePanelBottom;
 export const IconBrain1: AppGlyph = LucideBrain;
 export const IconBrain2: AppGlyph = LucideBrainCircuit;

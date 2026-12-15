@@ -116,6 +116,12 @@ export const WatcherCreateParamsSchema = z.strictObject({
   request: WatcherCreateRequestSchema,
   /** The tool call that asked for the watchers; the service records it as their creator. */
   createdBy: ID.optional(),
+  /**
+   * The calling session's Bot mode declaration (CAN-10162 C4): true only
+   * when it runs a real chat tab's turn. The host supplies it from the
+   * session, never from tool input. Absent is false.
+   */
+  chatTurn: z.boolean().optional(),
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
 });
 

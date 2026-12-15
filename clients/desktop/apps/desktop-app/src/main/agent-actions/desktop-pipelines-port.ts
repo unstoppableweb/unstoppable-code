@@ -60,7 +60,10 @@ import type {
 import { CLOUD_PIPELINE_RUN_TARGET_ID } from '@canopy/protocol/canopy-core/core/pipeline/cloud-runs';
 import { inlineWatcherSetupJson } from './desktop-legacy-family';
 import { readDesktopPipelineHistory } from './desktop-pipeline-history';
-import { worktreeWatcherDestination } from './desktop-watcher-port';
+import {
+  worktreeWatcherChatTurn,
+  worktreeWatcherDestination,
+} from './desktop-watcher-port';
 import { assertNotSplitLocked } from '../services/split-lock-service';
 
 type Host = CanopyInjectedToolRuntime;
@@ -220,6 +223,8 @@ async function startRun(args: {
 interface WatcherCall {
   toolUseId?: string;
   signal?: AbortSignal;
+  /** The calling runtime: its watcher declaration (CAN-10162 C4). */
+  host: Pick<Host, 'worktreeWatcherRuntime'>;
 }
 
 interface WatcherTarget {
@@ -270,6 +275,7 @@ async function setupRunWatchers(
       target.destination,
       {
         toolUseId: call.toolUseId,
+        armedByAgentTurn: { chatTurn: worktreeWatcherChatTurn(call.host) },
         ...(call.signal ? { signal: call.signal } : {}),
       },
     );

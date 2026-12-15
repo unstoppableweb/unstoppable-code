@@ -31,8 +31,6 @@ import {
   getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
   getCoworkWorkspaceRootDir,
-  getTrackedPlansFilePath,
-  getWorkspaceTrackedPlansFilePath,
   getDetectedPlansFilePath,
   getWorkspaceDetectedPlansFilePath,
   getWorktreeSummaryFilePath,
@@ -41,6 +39,7 @@ import {
   getDataDir,
   isAppManagedChatWorkspace,
 } from './paths';
+import { trackedPlansFileUnder } from '@canopy/core-runtime/node/plans';
 import { getPlanExploreTargetSync } from './plan-explore-registry';
 import { validateOptionalRepoId } from './validation';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
@@ -307,10 +306,7 @@ export function resolveTrackedPlansFilePath(
       `Tracked plans are not available for cowork project ${projectId}`,
     );
   }
-  if (getWorkspaceType(projectId) !== null) {
-    return getWorkspaceTrackedPlansFilePath(projectId, worktreeId);
-  }
-  return getTrackedPlansFilePath(projectId, worktreeId);
+  return trackedPlansFileUnder(getDataDir(), projectId, worktreeId);
 }
 
 export function resolveDetectedPlansFilePath(

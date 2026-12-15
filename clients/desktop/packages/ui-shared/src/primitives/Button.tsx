@@ -345,10 +345,8 @@ const VARIANT_CLASS_NAMES: Record<ButtonVariant, string> = {
   // any surface (a page, a card, a hovered row) instead of punching an
   // opaque hole in it. Open (a menu, `aria-expanded`) holds the hover look;
   // pressed (a toggle, `aria-pressed`) or on (a switch, `aria-checked`)
-  // takes a stronger overlay than hover, so the state shows at rest. A
-  // calendar's today (`aria-current="date"`) takes the same fill, like the
-  // other `aria-current` markers.
-  ghost: `bg-transparent fg-secondary hover:bg-subtle hover:fg-primary not-disabled:aria-expanded:bg-subtle not-disabled:aria-expanded:fg-primary not-disabled:aria-pressed:bg-muted not-disabled:aria-pressed:fg-primary not-disabled:aria-checked:bg-muted not-disabled:aria-checked:fg-primary not-disabled:aria-[current=date]:bg-muted not-disabled:aria-[current=date]:fg-primary ${DISABLED_NO_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:fg-secondary`,
+  // takes a stronger overlay than hover, so the state shows at rest.
+  ghost: `bg-transparent fg-secondary hover:bg-subtle hover:fg-primary not-disabled:aria-expanded:bg-subtle not-disabled:aria-expanded:fg-primary not-disabled:aria-pressed:bg-muted not-disabled:aria-pressed:fg-primary not-disabled:aria-checked:bg-muted not-disabled:aria-checked:fg-primary ${DISABLED_NO_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:fg-secondary`,
   // A quiet destructive action beside other actions (Delete next to Edit),
   // where the filled `destructive` would outweigh the primary choice.
   'ghost-destructive': `bg-transparent fg-destructive hover:bg-destructive-subtle hover:fg-destructive-strong ${DISABLED_NO_FILL_CLASS_NAME}`,

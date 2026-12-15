@@ -1,3 +1,5 @@
+import { LiveShareQuoteReference } from '@canopy/ui-app/sharing';
+import { useLiveShareCommentActions } from '@/live-share/live-share-comments';
 import { autoResumeIsMarkerOnly } from '@canopy/ui-shared/components/chat';
 import { useSentAttachments } from '@/hooks/useSentAttachments';
 import type { FilePathMentionIndex } from '@/lib/filePathMentionIndex';
@@ -139,7 +141,12 @@ export const UserBubble = memo(function UserBubble({
   // A Bot-started task's result posted into this Bot chat (CAN-8875) reads
   // in full, like a reply.
   const isTaskResult = isBotTaskResultMessageId(message.id);
-  const { steeringRequest, attachedSubagentReference, copyText } = useMemo(
+  const {
+    steeringRequest,
+    attachedSubagentReference,
+    attachedLiveShareQuote,
+    copyText,
+  } = useMemo(
     () => userMessagePresentation({ agentSent, blocks: message.blocks }),
     [agentSent, message.blocks],
   );
@@ -147,6 +154,7 @@ export const UserBubble = memo(function UserBubble({
   // corner Copy badge copies `copyText`.
   const { targetProps: contextMenuTarget, menu: contextMenu } =
     useChatMessageContextMenu({ messageId: message.id });
+  const liveShareActions = useLiveShareCommentActions();
 
   const handleResetClick = useCallback((): void => {
     setResetDialogOpen(true);
@@ -285,7 +293,9 @@ export const UserBubble = memo(function UserBubble({
                       ? { ...block, text: steeringRequest.text }
                       : attachedSubagentReference?.firstTextBlockIndex === i
                         ? { ...block, text: attachedSubagentReference.body }
-                        : block
+                        : attachedLiveShareQuote?.firstTextBlockIndex === i
+                          ? { ...block, text: attachedLiveShareQuote.body }
+                          : block
                 }
                 invocableMentionIndex={invocableMentionIndex}
                 filePathMentionIndex={filePathMentionIndex}
@@ -306,6 +316,17 @@ export const UserBubble = memo(function UserBubble({
       {autoResumeMarker}
       {attachedSubagentReference ? (
         <SubagentReferenceAttachment title={attachedSubagentReference.title} />
+      ) : null}
+      {attachedLiveShareQuote ? (
+        <div className="flex justify-end px-1 pb-1">
+          <LiveShareQuoteReference
+            authorName={
+              liveShareActions?.quotedAuthor?.(
+                attachedLiveShareQuote.commentId,
+              ) ?? null
+            }
+          />
+        </div>
       ) : null}
       {agentSent ? (
         <AgentSentRunFrame

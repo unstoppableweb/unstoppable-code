@@ -287,10 +287,9 @@ export async function resolveChatTurnOverride(
     })) ??
       namedModel);
   if (request.model && !model)
-    throw new Error('The automation model is unavailable.');
+    throw new Error('The workflow model is unavailable.');
   const harness = model ? getExecutionHarnessForModel(model) : undefined;
-  if (model && !harness)
-    throw new Error('The automation model is unsupported.');
+  if (model && !harness) throw new Error('The workflow model is unsupported.');
   const selectedModel = model ?? tab.model;
   const selectedHarness = selectedTurnHarness(tab, model, harness);
   if (selectedHarness === 'cursor') {

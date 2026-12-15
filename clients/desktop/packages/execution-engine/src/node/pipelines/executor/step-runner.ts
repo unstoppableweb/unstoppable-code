@@ -1,3 +1,10 @@
+import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
+import {
+  authorBotModeOrigins,
+  parseBotModeOrigins,
+  unionStoredBotModeOrigins,
+  type StoredBotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
 import { parseSendAgentMessageInputs } from '@canopy/execution-engine/pipelines/host-send-agent-message';
 import type { PipelineAgentModelConfig } from '@canopy/execution-engine/types/pipeline';
 import { resolvePipelineAgentAliasRoute } from '@canopy/pipeline-interop/agent-alias-model';
@@ -73,6 +80,7 @@ import {
 } from '@canopy/execution-engine/node/pipelines/config-paths';
 import { resolveChildPipeline } from './child-pipeline-resolver';
 import {
+  hostActionIdOf,
   hostArtifactsDir,
   hostPortTakesAction,
   runHostAction,
@@ -760,6 +768,7 @@ export interface RunStepOptions {
   initiationSource?: UsageInitiationSource;
   initiator?: PipelineExecutionInitiator;
   agentOrigin?: PipelineAgentChatAddress;
+  botModeOrigins?: StoredBotModeOrigins;
   executionContext?: string;
   childPipelineAuthorizations?: readonly ChildPipelineAuthorization[];
   allowUnverifiedForegroundChildren?: boolean;
@@ -1587,6 +1596,13 @@ async function runNestedPipelineAction(
   const { executePipeline, resumePipeline } =
     await import('./pipeline-executor');
   const effectiveIteration = options.iteration ?? 1;
+  // Read only when the parent names no origin, as before CAN-10162.
+  const childAuthor =
+    options.agentOrigin === undefined &&
+    preferenceLocator?.type === 'stored' &&
+    preferenceLocator.source === 'user'
+      ? options.runtime.pipelineOwnership?.readAgentAuthor(preferenceLocator)
+      : undefined;
   const childExecutionOptions = {
     cwd: resolvedTarget.cwd,
     executionCheckoutRoot,
@@ -1638,13 +1654,13 @@ async function runNestedPipelineAction(
     initiationSource: options.initiationSource,
     initiator: options.initiator,
     // A parent's origin wins over the child's own author.
-    agentOrigin:
-      options.agentOrigin ??
-      (preferenceLocator?.type === 'stored' &&
-      preferenceLocator.source === 'user'
-        ? options.runtime.pipelineOwnership?.readAgentAuthor(preferenceLocator)
-            ?.chat
-        : undefined),
+    agentOrigin: options.agentOrigin ?? childAuthor?.chat,
+    // A child keeps every Bot that started its parent; one whose origin is
+    // its own author also carries that author's (CAN-10162 R4).
+    botModeOrigins: unionStoredBotModeOrigins(
+      options.botModeOrigins,
+      authorBotModeOrigins(childAuthor),
+    ),
     ...(options.childPipelineAuthorizations === undefined
       ? {}
       : { childPipelineAuthorizations: options.childPipelineAuthorizations }),
@@ -1710,6 +1726,7 @@ async function runNestedPipelineAction(
       : null;
     const step = {
       childExecutionId,
+      depth: childExecutionOptions.depth,
       step: {
         executionId: options.executionId,
         jobId: options.jobId,
@@ -1925,6 +1942,9 @@ async function runDelegatedChildPipeline(
         }),
         ...(options.initiationSource !== undefined && {
           initiationSource: options.initiationSource,
+        }),
+        ...(options.botModeOrigins !== undefined && {
+          botModeOrigins: options.botModeOrigins,
         }),
         ...(options.agentOrigin !== undefined && {
           agentOrigin: options.agentOrigin,
@@ -3375,7 +3395,7 @@ export async function resolvePipelineModelInputs(options: {
     const defaults = preferenceDefaults ?? alias.defaults;
     if (!defaults) {
       throw new Error(
-        `Workflow model alias "${alias.id}" requires a model configuration, but no run preference or workflow default was provided. Configure the alias in the dispatch modal or automation settings.`,
+        `Workflow model alias "${alias.id}" requires a model configuration, but no run preference or workflow default was provided. Configure the alias in the dispatch modal or schedule settings.`,
       );
     }
     if ('agent_id' in defaults) {
@@ -3549,7 +3569,7 @@ export function resolveHostStepModel(options: {
       alias.defaults;
     if (!defaults) {
       throw new Error(
-        `Workflow model alias "${alias.id}" requires a model configuration, but no run preference or workflow default was provided. Configure the alias in the dispatch modal or automation settings.`,
+        `Workflow model alias "${alias.id}" requires a model configuration, but no run preference or workflow default was provided. Configure the alias in the dispatch modal or schedule settings.`,
       );
     }
     if ('agent_id' in defaults) {
@@ -7044,6 +7064,57 @@ function effectiveRunsUsing(
   return runs.using;
 }
 
+/**
+ * CAN-10162 R5, the one step port: a step of a run Bots started runs only if
+ * the run's owner admits its kind now, under the lowest current mode of the
+ * Bots in the step's set, read again for every step and attempt. A run no
+ * Bot started, or a host without the port (no Bot modes), asks nothing. A
+ * refusal, or an owner that fails to answer, fails the step before anything
+ * runs; its message is the owner's fixed text.
+ */
+async function botModeStepRefusal(
+  options: RunStepOptions,
+  step: WorkerPipelineBotModeStep,
+  startedAt: string,
+): Promise<StepResult | null> {
+  const port = options.runtime.pipelineBotModeSteps;
+  if (port === undefined) return null;
+  const parsed = parseBotModeOrigins(options.botModeOrigins);
+  if (parsed.kind === 'none') return null;
+  if (parsed.kind === 'set' && parsed.origins.length === 0) return null;
+  const admission = await port
+    .admit(
+      {
+        executionId: options.executionId,
+        jobId: options.jobId,
+        stepId: options.parentStepId ?? options.step.id,
+        step,
+        origins: parsed.kind === 'set' ? parsed.origins : 'floor',
+        ...(options.executionContext !== undefined && {
+          executionContext: options.executionContext,
+        }),
+      },
+      options.signal,
+    )
+    .catch(() => ({
+      allowed: false as const,
+      message:
+        "This work's Bot mode couldn't be checked, so the step didn't run.",
+    }));
+  if (admission.allowed) return null;
+  // A run cancelled or checkpointed while it asked ends the step as such,
+  // not as a refusal; nothing ran either way.
+  const cancelled = options.signal.aborted;
+  return createStepResult({
+    status: cancelled ? 'cancelled' : 'failure',
+    conclusion: cancelled ? 'cancelled' : 'failure',
+    outcome: cancelled ? 'cancelled' : 'failure',
+    started_at: startedAt,
+    completed_at: new Date().toISOString(),
+    ...(!cancelled && { error: admission.message }),
+  });
+}
+
 async function runStepBody(
   options: RunStepOptions,
   ledger: StepLedgerState,
@@ -7130,6 +7201,12 @@ async function runStepBody(
 
   try {
     if (options.step.run) {
+      const refused = await botModeStepRefusal(
+        options,
+        { kind: 'run' },
+        startedAt,
+      );
+      if (refused) return refused;
       const processSpec = await buildRunProcessSpec(
         options.step,
         tempDir,
@@ -7215,6 +7292,22 @@ async function runStepBody(
         log_file: logFile,
       });
     }
+
+    // Before any of the step's inputs or models resolve (CAN-10162 R5).
+    const botModeKind = effectiveRunsUsing(action, options.runtime);
+    const refused = await botModeStepRefusal(
+      options,
+      botModeKind === 'composite' || botModeKind === 'pipeline'
+        ? { kind: botModeKind }
+        : botModeKind === 'host'
+          ? {
+              kind: 'host',
+              action: hostActionIdOf(action, options.runtime.bundledActionsDir),
+            }
+          : { kind: 'process' },
+      startedAt,
+    );
+    if (refused) return { ...refused, log_file: logFile };
 
     const rawInputValues = resolveActionInputs(action, options.step);
     let resolvedAgentInputs = await resolvePipelineModelInputs({
@@ -7440,6 +7533,7 @@ async function runStepBody(
         executionContext: options.executionContext,
         initiationSource: options.initiationSource,
         agentOrigin: options.agentOrigin,
+        botModeOrigins: options.botModeOrigins,
         initiator: options.initiator,
         cwd: effectiveCwd,
         resolveModel: async (value) => {

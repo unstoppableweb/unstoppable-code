@@ -97,6 +97,10 @@ export const COMPOSER_NOTICE_ORDER = [
   blocking('gateway-key'),
   blocking('lifetime-limit'),
   blocking('turn-limit'),
+  // A gateway-routed Claude turn failed (CAN-9268). Below the specialized
+  // recoveries that own their failures; blocking so a connector notice can't
+  // displace the only Try again.
+  blocking('gateway-turn-failed'),
   blocking('resource-guard'),
   // Web cloud chat: a refused project archive, holding its Retry.
   blocking('project-archive-pending'),
@@ -107,6 +111,8 @@ export const COMPOSER_NOTICE_ORDER = [
   failure('attachment-problems'),
   failure('draft-restore-failed'),
   failure('chat-change-failed'),
+  // Voice mode ended early or couldn't start; dismissing only clears it.
+  failure('voice-mode-failed'),
   // turn
   // Waits instead of dropping: a failed draft save is reported once per
   // session, so a drop would hide it until the app restarts.
@@ -127,6 +133,8 @@ export const COMPOSER_NOTICE_ORDER = [
   waits('turn', 'chat-refreshing'),
   waits('turn', 'transcript-pending'),
   waits('turn', 'files-not-attached'),
+  // What the next send does to the running turn (CAN-7355).
+  waits('turn', 'steer-by-default'),
   // status
   waits('status', 'paired-connection-info'),
   // A missing connector doesn't stop the chat; in `blocking` it would
@@ -141,7 +149,6 @@ export const COMPOSER_NOTICE_ORDER = [
   waits('status', 'subscription-availability'),
   waits('status', 'unlock-pending'),
   waits('status', 'unlock-confirmed'),
-  waits('status', 'approvals-upgrade'),
   waits('status', 'secrets-restart'),
   // Web cloud chat: capabilities a save or turn removed for good.
   waits('status', 'capabilities-pruned'),

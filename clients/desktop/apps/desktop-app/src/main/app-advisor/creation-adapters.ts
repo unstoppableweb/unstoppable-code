@@ -62,6 +62,8 @@ export async function dispatchLegacyChatCreation(
     const sendContext: AgentChatSendContext = {
       caller: { kind: 'app_advisor', source: destination },
       watcherDestination: destination,
+      // App Advisor's own chat (CAN-10162 C4).
+      watcherChatTurn: true,
       surfaces,
       toolUseId: requestId,
     };

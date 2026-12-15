@@ -262,6 +262,7 @@ const LEGACY_ROW_FIELDS = {
   final: true,
   truncated: true,
   agentSent: true,
+  botModeOrigins: true,
   remoteInput: true,
   cancelled: true,
   silent: true,

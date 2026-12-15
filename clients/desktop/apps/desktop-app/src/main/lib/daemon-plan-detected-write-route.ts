@@ -48,6 +48,22 @@ export const DAEMON_PLAN_DETECTED_WRITE_PLATFORMS: Readonly<
 type DetectedPlanWrite =
   | 'core.plan.detected.scan'
   | 'core.plan.detected.update';
+/** Every plan write main sends on its plan write session (CAN-9910). */
+export type PlanWrite =
+  | DetectedPlanWrite
+  | 'core.plan.create'
+  | 'core.plan.update'
+  | 'core.plan.delete'
+  | 'core.plan.record.write';
+
+/** Where a family of plan writes leaves, and how its refusals read. */
+export interface PlanWriteRoute {
+  readonly platforms: Readonly<Record<PlatformOperatingSystem, boolean>>;
+  /** Nothing was sent. */
+  unavailable(this: void): CanopyOperationError;
+  /** Sent, and its outcome is unknown. */
+  mayHaveCompleted(this: void): CanopyOperationError;
+}
 type DetectedPlanScanParams = z.input<typeof DetectedPlanScanParamsSchema>;
 type DetectedPlanScanResult = z.output<typeof DetectedPlanScanResultSchema>;
 type DetectedPlanUpdateParams = z.input<typeof DetectedPlanUpdateParamsSchema>;
@@ -61,7 +77,7 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-function unavailable(): CanopyOperationError {
+function detectedUnavailable(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
     message:
@@ -72,7 +88,7 @@ function unavailable(): CanopyOperationError {
   });
 }
 
-function mayHaveCompleted(): CanopyOperationError {
+function detectedMayHaveCompleted(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
     message:
@@ -87,7 +103,7 @@ function mayHaveCompleted(): CanopyOperationError {
  * its principal, as the in-process handler scoped it.
  */
 export function forwardedDetectedPlanKey(
-  operation: DetectedPlanWrite,
+  operation: PlanWrite,
   principalId: string,
   idempotencyKey: string,
 ): string {
@@ -143,9 +159,9 @@ async function openSession(): Promise<
 }
 
 /** Main's plan write session; nothing was sent if it can't be opened. */
-async function reachSession(): Promise<
-  ElectronDaemonSession<ElectronDaemonClient>
-> {
+async function reachSession(
+  unavailable: () => CanopyOperationError,
+): Promise<ElectronDaemonSession<ElectronDaemonClient>> {
   try {
     return await openSession();
   } catch (error) {
@@ -163,7 +179,7 @@ async function reachSession(): Promise<
  */
 function offeringClient(
   session: ElectronDaemonSession<ElectronDaemonClient>,
-  operation: DetectedPlanWrite,
+  operation: PlanWrite,
 ): ElectronDaemonClient | null {
   if (session.signal.aborted) return null;
   try {
@@ -185,7 +201,7 @@ function offeringClient(
  */
 function lacksWrite(
   session: ElectronDaemonSession<ElectronDaemonClient>,
-  operation: DetectedPlanWrite,
+  operation: PlanWrite,
 ): boolean {
   if (session.signal.aborted) return false;
   try {
@@ -202,6 +218,7 @@ function lacksWrite(
 /** Closes a session that lacks the writes and opens one new one, shared. */
 function reopenSession(
   stale: ElectronDaemonSession<ElectronDaemonClient>,
+  unavailable: () => CanopyOperationError,
 ): Promise<ElectronDaemonSession<ElectronDaemonClient>> {
   if (reopening) return reopening;
   lastReopenAt = performance.now();
@@ -209,7 +226,7 @@ function reopenSession(
     ElectronDaemonSession<ElectronDaemonClient>
   > => {
     await stale.close().catch(() => undefined);
-    return reachSession();
+    return reachSession(unavailable);
   })();
   reopening = next;
   const clear = (): void => {
@@ -225,9 +242,10 @@ function reopenSession(
  * throws after the send is the daemon's answer, or its loss.
  * `callerDeadlineAt` is the caller's own deadline, if it has one.
  */
-async function sendOnDaemon<T>(
-  operation: DetectedPlanWrite,
-  caller: CanopyCallerDescriptor,
+export async function sendPlanWriteOnDaemon<T>(
+  route: PlanWriteRoute,
+  operation: PlanWrite,
+  caller: Pick<CanopyCallerDescriptor, 'principalId'>,
   idempotencyKey: string | undefined,
   signal: AbortSignal | undefined,
   callerDeadlineAt: string | undefined,
@@ -236,14 +254,15 @@ async function sendOnDaemon<T>(
     options: DetectedPlanSendOptions,
   ) => Promise<T>,
 ): Promise<T> {
+  const { unavailable, mayHaveCompleted } = route;
   const platform = hostPlatform();
   if (
     platform === null ||
-    DAEMON_PLAN_DETECTED_WRITE_PLATFORMS[platform] !== true ||
+    route.platforms[platform] !== true ||
     getElectronDaemonHealth().isLatched()
   )
     throw unavailable();
-  let opened = reopening ? await reopening : await reachSession();
+  let opened = reopening ? await reopening : await reachSession(unavailable);
   // The daemon offers the writes only to the launching desktop's proven
   // peer. A session opened before this app reclaimed ownership (a quick quit
   // and reopen) never gains them, so it is replaced once, at most every
@@ -259,12 +278,12 @@ async function sendOnDaemon<T>(
     lacksWrite(opened, operation) &&
     performance.now() - lastReopenAt >= REOPEN_INTERVAL_MS
   ) {
-    opened = await reopenSession(opened);
+    opened = await reopenSession(opened, unavailable);
     session = offeringClient(opened, operation);
   } else if (session === null && opened.signal.aborted) {
     // Closed while this write looked it up (a reopen that just finished):
     // the cache now holds its replacement.
-    opened = await reachSession();
+    opened = await reachSession(unavailable);
     session = offeringClient(opened, operation);
   }
   // A daemon from before this build serves no detected-plan write, one that
@@ -339,6 +358,12 @@ async function sendOnDaemon<T>(
   }
 }
 
+const DETECTED_ROUTE: PlanWriteRoute = {
+  platforms: DAEMON_PLAN_DETECTED_WRITE_PLATFORMS,
+  unavailable: detectedUnavailable,
+  mayHaveCompleted: detectedMayHaveCompleted,
+};
+
 /** A scan of the paths a turn touched, on the daemon. */
 export function scanDetectedPlansOnDaemon(
   params: DetectedPlanScanParams,
@@ -347,7 +372,8 @@ export function scanDetectedPlansOnDaemon(
   signal?: AbortSignal,
   callerDeadlineAt?: string,
 ): Promise<DetectedPlanScanResult> {
-  return sendOnDaemon(
+  return sendPlanWriteOnDaemon(
+    DETECTED_ROUTE,
     'core.plan.detected.scan',
     caller,
     idempotencyKey,
@@ -366,7 +392,8 @@ export function updateDetectedPlanOnDaemon(
   signal?: AbortSignal,
   callerDeadlineAt?: string,
 ): Promise<DetectedPlanUpdateResult> {
-  return sendOnDaemon(
+  return sendPlanWriteOnDaemon(
+    DETECTED_ROUTE,
     'core.plan.detected.update',
     caller,
     idempotencyKey,

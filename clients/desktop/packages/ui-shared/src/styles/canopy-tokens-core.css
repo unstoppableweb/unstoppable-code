@@ -3035,7 +3035,15 @@ body {
 
 /* The Bots header stays seated until the Chats or Projects header covers it
  * (CAN-10098). The Activity view has no header to take that seat, so there the
- * Bots header scrolls away with its rows. */
-:root:has([data-testid='sidebar-activity']) [data-sidebar-bots-header] {
-  position: relative;
+ * Bots header scrolls away with its rows. Resolve this on the owning sidebar
+ * itself. A descendant rule with :has() on the document root invalidates
+ * every panel tab whenever the transcript changes. */
+:is([data-sidebar-scroll-content], [data-sidebar-viewport]):has(
+  [data-testid='sidebar-activity']
+) {
+  --sidebar-bots-header-position: relative;
+}
+
+[data-sidebar-bots-header] {
+  position: var(--sidebar-bots-header-position, sticky);
 }

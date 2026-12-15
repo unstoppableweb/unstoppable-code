@@ -112,6 +112,21 @@ export const CoreHookRunSnapshotSchema = z.strictObject({
 });
 export type CoreHookRunSnapshot = z.output<typeof CoreHookRunSnapshotSchema>;
 
+/**
+ * An automatic firing the caller already admitted (CAN-9909 H1): the caller
+ * decided its gates and occurrence and holds its `core.initiatedWork.run`
+ * operation; the daemon only executes it. Sent only to a runtime that
+ * advertises {@link CORE_HOOK_RUN_FIRING_REVISION} for `hookRun.start`.
+ */
+export const CoreHookRunFiringSchema = z.strictObject({
+  invocation: z.literal('automatic'),
+  /** The caller's accepted run operation; the run log names it. */
+  operationId: ID,
+  /** Whether the run carries the target's PR snapshot (and needs one). */
+  pullRequest: z.boolean(),
+});
+export type CoreHookRunFiring = z.output<typeof CoreHookRunFiringSchema>;
+
 export const CoreHookRunStartParamsSchema = z.strictObject({
   /** Caller-assigned run identifier so the event stream can subscribe before start. */
   runId: RUN_ID.optional(),
@@ -125,6 +140,8 @@ export const CoreHookRunStartParamsSchema = z.strictObject({
     .max(CORE_HOOK_RUN_TIMEOUT_MAX_SECONDS)
     .nullable()
     .optional(),
+  /** Omitted for a manual run. */
+  firing: CoreHookRunFiringSchema.optional(),
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
 });
 export type CoreHookRunStartParams = z.output<
@@ -361,6 +378,18 @@ export const CoreHookInspectChatPluginDependenciesResultSchema = z.strictObject(
 export type CoreHookInspectChatPluginDependenciesResult = z.output<
   typeof CoreHookInspectChatPluginDependenciesResultSchema
 >;
+
+/** The `hookRun.start` schema revision that accepts `firing` (CAN-9909 H1). */
+export const CORE_HOOK_RUN_FIRING_REVISION = 2;
+
+/**
+ * Advertised by the daemon hook runs module. An earlier daemon rejects
+ * `firing` as an unknown param, so callers check this before sending it.
+ */
+export const CORE_HOOK_RUN_SCHEMA_REVISIONS: Readonly<Record<string, number>> =
+  {
+    'core.initiatedWork.hookRun.start': CORE_HOOK_RUN_FIRING_REVISION,
+  };
 
 const BASE = {
   plane: 'core',

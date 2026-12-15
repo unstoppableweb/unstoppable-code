@@ -287,7 +287,10 @@ interface CanopyInjectedToolRuntimeFallback {
     readonly allowed?: boolean;
   };
   worktreeActionRuntime?: Record<string, unknown>;
-  worktreeWatcherRuntime?: AgentChatTarget;
+  /** `chatTurn`: the session's declaration (CAN-10162 C4), never stored. */
+  worktreeWatcherRuntime?: AgentChatTarget & { readonly chatTurn: boolean };
+  /** The chat whose turn runs every call, for the Bot mode gate (C4). */
+  botModeChat?: AgentChatTarget & { readonly chatTurn: boolean };
   codeGraphRuntime?: { projectId: string; worktreeId: string };
   autoArchiveChat?: AgentChatTarget;
   ledgerRuntime?: Record<string, unknown>;

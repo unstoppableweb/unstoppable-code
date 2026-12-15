@@ -22,7 +22,7 @@ export type SharedWorkflowProjectKind = 'code' | 'cowork' | 'any';
 
 /** Refusal when a project input is left empty. */
 export const SHARED_WORKFLOW_PROJECT_REQUIRED_MESSAGE =
-  'Choose a project for this automation before installing.';
+  'Choose a project for this workflow before installing.';
 
 const PROJECT_KIND_BY_STEP: Readonly<Record<string, 'code' | 'cowork'>> = {
   'builtin/create-worktree': 'code',

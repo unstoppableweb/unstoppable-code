@@ -27,7 +27,7 @@ const KIND_LABELS: readonly { kind: UnifiedEntryKind; label: string }[] = [
   { kind: 'app', label: 'App' },
   { kind: 'skill', label: 'Skill' },
   { kind: 'pipeline', label: 'Pipeline' },
-  { kind: 'automation', label: 'Automation' },
+  { kind: 'automation', label: 'Workflow' },
   { kind: 'collection', label: 'Collection' },
   { kind: 'agent', label: 'Model preset' },
   { kind: 'blueprint', label: 'Project template' },

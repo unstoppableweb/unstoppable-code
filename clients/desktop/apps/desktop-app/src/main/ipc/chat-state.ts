@@ -46,7 +46,7 @@ import {
 import {
   IPC_CHANNELS,
   isChatAttachmentPromptKind,
-  isThinkingLevel,
+  isChatThinkingLevel,
   type ChatCommand,
   type ChatCommandRequest,
   type ChatCommandResult,
@@ -96,6 +96,7 @@ import {
 } from '../canopy-runtime/core-chat-command-adapter';
 import {
   remoteBridgeCommitGuard,
+  remoteBridgeHasLegacyEffort,
   remoteBridgeHoldOwner,
   remoteBridgeIsOneWindow,
   resolveRemoteBridgeSender,
@@ -1232,7 +1233,7 @@ function validateSeededChatTab(
   if (
     seed.thinkingLevel !== undefined &&
     (typeof seed.thinkingLevel !== 'string' ||
-      !isThinkingLevel(seed.thinkingLevel))
+      !isChatThinkingLevel(seed.thinkingLevel))
   ) {
     failInvalidRequest('command.seedTab.thinkingLevel is unsupported.');
   }
@@ -1248,7 +1249,7 @@ function validateSeededChatTab(
     if (
       seed.modelConfig.thinkingLevel !== undefined &&
       (typeof seed.modelConfig.thinkingLevel !== 'string' ||
-        !isThinkingLevel(seed.modelConfig.thinkingLevel))
+        !isChatThinkingLevel(seed.modelConfig.thinkingLevel))
     ) {
       failInvalidRequest(
         'command.seedTab.modelConfig.thinkingLevel is unsupported.',
@@ -1521,7 +1522,7 @@ function validateTurnOverride(value: unknown): void {
     if (
       value.modelConfig.thinkingLevel !== undefined &&
       (typeof value.modelConfig.thinkingLevel !== 'string' ||
-        !isThinkingLevel(value.modelConfig.thinkingLevel))
+        !isChatThinkingLevel(value.modelConfig.thinkingLevel))
     )
       failInvalidRequest(
         'command.turnOverride.modelConfig.thinkingLevel is unsupported.',
@@ -1857,7 +1858,7 @@ function validateCommand(
       if (
         command.modelConfig.thinkingLevel !== undefined &&
         (typeof command.modelConfig.thinkingLevel !== 'string' ||
-          !isThinkingLevel(command.modelConfig.thinkingLevel))
+          !isChatThinkingLevel(command.modelConfig.thinkingLevel))
       ) {
         failInvalidRequest('command.modelConfig.thinkingLevel is unsupported.');
       }
@@ -2082,7 +2083,7 @@ function validateCommand(
       if (
         command.modelConfig.thinkingLevel !== undefined &&
         (typeof command.modelConfig.thinkingLevel !== 'string' ||
-          !isThinkingLevel(command.modelConfig.thinkingLevel))
+          !isChatThinkingLevel(command.modelConfig.thinkingLevel))
       ) {
         failInvalidRequest('command.modelConfig.thinkingLevel is unsupported.');
       }
@@ -2359,7 +2360,7 @@ function validateCommand(
       if (
         command.patch.modelConfig.thinkingLevel !== undefined &&
         (typeof command.patch.modelConfig.thinkingLevel !== 'string' ||
-          !isThinkingLevel(command.patch.modelConfig.thinkingLevel))
+          !isChatThinkingLevel(command.patch.modelConfig.thinkingLevel))
       ) {
         failInvalidRequest(
           'command.patch.modelConfig.thinkingLevel is unsupported.',
@@ -2369,7 +2370,7 @@ function validateCommand(
     if (
       command.patch.thinkingLevel !== undefined &&
       (typeof command.patch.thinkingLevel !== 'string' ||
-        !isThinkingLevel(command.patch.thinkingLevel))
+        !isChatThinkingLevel(command.patch.thinkingLevel))
     ) {
       failInvalidRequest('command.patch.thinkingLevel is unsupported.');
     }
@@ -2653,7 +2654,7 @@ function validateCommand(
       );
       if (
         typeof command.settings.thinkingLevel !== 'string' ||
-        !isThinkingLevel(command.settings.thinkingLevel)
+        !isChatThinkingLevel(command.settings.thinkingLevel)
       ) {
         failInvalidRequest('command.settings.thinkingLevel is unsupported.');
       }
@@ -2667,7 +2668,7 @@ function validateCommand(
       );
       if (
         typeof command.settings.modelConfig.thinkingLevel !== 'string' ||
-        !isThinkingLevel(command.settings.modelConfig.thinkingLevel)
+        !isChatThinkingLevel(command.settings.modelConfig.thinkingLevel)
       ) {
         failInvalidRequest(
           'command.settings.modelConfig.thinkingLevel is unsupported.',
@@ -4146,6 +4147,7 @@ export function registerChatStateHandlers(
       // Its answer to a secret or person-only question is refused
       // (`remoteController`, CAN-7865).
       const oneWindow = remoteBridgeIsOneWindow(event.sender);
+      const legacyEffort = remoteBridgeHasLegacyEffort(event.sender);
       const canCommit = remoteBridgeCommitGuard(event.sender);
       const remoteSenderLabel = canCommit
         ? remoteBridgeSenderLabel(event.sender)
@@ -4207,6 +4209,7 @@ export function registerChatStateHandlers(
               : {
                   executionOptions: {
                     remoteController: true,
+                    ...(legacyEffort ? { legacyCodexEffort: true } : {}),
                     oneWindowController: true,
                     // A send or answer here is that computer's input
                     // (CAN-8335), named from this computer's pairing record
@@ -4269,6 +4272,7 @@ export function registerChatStateHandlers(
                       ? {}
                       : {
                           remoteController: true,
+                          ...(legacyEffort ? { legacyCodexEffort: true } : {}),
                           remoteInput: true,
                           ...(remoteSenderLabel ? { remoteSenderLabel } : {}),
                           ...(remoteHoldOwner ? { remoteHoldOwner } : {}),

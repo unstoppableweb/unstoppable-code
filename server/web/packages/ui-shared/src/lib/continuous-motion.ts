@@ -68,11 +68,15 @@ function createVisibilityController(document: Document): VisibilityController {
   motion?.addEventListener('change', update);
   return {
     add(element, entry) {
-      entry.visible = observer === null;
+      // In view until the observer says otherwise. Its first report lands a
+      // frame or more after mount, and an indicator marked paused until then
+      // painted its resting look first: every new shimmering step row
+      // flashed in plain ink before it dimmed. The microtask marks it before
+      // that paint; a hidden document or reduced motion still rests it.
+      entry.visible = true;
       entries.set(element, entry);
-      element.setAttribute('data-canopy-motion-active', 'false');
       observer?.observe(element);
-      if (!observer) scheduleUpdate();
+      scheduleUpdate();
       return (): void => {
         observer?.unobserve(element);
         entries.delete(element);

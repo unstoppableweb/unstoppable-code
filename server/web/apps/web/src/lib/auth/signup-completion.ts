@@ -1,7 +1,7 @@
 import type { Prisma } from '../../../generated/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
-import { claimPendingSharedContainerInvites } from '@/lib/shared-containers/pending-invite-service';
+import { claimPendingLiveShareInvitesBestEffort } from '@/lib/live-share/live-share-service';
 import { resolveBrandForCurrentHeaders } from '@/lib/brand';
 import { signup } from '@/hosted/registry';
 import { ensurePersonalOrganization } from '@/lib/teams/personal-organization';
@@ -69,9 +69,11 @@ export async function completeCredentialSignup(email: string): Promise<void> {
     if (!user?.emailVerified || user.isAnonymous || user.isServiceAccount)
       return;
     userId = user.id;
-    // Both operations have their own idempotency guards. Failure retains the
-    // pending row; retries do not depend on request-local headers or cookies.
-    await claimPendingSharedContainerInvites(user.id);
+    // A verified address claims its live share invites; the shared-with-me
+    // list claims lazily too, so a failure here loses nothing.
+    await claimPendingLiveShareInvitesBestEffort(user.id);
+    // Idempotent: failure retains the pending row, and retries do not depend
+    // on request-local headers or cookies.
     await ensurePersonalOrganization(user);
     // Loaded before the transaction opens, so a first-call module load never
     // runs inside it (CAN-7961). A failed load retains the pending row.

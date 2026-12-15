@@ -13,7 +13,6 @@ import { buildShareHandoffAppOpenedEvent } from './share-handoff-app-opened';
 
 export type DesktopNavigationDeepLink =
   | DesktopDeepLink
-  | { destination: 'settings'; section: 'approvals' }
   | { destination: 'workflow-draft'; botId: string };
 
 export type PrivacyOptInDeepLinkPayload = NonNullable<
@@ -62,7 +61,7 @@ export interface DeepLinkDeliveryDeps<
   ) => void;
   sendSettingsOpen: (
     webContents: TWebContents,
-    section: DesktopSettingsDeepLinkSection | 'approvals',
+    section: DesktopSettingsDeepLinkSection,
   ) => void;
   recordSettingsLinkDelivered: (windowId: number) => void;
   sendRemoteControlOpen: (webContents: TWebContents) => void;

@@ -1,4 +1,5 @@
 import { withWorkflowInstallAuthor } from './workflow-install-provenance';
+import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
 import { withPipelineListMakers } from './workflow-provenance-reads';
 import { resolveReplayLocation } from '@canopy/execution-engine/node/pipelines/executor/replay-location';
 import { assertOrganizationPipelineAllowed } from '../organization-capabilities/pipeline-gate';
@@ -43,6 +44,12 @@ import {
   filterProjectPipelineContexts,
 } from './pipeline-install-context';
 import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
+import {
+  authorBotModeOrigins,
+  BOT_MODE_ORIGINS_FLOOR,
+  unionStoredBotModeOrigins,
+  type StoredBotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
 import {
   assertPipelineContext,
@@ -90,12 +97,9 @@ import { registerIpcHandler } from '../ipc/register';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { isDaemonPipelineExecutionHandle } from './daemon-pipeline-execution';
 import {
-  isOwnRendererSender,
-  resolvePipelineDaemonRoute,
   withDaemonPipelineRoute,
   type DaemonPipelineRouteContext,
 } from './daemon-pipeline-route-context';
-import type { RendererSurfaceWindow } from '../lib/renderer-surface';
 import { isPathInside } from '../lib/path-safety';
 import { isWorkEntryWorkspace } from '../lib/workspace-registry';
 import { withWorkspaceTargetRuntimeStartReservation } from '../lib/workspace-target-exclusion';
@@ -112,6 +116,7 @@ import { getStoredPipelineIndexEntry } from '@canopy/execution-engine/pipelines/
 import {
   createSharedPipeline,
   deleteSharedPipeline,
+  deleteSharedPipelineIfPresent,
   getSharedPipeline,
   getSharedPipelineForExecutionContext,
   listSharedOrganizations,
@@ -378,6 +383,7 @@ import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
 import { resumePipelineExecutionFromMain } from './pipeline-resume-service';
 import { getEffectiveClaudeWorkerModePreferences } from '../lib/claude-tui-workers';
 import { guardStoredBotPath } from '../bots/bot-entry-guard';
+import { startedWorkBotModeOrigins } from '../bots/bot-mode-origins';
 import { recordPipelineUsageEvent } from './pipeline-usage-events';
 import {
   notePipelineExecutionEvent,
@@ -421,6 +427,7 @@ import {
   type WorkflowProvenanceVia,
 } from '@canopy/protocol/pipelines';
 import {
+  clearPipelineDefinitionRemoteLinks,
   deleteUserPipeline,
   duplicatePipelineDefinition,
   importRemotePipeline,
@@ -429,6 +436,7 @@ import {
   pipelineWriteErrorMessage,
   readDesktopPipeline,
   saveUserPipeline,
+  setPipelineDefinitionRemoteLink,
 } from '../canopy-runtime/pipeline-definition-dispatch';
 import {
   analyzePackageRequest,
@@ -465,6 +473,72 @@ type ResumePipelineOptions = Partial<
     | 'statusReasonIds'
   >
 >;
+
+// A share's link writes (CAN-7524).
+const LINK_NOT_SAVED = 'Failed to store workflow share link.';
+
+/** A link write's answer, as the share handlers get it. */
+interface ShareLinkResult {
+  readonly success: boolean;
+  readonly error?: string;
+}
+
+/** The link an existing share's change must still be allowed to record. */
+interface ShareLinkCheck {
+  /** The stored user definition the share's link is on, if any. */
+  readonly definitionId?: string;
+  /** The share being changed. */
+  readonly remoteId: string;
+  /** The definition's link as stored now. */
+  readonly currentLink: (
+    definitionId: string,
+  ) => ShareRemoteMetadata | undefined;
+  /** Records a link on the definition through the daemon's check. */
+  readonly setLink: (
+    definitionId: string,
+    remote: ShareRemoteMetadata,
+  ) => Promise<ShareLinkResult>;
+}
+
+/**
+ * Changes an existing share only once its link would still be recorded
+ * (CAN-7524): the definition's current link is recorded again,
+ * which changes nothing but passes the same daemon check as the new link,
+ * so a refused link never changes the share in the cloud.
+ */
+async function changeShareAfterLinkCheck<Result>(
+  check: ShareLinkCheck,
+  change: () => Promise<Result>,
+): Promise<Result> {
+  const { definitionId } = check;
+  if (definitionId !== undefined) {
+    const current = check.currentLink(definitionId);
+    if (current?.remoteId === check.remoteId) {
+      const checked = await check.setLink(definitionId, current);
+      if (!checked.success) throw new Error(checked.error ?? LINK_NOT_SAVED);
+    }
+  }
+  return change();
+}
+
+/**
+ * Deletes a new share whose link was refused, so none is left in the cloud
+ * without it (CAN-7524). A delete that fails is named with the share's id
+ * and the link's refusal, never in its place.
+ */
+async function discardUnlinkedShare(
+  remoteId: string,
+  linkError: string | undefined,
+  deleteShare: (remoteId: string) => Promise<unknown>,
+): Promise<void> {
+  try {
+    await deleteShare(remoteId);
+  } catch (error) {
+    throw new Error(
+      `${linkError ?? LINK_NOT_SAVED} The new share ${remoteId} could not be removed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
 
 const activeRerunSources = new Set<string>();
 const activeMatrixRetryJobs = new Set<string>();
@@ -579,6 +653,12 @@ type MainProcessExecutePipelineRequestOptions =
     /** Fresh foreground dispatch marker; never accepted from renderer IPC. */
     allowUnverifiedForegroundChildren?: boolean;
     /**
+     * CAN-10162: the Bots a trusted main caller (an automation's run)
+     * started the run with; the start unions its own. Never accepted from
+     * renderer IPC.
+     */
+    botModeOrigins?: StoredBotModeOrigins;
+    /**
      * CAN-7228: the person's takeover an automation run of an agent's
      * schedule relies on, in place of `agentOrigin`. Checked on the
      * definition this start admits; never accepted from renderer IPC and
@@ -588,6 +668,8 @@ type MainProcessExecutePipelineRequestOptions =
       pipelineId: string;
       personAuthoredAt: string;
       agentOrigin: NonNullable<ExecutePipelineRequestOptions['agentOrigin']>;
+      /** The schedule author's Bot mode origins, taken with `agentOrigin` (CAN-10162). */
+      botModeOrigins?: StoredBotModeOrigins;
     };
   };
 
@@ -1298,16 +1380,15 @@ async function loadProjectPipelineData(
   }
 }
 
-function persistPipelineRemoteMetadata(
+async function persistPipelineRemoteMetadata(
   request: Pick<
     SharedPipelineWriteRequest,
     'sourcePipeline' | 'sourcePipelineId' | 'shareScope'
   >,
   detail: SharedPipelineDetail,
-):
-  | ReturnType<typeof service.writePipelineRemoteMetadata>
-  | ReturnType<typeof service.writeProjectPipelineRemoteMetadata>
-  | undefined {
+): Promise<
+  { success: boolean; error?: string; outcome?: 'unknown' } | undefined
+> {
   const remote = {
     accountId: detail.createdBy.id,
     remoteId: detail.id,
@@ -1328,8 +1409,37 @@ function persistPipelineRemoteMetadata(
         : undefined
       : request.sourcePipelineId;
   return sourceId
-    ? service.writePipelineRemoteMetadata(sourceId, remote)
+    ? setPipelineDefinitionRemoteLink(sourceId, remote)
     : undefined;
+}
+
+/**
+ * The check an existing share's change runs first (CAN-7524): its link is on
+ * the stored user definition the share came from, if any.
+ */
+function shareLinkCheck(
+  request: Pick<
+    SharedPipelineWriteRequest,
+    'sourcePipeline' | 'sourcePipelineId'
+  >,
+  remoteId: string,
+): ShareLinkCheck {
+  const source = request.sourcePipeline;
+  return {
+    definitionId:
+      source?.kind === 'stored'
+        ? source.source === 'user'
+          ? source.id
+          : undefined
+        : source?.kind === 'project'
+          ? undefined
+          : request.sourcePipelineId,
+    remoteId,
+    currentLink: (definitionId) =>
+      service.getPipeline(definitionId).data?.info.remote,
+    setLink: (definitionId, remote) =>
+      setPipelineDefinitionRemoteLink(definitionId, remote),
+  };
 }
 
 /**
@@ -1706,20 +1816,24 @@ export async function updateSharedPipelineFromEditor(
           committedPackageUploadId: request.committedPackageUploadId,
           revokePublicShare: request.revokePublicShare,
         };
-        const updated = request.distributionMode
-          ? await updateSharedPipeline(
-              request.remoteId,
-              request.rawPipeline,
-              options,
-            )
-          : await updateSharedPipelinePreservingPackage(
-              request.remoteId,
-              request.rawPipeline,
-              undefined,
-              options,
-            );
+        const updated = await changeShareAfterLinkCheck(
+          shareLinkCheck(request, request.remoteId),
+          () =>
+            request.distributionMode
+              ? updateSharedPipeline(
+                  request.remoteId,
+                  request.rawPipeline,
+                  options,
+                )
+              : updateSharedPipelinePreservingPackage(
+                  request.remoteId,
+                  request.rawPipeline,
+                  undefined,
+                  options,
+                ),
+        );
         const detail = hydrateSharedPipelineDetailScopes(updated);
-        const linked = persistPipelineRemoteMetadata(request, detail);
+        const linked = await persistPipelineRemoteMetadata(request, detail);
         if (linked && !linked.success) {
           throw new Error(
             linked.error ?? 'Failed to store workflow share link.',
@@ -1859,10 +1973,19 @@ export async function getPipelineForCaller(
       if (isProjectPipelineRequest(request)) {
         const loaded = await loadProjectPipelineData(request);
         if (!loaded.success || !loaded.data.info.filePath) return loaded;
-        const remote = service.readProjectPipelineRemoteMetadata(
-          loaded.data.info.filePath,
-          request.cwd,
-        );
+        // The link is the daemon's (CAN-9910 S1); without it the read fails
+        // closed, so Share never creates a duplicate of a linked workflow.
+        let remote: Awaited<
+          ReturnType<typeof service.readProjectPipelineRemoteMetadata>
+        >;
+        try {
+          remote = await service.readProjectPipelineRemoteMetadata(
+            loaded.data.info.filePath,
+            request.cwd,
+          );
+        } catch (error) {
+          return { success: false, error: toErrorMessage(error) };
+        }
         return remote
           ? {
               ...loaded,
@@ -2310,9 +2433,19 @@ export function registerPipelineHandlers(): void {
               distributionMode: request.distributionMode,
               committedPackageUploadId: request.committedPackageUploadId,
             });
-            const linked = persistPipelineRemoteMetadata(request, created);
+            const linked = await persistPipelineRemoteMetadata(
+              request,
+              created,
+            );
             if (linked && !linked.success) {
-              await deleteSharedPipeline(created.id);
+              // A link whose save may have committed keeps its share: the
+              // workflow could already point at it (CAN-9910).
+              if (linked.outcome !== 'unknown')
+                await discardUnlinkedShare(
+                  created.id,
+                  linked.error,
+                  deleteSharedPipeline,
+                );
               throw new Error(
                 linked.error ?? 'Failed to store workflow share link.',
               );
@@ -2370,12 +2503,30 @@ export function registerPipelineHandlers(): void {
         },
         async () => {
           const outcome = await runClassifiedShare(async () => {
-            const created = await createPackagedSharedPipeline(request, () =>
-              BrowserWindow.fromWebContents(event.sender),
+            const publish = (): ReturnType<
+              typeof createPackagedSharedPipeline
+            > =>
+              createPackagedSharedPipeline(request, () =>
+                BrowserWindow.fromWebContents(event.sender),
+              );
+            const created = request.remoteId
+              ? await changeShareAfterLinkCheck(
+                  shareLinkCheck(request, request.remoteId),
+                  publish,
+                )
+              : await publish();
+            const linked = await persistPipelineRemoteMetadata(
+              request,
+              created,
             );
-            const linked = persistPipelineRemoteMetadata(request, created);
             if (linked && !linked.success) {
-              if (!request.remoteId) await deleteSharedPipeline(created.id);
+              // As above: a link that may have committed keeps its share.
+              if (!request.remoteId && linked.outcome !== 'unknown')
+                await discardUnlinkedShare(
+                  created.id,
+                  linked.error,
+                  deleteSharedPipeline,
+                );
               throw new Error(
                 linked.error ?? 'Failed to store workflow share link.',
               );
@@ -2455,18 +2606,20 @@ export function registerPipelineHandlers(): void {
         { action: 'shared_delete', source: 'shared', hasPipelineId: true },
         async () => {
           try {
-            await deleteSharedPipeline(request.remoteId);
+            // A share an earlier attempt already deleted still has its local
+            // link cleared below, so a retry never strands it (CAN-9910).
+            await deleteSharedPipelineIfPresent(request.remoteId);
             // The Portal shared list memoizes cloud rows and hides the
             // author's linked share; once the link is cleared below, a stale
             // memo would list the deleted share as a separate row.
             const { clearSharedPipelineListCache } =
               await import('../services/pipelines-service');
             clearSharedPipelineListCache();
-            const cleared = service.clearPipelineRemoteMetadataByRemoteId(
+            const cleared = await clearPipelineDefinitionRemoteLinks(
               request.remoteId,
             );
             const projectCleared =
-              service.clearProjectPipelineRemoteMetadataByRemoteId(
+              await service.clearProjectPipelineRemoteMetadataByRemoteId(
                 request.remoteId,
               );
             if (!cleared.success || !projectCleared.success) {
@@ -4775,23 +4928,48 @@ async function startPipelineExecutionFromMainInternal(args: {
           personTakeover.personAuthoredAt,
           nativeGrantContentHash(pipelineContent),
         ))
-    )
+    ) {
       executionOptions.agentOrigin = personTakeover.agentOrigin;
+      executionOptions.botModeOrigins = unionStoredBotModeOrigins(
+        executionOptions.botModeOrigins,
+        personTakeover.botModeOrigins,
+      );
+    }
     // A workflow assistant author is the person's, so neither this run nor a
     // child run it starts depends on that chat.
-    executionOptions.agentOrigin ??=
-      (initiator.kind === 'agent' || initiator.kind === 'app_advisor'
+    const initiatorChat =
+      initiator.kind === 'agent' || initiator.kind === 'app_advisor'
         ? initiator.chat
-        : undefined) ??
-      (userPipelineId === undefined
-        ? undefined
-        : runAgentAuthor(
+        : undefined;
+    const workflowAuthor =
+      executionOptions.agentOrigin === undefined &&
+      initiatorChat === undefined &&
+      userPipelineId !== undefined
+        ? runAgentAuthor(
             readPipelineLocalMetadata({
               type: 'stored',
               source: 'user',
               value: userPipelineId,
             }).agentAuthor,
-          )?.chat);
+          )
+        : undefined;
+    // CAN-10162 R3(b): the Bots that started the run, beside its origin. A
+    // Bot chat's start carries its turn's set and its Bot; a run of an
+    // agent's workflow, the workflow author's; an automation's run, the set
+    // its caller passed. A start main sees from App Advisor without a chat
+    // (a renderer-routed one, R8) can't be placed, so it stores the floor.
+    executionOptions.botModeOrigins = unionStoredBotModeOrigins(
+      executionOptions.botModeOrigins,
+      initiatorChat !== undefined
+        ? await startedWorkBotModeOrigins(initiatorChat)
+        : initiator.kind === 'app_advisor'
+          ? BOT_MODE_ORIGINS_FLOOR
+          : undefined,
+      authorBotModeOrigins(workflowAuthor),
+    );
+    if (executionOptions.botModeOrigins === undefined)
+      delete executionOptions.botModeOrigins;
+    executionOptions.agentOrigin ??= initiatorChat ?? workflowAuthor?.chat;
 
     // Shared definitions are captured and authorized after fetching above. Project
     // and curated sources can reload here, so refuse any changed definition
@@ -5049,8 +5227,11 @@ export async function rerunPipelineExecutionFromMain(
       },
     },
     (secrets) => rerunOnLocalWorker({ ...args, rerunExecutionId }, secrets),
-    // A rerun starts a run of its own, in the app.
-    true,
+    // A start over of a run the daemon has goes there too (CAN-9910 P1-G8);
+    // a Remote Control command keeps its receipt and event forwarding.
+    Boolean(
+      args.initiationSource === 'portal' || args.onEvent || args.onStepOutput,
+    ),
   );
 }
 
@@ -5144,7 +5325,6 @@ async function rerunOnLocalWorker(
 
 export function registerExecutionHandlers(
   getWindow: () => BrowserWindow | null,
-  getAppAdvisorSurface: () => RendererSurfaceWindow | null = () => null,
 ): void {
   setPipelineExecutionFanOut(pipelineExecutionFanOut(getWindow));
   registerIpcHandler(
@@ -5160,21 +5340,15 @@ export function registerExecutionHandlers(
         const { startCloudPipelineRun } = await import('./cloud-pipeline-runs');
         return startCloudPipelineRun(options);
       }
-      // CAN-5086: only this app's own windows may run workflows in the
-      // daemon; the remote-control bridge keeps them in process.
+      // CAN-9910 P1: the remote-control bridge's start stays in process
+      // (CAN-8398); every other start goes to the daemon.
       const context: DaemonPipelineRouteContext = {
-        localWindow:
+        remoteControl:
           event !== null &&
           event !== undefined &&
-          resolveRemoteBridgeSender(event.sender) === null &&
-          // App Advisor's page may be a view its window hosts.
-          isOwnRendererSender(event.sender, [
-            getWindow(),
-            getAppAdvisorSurface(),
-          ]),
+          resolveRemoteBridgeSender(event.sender) !== null,
       };
-      const { selectDaemonPipeline } = await resolvePipelineDaemonRoute();
-      return withDaemonPipelineRoute(selectDaemonPipeline(context), () =>
+      return withDaemonPipelineRoute(context, () =>
         startPipelineExecutionFromMain({
           pipeline,
           options: sanitizeRendererExecuteOptions(options),

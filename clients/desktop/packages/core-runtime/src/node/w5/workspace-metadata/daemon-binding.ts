@@ -55,6 +55,7 @@ import {
   createWorktreeListRepository,
   type W5WorktreeListReadRow,
   type WorktreeListRead,
+  type WorktreeListRepository,
 } from '../worktree-list-repository';
 import { decodeW5WorktreeHooksPausedOutcome } from '../worktree-outcome';
 import type {
@@ -120,6 +121,7 @@ import {
   type W5WorktreeSettingsListEditor,
   type W5WorktreeSettingsRow,
 } from './worktree-settings';
+import type { W5WorktreeSidebarGroups } from '../../sidebar-groups/w5-worktree-reconcile';
 import {
   createWorkspaceSettingsCommands,
   ScriptHookSettingsRefusedError,
@@ -272,6 +274,8 @@ export interface W5DaemonMetadataBindingOptions {
    * repository's root through the daemon's Git reader, and its
    * `canopy.json`. Without both the conversion is refused.
    */
+  /** The sidebar group reconcile of `core.worktree.update` (CAN-9912). */
+  readonly sidebarGroups?: W5WorktreeSidebarGroups;
   readonly typeConversion?: {
     readonly resolveReferenceRepoPath: (
       sourceRepoPath: string,
@@ -448,6 +452,11 @@ export interface W5DaemonMetadataBinding {
   ): W5DaemonMetadataCommands;
   /** Updates the worktree list after a git branch rename (CAN-3820). */
   readonly branchRename: W5DaemonMetadataBranchRenameHost;
+  /** The settings commands' list, for the sidebar group writes (CAN-9912). */
+  readonly worktreeList: Pick<
+    WorktreeListRepository<W5WorktreeSettingsRow>,
+    'read' | 'replace'
+  >;
 }
 
 export function createW5DaemonMetadataBinding(
@@ -732,7 +741,7 @@ export function createW5DaemonMetadataBinding(
       const previous = await settingsList.read(workspaceId);
       if (previous.authority !== 'ok') {
         // Nothing to write: a refusal or an empty list decides from here.
-        update(
+        await update(
           [],
           previous.authority === 'unreadable'
             ? {
@@ -745,7 +754,7 @@ export function createW5DaemonMetadataBinding(
       }
       // (`raw` stays absent above: an absent list fingerprints as null.)
       const rows = previous.worktrees;
-      const next = update(rows, {
+      const next = await update(rows, {
         authority: previous.complete ? 'ok' : 'partial',
         raw: previous.raw,
       });
@@ -803,6 +812,7 @@ export function createW5DaemonMetadataBinding(
     index,
     readManifest: (workspaceId) => manifestRepository.read(workspaceId),
     branchRename,
+    worktreeList: settingsList,
     forCall(principalId, call) {
       return {
         updatePluginDefaults: createW5PluginDefaultsCommand({
@@ -952,6 +962,9 @@ export function createW5DaemonMetadataBinding(
             workspaceId !== W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID,
           readOnlyScopeMessage: W5_READ_ONLY_SCOPE_MESSAGE,
           admitRowRevision,
+          ...(options.sidebarGroups && {
+            sidebarGroups: options.sidebarGroups,
+          }),
         }),
         coworkSettings: createW5CoworkSettingsCommands({
           ...commandHost(principalId, call),

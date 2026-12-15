@@ -45,6 +45,8 @@ const config = {
     '<rootDir>/apps/desktop-app/src/__tests__/jestCodeGraphResourcesSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestWorktreeRowSourceSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestOperationLedgerSetup.ts',
+    '<rootDir>/apps/desktop-app/src/__tests__/jestPipelineDefinitionsSetup.ts',
+    '<rootDir>/apps/desktop-app/src/__tests__/jestPipelineProjectDaemonSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestAgentSessionSetup.ts',
   ],
   setupFilesAfterEnv: [  ],
@@ -100,6 +102,11 @@ const config = {
       '<rootDir>/packages/copilot-recipient/src/$1',
     '^@canopy/code-graph$': '<rootDir>/packages/code-graph/src/index.ts',
     '^@canopy/code-graph/(.*)$': '<rootDir>/packages/code-graph/src/$1',
+    // CAN-9910: the production store is read-only (the daemon writes the
+    // definitions on every platform); suites that write definitions in
+    // process get the test-only writable store in its place.
+    '^@canopy/execution-engine/pipelines/store$':
+      '<rootDir>/packages/execution-engine/src/node/pipelines/__tests__/writable-pipeline-store.ts',
     '^@canopy/execution-engine/(.*)$':
       '<rootDir>/packages/execution-engine/src/$1',
     '^@canopy/desktop-shared$':

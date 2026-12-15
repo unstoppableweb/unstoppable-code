@@ -1,3 +1,4 @@
+import { FAILED_TURN_RETRY_PREFIX } from '@canopy/protocol/remote-control';
 import {
   useCallback,
   useEffect,
@@ -153,6 +154,7 @@ export function useResumeInterruptedTurnOnAiCredits(
           target,
           prompt.inputMode ?? 'typed',
           {
+            userMessageId: `${FAILED_TURN_RETRY_PREFIX}-${crypto.randomUUID()}`,
             ...(prompt.attachmentPaths?.length
               ? { attachmentPaths: prompt.attachmentPaths }
               : {}),

@@ -1,4 +1,5 @@
-import { join } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import {
   readFilesystemScope,
   type FilesystemScopeResolver,
@@ -20,6 +21,27 @@ import {
   daemonBotStorageAuthority,
   DaemonRepositoryPortRefusalError,
 } from './chat-repository-port';
+
+/** Where `path` lands on disk: its deepest existing ancestor's real path, plus the rest. */
+async function realLocation(path: string): Promise<string> {
+  const rest: string[] = [];
+  for (let existing = path; ; ) {
+    try {
+      return join(await realpath(existing), ...rest);
+    } catch {
+      const parent = dirname(existing);
+      if (parent === existing) return path;
+      rest.unshift(basename(existing));
+      existing = parent;
+    }
+  }
+}
+
+/** `candidate` is `root` or below it, compared without case. */
+function isWithin(root: string, candidate: string): boolean {
+  const rel = relative(root.toLowerCase(), candidate.toLowerCase());
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
 
 const unserved = (message: string, cause?: unknown): WorkerGitScopeError =>
   new WorkerGitScopeError('unsupported', message, cause);
@@ -56,6 +78,25 @@ export function withGitHomeCheckouts(
   const bots = daemonBotStorageAuthority(options.dataRoot);
   const homes = new WeakMap<RecordedGitCheckoutTarget, 'cowork' | 'bot'>();
   const managed = options.coworkManagedDirName.toLowerCase();
+  /**
+   * A path in the Cowork managed folder by name, or whose parent resolves
+   * into it on disk by another route (a link): the revert rewrites or removes
+   * the path's own entry, so its parent decides where that lands.
+   */
+  const inManagedFolder = async (
+    root: string,
+    paths: readonly string[],
+  ): Promise<boolean> => {
+    if (paths.some((path) => path.split(/[\\/]/)[0]?.toLowerCase() === managed))
+      return true;
+    const folder = await realLocation(join(root, options.coworkManagedDirName));
+    for (const path of paths) {
+      const target = join(root, path);
+      const parent = await realLocation(dirname(target));
+      if (isWithin(folder, join(parent, basename(target)))) return true;
+    }
+    return false;
+  };
   const home = (
     path: string,
     scope: WorkerGitCheckoutScope,
@@ -122,9 +163,7 @@ export function withGitHomeCheckouts(
             const paths = [params.filePath, params.previousPath ?? []].flat();
             if (
               kind === 'cowork' &&
-              paths.some(
-                (path) => path.split(/[\\/]/)[0]?.toLowerCase() === managed,
-              )
+              (await inManagedFolder(checkout.path, paths))
             )
               throw new GitCheckoutWriteRefusal(
                 'failed_precondition',

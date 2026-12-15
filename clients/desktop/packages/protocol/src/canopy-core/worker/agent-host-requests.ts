@@ -1,6 +1,10 @@
 import { z } from 'zod';
+import { THINKING_LEVELS } from '../../thinking';
 import { boundedRecord } from '../bounded-record';
-import { CanopyQueryRequestMetadataSchema } from '../common';
+import {
+  CanopyQueryRequestMetadataSchema,
+  CanopyUnkeyedInstructionRequestMetadataSchema,
+} from '../common';
 import {
   CanopyStreamEndSchema,
   defineCanopyInstruction,
@@ -12,8 +16,15 @@ import {
   CanopyErrorPayloadSchema,
   CanopyJsonValueSchema,
   CanopyQueryRetryDirectiveSchema,
+  canopyJsonValueSchemaWithin,
 } from '../errors';
-import { WORKER_AGENT_GRANTS } from './agent-helpers';
+import {
+  WORKER_AGENT_GRANTS,
+  WORKER_AGENT_HELPER_FAILED_CODE,
+  WORKER_AGENT_HELPER_MODEL_MAX,
+  WorkerAgentHelperUsageSchema,
+  type WorkerAgentHelperKind,
+} from './agent-helpers';
 
 /*
  * `worker.agent.hostRequests` and `worker.agent.hostRequest.respond`
@@ -382,5 +393,113 @@ export const WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS =
       item: WorkerAgentHostRequestsItemSchema,
       end: WorkerAgentHostRequestsEndSchema,
       error: WorkerAgentHostRequestErrorSchema,
+    }),
+  });
+
+/*
+ * `worker.agent.helper.request` (CAN-9909 H, Ruling 19:45): the portable
+ * structured helper request (CAN-4115). The owner sends the whole request as
+ * plain data: prompts, output schema, model and the inputs it read from its
+ * own preferences. The daemon checks policy and resolves the route back over
+ * `worker.agent.hostRequests`, runs the helper on its agent host and answers
+ * with usage and the JSON values the provider answered with; the owner's
+ * result predicate picks among them. No env, credential, cwd or route
+ * crosses: the daemon runs the helper report-only in its own data root.
+ *
+ * Only kinds in {@link HELPER_DAEMON_KINDS} are admitted. A listed kind runs
+ * on the daemon, and the owner fails it typed when the daemon cannot. The one
+ * exception is a route the daemon cannot run: an account proxy, model gateway
+ * or AI Credits route, whose loopback env stays with the owner (QR-4). The
+ * owner runs those in its own structured helper host and sends nothing, until
+ * the daemon gets leased proxy routes. The list only grows, kind batch by
+ * kind batch, until it holds every helper kind.
+ */
+
+/** Helper kinds the daemon runs, except on routes only main can run. Grows only. */
+export const HELPER_DAEMON_KINDS = [
+  'bot_avatar_generation',
+  'bot_share_fix',
+  'slack_relevance',
+  'slack_agent_routing',
+] as const satisfies readonly WorkerAgentHelperKind[];
+export type HelperDaemonKind = (typeof HELPER_DAEMON_KINDS)[number];
+
+/** The request shape this owner sends; a reader refuses any other. */
+export const WORKER_AGENT_HELPER_REQUEST_VERSION = 1;
+/** The longest prompt or output schema a request carries, as the host bounds it. */
+export const WORKER_AGENT_HELPER_REQUEST_TEXT_MAX = 1_048_576;
+/** At most this many answers come back, as the agent host bounds them. */
+export const WORKER_AGENT_HELPER_REQUEST_CANDIDATES_MAX = 4;
+
+export const WORKER_AGENT_HELPER_REQUEST_ERROR_CODES = [
+  /** The daemon composes no agent host, or the route has no helper runner. */
+  'worker.agent.helperUnavailable',
+  /** The stored organization model policy blocks the model. */
+  'worker.agent.helperPolicyBlocked',
+  /** The provider failed; never carries provider or error text. */
+  WORKER_AGENT_HELPER_FAILED_CODE,
+] as const;
+
+const promptText = z.string().max(WORKER_AGENT_HELPER_REQUEST_TEXT_MAX);
+
+export const WorkerAgentHelperRequestParamsSchema = z.strictObject({
+  version: z.literal(WORKER_AGENT_HELPER_REQUEST_VERSION),
+  kind: z.enum(HELPER_DAEMON_KINDS),
+  label: z.string().min(1).max(128),
+  /** The model the owner's preferences chose, before routing. */
+  model: z.string().min(1).max(WORKER_AGENT_HELPER_MODEL_MAX),
+  thinkingLevel: z.enum(THINKING_LEVELS).optional(),
+  workspaceId: optId,
+  workOwner: boundOwner,
+  systemPrompt: promptText,
+  userMessage: promptText.min(1),
+  schema: boundedRecord(
+    z.record(
+      z.string().min(1).max(128),
+      canopyJsonValueSchemaWithin(WORKER_AGENT_HELPER_REQUEST_TEXT_MAX),
+    ),
+    64,
+  ),
+  maxTurns: z.number().int().min(1).max(10),
+  timeoutMs: z.number().int().min(1_000).max(600_000),
+  localMemoryEnabled: flag,
+  routing: WorkerAgentHelperRoutingSchema,
+  _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
+});
+export type WorkerAgentHelperRequestParams = z.output<
+  typeof WorkerAgentHelperRequestParamsSchema
+>;
+
+export const WorkerAgentHelperRequestResultSchema = z.strictObject({
+  kind: z.enum(HELPER_DAEMON_KINDS),
+  /** What the provider answered, in the order the predicate should try. */
+  candidates: z
+    .array(canopyJsonValueSchemaWithin(WORKER_AGENT_HELPER_REQUEST_TEXT_MAX))
+    .max(WORKER_AGENT_HELPER_REQUEST_CANDIDATES_MAX),
+  usage: WorkerAgentHelperUsageSchema,
+});
+export type WorkerAgentHelperRequestResult = z.output<
+  typeof WorkerAgentHelperRequestResultSchema
+>;
+
+export const WorkerAgentHelperRequestErrorSchema =
+  CanopyErrorPayloadSchema.extend({
+    code: z.enum(WORKER_AGENT_HELPER_REQUEST_ERROR_CODES).optional(),
+    retry: CanopyQueryRetryDirectiveSchema,
+  });
+
+export const WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('worker', {
+    'worker.agent.helper.request': defineCanopyInstruction({
+      plane: 'worker',
+      domain: 'agent',
+      version: 1,
+      placement: 'target-selectable',
+      // A model call is never replayed: a lost reply is a failed helper.
+      idempotency: 'none',
+      requiredGrants: [WORKER_AGENT_GRANTS.host],
+      params: WorkerAgentHelperRequestParamsSchema,
+      result: WorkerAgentHelperRequestResultSchema,
+      error: WorkerAgentHelperRequestErrorSchema,
     }),
   });

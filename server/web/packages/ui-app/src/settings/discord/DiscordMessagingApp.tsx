@@ -687,6 +687,9 @@ function OfferedDiscordMessagingApp({
                   channel="discord"
                   title={DISCORD_CARD_TITLE}
                   state={DISCORD_CONNECT_ROW_TEXT}
+                  // The links weren't read, so the row can't say whether
+                  // any is connected.
+                  dot={null}
                   testIdPrefix="discord-link-ready"
                 >
                   <ErrorBanner

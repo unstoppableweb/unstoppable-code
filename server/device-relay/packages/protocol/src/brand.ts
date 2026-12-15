@@ -494,10 +494,19 @@ export interface BrandCore {
 export interface BrandPackManifestAssets {
   /** Repo-relative path to the source SVG, e.g. "./logo.svg". */
   logoSvg: string;
+  /** Optional alpha mask for the desktop loading mark. */
+  loadingMaskSvg?: string;
   /** Repo-relative path to the master PNG used to derive platform icons. */
   appIconPng: string;
   /** Optional pre-built macOS icon. Derived from {@link appIconPng} when omitted. */
   macIconIcns?: string;
+  /**
+   * Optional Icon Composer `.icon` bundle for macOS 26 and later. Validated,
+   * but not packaged yet: the release runners' actool rejects the current
+   * bundle, so the macOS package icon comes from {@link macIconIcns} until the
+   * `.icon` compiles there (see docs/branding.md).
+   */
+  macIconComposer?: string;
   /** Optional pre-built Windows icon. Derived from {@link appIconPng} when omitted. */
   windowsIconIco?: string;
   /** Optional pre-built Linux icon directory. Derived from {@link appIconPng} when omitted. */
@@ -549,11 +558,13 @@ export interface BrandPackManifest extends Omit<BrandCore, 'theme'> {
  * (main / CLI / packaging). Paths may be repo-relative in generated build
  * cache modules so renderer bundles do not expose local checkout locations.
  *
- * Every slot is required: prepare-brand.mjs fills missing manifest entries.
+ * prepare-brand.mjs fills missing platform icon entries.
  */
 export interface DesktopBrandAssets {
   /** Inline SVG markup, ready for innerHTML / dangerouslySetInnerHTML. */
   logoSvg: string;
+  /** Inline mask for the desktop loading mark. Falls back to the regular logo. */
+  loadingMaskSvg?: string;
   /** Path to the cached SVG file inside `.cache/brand/<id>/`. */
   logoSvgPath: string;
   /** Path to the master raster icon under `.cache/brand/<id>/electron-resources/`. */

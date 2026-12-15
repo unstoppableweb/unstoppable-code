@@ -7,7 +7,8 @@ import {
   type CanopyLaunchDetails,
 } from '@canopy/core-client/node';
 import type { CanopyErrorKind } from '@canopy/protocol/canopy-core';
-import { getLinuxDaemonStartDiagnostics } from './electron-daemon-host';
+import { getDaemonStartDiagnostics } from './electron-daemon-host';
+import { noteSecurityPolicyBlock } from './security-policy-block';
 import { w5FailureDiagnostics } from '@canopy/core-runtime/node/w5/error-diagnostics';
 import { W5AuthorityUnreachableError } from '@canopy/core-runtime/node/w5/file-store';
 import type {
@@ -77,7 +78,7 @@ function handoffLaunchFacts(
   },
 ): BackgroundServiceLaunchFacts {
   const { stage, refusal, errno, exitCode, signal, nativeStage } = launch;
-  const { operation, privacy, portKind } = launch;
+  const { operation, privacy, portKind, win32Error } = launch;
   return {
     ...(stage && { stage }),
     errorKind: launch.errorKind,
@@ -86,7 +87,10 @@ function handoffLaunchFacts(
     ...(exitCode !== undefined && { exitCode }),
     ...(signal && { signal }),
     ...(nativeStage && { nativeStage }),
-    ...(operation && { operation }),
+    ...(win32Error !== undefined && { win32Error }),
+    // The notice's Remote Control contract has no pre-spawn step; that fact
+    // stays in main.log and background-service.log (CAN-10181).
+    ...(operation && operation !== 'pre_spawn' && { operation }),
     ...(privacy && { privacy }),
     ...(portKind && { portKind }),
   };
@@ -212,19 +216,28 @@ export function startW5FlipHandoff(input: W5FlipHandoffInput): Promise<void> {
           };
           noteElectronW5Handoff(
             'degraded',
-            // A restart alone can't help while another account can reach the folder.
+            // A restart alone can't help while another account can reach
+            // the folder, or while a security policy blocks the service.
             canopyPathSharedWithAnotherAccount(launchError)
               ? 'data_folder_shared'
-              : handoffFailureCode(failure.reason),
+              : noteSecurityPolicyBlock(launchError)
+                ? 'security_policy_blocked'
+                : handoffFailureCode(failure.reason),
             handoffLaunchFacts(launch),
           );
-          const facts = getLinuxDaemonStartDiagnostics()?.handoff(launch);
+          const facts = getDaemonStartDiagnostics()?.handoff(launch);
           logMainProcessWarn(
             'W5 startup handoff failed; workspace records are read-only',
             {
               reason: failure.reason,
               detail: failure.detail,
               ...w5FailureDiagnostics(failure),
+              // Closed values: why the record guard gave up, which a
+              // cause-less refusal otherwise hides (CAN-10181).
+              ...(failure.underlying instanceof W5AuthorityUnreachableError && {
+                unreachable: failure.underlying.reason,
+                unreachableCertainty: failure.underlying.certainty,
+              }),
               ...launch,
               ...facts,
             },

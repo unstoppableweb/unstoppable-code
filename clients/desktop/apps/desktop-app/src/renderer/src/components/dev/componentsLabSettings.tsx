@@ -461,8 +461,8 @@ function agentGroups(
     },
     {
       id: 'automations',
-      label: 'Automations',
-      description: 'Create and run automations.',
+      label: 'Workflows',
+      description: 'Create and run workflows.',
       level: 'off',
       levels: ['off'],
       unavailableReason: 'Not available yet.',

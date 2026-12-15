@@ -50,6 +50,8 @@ export const DAEMON_ROUTE_REASONS = {
     ...FALLBACK_REASONS,
     'environment',
     'host_actions',
+    // A Remote Control start stays in process (CAN-8398 residual, CAN-9910 P1).
+    'remote_control',
     // DaemonPipelineIneligibleReason, which the route passes as typed.
     'initiation',
     'scope',
@@ -60,6 +62,8 @@ export const DAEMON_ROUTE_REASONS = {
     'limits',
     'roots',
     'terminal_mode',
+    // A run Bots started with no owner to answer its steps (CAN-10162 R5).
+    'bot_mode',
     'model_step',
     'host_step',
     'child_pipeline',
@@ -114,6 +118,9 @@ export const DAEMON_ROUTE_REASONS = {
     'unavailable',
     'not_dispatched',
   ],
+  // CAN-7524: an older daemon after an update serves no definitions, so a
+  // call waits for the one that replaces it, and never runs in process.
+  pipeline_definitions: ['served', 'not_capable', 'not_capable_expired'],
 } as const;
 
 export type DaemonRouteFamily = keyof typeof DAEMON_ROUTE_REASONS;

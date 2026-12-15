@@ -290,3 +290,18 @@ export function companionServedHarnesses(
         served.add(harness);
   return served;
 }
+
+/**
+ * Why an Add can't bring a harness its native copy (CAN-9849): the harness
+ * isn't set up on this host. Claude and Codex need a sign-in (or credits);
+ * the others are connected. Fixed copy from the harness only. `name` is the
+ * harness's display name, as its Works with row reads it.
+ */
+export function harnessSetUpReason(
+  harness: HarnessCompatibilityHarness,
+  name: string,
+): string {
+  return harness === 'claude' || harness === 'codex'
+    ? `Sign in to ${name} to add its version.`
+    : `Connect ${name} to add its version.`;
+}

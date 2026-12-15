@@ -80,9 +80,10 @@ export interface SidebarChrome {
   readonly activeNavKey?: SidebarRoutedNavKey;
   /**
    * Returns the section behind `activeNavKey` to its root when its current
-   * row is clicked, beyond what routing to the row's href resets.
+   * row is clicked, beyond what routing to the row's href resets. `attention`
+   * is whether the row's dot showed.
    */
-  readonly onReturnToRoot?: () => void;
+  readonly onReturnToRoot?: (attention: boolean) => void;
 }
 
 export const DEFAULT_SIDEBAR_CHROME: SidebarChrome = {

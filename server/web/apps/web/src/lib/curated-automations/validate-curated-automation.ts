@@ -23,7 +23,7 @@ import { prisma } from '@/lib/prisma';
 
 export class CuratedAutomationValidationError extends Error {
   constructor(public readonly issues: AutomationCatalogIssue[]) {
-    super(issues[0]?.message ?? 'Curated automation validation failed');
+    super(issues[0]?.message ?? 'Curated workflow validation failed');
     this.name = 'CuratedAutomationValidationError';
   }
 }
@@ -73,7 +73,7 @@ function rejectRepoRootedReferences(action: SharedAutomationAction): void {
     fail(
       `automation.action.promptReferences.${String(index)}.root`,
       'repo_root_not_portable',
-      'Curated automations cannot contain repository-rooted file references',
+      'Curated workflows cannot contain repository-rooted file references',
     );
   }
 }
@@ -96,7 +96,7 @@ function rejectNonCuratablePipelineDependencies(
     fail(
       `automation.action.pipelineDependencies.${String(index)}.pipeline.source`,
       'non_curatable_pipeline_reference',
-      'Curated automations cannot depend on packaged or shared pipelines',
+      'Curated schedules cannot depend on packaged or shared pipelines',
     );
   }
 }
@@ -110,21 +110,21 @@ function validatePackagePin(
     fail(
       'packageDigest',
       'unexpected_package',
-      'A package requires a digest in the Automation document',
+      'A package requires a digest in the workflow document',
     );
   }
   if (digest !== undefined && options.packageDigest === undefined) {
     fail(
       'automation.capabilityPackage.digest',
       'package_not_resolved',
-      'The Automation package digest must resolve to a catalog package',
+      'The workflow package digest must resolve to a catalog package',
     );
   }
   if (digest !== undefined && digest !== options.packageDigest) {
     fail(
       'packageDigest',
       'package_digest_mismatch',
-      'The package digest must match the Automation document',
+      'The package digest must match the workflow document',
     );
   }
 }
@@ -147,14 +147,14 @@ export async function validateCuratedAutomation(
     fail(
       'automation.trigger.kind',
       'one_time_not_curatable',
-      'Curated automations must use a recurring cron trigger',
+      'Curated workflows must use a recurring cron trigger',
     );
   }
   if (automation.runCondition !== undefined) {
     fail(
       'automation.runCondition',
       'run_condition_not_curatable',
-      'Curated automations cannot include a run-condition command',
+      'Curated workflows cannot include a run-condition command',
     );
   }
   rejectRepoRootedReferences(automation.action);
@@ -169,14 +169,14 @@ export async function validateCuratedAutomation(
       fail(
         'automation.action.pipeline.source',
         'non_curatable_pipeline_reference',
-        'Curated automations cannot use shared or unresolved pipeline references',
+        'Curated schedules cannot use shared or unresolved pipeline references',
       );
     }
     if (pipeline.source === 'packaged') {
       fail(
         'automation.action.pipeline.source',
         'non_curatable_pipeline_reference',
-        'Curated automations cannot use packaged pipeline references',
+        'Curated schedules cannot use packaged pipeline references',
       );
     }
     pipelineSource = pipeline.source;

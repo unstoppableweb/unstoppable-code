@@ -395,6 +395,16 @@ export async function authorizeSharedArtifactPoster(
   const read = await authorizeRead(viewer, artifactId);
   if (read === null) return null;
   const { row, access } = read;
+  const poster = await readLatestPoster(row);
+  if (poster === null) return null;
+  logPlatformRead(viewer, row, access, 'poster');
+  return { artifactId: row.externalId, publicOnly: access.publicOnly, poster };
+}
+
+/** The latest revision's stored poster, or null when it has none. */
+async function readLatestPoster(
+  row: ArtifactRow,
+): Promise<AuthorizedSharedArtifactContent['revision'] | null> {
   const revision = await prisma.sharedArtifactRevision.findUnique({
     where: {
       artifactId_revisionNumber: {
@@ -421,18 +431,43 @@ export async function authorizeSharedArtifactPoster(
     revision.posterMediaType === null
   )
     return null;
-  logPlatformRead(viewer, row, access, 'poster');
   return {
-    artifactId: row.externalId,
-    publicOnly: access.publicOnly,
-    poster: {
-      objectKey: revision.posterObjectKey,
-      encryptedDataKey: revision.posterEncryptedDataKey,
-      encryptionKeyVersion: revision.posterEncryptionKeyVersion,
-      byteLength: revision.posterByteLength,
-      sha256: revision.posterHash,
-      mediaType: revision.posterMediaType,
-    },
+    objectKey: revision.posterObjectKey,
+    encryptedDataKey: revision.posterEncryptedDataKey,
+    encryptionKeyVersion: revision.posterEncryptionKeyVersion,
+    byteLength: revision.posterByteLength,
+    sha256: revision.posterHash,
+    mediaType: revision.posterMediaType,
+  };
+}
+
+/** What a public artifact's link preview card is drawn from. */
+export interface SharedArtifactCardSource {
+  readonly artifact: SharedArtifact;
+  /**
+   * Reads the latest revision's stored poster (null when it has none). A
+   * separate step, so the card route can spend its per-artifact budget, and
+   * skip the query for a revision whose DTO names no PNG poster, first.
+   */
+  readonly readPoster: () => Promise<
+    AuthorizedSharedArtifactContent['revision'] | null
+  >;
+}
+
+/**
+ * The link preview card's read: always signed out (whatever the request
+ * carries, so a card never shows more than the public link does), with the
+ * poster read under the same authorization. Null when a signed-out reader
+ * can't read the artifact. Never a view.
+ */
+export async function readSharedArtifactCardSource(
+  artifactId: string,
+): Promise<SharedArtifactCardSource | null> {
+  const read = await authorizeRead(null, artifactId);
+  if (read === null) return null;
+  return {
+    artifact: artifactDto(read.row, read.access),
+    readPoster: () => readLatestPoster(read.row),
   };
 }
 

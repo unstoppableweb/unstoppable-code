@@ -248,7 +248,7 @@ APT repository and installs its trusted signing key. Update the app with the
 rest of your system using Ubuntu's Software Updater, or update only the app:
 
 ```sh
-sudo apt update && sudo apt install --only-upgrade unstoppable-code-desktop
+sudo -k && sudo -k apt update && sudo -k apt install --only-upgrade unstoppable-code-desktop
 ```
 
 After the package is upgraded while the app runs, select **Relaunch to finish**.
@@ -268,7 +268,9 @@ When a newer version is available, choose either option in **Settings**:
   Review and install the updates in Software Updater.
 - Use the APT command above to update only Unstoppable Code. Copy it, or select
   **Open in terminal** with a local project selected to have it typed for you.
-  Press Enter to run it, then type your password when sudo asks.
+  Press Enter to run it, then type your password each time sudo asks. It asks
+  twice: the `-k` options clear any password sudo saved for this terminal and
+  keep it from saving the one you type.
 
 If Software Updater is not installed, **Settings** shows only the APT option.
 The app never installs updates or requests administrator access.

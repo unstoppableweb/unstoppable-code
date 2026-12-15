@@ -62,6 +62,7 @@ import { workerTerminal } from '../terminal/worker-terminal';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
+import { claudeWorkerAuthRefusal } from './claude-terminal-auth';
 import {
   createApprovalSession,
   type ApprovalOutcome,
@@ -222,12 +223,6 @@ function pipelineAgentActionsExecutionId(
     request.projectId !== undefined
     ? request.pipelineExecutionId
     : undefined;
-}
-
-function getClaudeWorkerAuthRequiredMessage(error: string | null): string {
-  return error === 'Claude CLI is not installed.'
-    ? error
-    : 'Claude is not authenticated. Log in from Settings before using Claude Workers.';
 }
 
 interface RuntimeRecord {
@@ -464,9 +459,8 @@ export class DefaultClaudeWorkerSessionService {
         'claude-worker-retry',
         { forceRefresh: true },
       );
-      if (!authStatus.authenticated) {
-        throw new Error(getClaudeWorkerAuthRequiredMessage(authStatus.error));
-      }
+      const refusal = claudeWorkerAuthRefusal(authStatus);
+      if (refusal !== null) throw new Error(refusal);
     } finally {
       record.retryAuthRefreshInFlight = false;
     }
@@ -568,9 +562,8 @@ export class DefaultClaudeWorkerSessionService {
         forceRefresh: true,
       },
     );
-    if (!authStatus.authenticated) {
-      throw new Error(getClaudeWorkerAuthRequiredMessage(authStatus.error));
-    }
+    const refusal = claudeWorkerAuthRefusal(authStatus);
+    if (refusal !== null) throw new Error(refusal);
     const workerId = randomUUID();
     const projectId = request.projectId ?? DEFAULT_PROJECT_ID;
     const worktreeId = request.worktreeId ?? DEFAULT_WORKTREE_ID;
@@ -724,6 +717,8 @@ export class DefaultClaudeWorkerSessionService {
         projectId: record.card.projectId ?? DEFAULT_PROJECT_ID,
         worktreeId: record.card.worktreeId ?? DEFAULT_WORKTREE_ID,
         chatId: record.card.chatId ?? record.workerId,
+        // A worker (a pipeline step or a helper) is not a chat tab's turn.
+        chatTurn: false,
         toolSurface: 'claude-worker',
         // Workers run with bypassPermissions; restricted tool exposure is what
         // keeps non-mutating permission presets non-mutating, so the memory
@@ -781,6 +776,8 @@ export class DefaultClaudeWorkerSessionService {
         projectId: record.card.projectId ?? DEFAULT_PROJECT_ID,
         worktreeId: record.card.worktreeId ?? DEFAULT_WORKTREE_ID,
         chatId: record.card.chatId ?? record.workerId,
+        // A worker, as its route declares (CAN-10162 C4).
+        chatTurn: false,
         provider: 'claude',
         workspaceRoot: record.request.cwd,
         mode: record.request.approvalMode ?? 'ask',

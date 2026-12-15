@@ -3261,7 +3261,9 @@ export class CodexAppServerConnection {
 
   /** The environment the app-server is spawned with. */
   private spawnEnvironment(): NodeJS.ProcessEnv {
-    return this.options.environmentPolicy === 'restricted'
+    // A restricted or agent worker gets its profile's env and nothing else.
+    return this.options.environmentPolicy !== undefined &&
+      this.options.environmentPolicy !== 'inherit'
       ? // The allowlist carries no proxy variables, but Codex still
         // reads the system proxy, so loopback is bypassed here too.
         applyLoopbackProxyBypass(

@@ -38,7 +38,6 @@ export * from './McpRowHealth';
 export * from './ReadyStatusLine';
 export * from '../primitives/CopyDetailsButton';
 export * from './AutoRoutedModelPill';
-export * from './CapabilityPill';
 export * from './CapabilityTile';
 export * from './capability-tile-model';
 export * from './CanopyProxyErrorSummary';
@@ -68,6 +67,7 @@ export * from './UninstallConfirmDialog';
 export * from './InstalledItemStatusPicker';
 export * from './InstalledStatusFilterDropdown';
 export * from './InstalledItemStatusRow';
+export * from './InstalledItemRemovalScope';
 export * from './ActiveItemsSummary';
 export * from './ShareInstallDialog';
 export * from './ReleaseHighlightsDialog';
@@ -108,6 +108,7 @@ export * from './DataSharingOptInCta';
 export * from './OrgEnforcedConsentList';
 export * from './SidebarProjectsReturn';
 export * from '../primitives/Button';
+export * from './AuthProviderButton';
 export * from '../primitives/ListRow';
 export * from './StartingPointChip';
 export * from './ScrollToBottomButton';
@@ -168,6 +169,7 @@ export * from './SidebarAiCreditsMenuItem';
 export { isFreeOnlyAiCredits } from './aiCreditsLabel';
 export * from '../primitives/TextLink';
 export * from './PluginHarnessConnections';
+export * from './AccountRowDetails';
 export * from './PluginAccountConnection';
 export * from './PluginConfigurationButton';
 export * from '../primitives/Menu';
@@ -491,11 +493,8 @@ export {
 } from './ArchivedChatsList';
 export * from './ArchivedOverviewRow';
 export * from './ArchivedOverviewPage';
-export * from './SharedContainerAcceptSummary';
-export * from './SharedContainerInvitationDialog';
 export * from './SharedContainerOwnerDepartureNotices';
 export * from './SharedContainerOwnerDepartureFeedback';
-export * from './SharedContainerPastSharesList';
 export * from './ArchivedRowActionsMenu';
 export * from './ArchivedStateFilterDropdown';
 export * from '../icons/ArchivedStateIcon';
@@ -609,6 +608,7 @@ export {
   type BotIdentitySource,
   type BotCreatorMarkCopy,
   type BotCreatorMarkProps,
+  type BotAvatarGenerator,
 } from './bots';
 export * from './MediaEditOverlay';
 export * from './OrganizationFeedCard';

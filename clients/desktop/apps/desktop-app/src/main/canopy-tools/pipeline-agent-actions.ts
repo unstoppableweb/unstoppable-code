@@ -91,7 +91,7 @@ export function pipelineAgentActionRuntime(
   };
 }
 
-const SEARCH_ACTIONS_DESCRIPTION = `Find the ${BRAND.displayName} actions this workflow step may run. Only two are available here: posting a code review to a GitHub pull request as the GitHub App (pull_request.review.publish), and publishing new content to the shared artifact this workflow's automation keeps updated (shared_artifact.republish), which works only in a run of an automation set up to keep an artifact updated.`;
+const SEARCH_ACTIONS_DESCRIPTION = `Find the ${BRAND.displayName} actions this workflow step may run. Only two are available here: posting a code review to a GitHub pull request as the GitHub App (pull_request.review.publish), and publishing new content to the shared artifact this workflow's schedule keeps updated (shared_artifact.republish), which works only in a run of a schedule set up to keep an artifact updated.`;
 
 /**
  * The Codex host bounds each dynamic tool call's arguments at 32 KiB
@@ -104,7 +104,7 @@ const CODEX_ARGUMENT_LIMIT_NOTE =
 function dispatchActionDescription(
   provider: PipelineAgentActionProvider,
 ): string {
-  return `Post a code review to a GitHub pull request as the GitHub App, for this workflow step's project, or publish new content to the shared artifact this workflow's automation keeps updated. Only pull_request.review.publish and shared_artifact.republish are available here; every other action is refused. Call ${CANOPY_INJECTED_TOOL_REGISTRY.search_actions.displayName} first for the payload's rules. A failed review whose reason is outcome_unknown may already have posted: never post the same review again another way.${provider === 'codex' ? CODEX_ARGUMENT_LIMIT_NOTE : ''}`;
+  return `Post a code review to a GitHub pull request as the GitHub App, for this workflow step's project, or publish new content to the shared artifact this workflow's schedule keeps updated. Only pull_request.review.publish and shared_artifact.republish are available here; every other action is refused. Call ${CANOPY_INJECTED_TOOL_REGISTRY.search_actions.displayName} first for the payload's rules. A failed review whose reason is outcome_unknown may already have posted: never post the same review again another way.${provider === 'codex' ? CODEX_ARGUMENT_LIMIT_NOTE : ''}`;
 }
 
 const SEARCH_ACTIONS_SCHEMA: JsonValue = {

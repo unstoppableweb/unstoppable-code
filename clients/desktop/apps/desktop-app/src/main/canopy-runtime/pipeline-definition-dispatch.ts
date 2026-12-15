@@ -1,6 +1,11 @@
+import {
+  CANOPY_DAEMON_LEASED_PRINCIPAL_ID,
+  CANOPY_DAEMON_OWNER_PRINCIPAL_ID,
+} from '@canopy/protocol/canopy-core';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  CANOPY_CONNECTION_DEFAULTS,
   CanopyClientError,
   deliverCanopy,
   toCanopyClientError,
@@ -23,6 +28,7 @@ import {
   PIPELINE_DEFINITION_IMPORT_GRANTS,
   PIPELINE_DEFINITION_LIST_MAX_LIMIT,
   PIPELINE_GRANTS,
+  PipelineDefinitionImportPreparedSchema,
   type CanopyCallerDescriptor,
   type CanopyWorkspaceScope,
   type PipelineDefinition,
@@ -31,6 +37,7 @@ import {
   type PipelineDefinitionDuplicateParams,
   type PipelineDefinitionDuplicateResult,
   type PipelineDefinitionImportParams,
+  type PipelineDefinitionImportPrepared,
   type PipelineDefinitionImportResult,
   type PipelineDefinitionListParams,
   type PipelineDefinitionRemoteClearParams,
@@ -57,11 +64,25 @@ import {
   listStoredPipelines,
   type StoredPipelineInfo,
 } from '@canopy/execution-engine/pipelines/store-read';
+import {
+  removeStoredPipeline,
+  removeUnlistedStoredPipelineDocument,
+  saveStoredPipeline,
+  type StoredPipelineWriteResult,
+  writeStoredPipeline,
+} from '@canopy/execution-engine/pipelines/store';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
 import {
+  routedRemoteImports,
+  type RoutedRemoteImport,
+} from '../pipelines/installed-definition-writes';
+import {
   pendingDefinitionMarkHeldByOther,
+  registerJournalUndoWrite,
+  registerRecoveryWrite,
+  registerOwnerlessDefinitionWrite,
   registerPendingDefinitionOwner,
   settlePendingDefinitionMark,
   type PendingDefinitionOwner,
@@ -88,13 +109,17 @@ import {
   recoverInterruptedPipelineInstalls,
   resumeCommittedImportIntent,
   settleLiveCommittedImportIntent,
+  whenPipelineInstallsRecovered,
 } from '../pipelines/pipeline-install-intents';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type {
   WorkflowProvenanceAuthor,
   WorkflowProvenanceLog,
 } from '@canopy/protocol/pipelines';
-import { withPipelineEnablementCommit } from '../pipelines/pipeline-enablement-commit';
+import {
+  adoptRoutedPipelineEnablement,
+  withPipelineEnablementCommit,
+} from '../pipelines/pipeline-enablement-commit';
 import {
   withPipelinePresentation,
   type PipelinePresentation,
@@ -164,6 +189,14 @@ export type PipelineDefinitionWriteOperation =
   | 'remoteSet'
   | 'remoteClear';
 
+/** Allow the old daemon its 30 s idle grace and time to start its replacement. */
+export const DAEMON_DEFINITION_CAPABLE_WAIT_MS = 35_000;
+
+export interface DefinitionInstructionOptions extends CanopyClientInstructionOptions {
+  /** Called synchronously at the instruction, after all admission checks. */
+  readonly markDispatched?: () => void;
+}
+
 /**
  * The daemon route for main's definition writes. `serves` is the routing
  * decision alone, read at each call: a session that is down still answers
@@ -185,40 +218,54 @@ export interface PipelineDefinitionWriteRoute {
    * routed write's owner is registered under the key the daemon derives.
    */
   readonly clientInstanceId: string;
+  /**
+   * The client instance the import is sent as, where it rides another
+   * connection than the route's (CAN-7524); else `clientInstanceId`.
+   */
+  readonly importClientInstanceId?: string;
   upsert(
     params: PipelineDefinitionUpsertParams,
-    options?: CanopyClientInstructionOptions,
+    options?: DefinitionInstructionOptions,
   ): Promise<PipelineDefinitionUpsertResult>;
   delete(
     params: PipelineDefinitionDeleteParams,
-    options?: CanopyClientInstructionOptions,
+    options?: DefinitionInstructionOptions,
   ): Promise<PipelineDefinitionDeleteResult>;
   duplicate(
     params: PipelineDefinitionDuplicateParams,
-    options?: CanopyClientInstructionOptions,
+    options?: DefinitionInstructionOptions,
   ): Promise<PipelineDefinitionDuplicateResult>;
   setEnabled(
     params: PipelineDefinitionSetEnabledParams,
-    options?: CanopyClientInstructionOptions,
+    options?: DefinitionInstructionOptions,
   ): Promise<PipelineDefinitionSetEnabledResult>;
   import(
     params: PipelineDefinitionImportParams,
-    options?: CanopyClientInstructionOptions,
+    options?: DefinitionInstructionOptions,
   ): Promise<PipelineDefinitionImportResult>;
+  /**
+   * Resolves once the daemon accepts an import the app prepared (CAN-7524);
+   * throws typed, before the app reads or stages anything, when it doesn't.
+   * Absent, the route takes no prepared import.
+   */
+  preparedImports?(signal?: AbortSignal): Promise<void>;
   /** A route that serves `remoteSet` sends it here. */
   remoteSet?(
     params: PipelineDefinitionRemoteSetParams,
-    options?: CanopyClientInstructionOptions,
+    options?: DefinitionInstructionOptions,
   ): Promise<PipelineDefinitionRemoteSetResult>;
   /** A route that serves `remoteClear` sends it here. */
   remoteClear?(
     params: PipelineDefinitionRemoteClearParams,
-    options?: CanopyClientInstructionOptions,
+    options?: DefinitionInstructionOptions,
   ): Promise<PipelineDefinitionRemoteClearResult>;
 }
 
 let definitionWriteRoute: (() => PipelineDefinitionWriteRoute | null) | null =
   null;
+let defaultDefinitionWriteRoute:
+  | (() => PipelineDefinitionWriteRoute | null)
+  | null = null;
 
 /**
  * What a write with a marker tells its route: whether it creates a
@@ -229,6 +276,51 @@ interface MarkedDefinitionWrite<Result> {
   readonly isNew: boolean;
   readonly definitionId?: string;
   readonly saved: (result: Result) => PipelineDefinition;
+}
+
+/**
+ * The replay key a desktop definition write's receipt is kept under
+ * (CAN-9910). A write main routes commits on its route's leased session,
+ * as main's principal, so the daemon keys the receipt by that session's
+ * client instance rather than the caller's; a write that stays in process
+ * keeps the caller's own key. Recovery looks a receipt up by this key.
+ */
+export function desktopDefinitionReplayKey(
+  operation: PipelineDefinitionWriteOperation,
+  idempotencyKey: string,
+  caller: CanopyCallerDescriptor = PIPELINE_DEFINITION_DESKTOP_CALLER,
+): string {
+  const route =
+    (definitionWriteRoute ?? defaultDefinitionWriteRoute)?.() ?? null;
+  if (!route?.serves(operation))
+    return pipelineDefinitionReplayKey(caller, idempotencyKey);
+  // The daemon names the caller itself: an import rides the owner session,
+  // every other write main's leased definitions session.
+  return pipelineDefinitionReplayKey(
+    operation === 'import'
+      ? {
+          principalId: CANOPY_DAEMON_OWNER_PRINCIPAL_ID,
+          clientInstanceId:
+            route.importClientInstanceId ?? route.clientInstanceId,
+        }
+      : {
+          principalId: CANOPY_DAEMON_LEASED_PRINCIPAL_ID,
+          clientInstanceId: route.clientInstanceId,
+        },
+    idempotencyKey,
+  );
+}
+
+/**
+ * Registers the desktop runtime's default daemon route provider (CAN-9910).
+ * An explicit `setPipelineDefinitionRouteProvider` override (e.g., tests)
+ * takes precedence over the default without throwing on repeated runtime
+ * construction.
+ */
+export function setDefaultPipelineDefinitionRouteProvider(
+  provider: (() => PipelineDefinitionWriteRoute | null) | null,
+): void {
+  defaultDefinitionWriteRoute = provider;
 }
 
 /**
@@ -262,7 +354,7 @@ async function sendDefinitionWrite<Result>(
   inProcess: () => Promise<Result>,
   routed: (
     route: PipelineDefinitionWriteRoute,
-    options: CanopyClientInstructionOptions,
+    options: DefinitionInstructionOptions,
   ) => Promise<Result>,
   {
     marker,
@@ -273,7 +365,8 @@ async function sendDefinitionWrite<Result>(
   } = {},
   write?: MarkedDefinitionWrite<Result>,
 ): Promise<Result> {
-  const route = definitionWriteRoute?.() ?? null;
+  const route =
+    (definitionWriteRoute ?? defaultDefinitionWriteRoute)?.() ?? null;
   // A marker's write is sent only to a daemon that raises its owner effect
   // before the commit; any other served one is refused below.
   if (
@@ -312,6 +405,99 @@ async function sendDefinitionWrite<Result>(
   return sendRoutedDefinitionWrite(route, idempotencyKey, routed, { pending });
 }
 
+export function assertInterfaceDelete(
+  params: PipelineDefinitionDeleteParams,
+): void {
+  if (params.unlisted !== undefined)
+    throw new CanopyOperationError({
+      kind: 'permission_denied',
+      message: 'Only recovery may remove an unlisted workflow.',
+      retry: { kind: 'never' },
+    });
+}
+
+/**
+ * A definition write main's own dispatcher runs for an interface, such as
+ * the renderer relay or Remote Control: on a route that serves it, the
+ * routed send main's IPC writes use, under the caller's key, so it commits
+ * on the daemon; with no route, the dispatcher's in-process handler. An
+ * agent's write, or one with no key, stays in process: the route sends as
+ * main and would lose its author (CAN-7524).
+ */
+export function sendDispatcherDefinitionWrite<Result>(
+  operation: PipelineDefinitionWriteOperation,
+  caller: CanopyCallerDescriptor,
+  idempotencyKey: string | undefined,
+  inProcess: () => Promise<Result>,
+  routed: (
+    route: PipelineDefinitionWriteRoute,
+    options: DefinitionInstructionOptions,
+  ) => Promise<Result>,
+): Promise<Result> {
+  if (caller.interfaceKind === 'mcp' || !idempotencyKey) return inProcess();
+  // Main's dispatcher passes on only operation errors, so the daemon's typed
+  // answer keeps its payload rather than failing as an untyped one.
+  return sendDefinitionWrite(
+    operation,
+    idempotencyKey,
+    inProcess,
+    (route, options) =>
+      routed(
+        operation === 'delete'
+          ? {
+              ...route,
+              delete: async (params, opts) => {
+                assertInterfaceDelete(params);
+                return route.delete(params, opts);
+              },
+            }
+          : route,
+        options,
+      ),
+  ).catch((error: unknown) => {
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
+  });
+}
+
+/**
+ * A definition write main's runtime runs for an interface, such as the
+ * renderer relay or Remote Control, once the daemon owns the definitions
+ * (CAN-9910): sent on main's write route under the call's key and
+ * registered, as main's own writes are, as a write with no owner to record,
+ * so the owner answers the effect the daemon marks it with rather than
+ * refusing it. A route that doesn't serve it refuses, typed, and nothing is
+ * sent; nothing runs in process.
+ */
+export async function sendRuntimeDefinitionWrite<Result>(
+  route: PipelineDefinitionWriteRoute | null,
+  operation: PipelineDefinitionWriteOperation,
+  idempotencyKey: string,
+  routed: (
+    route: PipelineDefinitionWriteRoute,
+    options: DefinitionInstructionOptions,
+  ) => Promise<Result>,
+  delivery: DefinitionInstructionOptions,
+): Promise<Result> {
+  if (!route?.serves(operation))
+    throw pipelineDefinitionError(
+      'core.pipeline.sourceUnavailable',
+      'The background service cannot change workflows yet.',
+    );
+  if (!routeImplements(route, operation)) throw unservedRouteWrite();
+  try {
+    return await sendRoutedDefinitionWrite(route, idempotencyKey, routed, {
+      pending: undefined,
+      delivery,
+    });
+  } catch (error) {
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
+  }
+}
+
 /** Whether a route that serves a write has the method that sends it. */
 function routeImplements(
   route: PipelineDefinitionWriteRoute,
@@ -337,11 +523,13 @@ async function sendRoutedDefinitionWrite<Result>(
   idempotencyKey: string,
   routed: (
     route: PipelineDefinitionWriteRoute,
-    options: CanopyClientInstructionOptions,
+    options: DefinitionInstructionOptions,
   ) => Promise<Result>,
   {
     pending,
     marked,
+    delivery,
+    sentAs = route.clientInstanceId,
   }: {
     pending: PendingDefinitionOwner | undefined;
     marked?: {
@@ -349,19 +537,28 @@ async function sendRoutedDefinitionWrite<Result>(
       readonly write: MarkedDefinitionWrite<Result>;
       readonly previousName: string | undefined;
     };
+    /** The client instance the write is sent as: the daemon keys its owner by it. */
+    sentAs?: string;
+    delivery?: DefinitionInstructionOptions;
   },
 ): Promise<Result> {
   // A routed create's id is the daemon's, so its owner is recorded before
   // the commit from what is registered here (CAN-7507). The caller still
   // records it once the write answers.
-  const ownerKey = pipelineDefinitionOwnerKey(
-    route.clientInstanceId,
-    idempotencyKey,
-  );
-  const release = pending && registerPendingDefinitionOwner(ownerKey, pending);
+  const ownerKey = pipelineDefinitionOwnerKey(sentAs, idempotencyKey);
+  // A write with no owner to record is registered as such (CAN-7524), so its
+  // marked effect is answered rather than refused.
+  const release = pending
+    ? registerPendingDefinitionOwner(ownerKey, pending)
+    : registerOwnerlessDefinitionWrite(ownerKey);
   let result: Result;
   try {
-    result = await deliverDefinitionWrite(route, idempotencyKey, routed);
+    result = await deliverDefinitionWrite(
+      route,
+      idempotencyKey,
+      routed,
+      delivery,
+    );
   } catch (error) {
     const unknown = error instanceof CanopyOutcomeUnknownError;
     const cleared = settlePendingDefinitionMark(
@@ -501,35 +698,97 @@ async function deliverDefinitionWrite<Result>(
   idempotencyKey: string,
   routed: (
     route: PipelineDefinitionWriteRoute,
-    options: CanopyClientInstructionOptions,
+    options: DefinitionInstructionOptions,
   ) => Promise<Result>,
+  delivery?: DefinitionInstructionOptions,
 ): Promise<Result> {
+  const deadlineAt = delivery?.metadata?.deadlineAt;
+  const budget =
+    DAEMON_DEFINITION_CAPABLE_WAIT_MS +
+    CANOPY_CONNECTION_DEFAULTS.deliveryTimeoutMs;
+  const timeoutMs = deadlineAt
+    ? Math.min(budget, Date.parse(deadlineAt) - Date.now())
+    : budget;
+  if (!(timeoutMs > 0))
+    throw new CanopyClientError({
+      kind: 'deadline_exceeded',
+      message: 'Workflow write expired.',
+      retry: { kind: 'never' },
+    });
+  // `uncertain`: an earlier attempt may have landed. `inFlight`: the
+  // current attempt's instruction went out. `mayHaveSent`: some attempt's
+  // instruction went out, or failed unmarked, so may have; it outlives the
+  // attempt (CAN-9910). Only then does an answer asking for the same key,
+  // the delivery's own expiry inheriting an earlier retry included, read
+  // unknown: attempts that each failed before the send, as their route
+  // marked it, or were still waiting to send, leave the typed failure.
   let uncertain = false;
   let inFlight = false;
+  let mayHaveSent = false;
   return deliverCanopy(
     async ({ signal }) => {
-      inFlight = true;
+      inFlight = false;
       try {
         return await routed(route, {
-          metadata: { idempotencyKey },
+          metadata: { idempotencyKey, ...(deadlineAt && { deadlineAt }) },
           signal,
+          markDispatched: () => {
+            inFlight = true;
+            mayHaveSent = true;
+            delivery?.markDispatched?.();
+          },
         });
       } catch (error) {
-        if (isUnknownKeyedWriteOutcome(toCanopyClientError(error).payload))
+        const failure = toCanopyClientError(error).payload;
+        if (!inFlight && isDefinitionNotSent(error)) throw error;
+        mayHaveSent = true;
+        // A cancel after the send is never the daemon's refusal: the session
+        // fence answers it in place of whatever the daemon said once the
+        // session closes (electron-daemon-connection.ts), and a daemon's own
+        // cancel may follow its commit. So it stays unknown. A session already
+        // closed at the send is refused before dispatch is marked
+        // (`definitionSendOptions`), so the fence's zero-send refusal reads
+        // as not sent above.
+        if (
+          isUnknownKeyedWriteOutcome(failure) ||
+          (inFlight && failure.kind === 'cancelled')
+        )
           uncertain = true;
         else if (!signal.aborted) inFlight = false;
         throw error;
       }
     },
-    { replay: 'same_idempotency_key' },
+    { replay: 'same_idempotency_key', signal: delivery?.signal, timeoutMs },
   ).catch((error: unknown) => {
     throw uncertain ||
       inFlight ||
-      (error instanceof CanopyClientError &&
+      (mayHaveSent &&
+        error instanceof CanopyClientError &&
         isUnknownKeyedWriteOutcome(error.payload))
       ? new CanopyOutcomeUnknownError()
       : error;
   });
+}
+
+/**
+ * Whether a route marked a write's failure as raised before its instruction
+ * went out (`markDefinitionNotSent` in daemon-pipeline-definition-import.ts,
+ * the same registered symbol). An unmarked failure may follow a send.
+ */
+function isDefinitionNotSent(error: unknown): boolean {
+  return (
+    ((typeof error === 'object' && error !== null) ||
+      typeof error === 'function') &&
+    Reflect.get(error, Symbol.for('canopy.definition.notSent')) === true
+  );
+}
+
+/** A value as JSON carries it: undefined keys dropped, nothing else changed. */
+function asWireJson(value: unknown): unknown {
+  const text = JSON.stringify(value);
+  if (text === undefined) return undefined;
+  const parsed: unknown = JSON.parse(text);
+  return parsed;
 }
 
 export interface RequiredUserPipelineMarker {
@@ -569,7 +828,8 @@ function failedDefinitionWrite(
       };
   }
   if (
-    error instanceof CanopyOperationError &&
+    (error instanceof CanopyOperationError ||
+      error instanceof CanopyClientError) &&
     (error.payload.code === 'core.pipeline.revisionConflict' ||
       error.payload.code === 'core.pipeline.definitionNotFound')
   )
@@ -718,7 +978,11 @@ export async function saveUserPipeline(
   const upsertBoundary: PipelineUpsertBoundaryContext | undefined =
     hasKeyedUpsertBoundary
       ? {
-          callerKey: pipelineDefinitionReplayKey(caller, idempotencyKey),
+          callerKey: desktopDefinitionReplayKey(
+            'upsert',
+            idempotencyKey,
+            caller,
+          ),
           idempotencyKey,
           requestFingerprint: pipelineDefinitionRequestFingerprint(params),
           ...(write.draftKey === undefined ? {} : { draftKey: write.draftKey }),
@@ -839,10 +1103,117 @@ export interface RemotePipelineImport {
 }
 
 /**
+ * An install's definition write. With no route it is the store's own save.
+ * On a route, it is the routed import this install runs under, carrying the
+ * document in `prepared`: a create under the id the install noted, or, with
+ * no such id, a replacement of `input.id`. Outside an import, a create under the id the
+ * install's records hold, such as a container's, is a keyed upsert of that
+ * id; anything else is refused, typed, and nothing is sent.
+ */
+export async function writeInstalledDefinition(
+  input: Parameters<typeof saveStoredPipeline>[0] & {
+    expectedRevision?: number;
+  },
+  trustedCreate?: { id: string },
+): Promise<ReturnType<typeof saveStoredPipeline>> {
+  const route =
+    (definitionWriteRoute ?? defaultDefinitionWriteRoute)?.() ?? null;
+  if (!route?.serves('import')) return saveStoredPipeline(input, trustedCreate);
+  const routed = routedRemoteImports.getStore();
+  if (
+    !routed &&
+    trustedCreate &&
+    input.id === undefined &&
+    route.serves('upsert')
+  ) {
+    const saved = await saveUserPipeline({
+      ...input,
+      createId: trustedCreate.id,
+    });
+    return saved.success && saved.data
+      ? { success: true, data: saved.data }
+      : {
+          success: false,
+          error: saved.error ?? 'Failed to save the workflow',
+        };
+  }
+  if (
+    !routed ||
+    routed.remoteVersion === undefined ||
+    input.rawContent === undefined
+  )
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.sourceUnavailable',
+      'This workflow can only be installed through its import.',
+    );
+  // A trusted create is a create even when the install also names its id,
+  // as the store's own save reads it.
+  const replaces = trustedCreate ? null : (input.id ?? null);
+  // Checked as the wire carries it: a key whose value is undefined is not
+  // sent, so it must not refuse the install either.
+  const manifest =
+    routed.packageManifest === undefined
+      ? undefined
+      : PipelineDefinitionImportPreparedSchema.shape.packageManifest.safeParse(
+          asWireJson(routed.packageManifest),
+        );
+  if (manifest && !manifest.success)
+    throw new PipelineDefinitionSourceError(
+      'core.pipeline.definitionInvalid',
+      `The workflow package could not be installed: ${
+        manifest.error.issues[0]?.message ?? 'its manifest is not valid'
+      }.`,
+    );
+  const prepared: PipelineDefinitionImportPrepared = {
+    document: {
+      name: input.name,
+      description: input.description,
+      icon: input.icon,
+      format: 'yaml',
+      text: input.rawContent,
+    },
+    remoteVersion: routed.remoteVersion,
+    installTarget: replaces === null ? (routed.installTarget ?? null) : null,
+    ...(replaces !== null && { expectedRevision: input.expectedRevision }),
+    ...(replaces === null && trustedCreate && { createId: trustedCreate.id }),
+    ...(manifest?.data !== undefined && { packageManifest: manifest.data }),
+    ...(input.curatedOrigin && { curatedOrigin: input.curatedOrigin }),
+  };
+  const params: PipelineDefinitionImportParams = {
+    ...routed.params,
+    ...(routed.params.nameOverride != null && { nameOverride: input.name }),
+    ...(replaces === null ? {} : { definitionId: replaces }),
+    prepared,
+  };
+  const idempotencyKey = params._meta.idempotencyKey;
+  const pending =
+    typeof routed.owner === 'function' ? await routed.owner() : routed.owner;
+  const { definition, receiptStored } = await sendRoutedDefinitionWrite(
+    routed.route,
+    idempotencyKey,
+    (served, options) => served.import(params, options),
+    {
+      pending,
+      delivery: routed.delivery,
+      sentAs:
+        routed.route.importClientInstanceId ?? routed.route.clientInstanceId,
+    },
+  );
+  routed.receiptStored = receiptStored;
+  return {
+    success: true,
+    data: savedPipelineInfo(definition, input.content),
+  };
+}
+
+/**
  * Installs a curated or shared definition as a user pipeline through core,
  * which reads and validates the remote itself, and answers with the store's
- * legacy row. A daemon route that serves imports takes it, keyed like the
- * other writes. Throws core's typed error for the caller to word.
+ * legacy row. Where a daemon owns the definitions, main still reads and
+ * prepares the remote, since only main can, and the install's definition
+ * write is the routed import ({@link writeInstalledDefinition}); a daemon
+ * that can't take a prepared import refuses it, typed, before anything is
+ * read or staged. Throws core's typed error for the caller to word.
  */
 export async function importRemotePipeline(
   input: RemotePipelineImport,
@@ -891,34 +1262,52 @@ export async function importRemotePipeline(
             : {}),
         }
       : undefined;
-  const executeImport = (): Promise<PipelineDefinitionImportResult> =>
-    sendDefinitionWrite(
-      'import',
-      idempotencyKey,
-      () => {
-        const dispatch = (): Promise<PipelineDefinitionImportResult> =>
-          getDesktopCanopyRuntime().instruction(
-            'core.pipeline.definition.import',
-            params,
-            { caller, metadata: { idempotencyKey } },
-          );
-        return importBoundary
-          ? withPipelineImportBoundaryContext(importBoundary, dispatch)
-          : dispatch();
-      },
-      (route, options) => route.import(params, options),
-      { owner: input.owner },
-    );
+  const importInProcess = (): Promise<PipelineDefinitionImportResult> => {
+    const dispatch = (): Promise<PipelineDefinitionImportResult> =>
+      getDesktopCanopyRuntime().instruction(
+        'core.pipeline.definition.import',
+        params,
+        { caller, metadata: { idempotencyKey } },
+      );
+    return importBoundary
+      ? withPipelineImportBoundaryContext(importBoundary, dispatch)
+      : dispatch();
+  };
+  const route =
+    (definitionWriteRoute ?? defaultDefinitionWriteRoute)?.() ?? null;
+  const routed = route?.serves('import') === true;
+  let durable = false;
+  const executeImport = async (): Promise<PipelineDefinitionImportResult> => {
+    if (route && routed) {
+      if (!route.preparedImports)
+        throw new PipelineDefinitionSourceError(
+          'core.pipeline.sourceUnavailable',
+          'The background service cannot install workflows yet.',
+        );
+      // As main's own import admission does: nothing is sent while main is
+      // still recovering the installs an exit interrupted.
+      await whenPipelineInstallsRecovered();
+      await route.preparedImports();
+      const install: RoutedRemoteImport = { route, params, owner: input.owner };
+      const result = await routedRemoteImports.run(install, importInProcess);
+      durable = install.receiptStored === true;
+      return result;
+    }
+    return importInProcess();
+  };
   const { definition } = await (input.definitionId !== undefined
     ? withPipelineScheduleGuard(input.definitionId, executeImport)
     : executeImport());
   if (importBoundary?.committedIntentId !== undefined) {
-    const receiptStored =
-      importBoundary.receipt !== undefined &&
-      getDesktopCanopyRuntime().pipelineDefinitionReplays.isReceiptStored(
-        'core.pipeline.definition.import',
-        importBoundary.receipt.callerKey,
-      );
+    // A successful write can have an in-memory receipt only. Keep the
+    // journal until its writer confirms the receipt reached disk.
+    const receiptStored = routed
+      ? durable
+      : importBoundary.receipt !== undefined &&
+        getDesktopCanopyRuntime().pipelineDefinitionReplays.isReceiptStored(
+          'core.pipeline.definition.import',
+          importBoundary.receipt.callerKey,
+        );
     if (receiptStored) {
       await settleLiveCommittedImportIntent(
         importBoundary.committedIntentId,
@@ -996,7 +1385,7 @@ export async function deleteUserPipeline(
  * A write a route says it serves but has no method for. It's refused before
  * anything is sent, so it's a definite refusal, never an unknown outcome.
  */
-function unservedRouteWrite(): CanopyOperationError {
+export function unservedRouteWrite(): CanopyOperationError {
   return pipelineDefinitionError(
     'core.pipeline.sourceUnavailable',
     'This host cannot record share links.',
@@ -1251,7 +1640,15 @@ export async function setPipelineDefinitionEnabled(
           params,
           { caller, metadata: { idempotencyKey } },
         ),
-      (route, options) => route.setEnabled(params, options),
+      async (route, options) => {
+        const result = await route.setEnabled(params, options);
+        // The app recorded the enabled state as the daemon's effect, on its
+        // own request; this call answers with what that committed.
+        adoptRoutedPipelineEnablement(
+          pipelineDefinitionOwnerKey(route.clientInstanceId, idempotencyKey),
+        );
+        return result;
+      },
     );
   });
 }
@@ -1426,4 +1823,275 @@ export function pipelineSourceFailure(error: unknown): unknown {
   if (cause instanceof PipelineDefinitionSourceError)
     return cause.sourceCause ?? new Error(cause.message);
   return cause instanceof Error ? cause : new Error(error.payload.message);
+}
+
+type DefinitionRevisionWrite = StoredPipelineWriteResult<{
+  readonly revision: number;
+}>;
+
+/** The document the install journal puts back for a definition. */
+export interface InstalledPipelineContent {
+  readonly name: string;
+  readonly description: string;
+  readonly icon: string;
+  /** The document's bytes, kept verbatim. */
+  readonly rawContent: string;
+}
+
+/** The store refusal a routed write's typed error stands for. */
+function refusedDefinitionWrite<Value>(
+  error: unknown,
+): StoredPipelineWriteResult<Value> {
+  if (error instanceof CanopyOutcomeUnknownError) throw error;
+  const message = pipelineWriteErrorMessage(error);
+  const code =
+    error instanceof CanopyOperationError || error instanceof CanopyClientError
+      ? error.payload.code
+      : undefined;
+  switch (code) {
+    case 'core.pipeline.revisionConflict':
+      return { ok: false, reason: 'revision_conflict', message };
+    case 'core.pipeline.definitionNotFound':
+      return { ok: false, reason: 'not_found', message };
+    case 'core.pipeline.definitionReadOnly':
+      return { ok: false, reason: 'read_only', message };
+    case 'core.pipeline.definitionInvalid':
+      return { ok: false, reason: 'invalid', message };
+    default:
+      return { ok: false, reason: 'io', message };
+  }
+}
+
+/**
+ * One install journal undo or startup recovery write: the store's own call
+ * in process, unchanged and uncaught, or a keyed write on the route whose
+ * typed refusal is read back as the store's. Its caller applies its own
+ * effects, so while the write is out the desktop's effects of it are
+ * skipped. `register` says which it is: a journal undo also skips the
+ * owner's context check, a recovery write doesn't (CAN-7524).
+ */
+async function sendJournalUndo<Value>(
+  operation: 'upsert' | 'delete',
+  definitionId: string,
+  idempotencyKey: string,
+  inProcess: () => StoredPipelineWriteResult<Value>,
+  routed: (
+    route: PipelineDefinitionWriteRoute,
+    options: DefinitionInstructionOptions,
+  ) => Promise<StoredPipelineWriteResult<Value>>,
+  register: typeof registerJournalUndoWrite = registerJournalUndoWrite,
+  unlistedSha256?: string,
+): Promise<StoredPipelineWriteResult<Value>> {
+  let local = false;
+  const route =
+    (definitionWriteRoute ?? defaultDefinitionWriteRoute)?.() ?? null;
+  const release = route?.serves(operation)
+    ? register(
+        pipelineDefinitionOwnerKey(route.clientInstanceId, idempotencyKey),
+        { definitionId, op: operation, unlistedSha256 },
+      )
+    : undefined;
+  try {
+    const result = await sendDefinitionWrite(
+      operation,
+      idempotencyKey,
+      () => {
+        local = true;
+        return Promise.resolve(inProcess());
+      },
+      routed,
+    );
+    release?.('settled');
+    return result;
+  } catch (error) {
+    release?.(
+      error instanceof CanopyOutcomeUnknownError ? 'unknown' : 'settled',
+    );
+    if (local) throw error;
+    return refusedDefinitionWrite<Value>(error);
+  }
+}
+
+/**
+ * Puts back the document an install replaced, at the revision the install
+ * wrote, with no desktop effects: the journal applies its own (CAN-7524).
+ * In process it is the store's own write; on a route that serves upserts it
+ * is a keyed upsert of that existing definition, which a missing copy
+ * refuses. An unknown outcome throws, so the journal keeps the record and
+ * retries; a retry with the same `idempotencyKey` is answered with what the
+ * first committed.
+ */
+export function restoreInstalledPipelineDefinition(
+  definitionId: string,
+  content: InstalledPipelineContent,
+  expectedRevision: number,
+  idempotencyKey: string = randomUUID(),
+): Promise<DefinitionRevisionWrite> {
+  return restoreDefinition(
+    registerJournalUndoWrite,
+    definitionId,
+    content,
+    expectedRevision,
+    idempotencyKey,
+  );
+}
+
+/**
+ * Puts back the bytes main's startup recovery found an interrupted save
+ * replaced, at the base revision (CAN-7524). As an install journal undo,
+ * with no desktop effects; unlike one, the owner's context check runs.
+ */
+export function restoreRecoveredPipelineDefinition(
+  definitionId: string,
+  content: InstalledPipelineContent,
+  expectedRevision: number,
+  idempotencyKey: string,
+): Promise<DefinitionRevisionWrite> {
+  return restoreDefinition(
+    registerRecoveryWrite,
+    definitionId,
+    content,
+    expectedRevision,
+    idempotencyKey,
+  );
+}
+
+async function restoreDefinition(
+  register: typeof registerJournalUndoWrite,
+  definitionId: string,
+  content: InstalledPipelineContent,
+  expectedRevision: number,
+  idempotencyKey: string,
+): Promise<DefinitionRevisionWrite> {
+  const params: PipelineDefinitionUpsertParams = {
+    definitionId,
+    expectedRevision,
+    scope: {},
+    source: 'user',
+    name: content.name,
+    description: content.description,
+    icon: content.icon,
+    format: 'yaml',
+    document: content.rawContent,
+    _meta: { idempotencyKey },
+  };
+  return sendJournalUndo(
+    'upsert',
+    definitionId,
+    idempotencyKey,
+    () =>
+      writeStoredPipeline(
+        {
+          id: definitionId,
+          name: content.name,
+          description: content.description,
+          icon: content.icon,
+          content: parsePipelineText(content.rawContent),
+          rawContent: content.rawContent,
+        },
+        { expectedRevision, requireExisting: true },
+      ),
+    async (route, options) => {
+      const { definition } = await route.upsert(params, options);
+      return { ok: true, value: { revision: definition.revision } };
+    },
+    register,
+  );
+}
+
+/**
+ * Removes a definition an install created, only at the revision recovery
+ * read (CAN-7524): the store's own removal in process, or on a route that
+ * serves deletes a keyed delete. An unknown outcome throws, so the journal
+ * keeps the record and retries; a retry with the same `idempotencyKey` is
+ * answered with what the first committed.
+ */
+export function removeInstalledPipelineDefinition(
+  definitionId: string,
+  expectedRevision: number,
+  idempotencyKey: string = randomUUID(),
+): Promise<DefinitionRevisionWrite> {
+  const params: PipelineDefinitionDeleteParams = {
+    definitionId,
+    expectedRevision,
+    _meta: { idempotencyKey },
+  };
+  return sendJournalUndo(
+    'delete',
+    definitionId,
+    idempotencyKey,
+    () => removeStoredPipeline(definitionId, { expectedRevision }),
+    async (route, options) => {
+      await route.delete(params, options);
+      return { ok: true, value: { revision: expectedRevision } };
+    },
+  );
+}
+
+/**
+ * Removes a created document no index lists, only while its bytes still
+ * hash to `contentSha256` (CAN-7524): the store's own guarded removal in
+ * process, or on a route that serves deletes a keyed unlisted delete. A
+ * refusal or an unknown outcome leaves the journal its record to retry; a
+ * retry with the same `idempotencyKey` is answered with what the first
+ * committed.
+ */
+export function removeUnlistedInstalledDefinition(
+  definitionId: string,
+  contentSha256: string,
+  idempotencyKey: string = randomUUID(),
+): Promise<StoredPipelineWriteResult<{ readonly removed: boolean }>> {
+  return removeUnlistedDefinition(
+    registerJournalUndoWrite,
+    definitionId,
+    contentSha256,
+    idempotencyKey,
+  );
+}
+
+/**
+ * Removes the unlisted document main's startup recovery found an
+ * interrupted create left (CAN-7524). As an install journal undo, with no
+ * desktop effects; unlike one, the owner's context check runs.
+ */
+export function removeRecoveredUnlistedDefinition(
+  definitionId: string,
+  contentSha256: string,
+  idempotencyKey: string,
+): Promise<StoredPipelineWriteResult<{ readonly removed: boolean }>> {
+  return removeUnlistedDefinition(
+    registerRecoveryWrite,
+    definitionId,
+    contentSha256,
+    idempotencyKey,
+  );
+}
+
+function removeUnlistedDefinition(
+  register: typeof registerJournalUndoWrite,
+  definitionId: string,
+  contentSha256: string,
+  idempotencyKey: string,
+): Promise<StoredPipelineWriteResult<{ readonly removed: boolean }>> {
+  const params: PipelineDefinitionDeleteParams = {
+    definitionId,
+    expectedRevision: null,
+    unlisted: { contentSha256 },
+    _meta: { idempotencyKey },
+  };
+  return sendJournalUndo(
+    'delete',
+    definitionId,
+    idempotencyKey,
+    () => removeUnlistedStoredPipelineDocument(definitionId, contentSha256),
+    async (route, options) => {
+      const result = await route.delete(params, options);
+      return {
+        ok: true,
+        value: { removed: result.unlistedRemoval?.removed === true },
+      };
+    },
+    register,
+    contentSha256,
+  );
 }

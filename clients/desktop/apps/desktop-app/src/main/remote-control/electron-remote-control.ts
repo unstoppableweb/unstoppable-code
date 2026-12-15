@@ -663,6 +663,7 @@ export function initializeRemoteControl(options: {
       holdOwner,
       fullControl,
       controllerKind,
+      supportsCodexPersistentEffort,
     ): Promise<HostBridge> => {
       // The first session's projections already know which providers this
       // computer can't run (CAN-6718). Waits only for the pinned-runtime
@@ -680,6 +681,7 @@ export function initializeRemoteControl(options: {
         holdOwner,
         fullControl,
         controllerKind,
+        supportsCodexPersistentEffort,
       });
     },
     releaseRemoteHolds: async (holdOwner): Promise<void> => {

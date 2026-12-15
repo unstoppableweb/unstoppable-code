@@ -286,15 +286,19 @@ export function companionLinkKeys(
 
 /**
  * Whether an item's uninstall also removes the companion copies its saved
- * links name. Off for everyone (CAN-9812): main removed them in the
- * background and dropped each one's outcome, so a copy could stay installed
- * after the item reported success. CAN-9832 turns it on with per-companion
- * outcomes and links kept until their copy is gone. Off, a companion is
- * never removed with its item: it stays installed as its own entry, the
- * uninstall confirmation lists only the item, and main's uninstall and that
- * confirmation both read this one switch.
+ * links name. On since CAN-9832: main removes the copies the uninstall
+ * request lists (the desktop detail confirmation lists them; the shared row
+ * dialog, the Portal and agents send none, so their copies stay installed
+ * as their own items) inline in the item's serialized uninstall, one at a
+ * time, and reports each copy that stays
+ * (fixed copy, never raw error text). A copy that stays keeps its link on
+ * the item's record until its own uninstall or a new Add of the item. A copy
+ * another item links, or one the user or an Add claimed meanwhile, is kept.
+ * The desktop uninstall confirmation lists the copies from the same rule
+ * (`companionKeysLinkedElsewhere`). Off (CAN-9812), a companion was never
+ * removed with its item.
  */
-export const UNINSTALL_REMOVES_COMPANIONS: boolean = false;
+export const UNINSTALL_REMOVES_COMPANIONS: boolean = true;
 
 /**
  * Whether Works with shows the companion copies an item's saved links name

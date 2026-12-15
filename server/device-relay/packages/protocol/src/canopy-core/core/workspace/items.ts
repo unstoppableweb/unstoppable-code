@@ -44,6 +44,11 @@ export type CoreWorkspaceItemKind = z.output<
 
 export const CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT = 500;
 export const CORE_WORKSPACE_ITEM_IMPORT_MAX_SOURCES = 100;
+/** Largest raw inline attachment payload carried over the protocol (4 MiB). */
+export const CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES = 4 * 1024 * 1024;
+/** Base64 length bound matching {@link CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES}. */
+export const CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BASE64_LENGTH =
+  Math.ceil(CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES / 3) * 4;
 export const CORE_WORKSPACE_ITEM_SOURCE_HANDLE_PATTERN = /^h-[0-9a-f]{32}$/;
 
 /** Codes shared by every kind's get and list. */
@@ -153,7 +158,8 @@ export const CoreWorkspaceItemListResultSchema = z.strictObject({
 
 /**
  * An opaque host handle that only the issuing host resolves during the call
- * it was issued for, or an existing item to copy.
+ * it was issued for, an existing item to copy, or an inline attachment payload
+ * (filename plus base64 bytes) for remote or daemon-hosted imports.
  */
 export const CoreWorkspaceItemImportSourceSchema = z.discriminatedUnion(
   'kind',
@@ -163,6 +169,13 @@ export const CoreWorkspaceItemImportSourceSchema = z.discriminatedUnion(
       handle: z.string().regex(CORE_WORKSPACE_ITEM_SOURCE_HANDLE_PATTERN),
     }),
     z.strictObject({ kind: z.literal('item'), itemId: id }),
+    z.strictObject({
+      kind: z.literal('inline'),
+      filename: z.string().min(1).max(512),
+      dataBase64: z
+        .string()
+        .max(CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BASE64_LENGTH),
+    }),
   ],
 );
 export type CoreWorkspaceItemImportSource = z.output<

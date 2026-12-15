@@ -10,7 +10,7 @@ import {
 import {
   RESOURCE_INSTALL_RECEIPTS_FILE_NAME,
   findLocalInstallReceipt,
-} from '@canopy/desktop-shared/node/resource-install-receipts-read';
+} from '@canopy/core-runtime/node/resource-install-receipts-read';
 import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
 import {
   decideResourceContext,

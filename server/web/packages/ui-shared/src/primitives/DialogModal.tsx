@@ -30,6 +30,7 @@ import {
 } from '../lib/dialog-initial-focus';
 import { Button } from './Button';
 import { floatingSurfaceAnchor } from './Menu';
+import { OverlayScrollArea } from './OverlayScrollArea';
 import { useOverlayEscape } from './useOverlayEscape';
 import { ComposerNoticeOverlayBoundary } from './composer-notice-slot';
 import { CloseIcon as AppCatalogCloseIcon } from '../icons/AppIcons';
@@ -206,8 +207,8 @@ function ownsTab(
  *
  * `page` is a whole page opened over the app (Settings, project settings, a
  * run or skill detail): the card fills the window inside a margin of scrim,
- * keeps the dialog radius and header, and traps focus by default, so Escape,
- * focus and motion match every other dialog. It overrides `maxWidth` and the
+ * keeps the dialog radius and header, so Escape, focus and motion match
+ * every other dialog. It overrides `maxWidth` and the
  * default `maxHeight`; a body with its own panes passes
  * `scrollableBody={false}`.
  */
@@ -307,8 +308,9 @@ interface DialogModalBaseProps {
   headerActions?: ReactNode;
   /**
    * Optional actions rendered inline with (to the left of) the close button
-   * in the top-right corner of the dialog. Use for primary affordances that
-   * belong in the header chrome, not the body.
+   * in the top-right corner of the dialog. Only for page-level actions such
+   * as Share; the dialog's own actions go in `footer`
+   * (docs/design/buttons.md#dialog-actions).
    */
   topRightActions?: ReactNode;
   /**
@@ -362,15 +364,13 @@ interface DialogModalBaseProps {
    */
   placement?: DialogPlacement;
   /**
-   * Move focus into the dialog on mount and keep it there while open, then
-   * restore it on close.
+   * Move focus into the dialog on mount, keep Tab and Shift+Tab inside it
+   * while open, and restore focus on close. On by default, as the card is
+   * `aria-modal="true"` and the design rules have dialogs trap focus.
    *
-   * OPT-IN, defaulting to off (on for `variant="page"`). The card has always carried `aria-modal="true"`
-   * while doing no focus management at all, so opening one left focus wherever
-   * it was — on `<body>` if the activating control unmounted — and Tab walked
-   * the page behind an overlay that claims to be modal. Every consumer would
-   * benefit, but flipping the default would change focus behavior for ~120
-   * existing call sites at once; callers adopt it deliberately instead.
+   * Pass `false` only for a surface that is not really modal (a specimen
+   * drawn inline in a frame), and say why beside it. Don't toggle it while
+   * the dialog is mounted: turning it off restores focus at once.
    *
    * Restoration is conditional: if something else has claimed focus by the
    * time this unmounts (a surface reopening behind the dialog, say), that
@@ -378,9 +378,11 @@ interface DialogModalBaseProps {
    */
   trapFocus?: boolean;
   /**
-   * First focus target when `trapFocus` is set. Defaults to the first
-   * focusable descendant, which is the header close button. A descendant
-   * marked `data-dialog-initial-focus` takes priority when this ref is omitted.
+   * First focus target when `trapFocus` is on. Defaults to the first
+   * focusable descendant, which is usually the header close button. A
+   * descendant marked `data-dialog-initial-focus` takes priority when this
+   * ref is omitted, then a control that focused itself while mounting (React
+   * `autoFocus`). With nothing focusable, the card takes focus.
    *
    * Read through a latest-ref internally, so an inline conditional
    * (`enabled ? aRef : bRef`) is safe and will not rebuild the trap.
@@ -393,7 +395,7 @@ interface DialogModalBaseProps {
    */
   keepTouchKeyboardClosed?: boolean;
   /**
-   * What takes focus first when `trapFocus` is set (default: `'control'`, the
+   * What takes focus first when `trapFocus` is on (default: `'control'`, the
    * `initialFocusRef` target or first focusable descendant).
    *
    * `'dialog'` focuses the card itself. Use it for a dialog that can open
@@ -610,18 +612,34 @@ export function useModalFocusTrap(
       const marked = card.querySelector<HTMLElement>(
         DIALOG_INITIAL_FOCUS_TARGET_SELECTOR,
       );
+      // A control that focused itself while mounting (React `autoFocus`, or
+      // a child's own layout effect) did so before this effect ran. Keep it
+      // rather than moving focus to the header's Close button. Read
+      // `activeElement`, not `:focus`, which matches nothing while the
+      // window is in the background.
+      const active = doc.activeElement;
+      const focusedOnMount =
+        active !== null &&
+        active !== card &&
+        card.contains(active) &&
+        isRestorable(active, doc, ownerDocument)
+          ? active
+          : null;
       const preferred =
         named !== null && named !== undefined && focusables.includes(named)
           ? named
           : marked !== null && focusables.includes(marked)
             ? marked
-            : focusables[0];
+            : (focusedOnMount ?? focusables[0]);
       const initial = focusCardRef.current
         ? card
         : keepTouchKeyboardClosedRef.current
           ? openingFocusTarget(preferred, focusables)
           : preferred;
-      initial?.focus();
+      // With no control to focus, a DialogModal card (focusable while it
+      // traps) takes focus itself, so keys stop reaching the opener behind
+      // the scrim.
+      (initial ?? card).focus();
     }
 
     // Capture phase so the dialog claims Tab before anything underneath it.
@@ -974,7 +992,7 @@ export function DialogModal({
   const generatedTitleId = useId();
   const id = titleId ?? generatedTitleId;
   const pageShape = variant === 'page';
-  const trapFocus = trapFocusProp ?? pageShape;
+  const trapFocus = trapFocusProp ?? true;
   const confirmShape = variant === 'confirm' || variant === 'confirm-wide';
   const borderClass = headerBorder && !confirmShape ? 'border-b' : '';
   // Both insets put the header and footer at 24px; only `section` pads the body.
@@ -1156,8 +1174,8 @@ export function DialogModal({
         aria-describedby={ariaDescribedBy}
         data-testid={dataTestId}
         data-dialog-card=""
-        tabIndex={focusCard ? -1 : undefined}
-        className={`electron-no-drag w-full ${widthClass} ${heightClass} flex flex-col overflow-hidden ${radiusClass} bg-card shadow-xl ${animated ? 'transition-[scale] duration-250 ease-drawer motion-safe:starting:scale-96' : ''} ${focusCard ? 'outline-none' : ''} ${className}`}
+        tabIndex={trapFocus ? -1 : undefined}
+        className={`electron-no-drag w-full ${widthClass} ${heightClass} flex flex-col overflow-hidden ${radiusClass} bg-card shadow-xl ${animated ? 'transition-[scale] duration-250 ease-drawer motion-safe:starting:scale-96' : ''} ${trapFocus ? 'outline-none' : ''} ${className}`}
         style={{ maxHeight: resolvedMaxHeight, height, minHeight }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -1191,18 +1209,29 @@ export function DialogModal({
           </div>
         )}
         {scrollableBody ? (
-          <div
-            // Above a footer the body keeps 4px under its last control, so
-            // the scroll edge never clips that control's edge or focus ring.
-            className={`flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain ${footer && !owned ? 'pb-1' : ''}`}
-            data-dialog-body=""
+          // The body scrolls in an overlay scroller, so its scrollbar takes
+          // no width and the 24px insets stay even on both sides
+          // (docs/design/layout.md#overflow-and-scroll). The viewport keeps
+          // the old scroller's flex column, and the content wrapper is
+          // `contents`, so the body's children are still its flex items and
+          // a child's `flex-1` or own scroller sizes exactly as before. The
+          // thumb ends 16px from each end, clear of the card's rounded
+          // corners. Above a footer the body keeps 4px under its last
+          // control, so the scroll edge never clips that control's edge or
+          // focus ring.
+          <OverlayScrollArea
+            className="flex-1"
+            viewportClassName={`flex flex-col overscroll-contain ${footer && !owned ? 'pb-1' : ''}`}
+            viewportProps={{ 'data-dialog-body': '' }}
+            contentClassName="contents"
+            thumbEndInset={16}
           >
             {owned ? (
               <div className={ownedBodyClass}>{children}</div>
             ) : (
               children
             )}
-          </div>
+          </OverlayScrollArea>
         ) : owned ? (
           <div className={ownedBodyClass} data-dialog-body="">
             {children}

@@ -42,14 +42,18 @@ export function SidebarAutoDeleteBadge({
     ) : (
       'The branch has unmerged commits.'
     );
-  const origin = autoDelete.armedByChatTitle ? (
-    <>
-      An agent armed this in “
-      <span className={REPLAY_MASK_CLASS}>{autoDelete.armedByChatTitle}</span>”.
-    </>
-  ) : (
-    'An agent armed this.'
-  );
+  const origin =
+    autoDelete.origin === 'archive-on-merge' ? (
+      'Its pull request merged, and Archive on merge is on.'
+    ) : autoDelete.armedByChatTitle ? (
+      <>
+        An agent armed this in “
+        <span className={REPLAY_MASK_CLASS}>{autoDelete.armedByChatTitle}</span>
+        ”.
+      </>
+    ) : (
+      'An agent armed this.'
+    );
   const waiting = autoDelete.waitingFor
     ? ` Waiting for: ${autoDelete.waitingFor}.`
     : '';

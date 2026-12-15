@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  BotsArchiveFailureReason,
   BotsArchiveProgress,
   BotsClient,
   BotsSnapshot,
@@ -27,7 +28,7 @@ export type BotArchiveOutcome =
   | { readonly ok: true; readonly bot: BotRecord }
   | {
       readonly ok: false;
-      readonly reason: BotsWriteFailureReason;
+      readonly reason: BotsArchiveFailureReason;
       /** The registry's sentence: what could not be stopped, or why it refused. */
       readonly message: string | null;
       /** The last steps read while it ran; null when none were read. */
@@ -35,6 +36,11 @@ export type BotArchiveOutcome =
     };
 
 export interface RunBotArchiveOptions {
+  /**
+   * CAN-9988: the person's "Stop sharing too?" choice; `false` keeps the
+   * share. Omitted, the host stops any share first.
+   */
+  readonly stopSharing?: boolean;
   /** Each progress read of the running archive, in order. */
   readonly onSteps: (steps: readonly BotArchiveStep[]) => void;
   /** Waits between reads; tests pass an immediate one. */
@@ -82,7 +88,11 @@ export async function runBotArchive(
 
   let settled = false;
   const reply = bots
-    .archive({ botId })
+    .archive(
+      options.stopSharing === undefined
+        ? { botId }
+        : { botId, stopSharing: options.stopSharing },
+    )
     .catch(() => ({
       ok: false as const,
       reason: 'offline' as const,
@@ -137,7 +147,7 @@ export type BotArchiveView =
       readonly phase: 'failed';
       readonly bot: BotRecord;
       readonly steps: readonly BotArchiveStep[] | null;
-      readonly reason: BotsWriteFailureReason;
+      readonly reason: BotsArchiveFailureReason;
       readonly message: string | null;
     };
 
@@ -163,8 +173,11 @@ export interface BotArchiveControls {
   readonly note: BotArchiveNote | null;
   /** Opens the confirmation for a custom, active Bot. */
   readonly request: (bot: BotRecord) => void;
-  /** Starts (or, after a failure, retries) the confirmed archive. */
-  readonly confirm: () => void;
+  /**
+   * Starts (or, after a failure, retries) the confirmed archive, with the
+   * person's sharing choice when the host offered one (CAN-9988).
+   */
+  readonly confirm: (stopSharing?: boolean) => void;
   /** Closes the dialog; ignored while the archive runs. */
   readonly close: () => void;
   readonly unarchive: (bot: BotRecord) => void;
@@ -213,39 +226,43 @@ export function useBotArchive(
     [available],
   );
 
-  const confirm = useCallback((): void => {
-    const current = viewRef.current;
-    if (bots === undefined || current === null) return;
-    if (current.phase === 'running') return;
-    const { bot } = current;
-    const running: BotArchiveView = { phase: 'running', bot, steps: null };
-    viewRef.current = running;
-    setView(running);
-    void runBotArchive(bots, bot.botId, {
-      onSteps: (steps) => {
+  const confirm = useCallback(
+    (stopSharing?: boolean): void => {
+      const current = viewRef.current;
+      if (bots === undefined || current === null) return;
+      if (current.phase === 'running') return;
+      const { bot } = current;
+      const running: BotArchiveView = { phase: 'running', bot, steps: null };
+      viewRef.current = running;
+      setView(running);
+      void runBotArchive(bots, bot.botId, {
+        ...(stopSharing === undefined ? {} : { stopSharing }),
+        onSteps: (steps) => {
+          if (!mounted.current) return;
+          setView((prev) =>
+            prev?.phase === 'running' && prev.bot.botId === bot.botId
+              ? { ...prev, steps }
+              : prev,
+          );
+        },
+      }).then((outcome) => {
         if (!mounted.current) return;
-        setView((prev) =>
-          prev?.phase === 'running' && prev.bot.botId === bot.botId
-            ? { ...prev, steps }
-            : prev,
-        );
-      },
-    }).then((outcome) => {
-      if (!mounted.current) return;
-      if (outcome.ok) {
-        setView(null);
-        setNote({ kind: 'archived', botId: bot.botId });
-        return;
-      }
-      setView({
-        phase: 'failed',
-        bot,
-        steps: outcome.steps,
-        reason: outcome.reason,
-        message: outcome.message,
+        if (outcome.ok) {
+          setView(null);
+          setNote({ kind: 'archived', botId: bot.botId });
+          return;
+        }
+        setView({
+          phase: 'failed',
+          bot,
+          steps: outcome.steps,
+          reason: outcome.reason,
+          message: outcome.message,
+        });
       });
-    });
-  }, [bots]);
+    },
+    [bots],
+  );
 
   const close = useCallback((): void => {
     if (viewRef.current?.phase === 'running') return;
@@ -283,7 +300,12 @@ export function useBotArchive(
               : {
                   kind: 'unarchive_failed',
                   botId: bot.botId,
-                  reason: result.reason,
+                  // Only an archive stops sharing (CAN-9988).
+                  reason:
+                    result.reason === 'sharing_not_stopped' ||
+                    result.reason === 'share_unconfirmed'
+                      ? 'unavailable'
+                      : result.reason,
                   message: result.message,
                 },
           ),
@@ -318,4 +340,26 @@ export function useBotArchive(
       dismissNote,
     ],
   );
+}
+
+/**
+ * A sidebar row's Archive (BOTS-56): the row opens the Bots list on the Bot
+ * and asks for its archive there, where the confirmation and progress show.
+ * Once the snapshot is ready, the request is cleared and, if the Bot in the
+ * current snapshot may still be archived, its confirmation opens; a Bot
+ * archived or gone since the click opens nothing.
+ */
+export function useBotArchiveRequest(
+  archive: BotArchiveControls,
+  snapshot: BotsSnapshot,
+  requestedBotId: string | null,
+  clearRequest: () => void,
+): void {
+  const { request } = archive;
+  useEffect(() => {
+    if (requestedBotId === null || snapshot.status !== 'ready') return;
+    clearRequest();
+    const bot = snapshot.bots.find((row) => row.botId === requestedBotId);
+    if (bot !== undefined && canArchiveBot(bot)) request(bot);
+  }, [clearRequest, request, requestedBotId, snapshot]);
 }

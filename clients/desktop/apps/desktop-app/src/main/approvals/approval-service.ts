@@ -41,6 +41,7 @@ import {
   resolveApprovalFromMain,
 } from './pending-approvals';
 import { registerApprovalSession } from './approval-session-registry';
+import { bindBotModeToolRefusal } from './bot-mode-binding';
 import {
   approvalPolicyWorkspaceId,
   isPathCaseInsensitiveAt,
@@ -196,6 +197,14 @@ export interface ApprovalSessionContext {
   policyProjectId?: string;
   worktreeId: string;
   chatId: string;
+  /**
+   * Required: true only when the session runs a real chat tab's turns
+   * (CAN-10162 C4). Only such a session's calls outside a Bot's project are
+   * decided by the Bots that started the turn; pipeline steps, workers,
+   * helpers and the pipeline editor pass false. A derived session (a
+   * delegate) copies its creator's value.
+   */
+  chatTurn: boolean;
   provider: ApprovalRequestEvent['provider'];
   workspaceRoot: string;
   mode: ApprovalMode;
@@ -241,6 +250,15 @@ export interface ApprovalCheckDisplay {
   toolUseId?: string;
   /** See `ApprovalRequestEvent.subagentId`. */
   subagentId?: string;
+  /**
+   * Evaluates this check under Ask whatever the session's mode, and a mode
+   * widening never releases its card. Rules still apply.
+   */
+  askWhateverMode?: true;
+}
+
+function modeFor(display: ApprovalCheckDisplay): ApprovalMode | undefined {
+  return display.askWhateverMode ? 'ask' : undefined;
 }
 
 export interface ApprovalSessionHandle {
@@ -284,6 +302,15 @@ export interface ApprovalSessionHandle {
   ): Promise<void>;
   /** Invalidates prompt work owned by a cancelled turn without ending the session. */
   invalidatePending?(): void;
+  /**
+   * The Bot mode refusal for one Claude-shaped tool call of this session's
+   * chat (CAN-10173), or null to proceed. Bound to the chat and folder the
+   * session was created for; see `bindBotModeToolRefusal`.
+   */
+  botModeToolRefusal(
+    tool: string,
+    input: unknown,
+  ): Promise<string | null> | null;
   dispose(): void;
 }
 
@@ -877,7 +904,10 @@ export function createApprovalSession(
           : {}),
         revalidate: async () => {
           if (disposed || generation !== promptGeneration) return 'failed';
-          const evaluated = await evaluateCheckFailClosed(approvalCheck);
+          const evaluated = await evaluateCheckFailClosed(
+            approvalCheck,
+            modeFor(display),
+          );
           if (!evaluated || disposed || generation !== promptGeneration) {
             return 'failed';
           }
@@ -1213,7 +1243,10 @@ export function createApprovalSession(
     // Re-evaluate now that it's this check's turn: an earlier-queued prompt
     // may have persisted a rule (e.g. session-scope allow) that now covers
     // this check, in which case it is resolved without ever prompting.
-    const evaluated = await evaluateCheckFailClosed(approvalCheck);
+    const evaluated = await evaluateCheckFailClosed(
+      approvalCheck,
+      modeFor(display),
+    );
     cancellation.throwIfCancelled();
     if (!evaluated) {
       cancellation.accept();
@@ -1277,7 +1310,10 @@ export function createApprovalSession(
           }
           const generation = promptGeneration;
           const identity = safetyReceiptIdentity(display);
-          const evaluated = await evaluateCheckFailClosed(approvalCheck);
+          const evaluated = await evaluateCheckFailClosed(
+            approvalCheck,
+            modeFor(display),
+          );
           cancellation.throwIfCancelled();
           if (!evaluated) {
             cancellation.accept();
@@ -1546,7 +1582,11 @@ export function createApprovalSession(
       grantScope: ApprovalRuleScope | 'once';
     }> = [];
     for (const [requestId, entry] of candidates) {
-      if (disposed || entry.generation !== promptGeneration) {
+      if (
+        disposed ||
+        entry.generation !== promptGeneration ||
+        entry.display.askWhateverMode
+      ) {
         continue;
       }
       const evaluated = await evaluateCheckFailClosed(
@@ -1807,6 +1847,7 @@ export function createApprovalSession(
       return disposed ? 'deny' : (evaluated?.evaluation.outcome ?? 'deny');
     },
     reevaluatePendingApprovals,
+    botModeToolRefusal: bindBotModeToolRefusal(ctx),
     setMode(newMode: ApprovalMode): void {
       mode = newMode;
     },

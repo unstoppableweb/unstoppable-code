@@ -1,8 +1,8 @@
+import { normalizePersistedChatThinkingLevel } from '@canopy/protocol/thinking';
 import {
   getProviderForModel,
   inferLegacyExecutionHarness,
   normalizeAgentModelConfig,
-  normalizePersistedThinkingLevel,
   resolveProviderModelConfig,
   normalizeThinkingForProvider,
   resolveKnownModel,
@@ -174,7 +174,10 @@ export function hydratePersistedChatTab(
   // level through `normalizeThinkingForProvider` so provider-specific clamping
   // (handled in the backend for wire values) is reflected in the hydrated UI
   // state too.
-  const persistedModelConfig = normalizeAgentModelConfig(pt.modelConfig);
+  const persistedModelConfig = normalizeAgentModelConfig(
+    pt.modelConfig,
+    'chat',
+  );
   // Records are read speed-first, the tab's own record (speed, its boolean,
   // then the legacy tab alias) before the default record (speed, its boolean,
   // then the deprecated default alias). A persisted Ultra fast therefore
@@ -195,7 +198,7 @@ export function hydratePersistedChatTab(
   };
   const thinkingFallback: ThinkingLevel =
     compatibilityModelConfig.thinkingLevel ?? defaults?.thinkingLevel ?? 'high';
-  const normalizedPersistedThinking = normalizePersistedThinkingLevel(
+  const normalizedPersistedThinking = normalizePersistedChatThinkingLevel(
     persistedModelConfig?.thinkingLevel ?? pt.thinkingLevel,
     thinkingFallback,
   );

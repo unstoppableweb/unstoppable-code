@@ -4,7 +4,7 @@ import {
   AGENT_DELEGATION_INPUT_LIMITS,
   AGENT_DELEGATION_LINEAGE_DEPTH_LIMIT,
 } from '../../delegation/limits';
-import { THINKING_LEVELS } from '../../thinking';
+import { CHAT_THINKING_LEVELS, THINKING_LEVELS } from '../../thinking';
 import { CanopyQueryRequestMetadataSchema } from '../common';
 import {
   CanopyStreamCursorSchema,
@@ -33,6 +33,10 @@ import { WorkerCodeGraphJsonValueSchema } from './code-graph-reads';
 export const WORKER_AGENT_RUN_ERROR_CODES = [
   'worker.agent.runLaunchUnavailable',
   'worker.agent.idempotencyKeyReused',
+] as const;
+export const WORKER_AGENT_TURN_RUN_ERROR_CODES = [
+  ...WORKER_AGENT_RUN_ERROR_CODES,
+  'worker.agent.launchCapabilityUnavailable',
 ] as const;
 export const WORKER_AGENT_TURN_FAILED_CODE = 'worker.agent.turnFailed';
 export const WORKER_AGENT_TURN_FAILED_MESSAGE =
@@ -177,7 +181,7 @@ export const WorkerAgentTurnLaunchSchema = z.strictObject({
   model: z.strictObject({
     /** The model the person chose; params' `model` is the one the turn runs. */
     selectedModelId: z.string().min(1).max(256).nullable(),
-    thinkingLevel: z.enum(THINKING_LEVELS).nullable(),
+    thinkingLevel: z.enum(CHAT_THINKING_LEVELS).nullable(),
     speed: z.enum(CODEX_SPEEDS).nullable(),
     contextWindow: z
       .union([z.enum(WORKER_AGENT_CONTEXT_WINDOW_PRESETS), positive])
@@ -249,6 +253,18 @@ export const WorkerAgentTurnLaunchSchema = z.strictObject({
       lifetimeLimit: positive.nullable(),
     })
     .nullable(),
+  // QR-2: no selection or Mod authority yet. Even an empty set must
+  // match the daemon's digest. No paths, server records or free text.
+  claude: z
+    .strictObject({
+      preferencesRevision: count,
+      pluginDefaultsRevision: count,
+      pluginSelection: z.null(),
+      modAdmissionRevision: z.null(),
+      mcp: z.literal('none'),
+      fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+    })
+    .optional(),
   /** Codex app-server settings; null when the session sets none. */
   codex: z
     .strictObject({
@@ -263,6 +279,17 @@ export const WorkerAgentTurnLaunchSchema = z.strictObject({
     .nullable(),
   /** The work owner bound when the turn was admitted; null for the live context. */
   executionContext: executionContext.nullable(),
+  /** Send-time facts only. The serving worker still checks the billing route. */
+  routing: z
+    .strictObject({
+      route: z.literal('native_subscription'),
+      quota: z.enum(['clear', 'reached']),
+      userCredential: z.boolean(),
+      nativeAccountChangedAtMs: count.nullable(),
+      modAdmission: z.boolean(),
+      modSurface: z.boolean(),
+    })
+    .optional(),
   billing: z.strictObject({
     /** Billing routes by reference; their URLs and keys stay with the owner. */
     routes: z
@@ -600,7 +627,7 @@ export type WorkerAgentSubagentRunResult = z.output<
 >;
 
 export const WorkerAgentRunErrorSchema = CanopyErrorPayloadSchema.extend({
-  code: z.enum(WORKER_AGENT_RUN_ERROR_CODES).optional(),
+  code: z.enum(WORKER_AGENT_TURN_RUN_ERROR_CODES).optional(),
   retry: CanopyKeyedRetryDirectiveSchema,
 });
 
@@ -615,7 +642,9 @@ export const WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS =
       requiredGrants: [WORKER_AGENT_GRANTS.execute],
       params: WorkerAgentSubagentRunParamsSchema,
       result: WorkerAgentSubagentRunResultSchema,
-      error: WorkerAgentRunErrorSchema,
+      error: WorkerAgentRunErrorSchema.extend({
+        code: z.enum(WORKER_AGENT_RUN_ERROR_CODES).optional(),
+      }),
     }),
     'worker.agent.turn.run': defineCanopyInstruction({
       plane: 'worker',

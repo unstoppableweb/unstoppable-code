@@ -858,7 +858,7 @@ describe('associated-state recovery admission', () => {
   });
 });
 
-it('registration IPC keeps colliding targets apart and preserves the historical key owner', async () => {
+it('the review registry keeps colliding targets apart and preserves the historical key owner', async () => {
   // Both targets built `ipc-project--part--tree` before CAN-6848 PR 4.
   const legacyKey = 'ipc-project--part--tree';
   const historical = { projectId: 'ipc-project--part', worktreeId: 'tree' };
@@ -880,8 +880,14 @@ it('registration IPC keeps colliding targets apart and preserves the historical 
       [legacyKey]: historical,
     },
   });
+  const registry = jest.requireActual<typeof Registry>(
+    '../lib/code-review-registry',
+  );
   for (const target of [historical, other, other])
-    await invoke(IPC_CHANNELS.codeReviewRegister, target);
+    await registry.registerCodeReviewTarget(
+      buildCodeReviewScopeKey(target.projectId, target.worktreeId),
+      target,
+    );
   const historicalKey = buildCodeReviewScopeKey(
     historical.projectId,
     historical.worktreeId,
@@ -899,9 +905,6 @@ it('registration IPC keeps colliding targets apart and preserves the historical 
     state: 'active',
   });
   expect(targets[otherKey]).toMatchObject({ ...other, state: 'active' });
-  const registry = jest.requireActual<typeof Registry>(
-    '../lib/code-review-registry',
-  );
   expect(await registry.getCodeReviewTarget(legacyKey)).toEqual(historical);
   expect(await registry.getCodeReviewTarget(historicalKey)).toEqual(historical);
   expect(await registry.getCodeReviewTarget(otherKey)).toEqual(other);

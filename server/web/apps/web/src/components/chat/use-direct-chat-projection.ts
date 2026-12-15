@@ -18,9 +18,14 @@
 //   read on the computer, and re-reading on every push and stream tick kept
 //   its main process busy for as long as the tab was open;
 // - a chat's transcript from `chat.history`, for worktree and standalone
-//   chats.
+//   chats. A Cowork (standalone) chat's view reads only that transcript, not
+//   the live chat store, so each Cowork chat this tab opened is read again
+//   while it streams and when the computer's state changes (CAN-9882), through
+//   one read slot per chat like a worktree's.
+// - the selected Cowork chat's model catalog from its own scoped snapshot,
+//   independently of transcript and sidebar refreshes.
 //
-// Nothing is kept across a reconnect: every opening is its own epoch.
+// Rows are not kept across a reconnect: every opening is its own epoch.
 // ---------------------------------------------------------------------------
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -39,11 +44,24 @@ import {
   COMPUTER_CHANGE_MAX_WAIT_MS,
   COMPUTER_CHANGE_QUIET_MS,
   createQuietRefresh,
+  rememberRecentWorktree,
   WORKTREE_READ_TIMEOUT_MS,
   withReadTimeout,
 } from '@/lib/remote-control-direct/computer-refresh';
+import { useDirectCoworkCatalog } from './use-direct-cowork-catalog';
+import { withoutPersistent } from '@/lib/remote-control/ordinary-model-catalog';
 
 const STREAM_REFRESH_MS = 2_000;
+
+function ordinarySummary(
+  row: RemoteControlChatSummaryEntity,
+): RemoteControlChatSummaryEntity {
+  const availableModels =
+    row.availableModels && withoutPersistent(row.availableModels);
+  return availableModels === row.availableModels
+    ? row
+    : { ...row, availableModels };
+}
 
 interface ChatProjection {
   readonly child: CanopyClient;
@@ -103,9 +121,13 @@ function messageView(
 interface ChatReader {
   /** Watches a worktree and reads its chat rows through its read slot. */
   readonly worktree: (worktree: WorktreeKey) => void;
+  /** Reads a worktree chat's transcript. */
   readonly history: (
     target: Readonly<Record<string, string | undefined>>,
   ) => Promise<void>;
+  /** Watches a Cowork chat and reads its transcript through its read slot. */
+  readonly cowork: (chatId: string) => void;
+  readonly resumeCowork: () => void;
 }
 
 export interface DirectChatProjection {
@@ -128,10 +150,42 @@ export function useDirectChatProjection(input: {
   readonly epoch: number;
   /** The base shell state, for a standalone chat's Work Entry. */
   readonly base: RemoteControlSessionShellState | null;
+  readonly selectedCoworkChatId: string | undefined;
+  readonly persistentServed: boolean;
 }): DirectChatProjection {
-  const { child, open, epoch, base } = input;
+  const { child, open, epoch, base, selectedCoworkChatId, persistentServed } =
+    input;
   const served = open && child !== null;
   const [projection, setProjection] = useState<ChatProjection | null>(null);
+  const coworkRows = base?.standaloneChats;
+  const selectedCowork = useMemo(
+    () =>
+      selectedCoworkChatId === undefined
+        ? undefined
+        : coworkRows?.find(
+            (row) => row.localId === selectedCoworkChatId && !row.archived,
+          ),
+    [coworkRows, selectedCoworkChatId],
+  );
+  const coworkCatalog = useDirectCoworkCatalog(
+    child,
+    open && persistentServed,
+    epoch,
+    selectedCowork,
+  );
+  const focusedCoworkRows = useMemo(
+    () =>
+      selectedCowork !== undefined &&
+      coworkCatalog !== undefined &&
+      coworkCatalog !== selectedCowork.availableModels
+        ? coworkRows?.map((row) =>
+            row === selectedCowork
+              ? { ...row, availableModels: coworkCatalog }
+              : row,
+          )
+        : undefined,
+    [selectedCowork, coworkCatalog, coworkRows],
+  );
   const readerRef = useRef<ChatReader | null>(null);
   // Every worktree the shell asked for, and the last one. The shell asks for
   // each once per page, so they outlive a connection: a new connection reads
@@ -142,9 +196,13 @@ export function useDirectChatProjection(input: {
   const openedRef = useRef(new Map<string, WorktreeKey>());
   const lastWorktreeRef = useRef<WorktreeKey | null>(null);
   const openedForRef = useRef<CanopyClient | null>(null);
+  // Every Cowork chat this tab opened on that computer. The shell asks for a
+  // chat's transcript once per session, so a new connection reads them again.
+  const coworkRef = useRef(new Set<string>());
   const baseRef = useRef(base);
   useEffect(() => {
     baseRef.current = base;
+    readerRef.current?.resumeCowork();
   }, [base]);
 
   useEffect(() => {
@@ -159,8 +217,10 @@ export function useDirectChatProjection(input: {
       openedForRef.current = child;
       const last = lastWorktreeRef.current;
       openedRef.current = new Map(last === null ? [] : [[keyOf(last), last]]);
+      coworkRef.current = new Set();
     }
     const watched = openedRef.current;
+    const coworkChats = coworkRef.current;
     const update = (
       change: (current: ChatProjection) => ChatProjection,
     ): void => {
@@ -197,6 +257,8 @@ export function useDirectChatProjection(input: {
     // which re-runs only with a new session or epoch; `cancelled` stops a
     // previous run's reads from landing or queueing another.
     const slots = new Map<string, { again: boolean }>();
+    let generation = 0;
+    const withProof = new Set<string>();
     const readWorktree = (target: WorktreeKey): void => {
       const key = keyOf(target);
       const running = slots.get(key);
@@ -214,8 +276,20 @@ export function useDirectChatProjection(input: {
         );
         return { ...current, lists };
       });
+      const started = generation;
       void withReadTimeout(readRows(target), WORKTREE_READ_TIMEOUT_MS)
         .then((rows) => {
+          if (!persistentServed || started !== generation)
+            rows = rows.map(ordinarySummary);
+          else if (
+            rows.some((row) =>
+              row.availableModels?.some(
+                (model) => model.codexPersistentAvailable,
+              ),
+            )
+          )
+            withProof.add(key);
+          else withProof.delete(key);
           update((current) => ({
             ...current,
             summaries: { ...current.summaries, [key]: rows },
@@ -240,63 +314,162 @@ export function useDirectChatProjection(input: {
       watched.set(keyOf(target), target);
       readWorktree(target);
     };
-    const history = async (
-      target: Readonly<Record<string, string | undefined>>,
-    ): Promise<void> => {
-      const worktreeChat = target.chatLocalId;
-      const standaloneChat = target.standaloneChatLocalId;
-      let chunk: RemoteControlChatHistoryChunk | null = null;
-      if (
-        worktreeChat !== undefined &&
-        target.workspaceLocalId !== undefined &&
-        target.worktreeLocalId !== undefined
-      ) {
-        chunk = await child.query('chat.history', {
-          scope: 'worktree',
-          chatId: worktreeChat,
-          workspaceLocalId: target.workspaceLocalId,
-          worktreeLocalId: target.worktreeLocalId,
-          before: null,
-        });
-      } else if (standaloneChat !== undefined) {
-        const chat = baseRef.current?.standaloneChats.find(
-          (candidate) => candidate.localId === standaloneChat,
-        );
-        if (chat?.workEntryId === undefined) return;
-        chunk = await child.query('chat.history', {
-          scope: 'standalone',
-          chatId: standaloneChat,
-          workspaceLocalId: chat.projectLocalId,
-          worktreeLocalId: chat.workEntryId,
-          before: null,
-        });
-      }
-      if (chunk === null) return;
-      const read = chunk;
+    const showHistory = (read: RemoteControlChatHistoryChunk): void => {
       const views = read.messages.map((message) => messageView(read, message));
       update((current) => ({
         ...current,
         messages: { ...current.messages, [read.chatId]: views },
       }));
     };
+    const history = async (
+      target: Readonly<Record<string, string | undefined>>,
+    ): Promise<void> => {
+      if (
+        target.chatLocalId === undefined ||
+        target.workspaceLocalId === undefined ||
+        target.worktreeLocalId === undefined
+      )
+        return;
+      showHistory(
+        await child.query('chat.history', {
+          scope: 'worktree',
+          chatId: target.chatLocalId,
+          workspaceLocalId: target.workspaceLocalId,
+          worktreeLocalId: target.worktreeLocalId,
+          before: null,
+        }),
+      );
+    };
+    // Where a Cowork chat is listed in the current shell rows, or null for
+    // an archived chat.
+    const listedAt = (
+      chatId: string,
+    ): {
+      readonly workspaceLocalId: string | undefined;
+      readonly worktreeLocalId: string;
+    } | null => {
+      const chat = baseRef.current?.standaloneChats.find(
+        (candidate) => candidate.localId === chatId,
+      );
+      return chat?.workEntryId === undefined
+        ? null
+        : {
+            workspaceLocalId: chat.projectLocalId,
+            worktreeLocalId: chat.workEntryId,
+          };
+    };
+    // A Cowork chat's transcript, read where the chat is listed when the read
+    // starts, with that place to check when it lands.
+    const readCoworkHistory = async (
+      chatId: string,
+    ): Promise<{
+      readonly chunk: RemoteControlChatHistoryChunk;
+      readonly at: NonNullable<ReturnType<typeof listedAt>>;
+    } | null> => {
+      const listed = listedAt(chatId);
+      if (listed === null) return null;
+      const chunk = await child.query('chat.history', {
+        scope: 'standalone',
+        chatId,
+        ...listed,
+        before: null,
+      });
+      return { chunk, at: listed };
+    };
+    // One read slot per Cowork chat, as for a worktree: the shell's ask and
+    // every re-read share it. A failed read keeps the rows already shown.
+    const chatSlots = new Map<string, { again: boolean }>();
+    const pendingCowork = new Set<string>();
+    // The newest Cowork read issued for each chat in this session. The read
+    // timeout frees a slot without stopping its query, so a read can still
+    // answer after a newer one started or landed. A result is shown only if
+    // its read is still the newest for its chat and the chat is still listed
+    // where it was read; `update` drops it after this session ends.
+    const newestRead = new Map<string, number>();
+    let readCount = 0;
+    // The Cowork chats opened or streamed most recently, the only ones a
+    // stale push re-reads (as many as the worktrees an unscoped change
+    // re-reads), so chats opened long ago cost the computer no reads.
+    const recent = new Map<string, string>();
+    const touch = (chatId: string): void => {
+      rememberRecentWorktree(recent, chatId, chatId);
+    };
+    const readCowork = (chatId: string): void => {
+      if (listedAt(chatId) === null) {
+        pendingCowork.add(chatId);
+        return;
+      }
+      pendingCowork.delete(chatId);
+      const reading = chatSlots.get(chatId);
+      if (reading !== undefined) {
+        reading.again = true;
+        return;
+      }
+      const slot = { again: false };
+      chatSlots.set(chatId, slot);
+      readCount += 1;
+      const read = readCount;
+      newestRead.set(chatId, read);
+      void withReadTimeout(readCoworkHistory(chatId), WORKTREE_READ_TIMEOUT_MS)
+        .then((result) => {
+          const listed = listedAt(chatId);
+          if (
+            result !== null &&
+            newestRead.get(chatId) === read &&
+            listed !== null &&
+            listed.workspaceLocalId === result.at.workspaceLocalId &&
+            listed.worktreeLocalId === result.at.worktreeLocalId
+          )
+            showHistory(result.chunk);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (chatSlots.get(chatId) === slot) chatSlots.delete(chatId);
+          if (slot.again && !cancelled) readCowork(chatId);
+        });
+    };
+    const cowork = (chatId: string): void => {
+      coworkChats.add(chatId);
+      touch(chatId);
+      readCowork(chatId);
+    };
     // Every worktree this tab opened, because the shell asks for each one
     // only once per page and could not ask again on return. Their reads are
     // cheap on the computer only because its sidebar read is shared and
     // paced (`paced-fresh-read.ts` on the desktop).
+    // A Cowork chat's turn can end with no chat message (usage and control
+    // frames project to none), so a stale push re-reads the recent ones too.
     const refreshWatched = (): void => {
       for (const target of watched.values()) readWorktree(target);
+      for (const chatId of recent.keys()) readCowork(chatId);
     };
-    // A stream refreshes only the worktrees that streamed in the window. A
-    // change it causes elsewhere (a chat registered, a turn ending, a chat
-    // moved) arrives as a stale push, which refreshes every watched worktree
-    // once the pushes go quiet.
+    // A stream refreshes only the worktrees and Cowork chats that streamed in
+    // the window. A change it causes elsewhere (a chat registered, a turn
+    // ending, a chat moved) arrives as a stale push, which refreshes every
+    // watched worktree once the pushes go quiet.
     const streamed = new Set<string>();
+    const streamedChats = new Set<string>();
     let timer: ReturnType<typeof setTimeout> | null = null;
     const quiet = createQuietRefresh(refreshWatched, {
       quietMs: COMPUTER_CHANGE_QUIET_MS,
       maxWaitMs: COMPUTER_CHANGE_MAX_WAIT_MS,
     });
-    const stopStale = child.subscribe('session.snapshot-stale', quiet.request);
+    const stopStale = child.subscribe('session.snapshot-stale', () => {
+      generation += 1;
+      if (withProof.size > 0) {
+        const stale = [...withProof];
+        withProof.clear();
+        update((current) => {
+          const summaries = { ...current.summaries };
+          for (const key of stale) {
+            if (summaries[key])
+              summaries[key] = summaries[key].map(ordinarySummary);
+          }
+          return { ...current, summaries };
+        });
+      }
+      quiet.request();
+    });
     const stopStreaming = child.subscribe('chat.message', (event) => {
       const key =
         event.workspaceLocalId === undefined ||
@@ -306,20 +479,41 @@ export function useDirectChatProjection(input: {
               workspaceLocalId: event.workspaceLocalId,
               worktreeLocalId: event.worktreeLocalId,
             });
-      if (key === null || !watched.has(key)) return;
-      streamed.add(key);
+      // Matched by chat id: a Cowork project's events can arrive labelled as
+      // a worktree's.
+      if (coworkChats.has(event.chatId)) {
+        touch(event.chatId);
+        streamedChats.add(event.chatId);
+      } else if (key !== null && watched.has(key)) streamed.add(key);
+      else return;
       timer ??= setTimeout(() => {
         timer = null;
         const keys = [...streamed];
+        const chatIds = [...streamedChats];
         streamed.clear();
+        streamedChats.clear();
         for (const streamedKey of keys) {
           const target = watched.get(streamedKey);
           if (target !== undefined) readWorktree(target);
         }
+        for (const chatId of chatIds) readCowork(chatId);
       }, STREAM_REFRESH_MS);
     });
-    readerRef.current = { worktree, history };
+    readerRef.current = {
+      worktree,
+      history,
+      cowork,
+      // Reconnect starts before its overview arrives. Resume only reads that
+      // had no listed target, without re-reading chats on every overview.
+      resumeCowork: (): void => {
+        for (const chatId of pendingCowork) readCowork(chatId);
+      },
+    };
     if (lastWorktreeRef.current !== null) worktree(lastWorktreeRef.current);
+    for (const chatId of coworkChats) {
+      touch(chatId);
+      readCowork(chatId);
+    }
     if (watched.size > 1) quiet.request();
     return (): void => {
       cancelled = true;
@@ -329,9 +523,14 @@ export function useDirectChatProjection(input: {
       stopStreaming();
       if (timer !== null) clearTimeout(timer);
       streamed.clear();
+      streamedChats.clear();
       slots.clear();
+      chatSlots.clear();
+      pendingCowork.clear();
+      newestRead.clear();
+      recent.clear();
     };
-  }, [served, child, epoch]);
+  }, [served, child, epoch, persistentServed]);
 
   const request = useCallback(
     (
@@ -359,7 +558,9 @@ export function useDirectChatProjection(input: {
       }
       if (reader === null) return false;
       if (scope === 'chat') {
-        void reader.history(target).catch(() => undefined);
+        if (target.standaloneChatLocalId !== undefined)
+          reader.cowork(target.standaloneChatLocalId);
+        else void reader.history(target).catch(() => undefined);
         return true;
       }
       return false;
@@ -372,6 +573,10 @@ export function useDirectChatProjection(input: {
       state: RemoteControlSessionShellState | null,
     ): RemoteControlSessionShellState | null => {
       if (state === null || !served) return state;
+      const withCatalog =
+        focusedCoworkRows === undefined
+          ? state
+          : { ...state, standaloneChats: focusedCoworkRows };
       // Every worktree's chats are read when it opens, so a worktree with
       // no read yet is still loading (`worktreeChatLists`).
       if (
@@ -379,10 +584,10 @@ export function useDirectChatProjection(input: {
         projection.child !== child ||
         projection.epoch !== epoch
       )
-        return { ...state, worktreeChatLists: NO_LISTS };
+        return { ...withCatalog, worktreeChatLists: NO_LISTS };
       const scoped = new Set(Object.keys(projection.summaries));
       return {
-        ...state,
+        ...withCatalog,
         chatSummaries: [
           ...state.chatSummaries.filter(
             (summary) =>
@@ -405,7 +610,7 @@ export function useDirectChatProjection(input: {
         worktreeChatLists: projection.lists,
       };
     },
-    [served, projection, child, epoch],
+    [served, projection, child, epoch, focusedCoworkRows],
   );
 
   return useMemo(() => ({ project, request }), [project, request]);

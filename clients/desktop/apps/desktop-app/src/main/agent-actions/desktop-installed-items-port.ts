@@ -13,7 +13,15 @@ import {
   type ItemHarnessCompanion,
 } from '@canopy/protocol/plugins';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import type { ApprovalCheck } from '@canopy/desktop-shared/types';
+import type { ApprovalCheckDisplay } from '../approvals/approval-service';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
+import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
+import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
+import {
+  createCallingTurnStopper,
+  type TerminalTurns,
+} from './desktop-calling-turn-stop';
 import {
   installedItemMutationAdmission,
   withVerifiedInstalledItemScope,
@@ -176,8 +184,59 @@ async function uninstallApproved(
   );
 }
 
-export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedToolRuntime> =
-  {
+/**
+ * A removal's approval, through the calling chat's own approval session
+ * (`requestChatApproval`): its rules, its prompt dock and its Stop. It asks
+ * every time, whatever the chat's mode (D-4), and offers no "always allow".
+ * Throws unless allowed; on Deny and stop it stops the calling turn first.
+ */
+async function approveInCallingChat(
+  call: InstalledItemCall,
+  check: ApprovalCheck,
+  display: ApprovalCheckDisplay,
+  refusals: { unavailable: string; notApproved: string },
+  stopCallingTurn: (call: InstalledItemCall) => Promise<void>,
+): Promise<void> {
+  if (!call.host.worktreeActionRuntime || !call.scope || call.signal?.aborted)
+    throw new AgentPortError('surface_unavailable', refusals.unavailable);
+  const { requestChatApproval } =
+    await import('../approvals/approval-session-registry');
+  // A Stop while the approval loaded is not yet on the check's signal.
+  if (call.signal?.aborted)
+    throw new AgentPortError('authorization_conflict', refusals.notApproved);
+  // Never rejects: no live chat session, or one that fails, denies.
+  const outcome = await requestChatApproval(
+    call.scope.workspaceId,
+    call.scope.worktreeId,
+    call.scope.chatId,
+    check,
+    {
+      ...display,
+      askWhateverMode: true,
+      ...(call.signal ? { signal: call.signal } : {}),
+    },
+  );
+  if (outcome.decision !== 'allow' || call.signal?.aborted) {
+    if (outcome.stopTurn) await stopCallingTurn(call);
+    throw new AgentPortError('authorization_conflict', refusals.notApproved);
+  }
+}
+
+/** `installed_items.*` on desktop. */
+export function createDesktopInstalledItemsPort(
+  deps: {
+    runtime?: () => DesktopCanopyDispatcher;
+    terminal?: () => TerminalTurns | Promise<TerminalTurns>;
+  } = {},
+): AgentInstalledItemsPort<CanopyInjectedToolRuntime> {
+  const stopCallingTurn = createCallingTurnStopper(
+    {
+      runtime: deps.runtime ?? getDesktopCanopyRuntime,
+      ...(deps.terminal ? { terminal: deps.terminal } : {}),
+    },
+    'Installed item removal: Deny and stop could not stop the turn.',
+  );
+  return {
     async listMcpRemovals() {
       const { listMcpRemovalCandidatesThroughCore } =
         await import('../canopy-runtime/mcp-removal-dispatch');
@@ -208,65 +267,36 @@ export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedTo
           );
         return forceMcpRemovalThroughCore(request);
       }
-      const runtime = call.host.worktreeActionRuntime;
-      if (!runtime || !call.scope || call.signal?.aborted)
-        throw new AgentPortError(
-          'surface_unavailable',
-          'Device MCP removal requires a live calling chat and an approval surface.',
-        );
-      const { createApprovalSession } =
-        await import('../approvals/approval-service');
-      const { getDataDir } = await import('../lib/paths');
-      const approval = createApprovalSession({
-        sessionKey: `mcp-evidence-remove:${call.toolUseId ?? call.scope.chatId}`,
-        projectId: call.scope.workspaceId,
-        worktreeId: call.scope.worktreeId,
-        chatId: call.scope.chatId,
-        provider: 'claude',
-        workspaceRoot:
-          'cwd' in runtime && typeof runtime.cwd === 'string'
-            ? runtime.cwd
-            : getDataDir(),
-        // Hosts without a current session handle cannot inherit a broader workspace mode.
-        mode: 'ask',
-        sessionRules: [],
-        getWindow: runtime.getWindow,
-      });
-      const cancel = (): void => approval.dispose();
-      call.signal?.addEventListener('abort', cancel, { once: true });
-      try {
-        const decision = await approval.check(
-          { kind: 'tool', toolName: 'installed_items.force_mcp_removal' },
-          {
-            title: 'Remove device MCP server and keep evidence',
-            description: request.finishUninstall
-              ? 'Resume this exact saved device removal and reconcile its saved workspace and chat references. Account connections are never removed.'
-              : 'Preserve this exact device server as private evidence, clear its sign-ins and remove only its own index row. A damaged index remains unresolved.',
-            details: {
-              kind: 'tool',
-              toolName: 'installed_items.force_mcp_removal',
-              inputSummary: JSON.stringify(request),
-            },
-            toolUseId: call.toolUseId,
+      await approveInCallingChat(
+        call,
+        { kind: 'tool', toolName: 'installed_items.force_mcp_removal' },
+        {
+          title: 'Remove device MCP server and keep evidence',
+          description: request.finishUninstall
+            ? 'Resume this exact saved device removal and reconcile its saved workspace and chat references. Account connections are never removed.'
+            : 'Preserve this exact device server as private evidence, clear its sign-ins and remove only its own index row. A damaged index remains unresolved.',
+          details: {
+            kind: 'tool',
+            toolName: 'installed_items.force_mcp_removal',
+            inputSummary: JSON.stringify(request),
           },
+          toolUseId: call.toolUseId,
+        },
+        {
+          unavailable:
+            'Device MCP removal requires a live calling chat and an approval surface.',
+          notApproved: 'Device MCP removal was not approved.',
+        },
+        stopCallingTurn,
+      );
+      const { forceMcpRemovalThroughCore } =
+        await import('../canopy-runtime/mcp-removal-dispatch');
+      if (call.signal?.aborted)
+        throw new AgentPortError(
+          'authorization_conflict',
+          'Device MCP removal was not approved.',
         );
-        if (decision.decision !== 'allow' || call.signal?.aborted)
-          throw new AgentPortError(
-            'authorization_conflict',
-            'Device MCP removal was not approved.',
-          );
-        const { forceMcpRemovalThroughCore } =
-          await import('../canopy-runtime/mcp-removal-dispatch');
-        if (call.signal?.aborted)
-          throw new AgentPortError(
-            'authorization_conflict',
-            'Device MCP removal was not approved.',
-          );
-        return await forceMcpRemovalThroughCore(request);
-      } finally {
-        call.signal?.removeEventListener('abort', cancel);
-        approval.dispose();
-      }
+      return forceMcpRemovalThroughCore(request);
     },
     async listStatus(call) {
       const context = await resolveTrustedInstalledItemScope(call);
@@ -327,54 +357,22 @@ export const desktopInstalledItemsPort: AgentInstalledItemsPort<CanopyInjectedTo
           call.signal,
         );
       }
-      const runtime = call.host.worktreeActionRuntime;
-      if (!runtime || !call.scope || call.signal?.aborted)
-        throw new AgentPortError(
-          'surface_unavailable',
-          'Uninstall requires a live calling chat and an approval surface.',
-        );
-      const { createApprovalSession } =
-        await import('../approvals/approval-service');
-      const { getDataDir } = await import('../lib/paths');
-      const approval = createApprovalSession({
-        sessionKey: `installed-item-uninstall:${call.toolUseId ?? call.scope.chatId}`,
-        projectId: call.scope.workspaceId,
-        worktreeId: call.scope.worktreeId,
-        chatId: call.scope.chatId,
-        provider: 'claude',
-        workspaceRoot:
-          'cwd' in runtime && typeof runtime.cwd === 'string'
-            ? runtime.cwd
-            : getDataDir(),
-        // Hosts without a current session handle cannot inherit a broader workspace mode.
-        mode: 'ask',
-        sessionRules: [],
-        getWindow: runtime.getWindow,
-      });
-      const cancel = (): void => approval.dispose();
-      call.signal?.addEventListener('abort', cancel, { once: true });
-      try {
-        const { installedItemUninstallApproval, installedItemUninstallCheck } =
-          await import('../installed-items/installed-item-approval');
-        const decision = await approval.check(
-          installedItemUninstallCheck(approvalRequest),
-          installedItemUninstallApproval(approvalRequest, call.toolUseId),
-        );
-        if (decision.decision !== 'allow' || call.signal?.aborted)
-          throw new AgentPortError(
-            'authorization_conflict',
-            'Uninstall was not approved.',
-          );
-        return await uninstallApproved(
-          target,
-          copies,
-          context,
-          admission,
-          call.signal,
-        );
-      } finally {
-        call.signal?.removeEventListener('abort', cancel);
-        approval.dispose();
-      }
+      const { installedItemUninstallApproval, installedItemUninstallCheck } =
+        await import('../installed-items/installed-item-approval');
+      await approveInCallingChat(
+        call,
+        installedItemUninstallCheck(approvalRequest),
+        installedItemUninstallApproval(approvalRequest, call.toolUseId),
+        {
+          unavailable:
+            'Uninstall requires a live calling chat and an approval surface.',
+          notApproved: 'Uninstall was not approved.',
+        },
+        stopCallingTurn,
+      );
+      return uninstallApproved(target, copies, context, admission, call.signal);
     },
   };
+}
+
+export const desktopInstalledItemsPort = createDesktopInstalledItemsPort();

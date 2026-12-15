@@ -196,6 +196,13 @@ export interface CreditsNoticeProps {
   readonly condition: CreditsPromptCondition;
   /** Approved billing-refusal copy, independent of host purchase mechanics. */
   readonly outOfCredits?: boolean;
+  /** CAN-8894 — the refused turn had already used tools; see `CreditsRecoveryNotice`. */
+  readonly interruptedTurn?: boolean;
+  /**
+   * The refusal row a `transcript` placement renders, keyed as the host's
+   * `InterruptedCreditRefusalsProvider` keys it (CAN-8894).
+   */
+  readonly refusalMessageId?: string;
   readonly canConnectClaude?: boolean;
   readonly orgPoolUnavailable?: boolean;
   readonly owner: CreditsNoticeOwner;
@@ -468,6 +475,8 @@ function defaultActionsPlacement(
 function CreditsNoticeView({
   condition,
   outOfCredits = false,
+  interruptedTurn = false,
+  refusalMessageId,
   canConnectClaude = false,
   orgPoolUnavailable = false,
   owner,
@@ -508,7 +517,12 @@ function CreditsNoticeView({
   if (placement === 'transcript') {
     // The transcript only says why the chat stopped; the composer's notice
     // is where the person chooses how to pay.
-    return <AiCreditsStopLine {...(testId ? { dataTestId: testId } : {})} />;
+    return (
+      <AiCreditsStopLine
+        {...(testId ? { dataTestId: testId } : {})}
+        {...(refusalMessageId !== undefined ? { refusalMessageId } : {})}
+      />
+    );
   }
   if (condition === 'model_locked') {
     if (arrived !== null) {
@@ -731,7 +745,13 @@ function CreditsNoticeView({
   return (
     <CreditsRecoveryNotice
       {...shared}
-      outOfCredits={outOfCredits && providerChoice === null && step === null}
+      outOfCredits={
+        outOfCredits &&
+        condition !== 'queued_held' &&
+        providerChoice === null &&
+        step === null
+      }
+      interruptedTurn={interruptedTurn}
       canConnectClaude={canConnectClaude}
       orgPoolUnavailable={orgPoolUnavailable}
       // A status on its own line under the copy, as on the quota branch.

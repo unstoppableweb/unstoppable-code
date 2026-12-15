@@ -1,3 +1,4 @@
+import { FAILED_TURN_RETRY_PREFIX } from '@canopy/protocol/remote-control';
 import { useCallback, useMemo, useState } from 'react';
 import { computeUsageLimitResumePrompt } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import { useChatStore, useChatTabRenderState } from '@/stores/chatStore';
@@ -116,6 +117,7 @@ export function useAuthRecoveryResume(
           target,
           prompt.inputMode ?? 'typed',
           {
+            userMessageId: `${FAILED_TURN_RETRY_PREFIX}-${crypto.randomUUID()}`,
             attachmentPaths: prompt.attachmentPaths,
             attachmentPromptContexts: prompt.attachmentPromptContexts,
             throwOnDispatchFailure: true,

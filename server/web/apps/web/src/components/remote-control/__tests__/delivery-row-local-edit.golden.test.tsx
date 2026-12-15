@@ -7,6 +7,11 @@
  * A host that checks the editor's session (protocol 31, CAN-8814) gets this
  * browser's token on that panel and on a standalone chat's list, and drafts
  * save only within it; an older host keeps the editor as it was.
+ *
+ * Back-to-back agent-sent messages from one sender read as one run on both
+ * web transcripts, as on desktop (CAN-9126): one "Message from" line above
+ * the first, one footer under the last, and an unverified app's warning
+ * repeated on its later bubbles. Any row drawn between them ends the run.
  */
 import { act, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -21,6 +26,7 @@ import { useChatStoreApi } from '@canopy/app-state';
 import type {
   ChatInputDeliveryView,
   RemoteControlChatMessage,
+  RemoteControlChatPart,
 } from '@canopy/protocol/remote-control/shell';
 import { RemoteContentImagePolicy } from '@/components/remote-content-image-policy';
 import { ChatPanel } from '@canopy/ui-app';
@@ -29,6 +35,8 @@ import { RemoteControlDeliveryList } from '../remote-control-delivery-list';
 import { dispatchReceiptlessRemoteCommand } from '@/lib/canopy-client/remote-shell-commands';
 import { RemoteTransportDisconnectedError } from '@canopy/protocol/remote-control';
 import { DirectControlError } from '@/lib/remote-control-direct/client';
+import { ChatTranscript as RemoteControlTranscript } from '../remote-control-chat-view';
+import type { RemoteControlChatMessageView } from '../remote-control-types';
 
 const CHAT_ID = 'chat-1';
 
@@ -138,6 +146,42 @@ function editor(): HTMLTextAreaElement {
     throw new Error('The delivery editor is not a text area');
   return element;
 }
+
+it('says why a refused agent message was not delivered, never its stored code (CAN-9967)', async () => {
+  const refused = (id: string, reason: string): ChatInputDeliveryView => ({
+    ...EDITING,
+    id,
+    state: 'cancelled',
+    reason,
+  });
+  act(() =>
+    root.render(
+      <Panel
+        requireLocalEdit
+        rows={[
+          refused('gone', 'agent_send:not_found'),
+          refused('unknown', 'agent_send:from_a_newer_version'),
+          refused(
+            'handed-back',
+            'agent_send:authorization_conflict. Falling back to ordinary delivery.',
+          ),
+          refused('prose', 'The active turn no longer accepts steering.'),
+        ]}
+      />,
+    ),
+  );
+  await wait(0);
+  const text = container.textContent ?? '';
+  expect(text).toContain(
+    'The chat that sent this message, or this chat, is no longer available.',
+  );
+  expect(text).toContain("The sender's message couldn't be verified.");
+  expect(text).toContain(
+    'The sender can no longer message this chat. Falling back to ordinary delivery.',
+  );
+  expect(text).toContain('The active turn no longer accepts steering.');
+  expect(text).not.toContain('agent_send');
+});
 
 it("loads a paired computer's transcript images only from https: off Canopy sites on web, so nothing it names requests this origin or another host (CAN-9440)", async () => {
   const sources: Record<string, string> = {
@@ -905,5 +949,174 @@ describe.each(SURFACES)('%s (CAN-8814)', (_surface, render) => {
       expect.objectContaining({ action: 'save-draft', text: 'Older host' }),
     ]);
     expect(sentDeliveries().some((args) => 'editToken' in args)).toBe(false);
+  });
+});
+
+describe('agent-sent runs (CAN-9126)', () => {
+  const sender = (verified: boolean) =>
+    ({
+      kind: 'external_agent',
+      connectionId: '00000000-0000-4000-8000-000000000001',
+      clientName: 'Helper',
+      verified,
+      userId: '00000000-0000-4000-8000-000000000002',
+    }) as const;
+  const STEERING: RemoteControlChatPart[] = [{ kind: 'steering', data: {} }];
+  const byTestId = (id: string): Element[] =>
+    Array.from(container.querySelectorAll(`[data-testid="${id}"]`));
+  async function rendered(count: number): Promise<Element[]> {
+    for (let i = 0; i < 100; i += 1) {
+      if (byTestId('agent-sent-message').length >= count) break;
+      await wait(20);
+    }
+    const boxes = byTestId('agent-sent-message');
+    expect(boxes).toHaveLength(count);
+    return boxes;
+  }
+
+  /** The shared panel a web Bot chat mounts, with agent-sent steers. */
+  function renderPanel(
+    steers: readonly { id: string; verified?: boolean; reply?: string }[],
+  ): void {
+    const messages: RemoteControlChatMessage[] = [
+      {
+        chatId: CHAT_ID,
+        messageId: 'prompt',
+        role: 'user',
+        status: 'complete',
+        text: 'Start',
+        createdAtMs: 1_000,
+      },
+    ];
+    steers.forEach((steer, index) => {
+      messages.push({
+        chatId: CHAT_ID,
+        messageId: steer.id,
+        role: 'user',
+        continuesTurn: true,
+        status: 'complete',
+        text: `Note ${steer.id}`,
+        parts: STEERING,
+        createdAtMs: 2_000 + index * 10,
+        agentSent: sender(steer.verified ?? true),
+      });
+      if (steer.reply !== undefined)
+        messages.push({
+          chatId: CHAT_ID,
+          messageId: `${steer.id}-reply`,
+          role: 'assistant',
+          status: 'complete',
+          text: steer.reply,
+          createdAtMs: 2_005 + index * 10,
+        });
+    });
+    act(() =>
+      root.render(
+        <CanopyClientProvider client={fakeClient()}>
+          <Seed rows={[]} messages={messages} />
+          <ChatPanel chatId={CHAT_ID} queueActionsEnabled />
+        </CanopyClientProvider>,
+      ),
+    );
+  }
+
+  /** The Remote Control flat list, with back-to-back agent-sent prompts. */
+  function renderRemoteControl(
+    prompts: readonly { id: string; verified?: boolean; reply?: string }[],
+  ): void {
+    const views: RemoteControlChatMessageView[] = [];
+    prompts.forEach((prompt, index) => {
+      views.push({
+        scope: 'worktree',
+        localChatId: CHAT_ID,
+        localMessageId: prompt.id,
+        workspaceLocalId: 'project',
+        worktreeLocalId: 'worktree',
+        role: 'user',
+        status: 'complete',
+        content: `Note ${prompt.id}`,
+        occurredAt: new Date(2_000 + index * 10).toISOString(),
+        // Hosts mark every message a person did not write as automated.
+        parts: [{ kind: 'prompt_source', data: { source: 'automated' } }],
+        agentSent: sender(prompt.verified ?? true),
+      });
+      if (prompt.reply !== undefined)
+        views.push({
+          scope: 'worktree',
+          localChatId: CHAT_ID,
+          localMessageId: `${prompt.id}-reply`,
+          workspaceLocalId: 'project',
+          worktreeLocalId: 'worktree',
+          role: 'assistant',
+          status: 'complete',
+          content: prompt.reply,
+          occurredAt: new Date(2_005 + index * 10).toISOString(),
+        });
+    });
+    act(() =>
+      root.render(
+        <CanopyClientProvider client={fakeClient()}>
+          <RemoteControlTranscript
+            messages={views}
+            hydrating={false}
+            turnInFlight={false}
+            chatId={CHAT_ID}
+          />
+        </CanopyClientProvider>,
+      ),
+    );
+  }
+
+  describe.each([
+    ['web Bot chat panel', renderPanel],
+    ['Remote Control chat', renderRemoteControl],
+  ] as const)('%s', (_surface, render) => {
+    it('draws a run of three under one "Message from" line and one footer', async () => {
+      render([{ id: 'a' }, { id: 'b' }, { id: 'c' }]);
+      const boxes = await rendered(3);
+      expect(byTestId('agent-sent-from-line')).toHaveLength(1);
+      expect(byTestId('agent-sent-stamp')).toHaveLength(1);
+      expect(
+        boxes[0].querySelector('[data-testid="agent-sent-from-line"]'),
+      ).not.toBeNull();
+      expect(
+        boxes[2].querySelector('[data-testid="agent-sent-stamp"]'),
+      ).not.toBeNull();
+      // The line names the sender, so no bubble says "Sent automatically".
+      expect(container.textContent).not.toContain('Sent automatically');
+      // Web reports no voice features, so the footer has no Read aloud.
+      expect(
+        byTestId('agent-sent-stamp-actions').map(
+          (actions) => actions.childElementCount,
+        ),
+      ).toEqual([0]);
+    });
+
+    it("repeats an unverified app's warning on the run's later bubbles", async () => {
+      render([
+        { id: 'a', verified: false },
+        { id: 'b', verified: false },
+        { id: 'c', verified: false },
+      ]);
+      const boxes = await rendered(3);
+      const repeated = boxes.map(
+        (box) =>
+          box.querySelector(
+            '[data-testid="agent-sent-continuation-unverified"]',
+          ) !== null,
+      );
+      expect(repeated).toEqual([false, true, true]);
+      expect(byTestId('agent-sent-from-line')).toHaveLength(1);
+    });
+
+    it('ends a run at a row drawn between its messages', async () => {
+      render([{ id: 'a', reply: 'On it.' }, { id: 'b' }, { id: 'c' }]);
+      const boxes = await rendered(3);
+      expect(byTestId('agent-sent-from-line')).toHaveLength(2);
+      expect(byTestId('agent-sent-stamp')).toHaveLength(2);
+      expect(
+        boxes[1].querySelector('[data-testid="agent-sent-from-line"]'),
+      ).not.toBeNull();
+    });
   });
 });

@@ -528,6 +528,7 @@ const stores: ChannelTableStores<MemRow> = {
         finalReservedAt: m.finalReservedAt,
         finalPostedAt: m.finalPostedAt,
         finalMessageRef: null,
+        finalCardBase: null,
         approvalReservedAt: m.approvalReservedAt,
         pendingMarkedAt: m.pendingMarkedAt,
         resultExpectedAt: m.resultExpectedAt,

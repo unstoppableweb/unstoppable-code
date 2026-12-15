@@ -11,6 +11,7 @@ import {
   DEFAULT_CHAT_LEARNING_FACTS_DEADLINE_MS,
   createCoreMemoryChatsLearnModule,
   readChatLearningPreferences,
+  type ChatLearningCoordinator,
   type ChatLearningEvidenceOutcome,
   type ChatLearningFactsOutcome,
   type ChatLearningHostState,
@@ -89,6 +90,8 @@ export interface DaemonMemoryChatsLearnOptions {
   readonly hostStateDeadlineMs?: number;
   readonly evidenceDeadlineMs?: number;
   readonly factsDeadlineMs?: number;
+  /** Receives the learning coordinator the background scheduler reuses (O6). */
+  readonly onCoordinator?: (coordinator: ChatLearningCoordinator) => void;
 }
 
 function scopeDirFor(dataRoot: string, scope: ChatLearningTargetScope): string {
@@ -111,7 +114,7 @@ function scopeDirFor(dataRoot: string, scope: ChatLearningTargetScope): string {
   return candidate;
 }
 
-function canRaiseOwner(
+export function canRaiseOwner(
   owner: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'> | undefined,
   action: keyof typeof WORKER_PIPELINE_OWNER_SERVED_REVISIONS &
     WorkerPipelineOwnerAction,
@@ -126,7 +129,7 @@ function canRaiseOwner(
   );
 }
 
-async function raiseMemoryOwner(
+export async function raiseMemoryOwner(
   owner: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>,
   request: WorkerPipelineOwnerRequest,
   deadlineMs: number,
@@ -209,6 +212,9 @@ export function createDaemonMemoryChatsLearnModule(
       error instanceof LocalMemoryScopeLockCancelledError,
     isPathNotContainedError: (error) =>
       error instanceof MemoryPathNotContainedError,
+    ...(options.onCoordinator !== undefined
+      ? { onCoordinator: options.onCoordinator }
+      : {}),
     onStop: () => withDataRoot(() => flushPendingUsage()),
     ports: {
       budgetDataRoot: options.dataRoot,
@@ -409,6 +415,7 @@ export interface DaemonMemoryChatsLearnForDaemonOptions {
   readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
   readonly watchRegistry?: MemoryScopeWatchRegistry;
   readonly canWriteDeviceLocal?: DaemonMemoryChatsLearnOptions['canWriteDeviceLocal'];
+  readonly onCoordinator?: DaemonMemoryChatsLearnOptions['onCoordinator'];
 }
 
 /** `core.memory.chats.learn` composed for `core-daemon` (CAN-9910 M2c). */
@@ -426,6 +433,9 @@ export function createDaemonMemoryChatsLearnModuleForDaemon(
       : {}),
     ...(options.canWriteDeviceLocal !== undefined
       ? { canWriteDeviceLocal: options.canWriteDeviceLocal }
+      : {}),
+    ...(options.onCoordinator !== undefined
+      ? { onCoordinator: options.onCoordinator }
       : {}),
   });
 }

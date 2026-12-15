@@ -4,6 +4,7 @@ import {
   type BackgroundServiceBackupWarning,
   type BackgroundServiceHandoffFailure,
   type BackgroundServiceLaunchFacts,
+  type BackgroundServiceSecurityTool,
   type BackgroundServiceStatus,
   type BackgroundServiceUnreachableReason,
 } from '@canopy/desktop-shared/lib/background-service-status';
@@ -89,6 +90,22 @@ export interface ElectronDaemonHealth {
    */
   noteSettingsHeld(held: boolean): void;
   noteOperationTrackingLost(lost: boolean): void;
+  /**
+   * The security software the bounded probe found after a launch was
+   * blocked by a security policy. Shown only beside that reason; a reach
+   * clears it, and a later block probes nothing new this launch.
+   */
+  noteSecurityTools(
+    tools: readonly BackgroundServiceSecurityTool[],
+    certain: boolean,
+  ): void;
+  /**
+   * Whether the latest block's only evidence is a kill before ready, so a
+   * security policy is likely, not certain. Such a block keeps the automatic
+   * retry a timed-out setup started, and its copy hedges while no tool is
+   * named. Noted before the block's `unreachable` event; a reach clears it.
+   */
+  noteSecurityPolicyLikely(likely: boolean): void;
   /** Recovery handoff: one-way latch; no Try again or late reach can lift it. */
   beginRecovery(): void;
   /** Aborted once recovery begins: the hold as a signal attaches run under. */
@@ -154,6 +171,10 @@ export function createElectronDaemonHealth(
   let backupWarning: BackgroundServiceBackupWarning | undefined;
   let settingsKept = false;
   let trackingLost = false;
+  /** Replaced, never mutated, so the status keeps one reference per probe. */
+  let securityTools: BackgroundServiceSecurityTool[] = [];
+  let securityToolCertain = false;
+  let securityPolicyLikely = false;
   /** The first latched failure kept hidden by the current `reconnecting`. */
   let hiddenReason: BackgroundServiceUnreachableReason | undefined;
   /** A hidden failure the last consumer turning off cleared, unreached. */
@@ -189,6 +210,18 @@ export function createElectronDaemonHealth(
     const settingsHeld =
       settingsKept && consumers.has('preferences') ? true : undefined;
     const operationTrackingLost = trackingLost ? true : undefined;
+    const blocked =
+      state === 'unavailable' &&
+      reason === 'security_policy_blocked' &&
+      securityTools.length > 0;
+    const tools = blocked ? securityTools : undefined;
+    const toolCertain = blocked && securityToolCertain ? true : undefined;
+    const policyLikely =
+      state === 'unavailable' &&
+      reason === 'security_policy_blocked' &&
+      securityPolicyLikely
+        ? true
+        : undefined;
     if (
       state === status.state &&
       reason === status.reason &&
@@ -199,7 +232,10 @@ export function createElectronDaemonHealth(
       launch === status.launch &&
       backupWarning === status.backupWarning &&
       settingsHeld === status.settingsHeld &&
-      operationTrackingLost === status.operationTrackingLost
+      operationTrackingLost === status.operationTrackingLost &&
+      tools === status.securityTools &&
+      toolCertain === status.securityToolCertain &&
+      policyLikely === status.securityPolicyLikely
     )
       return;
     const previous = status;
@@ -214,6 +250,9 @@ export function createElectronDaemonHealth(
       ...(backupWarning && { backupWarning }),
       ...(settingsHeld && { settingsHeld }),
       ...(operationTrackingLost && { operationTrackingLost }),
+      ...(tools && { securityTools: tools }),
+      ...(toolCertain && { securityToolCertain: toolCertain }),
+      ...(policyLikely && { securityPolicyLikely: policyLikely }),
       sequence: previous.sequence + 1,
     };
     if (status.reason && status.reason !== previous.reason)
@@ -241,7 +280,8 @@ export function createElectronDaemonHealth(
     heldReason =
       status.reason && DIAGNOSED_UNREACHABLE_REASONS.has(status.reason)
         ? status.reason
-        : handoffFailure === 'data_folder_shared'
+        : handoffFailure === 'data_folder_shared' ||
+            handoffFailure === 'security_policy_blocked'
           ? handoffFailure
           : 'start_failed';
     update('unavailable', 'idle', heldReason);
@@ -260,6 +300,10 @@ export function createElectronDaemonHealth(
     // would retry every 15 s.
     reachedAt = Date.now();
     timedOut = false;
+    // A later block is a new one: its own evidence and probe name it.
+    securityTools = [];
+    securityToolCertain = false;
+    securityPolicyLikely = false;
     syncAutomaticRetry();
     update('ok', 'idle');
   };
@@ -317,7 +361,10 @@ export function createElectronDaemonHealth(
     !stopped &&
     !restartRequired &&
     (status.reason === undefined ||
-      !DIAGNOSED_UNREACHABLE_REASONS.has(status.reason));
+      !DIAGNOSED_UNREACHABLE_REASONS.has(status.reason) ||
+      // A kill before ready may be memory pressure, so a timed-out setup's
+      // retries go on; an exact block waits for IT and Try again.
+      (status.reason === 'security_policy_blocked' && securityPolicyLikely));
   function syncAutomaticRetry(): void {
     if (!automaticRetryAllowed()) return cancelAutomaticRetry();
     if (automaticTimer !== undefined || retrying !== undefined) return;
@@ -487,6 +534,18 @@ export function createElectronDaemonHealth(
       if (stopped || held === settingsKept) return;
       settingsKept = held;
       update(status.state, status.retry, status.reason);
+    },
+    noteSecurityTools(tools, certain): void {
+      if (stopped) return;
+      securityTools = tools.slice();
+      securityToolCertain = certain && tools.length > 0;
+      update(status.state, status.retry, status.reason);
+    },
+    noteSecurityPolicyLikely(likely): void {
+      if (stopped || likely === securityPolicyLikely) return;
+      securityPolicyLikely = likely;
+      update(status.state, status.retry, status.reason);
+      syncAutomaticRetry();
     },
     noteOperationTrackingLost(lost): void {
       if (stopped || lost === trackingLost) return;

@@ -59,7 +59,7 @@ export function ChatAutomationStartedMarker({
       icon={<TimeFliesIcon size="sm" />}
       dataTestId="chat-automation-info"
     >
-      {activityName ? `Started by ${activityName}` : 'Started by automation'} ·{' '}
+      {activityName ? `Started by ${activityName}` : 'Started by a schedule'} ·{' '}
       {markerTime(timestamp)}
     </TranscriptEventMarker>
   );

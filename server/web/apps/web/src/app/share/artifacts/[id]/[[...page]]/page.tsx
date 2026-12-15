@@ -1,4 +1,4 @@
-import type { JSX } from 'react';
+import { cache, type JSX } from 'react';
 import type { Metadata } from 'next';
 import { headers } from 'next/headers';
 import { notFound } from 'next/navigation';
@@ -13,7 +13,6 @@ import { Surface } from '@canopy/ui-shared/primitives/Surface';
 import { SharedArtifactPageClient } from '@/components/share/artifacts/shared-artifact-page-client';
 import { getBrandForCurrentRequest } from '@/lib/brand';
 import { loggerFor } from '@/lib/logger';
-import { buildBrandMetadata } from '@/lib/metadata';
 import { getRequestOrigin } from '@/lib/request-origin';
 import { loadCurrentAccountUser } from '@/lib/account/auth-gate-service';
 import { resolveTrustedClientIp } from '@/lib/client-ip';
@@ -22,7 +21,11 @@ import {
   readSharedArtifactForPage,
   resolveSharedArtifactReadViewer,
 } from '@/lib/shared-artifacts/reads';
-import { readSharedArtifactPageAccess } from '@/lib/shared-artifacts/share-page-viewer';
+import { buildSharedArtifactPageMetadata } from '@/lib/shared-artifacts/link-preview';
+import {
+  readSharedArtifactPageAccess,
+  type SharedArtifactPageAccess,
+} from '@/lib/shared-artifacts/share-page-viewer';
 
 interface PageParams {
   params: Promise<{ id: string; page?: string[] }>;
@@ -68,21 +71,60 @@ function initialSitePage(
   return path === SHARED_ARTIFACT_SITE_ENTRY_PATH ? null : path;
 }
 
-export async function generateMetadata(): Promise<Metadata> {
-  const [brand, origin] = await Promise.all([
+/**
+ * The request's server read, shared by the metadata and the page so a
+ * signed-out visit spends one read of its IP budget, not two. Undefined
+ * when the page answers 404 (a malformed id or an unreadable session) or
+ * leaves the read to the client.
+ */
+const loadSharedArtifactPage = cache(
+  async (
+    id: string,
+  ): Promise<
+    | {
+        readonly artifactId: string;
+        readonly access: SharedArtifactPageAccess;
+        readonly initial: SharedArtifactInitialState | undefined;
+      }
+    | undefined
+  > => {
+    if (!isArtifactId(id)) return undefined;
+    const requestHeaders = await headers();
+    const access = await readSharedArtifactPageAccess(requestHeaders);
+    if (access === null) return undefined;
+    const artifactId = id.toLowerCase();
+    const initial = await readInitialState(
+      requestHeaders,
+      artifactId,
+      access.accountUserId,
+    );
+    return { artifactId, access, initial };
+  },
+);
+
+export async function generateMetadata({
+  params,
+}: PageParams): Promise<Metadata> {
+  const { id, page } = await params;
+  // A path that can't be a page answers 404: spend no read (or signed-out
+  // IP budget) on its metadata.
+  const [brand, origin, loaded] = await Promise.all([
     getBrandForCurrentRequest(),
     getRequestOrigin(),
+    initialSitePage(page) === undefined
+      ? undefined
+      : loadSharedArtifactPage(id),
   ]);
-  // Generic in every state: never the artifact's title (an unfurl is shown
-  // to everyone in the conversation it was pasted into), and no `url`, so
-  // the canonical and OpenGraph URLs never carry the id.
+  // The tab names the artifact for whoever can read it; the unfurl tags
+  // name it only when its public link is in effect (`link-preview.ts`).
   return {
-    ...buildBrandMetadata({
+    ...buildSharedArtifactPageMetadata({
       brand,
       origin,
-      title: 'Shared artifact',
-      index: false,
-      follow: false,
+      artifact:
+        loaded?.initial?.status === 'ready'
+          ? loaded.initial.result.artifact
+          : null,
     }),
     // Belt-and-braces with the `Referrer-Policy` response header
     // (`src/lib/capability-url-headers.ts`).
@@ -151,15 +193,9 @@ export default async function SharedArtifactPage({
   if (!isArtifactId(id)) notFound();
   const initialPage = initialSitePage(page);
   if (initialPage === undefined) notFound();
-  const requestHeaders = await headers();
-  const access = await readSharedArtifactPageAccess(requestHeaders);
-  if (access === null) notFound();
-  const artifactId = id.toLowerCase();
-  const initial = await readInitialState(
-    requestHeaders,
-    artifactId,
-    access.accountUserId,
-  );
+  const loaded = await loadSharedArtifactPage(id);
+  if (loaded === undefined) notFound();
+  const { artifactId, access, initial } = loaded;
   return (
     <Surface variant="page">
       <div className="flex h-dvh flex-col">

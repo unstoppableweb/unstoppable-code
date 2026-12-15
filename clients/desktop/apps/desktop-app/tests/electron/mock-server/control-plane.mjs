@@ -156,7 +156,8 @@ function fixtureAuthenticationFields(input) {
   return {
     fixtureCredentialLabel:
       input.fixtureCredentialLabel === 'initial' ||
-      input.fixtureCredentialLabel === 'replacement'
+      input.fixtureCredentialLabel === 'replacement' ||
+      input.fixtureCredentialLabel === 'fault'
         ? input.fixtureCredentialLabel
         : null,
     brokerAuthenticated: input.brokerAuthenticated === true,

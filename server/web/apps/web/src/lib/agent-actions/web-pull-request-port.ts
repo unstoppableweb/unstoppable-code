@@ -29,7 +29,7 @@ const PENDING_RETRY_MS = 3_000;
 const NOT_AVAILABLE =
   "Opening pull requests from the agent isn't available here yet. Ask the user to use the Create PR button in the chat header.";
 const CONNECT_GITHUB =
-  "The user hasn't linked GitHub. Ask them to link GitHub in Settings → Connections, then retry.";
+  "The user hasn't linked GitHub. Ask them to link GitHub in Settings → Git, then retry.";
 
 /** Agent-facing refusals; unlisted codes are retryable with the button's copy. */
 const REFUSALS: Partial<

@@ -16,6 +16,7 @@
  */
 
 import { createHash, generateKeyPairSync } from 'node:crypto';
+import { linearLinkRedirectUri } from '@/lib/linear-app/link/http';
 import type {
   NewChannelLinkAttempt,
   ChannelLinkAttempt,
@@ -33,6 +34,13 @@ import {
   discordLinkRedirectUri,
   handleDiscordLinkCallback,
 } from '../link/http';
+import type { ChannelLinkCommit } from '@/lib/messaging-channels/channel-links';
+import {
+  completeLinearLink,
+  startLinearLink,
+  type LinearLinkCallbackDeps,
+  type LinearLinkStore,
+} from '@/lib/linear-app/link/link-service';
 
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 // The callback route (CAN-9244) over the in-memory store and a test session.
@@ -629,5 +637,375 @@ describe('Discord’s redirect through the API gateway path', () => {
     const back = loginUrl.searchParams.get('callbackURL') ?? '';
     expect(new URL(back, STAGING_WEB).toString()).toBe(location);
     expect(store.attempts[0]?.consumed).toBe(false);
+  });
+});
+
+/*
+ * Linear account link (CAN-10227, Bot triggers): the same boundary for a
+ * member's Linear user. Connect asks Linear for `read` as the user with a
+ * PKCE S256 challenge, through the one callback, for a computer that is the
+ * account's and paired; the state is single use and stored only hashed; the
+ * callback links only for the account that started it, sends the verifier
+ * the challenge was made from, reads who signed in and the workspace, revokes
+ * the token at once and commits only ids and the workspace name. A break lets
+ * one person's Linear changes start Bots on another account's computer, or
+ * keeps a member's Linear token.
+ */
+describe('Connect Linear (CAN-10227)', () => {
+  const LINEAR_CONFIG = {
+    clientId: 'linear-client-1',
+    clientSecret: 'linear-secret',
+  };
+  const LINEAR_REDIRECT = 'https://web.test/api/v1/linear/link/callback';
+  const ORG = '0b6f3c1e-7a51-4d8e-9a2f-5c8d1e2f3a4b';
+  const LINEAR_USER = '5e2d7c40-1b6a-4f3e-8d9c-2a1b3c4d5e6f';
+
+  interface LinearMemoryStore extends LinearLinkStore {
+    readonly attempts: (NewChannelLinkAttempt & { consumed: boolean })[];
+    readonly commits: ChannelLinkCommit[];
+  }
+
+  function linearStore(
+    options: { paired?: boolean; commit?: 'ok' | 'linked_elsewhere' } = {},
+  ): LinearMemoryStore {
+    const attempts: (NewChannelLinkAttempt & { consumed: boolean })[] = [];
+    const commits: ChannelLinkCommit[] = [];
+    return {
+      attempts,
+      commits,
+      countPendingAttempts: async (userId) =>
+        attempts.filter((a) => a.userId === userId && !a.consumed).length,
+      createAttempt: async (attempt) => {
+        attempts.push({ ...attempt, consumed: false });
+      },
+      consumeAttempt: async (stateHash, now) => {
+        const attempt = attempts.find(
+          (a) =>
+            a.stateHash === stateHash &&
+            !a.consumed &&
+            a.expiresAt.getTime() > now.getTime(),
+        );
+        if (attempt === undefined) return null;
+        attempt.consumed = true;
+        const consumed: ChannelLinkAttempt = { ...attempt, id: 1 };
+        return consumed;
+      },
+      findComputer: async (userId, lookup) =>
+        userId === 7 &&
+        ('remoteId' in lookup
+          ? lookup.remoteId === 'remote-1'
+          : lookup.agentRemoteIdentityId === 41)
+          ? {
+              agentRemoteIdentityId: 41,
+              remoteId: 'remote-1',
+              paired: options.paired ?? true,
+            }
+          : null,
+      commitLink: async (commit) => {
+        commits.push(commit);
+        return options.commit === 'linked_elsewhere'
+          ? { ok: false, reason: 'linked_elsewhere' }
+          : { ok: true, linkExternalId: 'link-1', superseded: 0 };
+      },
+    };
+  }
+
+  interface LinearCall {
+    readonly url: string;
+    readonly body: string;
+    readonly authorization: string | null;
+  }
+
+  function linear(
+    scope: unknown = 'read',
+    app: unknown = false,
+    revokeStatus = 200,
+  ): {
+    readonly calls: LinearCall[];
+    readonly fetch: LinearLinkCallbackDeps['fetch'];
+  } {
+    const calls: LinearCall[] = [];
+    return {
+      calls,
+      fetch: async (url, init) => {
+        calls.push({
+          url,
+          body: typeof init.body === 'string' ? init.body : '',
+          authorization: new Headers(init.headers).get('authorization'),
+        });
+        if (url.endsWith('/oauth/token'))
+          return Response.json({
+            access_token: 'linear-user-token',
+            token_type: 'Bearer',
+            scope,
+          });
+        if (url.endsWith('/graphql'))
+          return Response.json({
+            data: {
+              viewer: {
+                id: LINEAR_USER,
+                app,
+                organization: { id: ORG, name: 'Acme' },
+              },
+            },
+          });
+        return new Response('', { status: revokeStatus });
+      },
+    };
+  }
+
+  function linearDeps(
+    store: LinearLinkStore,
+    fetchImpl: LinearLinkCallbackDeps['fetch'],
+    gate = true,
+  ): LinearLinkCallbackDeps {
+    return {
+      ...callbackDeps(memoryStore(), async () => new Response('')),
+      store,
+      config: () => LINEAR_CONFIG,
+      redirectUri: () => LINEAR_REDIRECT,
+      fetch: fetchImpl,
+      gateEnabled: async () => gate,
+    };
+  }
+
+  async function startedLinear(
+    store: LinearMemoryStore,
+  ): Promise<{ state: string; challenge: string }> {
+    const result = await startLinearLink(
+      { userId: 7, remoteId: 'remote-1' },
+      {
+        store,
+        config: () => LINEAR_CONFIG,
+        redirectUri: () => LINEAR_REDIRECT,
+        now: () => NOW,
+      },
+    );
+    if (result === null || !result.ok) throw new Error('not started');
+    const params = new URL(result.authorizeUrl).searchParams;
+    return {
+      state: params.get('state') ?? '',
+      challenge: params.get('code_challenge') ?? '',
+    };
+  }
+
+  function callback(
+    state: string,
+    extra: Record<string, string> = { code: 'linear-code' },
+  ): URLSearchParams {
+    return new URLSearchParams({ state, ...extra });
+  }
+
+  const SESSION = { userId: 7, userExternalId: 'user-7' };
+
+  it.each([
+    ['rejected revocation', false, 503],
+    ['app actor', true, 200],
+    ['missing actor classification', null, 200],
+  ])('refuses %s without committing a link', async (_name, app, status) => {
+    const store = linearStore();
+    const started = await startedLinear(store);
+    const api = linear('read', app, status);
+    expect(
+      await completeLinearLink(
+        { params: callback(started.state), session: SESSION },
+        linearDeps(store, api.fetch),
+      ),
+    ).toBe('failed');
+    expect(store.commits).toHaveLength(0);
+    expect(api.calls.at(-1)?.url).toBe('https://api.linear.app/oauth/revoke');
+  });
+
+  it('requires the canonical Linear issuer even when the auth URL is configured', () => {
+    const previous = process.env;
+    try {
+      process.env = {
+        ...previous,
+        CANOPY_WEB_MCP_CANONICAL_ORIGINS: 'canopy=https://other.test',
+        BETTER_AUTH_URL: 'https://fallback.test',
+      };
+      expect(linearLinkRedirectUri()).toBeNull();
+      process.env.CANOPY_WEB_MCP_CANONICAL_ORIGINS =
+        'unstoppable-code=https://web.test';
+      expect(linearLinkRedirectUri()).toBe(LINEAR_REDIRECT);
+    } finally {
+      process.env = previous;
+    }
+  });
+
+  it('asks Linear for read as the user, with PKCE, through the one callback, for this computer', async () => {
+    const store = linearStore();
+    const result = await startLinearLink(
+      { userId: 7, remoteId: 'remote-1' },
+      {
+        store,
+        config: () => LINEAR_CONFIG,
+        redirectUri: () => LINEAR_REDIRECT,
+        now: () => NOW,
+      },
+    );
+    if (result === null || !result.ok) throw new Error('not started');
+    const url = new URL(result.authorizeUrl);
+    expect(url.origin + url.pathname).toBe(
+      'https://linear.app/oauth/authorize',
+    );
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({
+      client_id: 'linear-client-1',
+      redirect_uri: LINEAR_REDIRECT,
+      response_type: 'code',
+      scope: 'read',
+      actor: 'user',
+      code_challenge_method: 'S256',
+    });
+    const state = url.searchParams.get('state') ?? '';
+    expect(store.attempts[0]).toMatchObject({
+      channel: 'linear',
+      flow: 'oauth',
+      userId: 7,
+      agentRemoteIdentityId: 41,
+      realm: 'linear-client-1',
+      redirectUri: LINEAR_REDIRECT,
+      stateHash: createHash('sha256').update(state, 'utf8').digest('hex'),
+    });
+    expect(JSON.stringify(store.attempts)).not.toContain(state);
+    expect(
+      await startLinearLink(
+        { userId: 7, remoteId: 'remote-other' },
+        {
+          store,
+          config: () => LINEAR_CONFIG,
+          redirectUri: () => LINEAR_REDIRECT,
+          now: () => NOW,
+        },
+      ),
+    ).toEqual({ ok: false, reason: 'computer_not_paired' });
+  });
+
+  it('links the Linear user for the account that started it, keeps only ids, and revokes the token', async () => {
+    const store = linearStore();
+    const { state, challenge } = await startedLinear(store);
+    const api = linear();
+    const outcome = await completeLinearLink(
+      { params: callback(state), session: SESSION },
+      linearDeps(store, api.fetch),
+    );
+    expect(outcome).toBe('linked');
+    const [exchange, viewer, revoke] = api.calls;
+    expect(exchange?.url).toBe('https://api.linear.app/oauth/token');
+    const sent = new URLSearchParams(exchange?.body);
+    expect(sent.get('redirect_uri')).toBe(LINEAR_REDIRECT);
+    expect(sent.get('code')).toBe('linear-code');
+    // The verifier is the one the challenge was made from.
+    expect(
+      createHash('sha256')
+        .update(sent.get('code_verifier') ?? '', 'utf8')
+        .digest('base64url'),
+    ).toBe(challenge);
+    expect(sent.get('code_verifier')).not.toContain(state);
+    expect(viewer?.url).toBe('https://api.linear.app/graphql');
+    expect(viewer?.authorization).toBe('Bearer linear-user-token');
+    expect(revoke?.url).toBe('https://api.linear.app/oauth/revoke');
+    expect(revoke?.authorization).toBe('Bearer linear-user-token');
+    expect(store.commits).toHaveLength(1);
+    expect(store.commits[0]).toMatchObject({
+      channel: 'linear',
+      realm: ORG,
+      realmName: 'Acme',
+      externalUserId: LINEAR_USER,
+      userId: 7,
+      computer: { agentRemoteIdentityId: 41, remoteId: 'remote-1' },
+    });
+    expect(JSON.stringify(store.commits)).not.toContain('linear-user-token');
+  });
+
+  it('refuses another account’s, a spent, a cancelled, a wider or an unpaired sign-in, and an identity another account holds', async () => {
+    // Someone else's start: refused before anything reaches Linear.
+    const other = linearStore();
+    const otherStart = await startedLinear(other);
+    const untouched = linear();
+    expect(
+      await completeLinearLink(
+        {
+          params: callback(otherStart.state),
+          session: { userId: 8, userExternalId: 'user-8' },
+        },
+        linearDeps(other, untouched.fetch),
+      ),
+    ).toBe('wrong_account');
+    expect(untouched.calls).toHaveLength(0);
+
+    // Spent: the state works once.
+    const spent = linearStore();
+    const spentStart = await startedLinear(spent);
+    await completeLinearLink(
+      { params: callback(spentStart.state), session: SESSION },
+      linearDeps(spent, linear().fetch),
+    );
+    expect(
+      await completeLinearLink(
+        { params: callback(spentStart.state), session: SESSION },
+        linearDeps(spent, linear().fetch),
+      ),
+    ).toBe('expired');
+
+    const cancelled = linearStore();
+    const cancelledStart = await startedLinear(cancelled);
+    expect(
+      await completeLinearLink(
+        {
+          params: callback(cancelledStart.state, { error: 'access_denied' }),
+          session: SESSION,
+        },
+        linearDeps(cancelled, linear().fetch),
+      ),
+    ).toBe('cancelled');
+
+    // A token with more than `read` is still revoked, and links nothing.
+    const wider = linearStore();
+    const widerStart = await startedLinear(wider);
+    const widerApi = linear(['read', 'write']);
+    expect(
+      await completeLinearLink(
+        { params: callback(widerStart.state), session: SESSION },
+        linearDeps(wider, widerApi.fetch),
+      ),
+    ).toBe('failed');
+    expect(widerApi.calls.map((call) => call.url)).toEqual([
+      'https://api.linear.app/oauth/token',
+      'https://api.linear.app/oauth/revoke',
+    ]);
+    expect(wider.commits).toHaveLength(0);
+
+    const unpaired = linearStore();
+    const unpairedStart = await startedLinear(unpaired);
+    const unpairedAfter = linearStore({ paired: false });
+    unpairedAfter.attempts.push(...unpaired.attempts);
+    expect(
+      await completeLinearLink(
+        { params: callback(unpairedStart.state), session: SESSION },
+        linearDeps(unpairedAfter, linear().fetch),
+      ),
+    ).toBe('failed');
+    expect(unpairedAfter.commits).toHaveLength(0);
+
+    const gated = linearStore();
+    const gatedStart = await startedLinear(gated);
+    expect(
+      await completeLinearLink(
+        { params: callback(gatedStart.state), session: SESSION },
+        linearDeps(gated, linear().fetch, false),
+      ),
+    ).toBe('unavailable');
+    expect(gated.commits).toHaveLength(0);
+
+    // The commit refuses an identity another account holds; nothing moves.
+    const held = linearStore({ commit: 'linked_elsewhere' });
+    const heldStart = await startedLinear(held);
+    expect(
+      await completeLinearLink(
+        { params: callback(heldStart.state), session: SESSION },
+        linearDeps(held, linear().fetch),
+      ),
+    ).toBe('linked_elsewhere');
   });
 });

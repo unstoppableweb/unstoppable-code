@@ -1,9 +1,10 @@
 'use client';
 
 import { backgroundServiceRepairCommand } from '@canopy/ui-shared/lib';
-import type {
-  BackgroundServiceStatus,
-  W5RecoveryStatus,
+import {
+  BACKGROUND_SERVICE_SECURITY_POLICY_HELP_PATH,
+  type BackgroundServiceStatus,
+  type W5RecoveryStatus,
 } from '@canopy/protocol/remote-control/shell';
 import type { CanopyClient } from '@canopy/app-core';
 import {
@@ -304,6 +305,8 @@ export function ToastHost({
             ...(cliName && {
               repairCommand: backgroundServiceRepairCommand(cliName),
             }),
+            // The support silo is served from this origin too.
+            helpUrl: BACKGROUND_SERVICE_SECURITY_POLICY_HELP_PATH,
           }
         : undefined,
     [backgroundService, cliName],

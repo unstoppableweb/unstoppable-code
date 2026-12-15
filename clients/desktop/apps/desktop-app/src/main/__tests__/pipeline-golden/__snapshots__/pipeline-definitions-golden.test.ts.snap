@@ -3458,7 +3458,7 @@ exports[`installs from the curated catalog and shares installs an automation pac
         "GET /api/v1/public-shares/automations/public-golden-automation/package?expectedPackageDigest=pp%3Av1%3A-T4CnNv5cNSsknPBoTJzsPmTtbsr4wyd17H5MfkZ6V0",
       ],
       "result": {
-        "thrown": "The automation package is invalid ("Golden journey entry" doesn't match its hash). Ask the author to share it again.",
+        "thrown": "The workflow package is invalid ("Golden journey entry" doesn't match its hash). Ask the author to share it again.",
       },
     },
     "state": {

@@ -1,5 +1,6 @@
 import {
   Bot,
+  BranchIcon,
   Cloud,
   CreditCard,
   ExperimentIcon,
@@ -33,6 +34,7 @@ export type AccountNavKey =
   | 'digests'
   | 'notifications'
   | 'integrations'
+  | 'git'
   | 'externalAgents'
   | 'plugins'
   | 'mcp'
@@ -69,9 +71,11 @@ export interface AccountNavItem {
  * pages (`isReadingSettingsRoute`). Notifications keeps the cadence and
  * opt-in settings. The item stays to name the page's header.
  *
- * Integrations (GitHub for cloud work) follows Notifications: it is a
- * connection to a third party that works on the user's behalf, which reads as
- * a continuation of what leaves the account outward.
+ * Connections (the messaging apps and webhooks) follows Notifications: it is
+ * how people reach their computer from elsewhere, which reads as a
+ * continuation of what leaves the account outward. Git (GitHub for cloud
+ * work) follows it: the account agents push and review with. Desktop lists
+ * Git under Tools, beside this computer's Git settings.
  *
  * Security has no item of its own: how you sign in is the Account page's
  * Sign-in section, and `/account/security` opens that page there.
@@ -125,10 +129,16 @@ export const ACCOUNT_NAV_ITEMS: readonly AccountNavItem[] = [
     // "Connections" since the Settings redesign (2026-11-23); the route,
     // the page key and the GitHub return page keep "integrations".
     label: 'Connections',
-    description:
-      'Connect accounts agents use, and the apps you message your computer from.',
+    description: 'Message your computer from other apps, and add webhooks.',
     href: '/account/integrations',
     icon: PluginsIcon,
+  },
+  {
+    key: 'git',
+    label: 'Git',
+    description: 'Your GitHub account and how agents work with Git.',
+    href: '/account/git',
+    icon: BranchIcon,
   },
   {
     key: 'externalAgents',
@@ -235,6 +245,7 @@ export function visibleAccountNavItems(
     // Read in the main window, not in Settings (`isReadingSettingsRoute`).
     if (item.key === 'digests') return false;
     if (item.key === 'integrations') return flags.integrationsEnabled;
+    if (item.key === 'git') return flags.gitEnabled === true;
     if (item.key === 'externalAgents')
       return flags.externalAgentsEnabled === true;
     // Managed in Customize (CAN-8438): their routes open it, and the items

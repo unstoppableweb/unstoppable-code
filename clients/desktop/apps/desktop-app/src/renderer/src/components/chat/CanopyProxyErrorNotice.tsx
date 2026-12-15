@@ -1,3 +1,4 @@
+import { FAILED_TURN_RETRY_PREFIX } from '@canopy/protocol/remote-control';
 import {
   memo,
   useCallback,
@@ -538,6 +539,7 @@ export const CanopyProxyErrorNotice = memo(function CanopyProxyErrorNotice({
             resolved.target,
             prompt.inputMode ?? 'typed',
             {
+              userMessageId: `${FAILED_TURN_RETRY_PREFIX}-${crypto.randomUUID()}`,
               ...(pairedFence ? { pairedFence } : {}),
               ...(prompt.attachmentPaths?.length
                 ? { attachmentPaths: prompt.attachmentPaths }

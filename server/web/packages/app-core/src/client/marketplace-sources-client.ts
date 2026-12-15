@@ -12,6 +12,8 @@ import type {
 export interface MarketplaceSourceActions {
   readonly update: boolean;
   readonly remove: boolean;
+  /** Plain text shown in place of Remove when `remove` is false for a reason. */
+  readonly removeBlockedReason?: string;
 }
 
 export interface MarketplaceSourceError {

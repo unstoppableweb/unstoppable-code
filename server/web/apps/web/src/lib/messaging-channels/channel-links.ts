@@ -31,8 +31,8 @@ import type {
   PolicyToolCatalog,
 } from '@/lib/oauth-server/contract';
 import {
-  MESSAGING_FIRST_PARTY_CLIENTS,
-  type MessagingFirstPartyChannel,
+  CHANNEL_LINK_FIRST_PARTY_CLIENTS,
+  type ChannelLinkFirstPartyChannel,
 } from './first-party-clients';
 
 /** Shared by every transaction over the link and connection rows. */
@@ -144,7 +144,7 @@ export async function findChannelLinkComputer(
 }
 
 export interface ChannelLinkCommit {
-  readonly channel: MessagingFirstPartyChannel;
+  readonly channel: ChannelLinkFirstPartyChannel;
   readonly realm: string;
   /** The display name of the realm when linked (a bot's username). */
   readonly realmName: string | null;
@@ -205,7 +205,7 @@ export async function commitChannelLinkInTx(
   await tx.$executeRaw(
     Prisma.sql`SELECT pg_advisory_xact_lock(${LOCK_CLASS_ACCOUNT}::int4, hashtext(${accountKey}))`,
   );
-  const { clientId, name } = MESSAGING_FIRST_PARTY_CLIENTS[commit.channel];
+  const { clientId, name } = CHANNEL_LINK_FIRST_PARTY_CLIENTS[commit.channel];
   const client = await tx.oAuthClient.findUnique({
     where: { clientId },
     select: { id: true, isEnabled: true },

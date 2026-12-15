@@ -19,6 +19,13 @@ export type InstalledItemStatus = z.infer<typeof InstalledItemStatusSchema>;
 export const INSTALLED_ITEM_MARKETPLACE_OWNED_REASON =
   'This plugin uses its marketplace source. Remove it through the marketplace instead.';
 
+/**
+ * The uninstall error code for a copy an item's Add linked that the item's
+ * uninstall could not remove (CAN-9832). The item itself is gone; the copy
+ * stays installed as its own item.
+ */
+export const INSTALLED_ITEM_COMPANION_NOT_REMOVED = 'companion_not_removed';
+
 export const InstalledItemRefSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -275,6 +282,11 @@ export const InstalledItemSnapshotEntrySchema = z
       .object({ serverId: identity, configId: identity })
       .strict()
       .optional(),
+    /**
+     * A plugin listed in its marketplace under another name: that listing's
+     * name, from the link recorded when it was added (CAN-9996).
+     */
+    listingName: identity.optional(),
     notices: z.array(InstalledItemNoticeSchema),
   })
   .strict();
@@ -322,6 +334,12 @@ export type SetInstalledItemStatusRequest = z.infer<
 export const UninstallInstalledItemRequestSchema = z
   .object({
     target: InstalledItemUninstallTargetSchema,
+    /**
+     * The linked copies the confirmation listed for a plugin's uninstall
+     * (CAN-9832). Main removes only these, and only while the item still
+     * links them; absent, every copy stays installed as its own item.
+     */
+    companions: z.array(InstalledItemRefSchema.options[0]).max(16).optional(),
     context: InstalledItemStatusContextSchema.optional(),
     expectedWorkspaceRevision: z.number().int().nonnegative().optional(),
     expectedAccountEpoch: z.number().int().nonnegative().optional(),

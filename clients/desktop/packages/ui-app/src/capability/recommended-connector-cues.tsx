@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state';
-import type { CatalogRecommendedConnectorsListResult } from '@canopy/protocol/canopy-core';
+import type {
+  CatalogRecommendedConnectorsListResult,
+  RecommendedConnectorScopeEntry,
+} from '@canopy/protocol/canopy-core';
 import type { RecommendedConnectorsClient } from '@canopy/app-core/client';
+import {
+  cachedRecommendedConnectors,
+  keepRecommendedConnectors,
+  recommendedConnectorsReadGeneration,
+} from './recommended-connectors-read-cache';
 
 /** The filter `catalog.recommendedConnectors.list` takes. */
 type RecommendedConnectorsFilter = NonNullable<
@@ -82,7 +90,9 @@ export function recommendedConnectorsToConnect(
  * than one organization is involved.
  */
 export function recommendedConnectorsOwner(
-  items: readonly RecommendedConnectorToConnect[],
+  items: readonly {
+    readonly scopes: readonly RecommendedConnectorScopeEntry[];
+  }[],
 ): { readonly name: string | null; readonly several: boolean } {
   const ids = new Set<string>();
   const names = new Map<string, string>();
@@ -151,6 +161,8 @@ export function useRecommendedConnectorsRead(
     client?.capabilities.recommendedConnectors === true
       ? client.recommendedConnectors
       : undefined;
+  // Without `peek`, `list` binds nothing, so any surface may show its read.
+  const kind = forWrites || port?.peek === undefined ? 'list' : 'peek';
   const key = params === null ? null : JSON.stringify(params);
   const paramsRef = useRef(params);
   paramsRef.current = params;
@@ -179,25 +191,30 @@ export function useRecommendedConnectorsRead(
     const listParams = paramsRef.current;
     if (port === undefined || key === null || listParams === null) return;
     const seq = ++latest.current;
+    const generation = recommendedConnectorsReadGeneration(port);
+    const answer = (
+      value: CatalogRecommendedConnectorsListResult | null,
+    ): void => {
+      if (seq !== latest.current) return;
+      keepRecommendedConnectors(port, kind, listParams, generation, value);
+      setRead({ key, port, version, value });
+    };
     void (
       port.peek && !forWrites ? port.peek(listParams) : port.list(listParams)
-    ).then(
-      (value) => {
-        if (seq === latest.current) setRead({ key, port, version, value });
-      },
-      () => {
-        if (seq === latest.current)
-          setRead({ key, port, version, value: null });
-      },
-    );
-  }, [port, key, focus, refresh, version, forWrites]);
+    ).then(answer, () => answer(null));
+  }, [port, key, focus, refresh, version, forWrites, kind]);
   const current =
     read !== null &&
     read.key === key &&
     read.port === port &&
     read.version === version;
+  // Until this mount's read lands, show what the port last answered.
+  const kept =
+    current || port === undefined || params === null
+      ? null
+      : cachedRecommendedConnectors(port, kind, params);
   return {
-    value: current ? read.value : null,
+    value: current ? read.value : kept,
     settled: current || port === undefined || key === null,
   };
 }

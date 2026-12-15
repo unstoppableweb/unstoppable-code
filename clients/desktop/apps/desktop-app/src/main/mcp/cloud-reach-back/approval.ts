@@ -111,6 +111,8 @@ export function createReachBackApprover(deps: {
     projectId: SCOPE,
     worktreeId: SCOPE,
     chatId: SCOPE,
+    // A cloud reach-back request, no chat tab (CAN-10162 C4).
+    chatTurn: false,
     provider: 'claude',
     // Rule tiers are keyed by this; no rule names a reach-back request.
     workspaceRoot: SCOPE,

@@ -37,6 +37,7 @@ export const ACCOUNT_PAGE_DATA_KINDS = [
   'account.digest',
   'account.notifications',
   'account.integrations',
+  'account.git',
   'account.plugins',
   'account.mcp',
   'account.delegation',
@@ -67,8 +68,7 @@ export const accountAccountPageDataSchema = z.looseObject({
 
 /**
  * `/account/profile` → `PublicProfileSection` props. `PersonalCatalogCard`
- * and `ProfileRoutingBacktestSection` load their own data client-side
- * (`account.profile.projects.read`, `account.profile.routingBacktest.*`).
+ * loads its own data client-side (`account.profile.projects.read`).
  */
 export const accountProfilePageDataSchema = z.looseObject({
   kind: z.literal('account.profile'),
@@ -219,11 +219,14 @@ export const accountDelegationPageDataSchema = z.looseObject({
 });
 
 /**
- * `/account/integrations` (Connections) → GitHub for cloud work and the
- * messaging apps. Every section flag is optional for version skew: a missing
- * `githubCloud` means on (the page only had GitHub before CAN-7606), a
- * missing `slack` means off. `messagingChannels` (CAN-9004) lists the
- * messaging channels offered to this person; a missing list means Slack
+ * `/account/integrations` (Connections) → the messaging apps and webhooks.
+ * Every section flag is optional for version skew: a missing `slack` means
+ * off. `githubCloud` says GitHub for cloud work is offered (missing means
+ * on). `gitPage` says this server has the Git page (`/account/git`): the
+ * page then only links there, while a server without it still serves the
+ * GitHub card here, and shipped clients keep showing their card either way.
+ * `messagingChannels` (CAN-9004) lists the messaging channels offered to
+ * this person; a missing list means Slack
  * alone where `slack` is on. Channel ids this build doesn't know are kept
  * as strings here and dropped by the page, so a newer server can add one.
  * `slack` stays set beside it for older clients.
@@ -233,8 +236,23 @@ export const accountIntegrationsPageDataSchema = z.looseObject({
   data: z.looseObject({
     userId: z.string().min(1),
     githubCloud: z.boolean().optional(),
+    gitPage: z.boolean().optional(),
     slack: z.boolean().optional(),
     messagingChannels: z.array(z.string()).optional(),
+  }),
+});
+
+/**
+ * `/account/git` (Git) → GitHub for cloud work: the linked GitHub account,
+ * the app install and AI review approvals. Served only where this
+ * deployment offers Cloud Git; elsewhere the read answers `forbidden`, as
+ * the web page redirects. Desktop shows this computer's Git settings under
+ * it in every state.
+ */
+export const accountGitPageDataSchema = z.looseObject({
+  kind: z.literal('account.git'),
+  data: z.looseObject({
+    userId: z.string().min(1),
   }),
 });
 
@@ -378,6 +396,7 @@ export const accountPageDataSchema = z.discriminatedUnion('kind', [
   accountDigestPageDataSchema,
   accountNotificationsPageDataSchema,
   accountIntegrationsPageDataSchema,
+  accountGitPageDataSchema,
   accountPluginsPageDataSchema,
   accountMcpPageDataSchema,
   accountDelegationPageDataSchema,
@@ -407,6 +426,7 @@ export type AccountNotificationsPageData = z.infer<
 export type AccountIntegrationsPageData = z.infer<
   typeof accountIntegrationsPageDataSchema
 >;
+export type AccountGitPageData = z.infer<typeof accountGitPageDataSchema>;
 export type AccountPluginsPageData = z.infer<
   typeof accountPluginsPageDataSchema
 >;
@@ -451,6 +471,8 @@ export function accountPageDataKindForRoute(
       return 'account.notifications';
     case 'integrations':
       return 'account.integrations';
+    case 'git':
+      return 'account.git';
     case 'plugins':
       return 'account.plugins';
     case 'mcp':

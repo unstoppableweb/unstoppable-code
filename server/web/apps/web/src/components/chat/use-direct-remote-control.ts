@@ -155,6 +155,8 @@ export interface UseDirectRemoteSessionInput {
   readonly direct: DirectRemoteControl;
   /** The computer to control, or null when another mode serves the page. */
   readonly computer: DirectComputer | null;
+  /** The selected Cowork chat, if any. Only this chat needs its model catalog. */
+  readonly selectedCoworkChatId: string | undefined;
   /** Shown while no direct computer is controlled: pairing is offered. */
   readonly pairable: boolean;
 }
@@ -162,6 +164,7 @@ export interface UseDirectRemoteSessionInput {
 export function useDirectRemoteSession({
   direct,
   computer,
+  selectedCoworkChatId,
   pairable,
 }: UseDirectRemoteSessionInput): RemoteControlSession {
   const {
@@ -366,6 +369,8 @@ export function useDirectRemoteSession({
     open,
     epoch: openEpoch,
     base: baseShell,
+    selectedCoworkChatId,
+    persistentServed: open && computer?.codexPersistentEffort === true,
   });
   const activity = useDirectActivityProjection({
     child,

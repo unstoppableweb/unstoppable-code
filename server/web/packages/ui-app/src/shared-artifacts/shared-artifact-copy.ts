@@ -282,7 +282,7 @@ export const SHARED_ARTIFACT_COPY = {
     'This artifact has a public link. Runs update what anyone with the link sees, without asking.',
   autoUpdateStoppedTitle: 'Updates stopped',
   autoUpdateStoppedBody:
-    'This automation can’t update the artifact anymore. The artifact may have been deleted, you may no longer be able to edit it, or an agent changed the workflow since you set this up.',
+    'This schedule can’t update the artifact anymore. The artifact may have been deleted, you may no longer be able to edit it, or an agent changed the workflow since you set this up.',
   // The old grant can still work if the revoke request did not reach the server.
   autoUpdateReselectionTitle: 'Updates may still be running',
   autoUpdateReselectionBody:
@@ -293,44 +293,17 @@ export const SHARED_ARTIFACT_COPY = {
   autoUpdateReadFailed:
     'Couldn’t check this artifact right now. Runs will still try to update it.',
   autoUpdateSaveFailed:
-    'The automation saved, but it couldn’t be set up to update this artifact. Save again to try again.',
+    'The workflow saved, but it couldn’t be set up to update this artifact. Save again to try again.',
   // A superseded request discards the submitted choice, so saving alone cannot retry it.
   autoUpdateChoiceSuperseded:
     "Couldn't apply the artifact choice because the schedule or workflow changed. Review the saved schedule and choose the artifact again before saving.",
   // Interrupted replacements leave the previous grant refused until a new choice.
   autoUpdateReselectAfterFailure:
-    'The automation saved. To finish setting up artifact updates, choose the artifact again and save.',
-  // CAN-8019: the person who set this up rarely knows why an agent's change
-  // matters, so the message says what happened and what fixes it. The
-  // workflow editor offers the fix as one button beside it.
-  autoUpdateWorkflowAgentWritten:
-    "Your schedule saved, but it can't update the artifact yet. An agent made the last change to this workflow, so you need to make it yours first.",
-  autoUpdateWorkflowMakeMine: 'Make workflow mine and turn on updates',
-  // Beside the button: it approves the agent's steps as a person's save does.
-  autoUpdateWorkflowMakeMineApproves:
-    "This approves the workflow's current steps as yours, the same as saving it.",
-  autoUpdateWorkflowSaveAgain: 'Save again to turn on updates.',
-  // The takeover landed, but saving the schedules afterwards didn't.
-  autoUpdateWorkflowMineSaveAgain:
-    'The workflow is yours now. Save again to turn on updates.',
-  autoUpdateWorkflowReopen:
-    'This workflow changed since you opened it. Reopen it, then try again.',
-  // Saving the steps is the person's takeover, and the schedules save with it.
-  autoUpdateWorkflowSaveChangesFirst:
-    'Save your changes to the workflow. Saving makes it yours and turns on updates.',
-  // Approve for schedules refuses a workflow whose runs keep an agent's grant.
-  autoUpdateWorkflowAgentGranted:
-    "An agent's settings run this workflow. Save its steps to make it yours, then choose the artifact again.",
-  autoUpdateWorkflowMakeMineFailed:
-    "Couldn't make this workflow yours. Try again.",
-  autoUpdateWorkflowAuthorshipUnreadable:
-    'The automation saved, but the app couldn’t tell who last changed this workflow. Save again to try again.',
-  autoUpdateWorkflowAuthorshipReselect:
-    "The automation saved, but the app couldn't tell who last changed this workflow. Choose the artifact again and save.",
+    'The workflow saved. To finish setting up artifact updates, choose the artifact again and save.',
   autoUpdateWorkflowSource:
     'Only workflows saved in this app can keep an artifact updated.',
   autoUpdateSignedOut:
-    'The automation saved, but you need to be signed in to keep an artifact updated.',
+    'The workflow saved, but you need to be signed in to keep an artifact updated.',
 } as const;
 
 export const SHARED_ARTIFACT_KIND_LABELS: Readonly<

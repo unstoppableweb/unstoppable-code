@@ -33,27 +33,27 @@ const LEGACY_MODEL_PRESET_MESSAGES: ReadonlyArray<
     (match) =>
       `This model preset isn't an installed copy of this ${match[1] ?? ''}share.`,
   ],
-  // An automation that runs on a shared model preset, as its share and
-  // install review check it.
+  // A workflow that runs on a shared model preset, as its share and install
+  // review check it. Older main processes still say "automation".
   [
-    /^The shared Agent is unavailable or has changed\. Refresh it before sharing or installing this automation\.$/,
+    /^The shared Agent is unavailable or has changed\. Refresh it before sharing or installing this (?:automation|workflow)\.$/,
     () =>
-      'The shared model preset is unavailable or has changed. Refresh it before sharing or installing this automation.',
+      'The shared model preset is unavailable or has changed. Refresh it before sharing or installing this workflow.',
   ],
   [
-    /^Couldn't (share|install) this automation because packaged Agent "(.+)" can't be verified here\. Choose an Agent without packaged resources\.$/,
+    /^Couldn't (share|install) this (?:automation|workflow) because packaged Agent "(.+)" can't be verified here\. Choose an Agent without packaged resources\.$/,
     (match) =>
-      `Couldn't ${match[1] ?? 'share'} this automation because packaged model preset "${match[2] ?? ''}" can't be verified here. Choose a model preset without packaged resources.`,
+      `Couldn't ${match[1] ?? 'share'} this workflow because packaged model preset "${match[2] ?? ''}" can't be verified here. Choose a model preset without packaged resources.`,
   ],
   [
-    /^The Agent has local changes or its shared snapshot could not be verified\. Share or refresh the Agent from Agents before sharing this automation\.$/,
+    /^The Agent has local changes or its shared snapshot could not be verified\. Share or refresh the Agent from Agents before sharing this (?:automation|workflow)\.$/,
     () =>
-      "This model preset has local changes or its shared snapshot couldn't be verified. Share or refresh it in Model presets before sharing this automation.",
+      "This model preset has local changes or its shared snapshot couldn't be verified. Share or refresh it in Model presets before sharing this workflow.",
   ],
   [
-    /^Couldn't install this automation\. Install or refresh Agent "(.+)" from Agents first, then try again\.$/,
+    /^Couldn't install this (?:automation|workflow)\. Install or refresh Agent "(.+)" from Agents first, then try again\.$/,
     (match) =>
-      `Couldn't install this automation. Install or refresh model preset "${match[1] ?? ''}" in Model presets first, then try again.`,
+      `Couldn't install this workflow. Install or refresh model preset "${match[1] ?? ''}" in Model presets first, then try again.`,
   ],
 ];
 

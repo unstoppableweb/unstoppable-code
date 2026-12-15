@@ -76,6 +76,21 @@ function readOptionalBoolean(
   return typeof body[key] === 'boolean' ? body[key] : null;
 }
 
+/**
+ * A Bot mode field (CAN-10152): a string or `null` (clear) passes through for
+ * the service to check against the known ids; any other JSON type is invalid.
+ */
+function readOptionalBotMode(
+  body: unknown,
+  key: 'botDefaultMode' | 'botMaxMode',
+): string | null | undefined | false {
+  if (!isRecord(body) || !(key in body)) {
+    return undefined;
+  }
+  const value = body[key];
+  return typeof value === 'string' || value === null ? value : false;
+}
+
 /** Member usage-data prohibitions, each an optional independent boolean. */
 const MEMBER_USAGE_DATA_FIELDS = [
   'prohibitMemberProductAnalytics',
@@ -277,6 +292,13 @@ export const PATCH = accountRoute(
     if (allowExternalContainerSharing === null) {
       return jsonError(400, 'allowExternalContainerSharing must be a boolean');
     }
+    const allowExternalLiveSharing = readOptionalBoolean(
+      parsed.body,
+      'allowExternalLiveSharing',
+    );
+    if (allowExternalLiveSharing === null) {
+      return jsonError(400, 'allowExternalLiveSharing must be a boolean');
+    }
     const allowPublicArtifactSharing = readOptionalBoolean(
       parsed.body,
       'allowPublicArtifactSharing',
@@ -371,11 +393,18 @@ export const PATCH = accountRoute(
       if (value !== undefined) usageData[field] = value;
     }
 
+    const botDefaultMode = readOptionalBotMode(parsed.body, 'botDefaultMode');
+    const botMaxMode = readOptionalBotMode(parsed.body, 'botMaxMode');
+    if (botDefaultMode === false || botMaxMode === false) {
+      return jsonError(400, 'Choose one of the Bot modes.');
+    }
+
     const { orgId } = await params;
     try {
       const config = await updateOrganizationConfig(authResult.user, orgId, {
         usageStatsMinRole,
         allowExternalContainerSharing,
+        allowExternalLiveSharing,
         allowPublicArtifactSharing,
         enforceMemberDataSharing,
         enforceMemberModelPolicy,
@@ -391,6 +420,8 @@ export const PATCH = accountRoute(
         modelGatewayPromptCachePassthrough,
         enforcedSync: enforcedSync.value,
         ...usageData,
+        botDefaultMode,
+        botMaxMode,
         ...(externalAgentAccess !== undefined ? { externalAgentAccess } : {}),
         // Same marker `parseEnforcedSync` uses to decide how to read `false`.
         // The service needs it too: materializing unset scopes to `false` is

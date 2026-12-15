@@ -227,6 +227,14 @@ export function useMcpNeedsYouHost({
   // its own land, so the rows don't flicker while it runs.
   const recommendedHere =
     listings?.base === listingBase ? listings.byProject : undefined;
+  // Until the first batch for these projects and account lands, whether a
+  // project still needs a connector isn't known: a row decided without it
+  // would show, then vanish when the reads arrive (CAN-10195).
+  const listingsPending =
+    active &&
+    port !== undefined &&
+    recommendedHere === undefined &&
+    listingTargets(targetsKey).length > 0;
   const host = useMemo((): McpNeedsYouHost => {
     const catalogReady = !curatedLoading && curatedError === null;
     const rows = flattenMcpServerRows(servers);
@@ -298,7 +306,7 @@ export function useMcpNeedsYouHost({
           : null
         : inventoryStatus === 'error'
           ? 'unknown'
-          : inventoryStatus === 'ready'
+          : inventoryStatus === 'ready' && !listingsPending
             ? true
             : null;
     // This computer's projects bound to the organization (and its project),
@@ -676,6 +684,7 @@ export function useMcpNeedsYouHost({
     failedWorkspaceIds,
     port,
     recommendedHere,
+    listingsPending,
     openConnect,
     openAccount,
     signIn,

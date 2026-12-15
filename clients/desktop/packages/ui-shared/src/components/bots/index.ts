@@ -14,6 +14,13 @@ export {
 export { BotProposalCard, type BotProposalCardProps } from './BotProposalCard';
 export { BotDecisionLine, type BotDecisionLineProps } from './BotDecisionLine';
 export {
+  BotApprovalLine,
+  type BotApprovalLineActions,
+  type BotApprovalLineButton,
+  type BotApprovalLineContent,
+  type BotApprovalLineProps,
+} from './BotApprovalLine';
+export {
   BOT_PROPOSAL_CARD_LABELS,
   deriveBotProposalCardModel,
   type BotProposalCardLocal,

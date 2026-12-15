@@ -665,7 +665,7 @@ async function authorizePendingReceipt(
       scope.taskId === input.taskId &&
       scope.chatId === input.chatId
     ) {
-      return authorizeManagedWriteProject(context, scope.projectId);
+      return await authorizeManagedWriteProject(context, scope.projectId);
     }
     const target = await resolveTarget(input, context, true);
     return target.ok ? { ok: true } : target;
@@ -953,7 +953,7 @@ async function run(
       };
     }
     if (claim.kind === 'replay') {
-      return authorizeStoredResult(claim.result, context);
+      return await authorizeStoredResult(claim.result, context);
     }
     if (claim.kind === 'in_progress') {
       const authorized =

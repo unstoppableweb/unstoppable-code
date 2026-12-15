@@ -167,7 +167,10 @@ export const CatalogEntryOrCollectionUnpublishResultSchema = z.union([
   CatalogCollectionUnpublishResultSchema,
 ]);
 
-/** Served by the desktop dispatcher only; kept out of the composed registries. */
+/**
+ * Served by the desktop dispatcher, and kept out of the composed registries;
+ * core-daemon serves a plugin without a package (CAN-9911 S-E3a).
+ */
 export const CORE_CATALOG_PUBLISH_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.catalog.entry.publish': defineCanopyInstruction({

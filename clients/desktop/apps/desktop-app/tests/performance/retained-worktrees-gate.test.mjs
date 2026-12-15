@@ -3,6 +3,14 @@ import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import yaml from 'js-yaml';
 import picomatch from 'picomatch';
+import ts from 'typescript';
+import {
+  assertStorageWriteAllowed,
+  evaluateAdmittedWriter,
+  evaluateStorageWrite,
+  STORAGE_WRITER_PRINCIPALS,
+  StorageWriteRefusedError,
+} from '../../../../packages/core-runtime/src/storage/writer-authority.ts';
 import { buildScenarioMetrics } from './results.mjs';
 import {
   developBaselineRecord,
@@ -1341,6 +1349,238 @@ const W5_OWNERSHIP_ROWS = [
   backupShape: 'namespace_backup',
 }));
 
+// The parameters each pinned decision takes. A decision may also take the
+// evaluating host's platform last (CAN-7524, #12123); only then are the W5
+// decisions pinned per platform, so nothing claims a platform the signature
+// can't take. Any other new parameter fails until it is pinned here.
+const W5_DECISION_PARAMETERS = {
+  evaluateStorageWrite: ['namespaceId', 'writer', 'rows'],
+  evaluateAdmittedWriter: ['namespaceId', 'writer', 'module', 'rows'],
+  assertStorageWriteAllowed: ['namespaceId', 'writer', 'rows'],
+};
+const HOST_PLATFORM_PARAMETER = 'platform';
+// Not passed (W5's callers today), each supported OS, and an unsupported one.
+const NO_PLATFORM = Symbol('no platform');
+const W5_HOST_PLATFORMS = [NO_PLATFORM, 'darwin', 'linux', 'win32', null];
+
+// writer-authority.ts as a syntax tree, read the way TypeScript reads it.
+const writerAuthorityTree = () =>
+  ts.createSourceFile(
+    WRITER_AUTHORITY,
+    repoText(WRITER_AUTHORITY),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+
+// An exported decision's parameter names, from its declaration. Only plain
+// named parameters without a default are pinned; any other form fails.
+function parameterNames(name, fn) {
+  const declaration = writerAuthorityTree().statements.find(
+    (statement) =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === name,
+  );
+  assert.ok(declaration, `${name} is declared in writer-authority.ts`);
+  const names = declaration.parameters.map((parameter) => {
+    assert.ok(
+      ts.isIdentifier(parameter.name) &&
+        !parameter.initializer &&
+        !parameter.dotDotDotToken,
+      `${name}: a plain parameter (${parameter.getText()})`,
+    );
+    return parameter.name.text;
+  });
+  assert.equal(fn.length, names.length, `${name}: declared as imported`);
+  return names;
+}
+
+// The platforms to pin `fn` on: each one when it takes a host platform,
+// else only the call without one. Any other signature fails.
+function pinnedPlatforms(name, fn) {
+  const expected = W5_DECISION_PARAMETERS[name];
+  const actual = parameterNames(name, fn);
+  if (actual.length === expected.length) {
+    assert.deepEqual(actual, expected, `${name} parameters`);
+    return [NO_PLATFORM];
+  }
+  assert.deepEqual(
+    actual,
+    [...expected, HOST_PLATFORM_PARAMETER],
+    `${name} takes a new parameter; pin the W5 decision for every value of it`,
+  );
+  return W5_HOST_PLATFORMS;
+}
+
+const withPlatform = (args, platform) =>
+  platform === NO_PLATFORM ? args : [...args, platform];
+const platformName = (platform) =>
+  platform === NO_PLATFORM ? 'no platform' : String(platform);
+
+// Only the daemon commits a W5 row; every other writer is refused.
+const W5_WRITE_DECISIONS = {
+  daemon: { allowed: true },
+  electron_main: { allowed: false, reason: 'daemon_owned' },
+  desktop_cli: { allowed: false, reason: 'daemon_owned' },
+  renderer: { allowed: false, reason: 'daemon_owned' },
+  utility_process: { allowed: false, reason: 'daemon_owned' },
+  provider_native: { allowed: false, reason: 'daemon_owned' },
+};
+
+const WRITER_AUTHORITY =
+  'packages/core-runtime/src/storage/writer-authority.ts';
+
+// The globals the per-read decision could reach I/O, time, logging,
+// promises or a stack through.
+const READ_PATH_GLOBALS = new Set([
+  'globalThis',
+  'process',
+  'console',
+  'Date',
+  'Promise',
+  'performance',
+  'fetch',
+  'setTimeout',
+  'setInterval',
+  'setImmediate',
+  'queueMicrotask',
+]);
+
+// What the syntax tree shows: imports that are types only, no dynamic import
+// or require, nothing async, and no global above captured at load time,
+// where swapping it during a call would not reach it.
+function staticReadPathEffects(tree) {
+  const effects = [];
+  const at = (node) => `${node.getText().split('\n')[0]}`;
+  for (const statement of tree.statements) {
+    if (ts.isImportDeclaration(statement)) {
+      if (!statement.importClause?.isTypeOnly)
+        effects.push(`runtime import: ${at(statement)}`);
+    } else if (ts.isImportEqualsDeclaration(statement))
+      effects.push(`runtime import: ${at(statement)}`);
+    else if (ts.isExportDeclaration(statement)) {
+      if (statement.moduleSpecifier && !statement.isTypeOnly)
+        effects.push(`runtime re-export: ${at(statement)}`);
+    } else if (ts.isExpressionStatement(statement))
+      effects.push(`runs at load: ${at(statement)}`);
+    else if (ts.isVariableStatement(statement))
+      statement.forEachChild(function captured(node) {
+        if (
+          ts.isIdentifier(node) &&
+          READ_PATH_GLOBALS.has(node.text) &&
+          !(
+            ts.isPropertyAccessExpression(node.parent) &&
+            node.parent.name === node
+          )
+        )
+          effects.push(`captured at load: ${node.text} in ${at(statement)}`);
+        node.forEachChild(captured);
+      });
+  }
+  tree.forEachChild(function walk(node) {
+    if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) &&
+          node.expression.text === 'require'))
+    )
+      effects.push(`dynamic import: ${at(node)}`);
+    if (
+      ts.isAwaitExpression(node) ||
+      ts.isYieldExpression(node) ||
+      ts
+        .getModifiers?.(node)
+        ?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword)
+    )
+      effects.push(`async: ${at(node)}`);
+    node.forEachChild(walk);
+  });
+  return effects;
+}
+
+// Runs `decide` with every global in READ_PATH_GLOBALS that it could call
+// (and Error, for a stack) replaced by a recorder, then puts each property
+// back exactly as it was, an inherited one included.
+function observeSideEffects(decide) {
+  const effects = [];
+  const record = (what) => effects.push(what);
+  const OriginalDate = globalThis.Date;
+  const OriginalError = globalThis.Error;
+  class CountedDate extends OriginalDate {
+    constructor(...args) {
+      record('new Date');
+      super(...args);
+    }
+    static now() {
+      record('Date.now');
+      return OriginalDate.now();
+    }
+  }
+  const replacements = [
+    ...[
+      'setTimeout',
+      'setInterval',
+      'setImmediate',
+      'queueMicrotask',
+      'fetch',
+    ].map((name) => [globalThis, name, () => record(name)]),
+    [globalThis.performance, 'now', () => record('performance.now')],
+    [globalThis, 'Date', CountedDate],
+    [
+      globalThis,
+      'Error',
+      function CountedError(...args) {
+        record('new Error');
+        return new OriginalError(...args);
+      },
+    ],
+    [
+      globalThis,
+      'Promise',
+      function CountedPromise() {
+        record('new Promise');
+      },
+    ],
+    [OriginalError, 'captureStackTrace', () => record('captureStackTrace')],
+    ...[
+      'emitWarning',
+      'nextTick',
+      'hrtime',
+      'cpuUsage',
+      'memoryUsage',
+      'uptime',
+      'getBuiltinModule',
+      'binding',
+    ].map((name) => [process, name, () => record(`process.${name}`)]),
+    [process.stdout, 'write', () => record('stdout')],
+    [process.stderr, 'write', () => record('stderr')],
+    ...['log', 'info', 'warn', 'error', 'debug', 'trace'].map((name) => [
+      console,
+      name,
+      () => record(`console.${name}`),
+    ]),
+  ];
+  const saved = replacements.map(([owner, name]) => [
+    owner,
+    name,
+    Object.getOwnPropertyDescriptor(owner, name),
+  ]);
+  try {
+    for (const [owner, name, value] of replacements)
+      Object.defineProperty(owner, name, {
+        value,
+        writable: true,
+        configurable: true,
+      });
+    const result = decide();
+    if (result !== null && typeof result?.then === 'function')
+      record('thenable result');
+    return { result, effects };
+  } finally {
+    for (const [owner, name, descriptor] of saved.reverse())
+      if (descriptor) Object.defineProperty(owner, name, descriptor);
+      else delete owner[name];
+  }
+}
+
 function storageOwnershipRows() {
   const text = repoText(
     'packages/core-runtime/src/storage/storage-ownership.generated.ts',
@@ -1359,6 +1599,8 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
       'packages/core-runtime/src/node/w5/commit-log-file-store.ts',
       'packages/core-runtime/src/node/w5/storage-binding.ts',
       'packages/core-runtime/src/node/w5/workspace-metadata/daemon-binding.ts',
+      // Main asks the write decision on every W5 read it routes
+      // (isW5DaemonHostingRequired).
       'packages/core-runtime/src/storage/writer-authority.ts',
       'apps/core-daemon/src/w5-host.ts',
       'apps/core-daemon/src/w5-commit-log-worker.ts',
@@ -1394,6 +1636,17 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
       'apps/core-daemon/src/bots.ts',
       'packages/protocol/src/agent-action-errors.ts',
       'apps/web/src/app/api/health/route.ts',
+      // #12123 (pipeline definitions on core-daemon), whose only gate path
+      // is writer-authority.ts: its files beside gate paths.
+      'apps/core-daemon/src/daemon.ts',
+      'apps/core-daemon/src/pipeline-definition-production.ts',
+      'apps/core-daemon/src/resource-context-ports.ts',
+      'apps/desktop-app/src/main/canopy-runtime/daemon-owner-identity.ts',
+      'apps/desktop-app/src/main/canopy-runtime/desktop-runtime.ts',
+      'apps/desktop-app/src/main/canopy-runtime/electron-daemon-owner.ts',
+      'apps/desktop-app/src/main/lib/interrupted-work-recovery.ts',
+      'apps/desktop-app/src/main/lib/resource-install-receipts.ts',
+      'packages/core-runtime/src/node/resource-install-receipts-read.ts',
     ];
     for (const path of skipped)
       assert.ok(!matches(path), `${path} does not run the gate`);
@@ -1416,5 +1669,124 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
       ),
       'this pin is a gate path',
     );
+  });
+
+  it('pins the write decision on each W5 row for every writer, through the real signatures', () => {
+    const rows = storageOwnershipRows();
+    // writer-authority.ts stays a gate path (main asks it on every W5 read
+    // it routes, see the next test); these pins fail in minutes, before the gate, when
+    // a change to it decides a W5 row differently for any writer, changes
+    // the refusal W5 maps, or gives a decision a new input. W5 asks it over
+    // the whole table (assertStorageWriteAllowed, isW5DaemonHostingRequired).
+    const platforms = {
+      evaluateStorageWrite: pinnedPlatforms(
+        'evaluateStorageWrite',
+        evaluateStorageWrite,
+      ),
+      evaluateAdmittedWriter: pinnedPlatforms(
+        'evaluateAdmittedWriter',
+        evaluateAdmittedWriter,
+      ),
+      assertStorageWriteAllowed: pinnedPlatforms(
+        'assertStorageWriteAllowed',
+        assertStorageWriteAllowed,
+      ),
+    };
+    assert.deepEqual(
+      [...STORAGE_WRITER_PRINCIPALS].sort(),
+      Object.keys(W5_WRITE_DECISIONS).sort(),
+      'every writer principal is pinned',
+    );
+    for (const { id } of W5_OWNERSHIP_ROWS)
+      for (const [writer, expected] of Object.entries(W5_WRITE_DECISIONS)) {
+        const at = (platform) =>
+          `${id} by ${writer}, ${platformName(platform)}`;
+        for (const platform of platforms.evaluateStorageWrite)
+          assert.deepEqual(
+            evaluateStorageWrite(...withPlatform([id, writer, rows], platform)),
+            expected,
+            at(platform),
+          );
+        // No W5 row names admitted writers, so a module changes nothing.
+        for (const platform of platforms.evaluateAdmittedWriter)
+          for (const module of [undefined, 'w5-host'])
+            assert.deepEqual(
+              evaluateAdmittedWriter(
+                ...withPlatform([id, writer, module, rows], platform),
+              ),
+              expected,
+              `${at(platform)} (${String(module)})`,
+            );
+        // W5 enforces through the assertion: it returns for the daemon and
+        // throws the typed refusal W5 maps for everyone else.
+        for (const platform of platforms.assertStorageWriteAllowed) {
+          const assertion = () =>
+            assertStorageWriteAllowed(
+              ...withPlatform([id, writer, rows], platform),
+            );
+          if (expected.allowed) assert.doesNotThrow(assertion, at(platform));
+          else
+            assert.throws(
+              assertion,
+              (error) =>
+                error instanceof StorageWriteRefusedError &&
+                error instanceof Error &&
+                error.name === 'StorageWriteRefusedError' &&
+                error.namespaceId === id &&
+                error.writer === writer &&
+                error.reason === expected.reason,
+              at(platform),
+            );
+        }
+      }
+  });
+
+  it('pins the W5 read-path call shape: synchronous, no row read twice, none of the recorded calls', () => {
+    // Main asks isW5DaemonHostingRequired (core-runtime w5/storage-binding.ts,
+    // through w5-flip-gate.ts isW5DaemonFlipCompiled, uncached) on every W5
+    // workspace and worktree read it routes (those not refused earlier as
+    // another authority's, a legacy projection or an unroutable caller): three evaluateStorageWrite calls by the
+    // daemon over the whole table, about 2 us. That cost is in the gate's
+    // main CPU, which is why writer-authority.ts stays a gate path and the
+    // gate is what measures it. As an early check, this pins the forms it
+    // names: in the syntax tree, type-only imports, no dynamic import or
+    // require, nothing async, no READ_PATH_GLOBALS captured at load; during
+    // the call, no READ_PATH_GLOBALS call, new Date, new Error or stack
+    // capture, a synchronous result, and no row read twice. Other added cost,
+    // such as pure computation, is left to the gate.
+    assert.deepEqual(
+      staticReadPathEffects(writerAuthorityTree()),
+      [],
+      'writer-authority.ts: type-only imports, nothing async, no global captured at load',
+    );
+
+    const table = storageOwnershipRows();
+    const rowReads = new Map();
+    const rows = new Proxy(
+      table.map((row) => Object.freeze({ ...row })),
+      {
+        get(target, key, receiver) {
+          if (typeof key === 'string' && /^\d+$/.test(key))
+            rowReads.set(key, (rowReads.get(key) ?? 0) + 1);
+          return Reflect.get(target, key, receiver);
+        },
+      },
+    );
+    const platforms = pinnedPlatforms(
+      'evaluateStorageWrite',
+      evaluateStorageWrite,
+    );
+    for (const platform of platforms)
+      for (const { id } of W5_OWNERSHIP_ROWS) {
+        rowReads.clear();
+        const calls = observeSideEffects(() =>
+          evaluateStorageWrite(...withPlatform([id, 'daemon', rows], platform)),
+        );
+        const at = `${id}, ${platformName(platform)}`;
+        assert.deepEqual(calls.result, { allowed: true }, at);
+        assert.deepEqual(calls.effects, [], `${at}: no side effects`);
+        const reread = [...rowReads].filter(([, reads]) => reads > 1);
+        assert.deepEqual(reread, [], `${at}: reads each row at most once`);
+      }
   });
 });

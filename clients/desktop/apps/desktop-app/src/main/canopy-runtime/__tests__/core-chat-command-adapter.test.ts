@@ -1,5 +1,6 @@
 import { setChatStateCommandPort } from '../../ipc/chat-state';
 import type * as SchedulePolicy from '../../automations/schedule-mutation-policy';
+import type * as SendLaunchModule from '../daemon-chat-send-launch';
 import { createDesktopRuntime } from '../desktop-runtime';
 import { registerDaemonChatSessionsRouteSuite } from './daemon-chat-sessions-route-suite';
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
@@ -84,6 +85,8 @@ import { createCanopyClient } from '@canopy/core-client';
 import { createCanopyFramedConnection } from '@canopy/core-transport';
 import { serveCanopyControlStream } from '@canopy/core-runtime/node';
 import type * as StandaloneChatService from '../../services/standalone-chat-service';
+import type * as LaunchRoute from '../daemon-chat-turn-launch-route';
+import type * as AgentHostRouteSelector from '@canopy/desktop-shared/node/agent-host-route/selector';
 import {
   assertChatPairingAuthorized,
   ChatSendAuthorizationRevokedError,
@@ -4482,6 +4485,120 @@ describe('main chat queue callers under the daemon route (CAN-9199 CQ-2c-0)', ()
   });
 });
 
+describe('launchAdmittedTurn: Electron main launches a daemon-admitted send by its receipt, with no in-process fallback (CAN-9909 8-C S31b)', () => {
+  const intent = {
+    cwdRootId: 'root-a',
+    model: {
+      selectedModelId: null,
+      thinkingLevel: null,
+      speed: null,
+      contextWindow: null,
+    },
+    approval: { mode: 'ask' as const, policyRevision: 0 },
+  };
+  const sent = {
+    commandId: 'cmd-1',
+    revision: 3,
+    outcome: 'applied' as const,
+    messageId: 'm-1',
+    launchReceipt: { attemptRef: 'attempt-1', admissionGeneration: 1 },
+  };
+  const input = {
+    send: sent,
+    scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+    chatId: 'chat-1',
+    messageId: 'm-1',
+    launchRequestId: 'press-1',
+    intent,
+  };
+
+  /**
+   * Loads the launch route in an isolated registry: earlier tests in this file
+   * leave selector factories behind, and a module cached in the shared
+   * registry would leak into later isolated tests' own mocks.
+   */
+  async function loadLaunchRoute(): Promise<typeof LaunchRoute> {
+    let loaded: typeof LaunchRoute | undefined;
+    await jest.isolateModulesAsync(async () => {
+      loaded = await import('../daemon-chat-turn-launch-route');
+    });
+    if (!loaded) throw new Error('launch route not loaded');
+    return loaded;
+  }
+
+  it('the compiled selection stays in_process until D5a activation (Ruling 08:22 OQ7)', () => {
+    let route: string | undefined;
+    jest.isolateModules(() => {
+      route = jest
+        .requireActual<
+          typeof AgentHostRouteSelector
+        >('@canopy/desktop-shared/node/agent-host-route/selector')
+        .selectAgentHostRoute();
+    });
+    expect(route).toBe('in_process');
+  });
+
+  it('sends the receipt and intent keyed by launchRequestId on the daemon route only', async () => {
+    const { launchAdmittedTurn } = await loadLaunchRoute();
+    const launch = jest.fn(
+      (
+        _params: unknown,
+        attempt: { markReached(): void; markDispatched(): void },
+      ) => {
+        attempt.markDispatched();
+        return Promise.resolve({
+          disposition: 'rejected',
+          reason: 'harness_unavailable',
+          attemptRef: 'attempt-1',
+          admissionGeneration: 1,
+          turnRunId: 'run-1',
+          durableRevision: 4,
+        } as never);
+      },
+    );
+    await expect(
+      launchAdmittedTurn(input, { writes: { launch }, route: () => 'daemon' }),
+    ).resolves.toMatchObject({ disposition: 'rejected' });
+    expect(launch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        receipt: sent.launchReceipt,
+        launchRequestId: 'press-1',
+        intent,
+        revision: 1,
+        _meta: { idempotencyKey: 'press-1' },
+      }),
+      expect.anything(),
+      undefined,
+      { idempotencyKey: 'press-1' },
+    );
+  });
+
+  it('refuses typed under in_process or without a launch receipt, before any daemon call', async () => {
+    const { launchAdmittedTurn } = await loadLaunchRoute();
+    const launch = jest.fn();
+    for (const [options, send] of [
+      [{ route: () => 'in_process' as const }, sent],
+      [
+        { route: () => 'daemon' as const },
+        { ...sent, launchReceipt: undefined },
+      ],
+      [
+        { route: () => 'daemon' as const },
+        { ...sent, outcome: 'conflict' as const },
+      ],
+    ] as const)
+      await expect(
+        launchAdmittedTurn(
+          { ...input, send: send as never },
+          { ...options, writes: { launch } },
+        ),
+      ).rejects.toMatchObject({
+        payload: { code: 'core.chat.turn.launch.refused' },
+      });
+    expect(launch).not.toHaveBeenCalled();
+  });
+});
+
 describe('the standalone chat summary reads its queue from core-daemon (CAN-9199 CQ-2c-S)', () => {
   const coworkId = 'cowork-1';
   const entryId = 'entry-1';
@@ -5116,6 +5233,50 @@ describe('the standalone chat summary reads its queue from core-daemon (CAN-9199
     );
   });
 
+  // A Remote Control controller shows a Cowork chat's queued rows from this
+  // listing alone (CAN-9939), so every row carries its queue on both routes,
+  // with attachments only flagged; the ledger rows a compact row cannot read
+  // stay out.
+  it.each(['daemon', 'in_process'] as const)(
+    "carries each chat's queued rows on the %s route, without host paths",
+    async (route) => {
+      const host = await daemon();
+      try {
+        await withStandaloneService(route, 'darwin', host, async (service) => {
+          const summaries = (await service.listStandaloneChats({
+            strict: true,
+          })) as unknown as Record<string, unknown>[];
+          expect(
+            summaries.map(({ chatId, queuedMessages }) => ({
+              chatId,
+              queuedMessages,
+            })),
+          ).toEqual([
+            {
+              chatId: 'chat-queued',
+              queuedMessages: [
+                expect.objectContaining({
+                  id: 'q-1',
+                  text: 'Next',
+                  origin: 'user',
+                  enqueuedAtMs: 1,
+                  hasAttachments: true,
+                }),
+              ],
+            },
+            { chatId: 'chat-running', queuedMessages: [] },
+            { chatId: 'chat-idle', queuedMessages: [] },
+          ]);
+          expect(JSON.stringify(summaries)).not.toContain('/host/only/');
+          for (const summary of summaries)
+            expect(summary).not.toHaveProperty('inputDelivery');
+        });
+      } finally {
+        await host.close();
+      }
+    },
+  );
+
   it('refuses the queue rows to a read-only standalone summary id and to a remote device, before any daemon call (Ruling 08:20 Q2)', async () => {
     const live = await import('../daemon-chat-live-turns-route');
     const query = jest.fn(() => Promise.resolve({ snapshots: [] }));
@@ -5169,5 +5330,799 @@ describe('the standalone chat summary reads its queue from core-daemon (CAN-9199
     }
     expect(opened).toEqual([]);
     expect(query).not.toHaveBeenCalled();
+  });
+});
+
+describe('main chat send under the daemon route launches through core.chat.turn.launch (CAN-9199 CQ-2b-1a)', () => {
+  const windowCaller = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:7',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop' as const,
+    grants: ['core.chat.read' as const, 'core.chat.write' as const],
+  };
+  const scope = { workspaceId: 'project-1', worktreeId: 'worktree-1' };
+  const receipt = { attemptRef: 'att-1', admissionGeneration: 1 };
+  const binding = {
+    attemptRef: 'att-1',
+    admissionGeneration: 1,
+    turnRunId: 'run-1',
+    durableRevision: 2,
+  };
+  const composer = (userMessageId: string, extra: object = {}): never =>
+    ({
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+      userMessageId,
+      text: 'hello',
+      initiationSource: 'user',
+      model: 'claude-sonnet',
+      thinkingLevel: 'high',
+      approvalMode: 'auto',
+      ...extra,
+    }) as never;
+
+  function harness(
+    options: {
+      caller?: unknown;
+      root?: { id: string } | null;
+      sent?: (params: { messageId: string }) => unknown;
+      launched?: () => Promise<unknown>;
+      route?: 'daemon' | 'in_process';
+      platform?: 'win32' | null;
+    } = {},
+  ): {
+    deps: never;
+    send: jest.Mock;
+    launch: jest.Mock;
+    findWorkerRoot: jest.Mock;
+  } {
+    const send = jest.fn((params: { messageId: string }) =>
+      Promise.resolve(
+        options.sent?.(params) ?? {
+          commandId: 'c',
+          revision: 1,
+          outcome: 'applied',
+          messageId: params.messageId,
+          launchReceipt: receipt,
+        },
+      ),
+    );
+    const launch = jest.fn(
+      (_params: unknown, attempt: { markDispatched(): void }) => {
+        attempt.markDispatched();
+        return (
+          options.launched?.() ??
+          Promise.resolve({ disposition: 'accepted', ...binding })
+        );
+      },
+    );
+    const findWorkerRoot = jest.fn(() =>
+      Promise.resolve(
+        options.root === undefined ? { id: 'root-a' } : options.root,
+      ),
+    );
+    return {
+      send,
+      launch,
+      findWorkerRoot,
+      deps: {
+        caller: () => ('caller' in options ? options.caller : windowCaller),
+        send,
+        findWorkerRoot,
+        resolveCwd: () => '/host/only/worktree',
+        approvalRevision: () => 3,
+        route: () => options.route ?? 'daemon',
+        platform: () => ('platform' in options ? options.platform : 'win32'),
+        writes: { launch },
+      } as never,
+    };
+  }
+
+  async function route(): Promise<
+    typeof SendLaunchModule.routeChatSendToDaemon
+  > {
+    return (await import('../daemon-chat-send-launch')).routeChatSendToDaemon;
+  }
+
+  const launchId = (call: unknown): string | undefined =>
+    (call as [{ launchRequestId: string }] | undefined)?.[0].launchRequestId;
+
+  async function refusal(promise: Promise<unknown>): Promise<{
+    kind: string;
+    code?: string;
+    details?: Record<string, unknown>;
+  }> {
+    const error = await promise.then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(CanopyOperationError);
+    return (error as CanopyOperationError).payload as never;
+  }
+
+  it('a composer send commits through core.chat.message.send, then launches its admitted turn, and never reaches the main chat queue or send engine', async () => {
+    const send = await route();
+    const h = harness();
+    await expect(send(composer('m-1'), h.deps)).resolves.toEqual({
+      disposition: 'dispatched',
+    });
+    expect(h.send).toHaveBeenCalledWith(
+      {
+        scope,
+        commandId: 'chat-send:chat-1:m-1',
+        _meta: { idempotencyKey: 'chat-send:chat-1:m-1' },
+        chatId: 'chat-1',
+        messageId: 'm-1',
+        text: 'hello',
+      },
+      {
+        caller: windowCaller,
+        metadata: { idempotencyKey: 'chat-send:chat-1:m-1' },
+      },
+    );
+    expect(h.launch).toHaveBeenCalledTimes(1);
+    const [params] = h.launch.mock.calls[0] as [
+      { launchRequestId: string; receipt: unknown; _meta: unknown },
+    ];
+    expect(params).toMatchObject({
+      scope,
+      chatId: 'chat-1',
+      messageId: 'm-1',
+      receipt,
+      revision: 1,
+      _meta: { idempotencyKey: params.launchRequestId },
+    });
+
+    // Near miss: a send answered without a receipt refuses typed, and
+    // nothing launches or runs in process.
+    const bare = harness({
+      sent: (p) => ({
+        commandId: 'c',
+        revision: 1,
+        outcome: 'applied',
+        messageId: p.messageId,
+        turnDispatch: 'failed',
+      }),
+    });
+    await expect(
+      refusal(send(composer('m-1b'), bare.deps)),
+    ).resolves.toMatchObject({
+      kind: 'failed_precondition',
+      code: 'core.chat.turn.launch.refused',
+    });
+    expect(bare.send).toHaveBeenCalledTimes(1);
+    expect(bare.launch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['accepted', { disposition: 'accepted' }, null],
+    ['accept_failed', { disposition: 'accept_failed' }, null],
+    ['pending', { disposition: 'pending' }, null],
+    [
+      'parked',
+      {
+        disposition: 'parked',
+        queueEntryId: 'q-1',
+        blockingTurnId: 't-0',
+        queueRevision: 4,
+      },
+      null,
+    ],
+    [
+      'stopped',
+      { disposition: 'stopped', reason: 'stopped_before_handoff' },
+      'stopped_before_handoff',
+    ],
+    [
+      'rejected',
+      { disposition: 'rejected', reason: 'harness_unavailable' },
+      'harness_unavailable',
+    ],
+    ['outcome_unknown', { disposition: 'outcome_unknown' }, 'unknown'],
+  ] as const)(
+    'a %s launch disposition reaches the composer as its ruled state',
+    async (name, answer, reason) => {
+      const send = await route();
+      const h = harness({
+        launched: () => Promise.resolve({ ...binding, ...answer }),
+      });
+      const sent = send(composer(`m-2-${name}`), h.deps);
+      if (reason === null)
+        await expect(sent).resolves.toEqual({ disposition: 'dispatched' });
+      // Not a refusal: the same send again replays this launch.
+      else if (reason === 'unknown')
+        await expect(refusal(sent)).resolves.toMatchObject({
+          kind: 'unavailable',
+          retry: { kind: 'never' },
+        });
+      else
+        await expect(refusal(sent)).resolves.toMatchObject({
+          kind: 'failed_precondition',
+          code: 'core.chat.turn.launch.refused',
+          details: { reason },
+        });
+    },
+  );
+
+  it('a lost launch reply replays the same launchRequestId and idempotency key, never a second press', async () => {
+    const send = await route();
+    let lost = true;
+    const h = harness({
+      launched: () =>
+        lost
+          ? Promise.reject(new CanopyOutcomeUnknownError())
+          : Promise.resolve({ disposition: 'accepted', ...binding }),
+      sent: (p) => ({
+        commandId: 'c',
+        revision: 1,
+        outcome: lost ? 'applied' : 'already_applied',
+        messageId: p.messageId,
+        launchReceipt: receipt,
+      }),
+    });
+    await expect(refusal(send(composer('m-3'), h.deps))).resolves.toMatchObject(
+      { kind: 'unavailable' },
+    );
+    lost = false;
+    await expect(send(composer('m-3'), h.deps)).resolves.toEqual({
+      disposition: 'already_accepted',
+    });
+    const ids = h.launch.mock.calls.map(
+      ([params, , , metadata]) =>
+        [
+          (params as { launchRequestId: string }).launchRequestId,
+          (metadata as { idempotencyKey: string }).idempotencyKey,
+        ] as const,
+    );
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toEqual(ids[0]);
+    expect(ids[0][0]).toBe(ids[0][1]);
+    expect(ids[0][0]).toBe('chat-turn:chat-1:m-3');
+
+    // A replay after a definite answer (a restart, or the renderer's
+    // already_accepted path) launches under the same id again.
+    await expect(send(composer('m-3'), h.deps)).resolves.toEqual({
+      disposition: 'already_accepted',
+    });
+    expect(launchId(h.launch.mock.calls[2])).toBe(ids[0][0]);
+
+    // Near miss: another message is another press, under its own id.
+    await send(composer('m-3b'), h.deps);
+    const other = launchId(h.launch.mock.calls[3]);
+    expect(other).toBeDefined();
+    expect(other).not.toBe(ids[0][0]);
+  });
+
+  it('a replayed send whose settings moved since the press answers already_accepted, never a second launch', async () => {
+    const send = await route();
+    const refused = new CanopyOperationError({
+      kind: 'failed_precondition',
+      code: 'core.chat.turn.launch.refused',
+      message: 'changed',
+      details: { reason: 'intent_changed' },
+      retry: { kind: 'never' },
+    });
+    const replay = harness({
+      launched: () => Promise.reject(refused),
+      sent: (p) => ({
+        commandId: 'c',
+        revision: 1,
+        outcome: 'already_applied',
+        messageId: p.messageId,
+        launchReceipt: receipt,
+      }),
+    });
+    await expect(send(composer('m-10'), replay.deps)).resolves.toEqual({
+      disposition: 'already_accepted',
+    });
+    // Near miss: a first send refused intent_changed stays a typed refusal.
+    const first = harness({ launched: () => Promise.reject(refused) });
+    await expect(
+      refusal(send(composer('m-10b'), first.deps)),
+    ).resolves.toMatchObject({ details: { reason: 'intent_changed' } });
+  });
+
+  it('a cwd that does not resolve refuses cwd_unbound before any read or send', async () => {
+    const send = await route();
+    const h = harness();
+    const deps = {
+      ...(h.deps as object),
+      resolveCwd: () => {
+        throw new Error('unknown project');
+      },
+    } as never;
+    await expect(refusal(send(composer('m-11'), deps))).resolves.toMatchObject({
+      details: { reason: 'cwd_unbound' },
+    });
+    expect(h.findWorkerRoot).not.toHaveBeenCalled();
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['attachments', { attachmentPaths: ['/host/only/a.png'] }],
+    [
+      'file references',
+      { fileReferences: [{ displayPath: 'a', absolutePath: '/a' }] },
+    ],
+    ['an input mode', { inputMode: 'voice' }],
+    ['watcher facts', { watcherDeliveryId: 'w-1' }],
+    ['plan mode', { planMode: true }],
+    ['session approval rules', { sessionApprovalRules: [] }],
+    ['an unknown model setting', { modelConfig: { effort: 'max' } }],
+    [
+      'two thinking levels that disagree',
+      { modelConfig: { thinkingLevel: 'low' } },
+    ],
+    ['an automation initiation', { initiationSource: 'automation' }],
+  ])(
+    'a send carrying %s still refuses host_state_unwired under the daemon route',
+    async (_label, extra) => {
+      const send = await route();
+      const h = harness();
+      await expect(
+        refusal(send(composer('m-4', extra), h.deps)),
+      ).resolves.toMatchObject({
+        kind: 'capability_unavailable',
+        details: { reason: 'host_state_unwired' },
+      });
+      expect(h.findWorkerRoot).not.toHaveBeenCalled();
+      expect(h.send).not.toHaveBeenCalled();
+    },
+  );
+
+  it('the launch intent carries the scope worker-root id, never a path; no catalog root refuses before the send', async () => {
+    const send = await route();
+    const h = harness();
+    await send(
+      composer('m-5', {
+        modelConfig: { speed: 'fast', contextWindow: 'maximum' },
+      }),
+      h.deps,
+    );
+    expect(h.findWorkerRoot).toHaveBeenCalledWith(scope, '/host/only/worktree');
+    const [params] = h.launch.mock.calls[0] as [{ intent: unknown }];
+    expect(params.intent).toEqual({
+      cwdRootId: 'root-a',
+      model: {
+        selectedModelId: 'claude-sonnet',
+        thinkingLevel: 'high',
+        speed: 'fast',
+        contextWindow: 'maximum',
+      },
+      approval: { mode: 'auto', policyRevision: 3 },
+    });
+    expect(JSON.stringify(h.launch.mock.calls)).not.toContain('/host/only/');
+
+    // Near miss: a cwd outside the catalog sends nothing, so no minted
+    // attempt is stranded.
+    const none = harness({ root: null });
+    await expect(
+      refusal(send(composer('m-5b'), none.deps)),
+    ).resolves.toMatchObject({ details: { reason: 'cwd_unbound' } });
+    expect(none.send).not.toHaveBeenCalled();
+    expect(none.launch).not.toHaveBeenCalled();
+  });
+
+  it('a thinking level outside the launch enum refuses typed before the send', async () => {
+    const send = await route();
+    const h = harness();
+    await expect(
+      refusal(send(composer('m-6', { thinkingLevel: 'galaxy-brain' }), h.deps)),
+    ).resolves.toMatchObject({ details: { reason: 'host_state_unwired' } });
+    expect(h.send).not.toHaveBeenCalled();
+    // Near miss: an in-enum value routes.
+    await expect(
+      send(composer('m-6b', { thinkingLevel: 'low' }), h.deps),
+    ).resolves.toEqual({ disposition: 'dispatched' });
+  });
+
+  it('the in_process route keeps the INTERIM send body: nothing is sent, read or launched here', async () => {
+    const send = await route();
+    for (const h of [
+      harness({ route: 'in_process' }),
+      harness({ platform: null }),
+    ]) {
+      await expect(send(composer('m-7'), h.deps)).resolves.toBeUndefined();
+      expect(h.send).not.toHaveBeenCalled();
+      expect(h.findWorkerRoot).not.toHaveBeenCalled();
+      expect(h.launch).not.toHaveBeenCalled();
+    }
+  });
+
+  it('win32 selects the daemon send route', async () => {
+    const { DAEMON_CHAT_MESSAGING_PLATFORMS } =
+      await import('../daemon-chat-messaging-route');
+    expect(DAEMON_CHAT_MESSAGING_PLATFORMS.win32).toBe(true);
+    const send = await route();
+    const h = harness({ platform: 'win32' });
+    await expect(send(composer('m-8'), h.deps)).resolves.toEqual({
+      disposition: 'dispatched',
+    });
+    expect(h.launch).toHaveBeenCalledTimes(1);
+  });
+
+  it('RC, paired and other-authority senders stay refused before any read, and no window means no send', async () => {
+    const send = await route();
+    const cases: [string, unknown, string][] = [
+      [
+        'a Remote Control device',
+        remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 9 }, [
+          'core.chat.write',
+        ]),
+        'remote_authorization_unbound',
+      ],
+      [
+        'another authority',
+        { ...windowCaller, authorityId: 'remote-authority' },
+        'caller_unbound',
+      ],
+      [
+        'a non-desktop interface',
+        { ...windowCaller, interfaceKind: 'cli' },
+        'caller_unbound',
+      ],
+      ['no sender', undefined, 'caller_unbound'],
+    ];
+    for (const [label, caller, reason] of cases) {
+      const h = harness({ caller });
+      const payload = await refusal(send(composer(`m-9-${label}`), h.deps));
+      expect([label, payload.details?.reason]).toEqual([label, reason]);
+      expect(h.findWorkerRoot).not.toHaveBeenCalled();
+      expect(h.send).not.toHaveBeenCalled();
+    }
+  });
+  describe('Stop of a turn this computer launched on the daemon (CQ-2b-1a Stop, L3 D4-Stop attempt arm)', () => {
+    const cancelAnswer = (attemptStop: string): never =>
+      ({
+        chatId: 'x',
+        workspaceId: 'project-1',
+        worktreeId: 'worktree-1',
+        title: 't',
+        state: 'idle',
+        revision: 1,
+        createdAt: '2026-12-14T00:00:00.000Z',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+        attemptStop,
+      }) as never;
+    const answering =
+      (attemptStop: string): (() => Promise<unknown>) =>
+      (): Promise<unknown> =>
+        Promise.resolve(cancelAnswer(attemptStop));
+    const lostReply = (): Promise<unknown> =>
+      Promise.reject(new CanopyOutcomeUnknownError());
+    const firstArg = (call: unknown): unknown =>
+      (call as unknown[] | undefined)?.[0];
+    function stopper(answers: (() => Promise<unknown>)[]): jest.Mock {
+      let call = 0;
+      return jest.fn(
+        (_params: unknown, attempt: { markDispatched(): void }) => {
+          attempt.markDispatched();
+          const next = answers[Math.min(call, answers.length - 1)];
+          call += 1;
+          return next();
+        },
+      );
+    }
+    async function launched(chatId: string, messageId: string): Promise<void> {
+      const send = await route();
+      await expect(
+        send(composer(messageId, { chatId }), harness().deps),
+      ).resolves.toEqual({ disposition: 'dispatched' });
+    }
+    async function stopRoute(): Promise<
+      typeof SendLaunchModule.stopDaemonLaunchedTurn
+    > {
+      return (await import('../daemon-chat-send-launch'))
+        .stopDaemonLaunchedTurn;
+    }
+    const cancel = (chatId: string, extra: object = {}): never =>
+      ({
+        projectId: 'project-1',
+        worktreeId: 'worktree-1',
+        chatId,
+        ...extra,
+      }) as never;
+    const deps = (
+      stop: jest.Mock,
+      extra: object = {},
+    ): Parameters<typeof SendLaunchModule.stopDaemonLaunchedTurn>[1] =>
+      ({
+        caller: () => windowCaller,
+        oneWindow: false,
+        route: () => 'daemon',
+        platform: () => 'win32',
+        stop,
+        ...extra,
+      }) as never;
+
+    it('Stop sends core.chat.turn.cancel with the exact attempt arm of the launched turn, once', async () => {
+      const stopTurn = await stopRoute();
+      await launched('stop-1', 's-1');
+      const stop = stopper([answering('stopped')]);
+      await expect(stopTurn(cancel('stop-1'), deps(stop))).resolves.toEqual({});
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(firstArg(stop.mock.calls[0])).toEqual({
+        chatId: 'stop-1',
+        reason: 'user',
+        attempt: {
+          scope,
+          messageId: 's-1',
+          eventNamespace: 'initial',
+          attemptRef: 'att-1',
+          admissionGeneration: 1,
+          turnRunId: 'run-1',
+          stopRequestId: 'chat-stop:att-1',
+        },
+      });
+      // The binding is spent: the next Stop keeps the INTERIM body.
+      await expect(
+        stopTurn(cancel('stop-1'), deps(stop)),
+      ).resolves.toBeUndefined();
+      expect(stop).toHaveBeenCalledTimes(1);
+
+      // An exact Stop of that turn answers stop_requested.
+      await launched('stop-1b', 's-1b');
+      await expect(
+        stopTurn(
+          cancel('stop-1b', { expectedUserMessageId: 's-1b' }),
+          deps(stop),
+        ),
+      ).resolves.toEqual({ outcome: 'stop_requested' });
+    });
+
+    it('a chat with no launch, an exact Stop of another turn, a remote, one-window or in_process Stop never sends the attempt arm', async () => {
+      const stopTurn = await stopRoute();
+      await launched('stop-2', 's-2');
+      const stop = stopper([answering('stopped')]);
+      const misses: [string, never, object][] = [
+        ['another chat', cancel('stop-2-other'), {}],
+        [
+          'an exact Stop of another turn',
+          cancel('stop-2', { expectedUserMessageId: 'other-turn' }),
+          {},
+        ],
+        [
+          'a Remote Control device',
+          cancel('stop-2'),
+          {
+            caller: () =>
+              remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 9 }, [
+                'core.chat.write',
+              ]),
+          },
+        ],
+        ['a one-window session', cancel('stop-2'), { oneWindow: true }],
+        ['no sender', cancel('stop-2'), { caller: () => undefined }],
+        ['in process', cancel('stop-2'), { route: () => 'in_process' }],
+      ];
+      for (const [label, request, extra] of misses)
+        expect([label, await stopTurn(request, deps(stop, extra))]).toEqual([
+          label,
+          undefined,
+        ]);
+      expect(stop).not.toHaveBeenCalled();
+      // Near miss: the launching window's own Stop sends it.
+      await expect(stopTurn(cancel('stop-2'), deps(stop))).resolves.toEqual({});
+      expect(stop).toHaveBeenCalledTimes(1);
+    });
+
+    it('an attempt that already settled keeps the INTERIM Stop; a refused launch holds no binding', async () => {
+      const stopTurn = await stopRoute();
+      await launched('stop-3', 's-3');
+      const settled = stopper([answering('already_settled')]);
+      await expect(
+        stopTurn(cancel('stop-3'), deps(settled)),
+      ).resolves.toBeUndefined();
+      expect(settled).toHaveBeenCalledTimes(1);
+
+      const send = await route();
+      const refused = harness({
+        launched: () =>
+          Promise.resolve({
+            ...binding,
+            disposition: 'rejected',
+            reason: 'harness_unavailable',
+          }),
+      });
+      await expect(
+        send(composer('s-3b', { chatId: 'stop-3b' }), refused.deps),
+      ).rejects.toBeInstanceOf(CanopyOperationError);
+      const unused = stopper([answering('stopped')]);
+      await expect(
+        stopTurn(cancel('stop-3b'), deps(unused)),
+      ).resolves.toBeUndefined();
+      expect(unused).not.toHaveBeenCalled();
+    });
+
+    it('a send parked behind a running turn binds its own attempt: each Stop reaches its own turn, a plain Stop the running one, and a refused parked launch leaves the running binding', async () => {
+      const stopTurn = await stopRoute();
+      const send = await route();
+      const attemptOf = (n: string): object => ({
+        attemptRef: `att-${n}`,
+        admissionGeneration: 1,
+        turnRunId: `run-${n}`,
+        durableRevision: 2,
+      });
+      const parked =
+        (n: string): (() => Promise<unknown>) =>
+        () =>
+          Promise.resolve({
+            disposition: 'parked',
+            ...attemptOf(n),
+            queueEntryId: `q-${n}`,
+            blockingTurnId: 'run-a',
+            queueRevision: 3,
+          });
+      const launch = async (
+        chatId: string,
+        messageId: string,
+        result: () => Promise<unknown>,
+      ): Promise<unknown> =>
+        send(
+          composer(messageId, { chatId }),
+          harness({ launched: result }).deps,
+        );
+      const stoppedRef = (stop: jest.Mock, at: number): unknown =>
+        (firstArg(stop.mock.calls[at]) as { attempt: { attemptRef: string } })
+          .attempt.attemptRef;
+      const runningA = (): Promise<unknown> =>
+        Promise.resolve({ disposition: 'accepted', ...attemptOf('a') });
+
+      // Exact Stops: B (parked) then A (running), each its own attempt.
+      await launch('park-1', 'a-1', runningA);
+      await launch('park-1', 'b-1', parked('b'));
+      const exact = stopper([answering('stopped')]);
+      await expect(
+        stopTurn(
+          cancel('park-1', { expectedUserMessageId: 'b-1' }),
+          deps(exact),
+        ),
+      ).resolves.toEqual({ outcome: 'stop_requested' });
+      await expect(
+        stopTurn(
+          cancel('park-1', { expectedUserMessageId: 'a-1' }),
+          deps(exact),
+        ),
+      ).resolves.toEqual({ outcome: 'stop_requested' });
+      expect([stoppedRef(exact, 0), stoppedRef(exact, 1)]).toEqual([
+        'att-b',
+        'att-a',
+      ]);
+
+      // A plain Stop stops the running turn A, never the parked B; B keeps
+      // its binding for its own Stop.
+      await launch('park-2', 'a-2', runningA);
+      await launch('park-2', 'b-2', parked('b'));
+      const plain = stopper([answering('stopped')]);
+      await expect(stopTurn(cancel('park-2'), deps(plain))).resolves.toEqual(
+        {},
+      );
+      expect(stoppedRef(plain, 0)).toBe('att-a');
+      await expect(
+        stopTurn(
+          cancel('park-2', { expectedUserMessageId: 'b-2' }),
+          deps(plain),
+        ),
+      ).resolves.toEqual({ outcome: 'stop_requested' });
+      expect(stoppedRef(plain, 1)).toBe('att-b');
+
+      // A settled meanwhile: the plain Stop goes on to B, which now runs.
+      await launch('park-3', 'a-3', runningA);
+      await launch('park-3', 'b-3', parked('b'));
+      const after = stopper([
+        answering('already_settled'),
+        answering('stopped'),
+      ]);
+      await expect(stopTurn(cancel('park-3'), deps(after))).resolves.toEqual(
+        {},
+      );
+      expect([stoppedRef(after, 0), stoppedRef(after, 1)]).toEqual([
+        'att-a',
+        'att-b',
+      ]);
+
+      // A parked launch that comes back rejected or stopped drops only its
+      // own binding: A's Stop still reaches A.
+      for (const disposition of ['rejected', 'stopped']) {
+        const chat = `park-4-${disposition}`;
+        await launch(chat, 'a-4', runningA);
+        await expect(
+          launch(chat, 'b-4', () =>
+            Promise.resolve({
+              disposition,
+              ...attemptOf('b'),
+              reason: 'harness_unavailable',
+            }),
+          ),
+        ).rejects.toBeInstanceOf(CanopyOperationError);
+        const kept = stopper([answering('stopped')]);
+        await expect(
+          stopTurn(cancel(chat, { expectedUserMessageId: 'b-4' }), deps(kept)),
+        ).resolves.toBeUndefined();
+        await expect(stopTurn(cancel(chat), deps(kept))).resolves.toEqual({});
+        expect(kept).toHaveBeenCalledTimes(1);
+        expect(stoppedRef(kept, 0)).toBe('att-a');
+      }
+    });
+
+    it('a plain Stop never withdraws a parked send whose blocking turn runs with no binding here: the INTERIM Stop runs and the parked send keeps its binding', async () => {
+      const stopTurn = await stopRoute();
+      const send = await route();
+      const parkedB = (blockingTurnId: string) => (): Promise<unknown> =>
+        Promise.resolve({
+          disposition: 'parked',
+          attemptRef: 'att-b',
+          admissionGeneration: 1,
+          turnRunId: 'run-b',
+          durableRevision: 2,
+          queueEntryId: 'q-b',
+          blockingTurnId,
+          queueRevision: 3,
+        });
+      // A runs on the daemon with no binding on this computer (main
+      // restarted, or A's binding was evicted); B is parked behind A.
+      await expect(
+        send(
+          composer('b-5', { chatId: 'unbound-5' }),
+          harness({ launched: parkedB('run-a-unbound') }).deps,
+        ),
+      ).resolves.toEqual({ disposition: 'dispatched' });
+      const plain = stopper([answering('stopped')]);
+      await expect(
+        stopTurn(cancel('unbound-5'), deps(plain)),
+      ).resolves.toBeUndefined();
+      expect(plain).not.toHaveBeenCalled();
+      // B is untouched: its own exact Stop still reaches it.
+      await expect(
+        stopTurn(
+          cancel('unbound-5', { expectedUserMessageId: 'b-5' }),
+          deps(plain),
+        ),
+      ).resolves.toEqual({ outcome: 'stop_requested' });
+      expect(plain).toHaveBeenCalledTimes(1);
+      expect(
+        (firstArg(plain.mock.calls[0]) as { attempt: { attemptRef: string } })
+          .attempt.attemptRef,
+      ).toBe('att-b');
+
+      // A bound turn that settled is not B's blocker: B is not reached.
+      await launched('unbound-6', 'x-6');
+      await expect(
+        send(
+          composer('b-6', { chatId: 'unbound-6' }),
+          harness({ launched: parkedB('run-a-unbound') }).deps,
+        ),
+      ).resolves.toEqual({ disposition: 'dispatched' });
+      const settled = stopper([answering('already_settled')]);
+      await expect(
+        stopTurn(cancel('unbound-6'), deps(settled)),
+      ).resolves.toBeUndefined();
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(
+        (
+          firstArg(settled.mock.calls[0]) as {
+            attempt: { attemptRef: string };
+          }
+        ).attempt.attemptRef,
+      ).toBe('att-1');
+    });
+
+    it('a lost Stop reply keeps the binding, and the retry replays the same stopRequestId', async () => {
+      const stopTurn = await stopRoute();
+      await launched('stop-4', 's-4');
+      const stop = stopper([lostReply, answering('stopped')]);
+      await expect(
+        refusal(stopTurn(cancel('stop-4'), deps(stop))),
+      ).resolves.toMatchObject({ kind: 'unavailable' });
+      await expect(stopTurn(cancel('stop-4'), deps(stop))).resolves.toEqual({});
+      const ids = stop.mock.calls.map(
+        (call: unknown) =>
+          (firstArg(call) as { attempt: { stopRequestId: string } }).attempt
+            .stopRequestId,
+      );
+      expect(ids).toEqual(['chat-stop:att-1', 'chat-stop:att-1']);
+    });
   });
 });

@@ -46,7 +46,12 @@ import type {
   LiveBgTasksRead,
 } from '../../liveBackgroundTaskStore';
 import type { ChatInputDeliveryAction } from '@canopy/protocol/remote-control/shell';
-import { CHANNEL_UNAVAILABLE_CODE } from '@canopy/protocol/remote-control';
+import {
+  CHANNEL_UNAVAILABLE_CODE,
+  chatStateUsesCodex,
+  inheritedPersistentPromptTarget,
+  requestsCodexPersistentEffort,
+} from '@canopy/protocol/remote-control';
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
 import { deliverPairedPlansPush } from './activity-seam';
 import type {
@@ -1703,6 +1708,7 @@ export function createPairedComputerChatBackendCore(
     stopped: boolean;
     /** Its call has gone to the paired computer, so only a cancel stops it. */
     dispatched: boolean;
+    readonly needsPersistentEffort: boolean;
   }
   /** Sends held for the account check, by chat, until they go or drop. */
   const sendsWaitingByChat = new Map<string, WaitingSend>();
@@ -1743,7 +1749,34 @@ export function createPairedComputerChatBackendCore(
         if (waiting?.stopped === true) throw new PairedSendStoppedError();
         if (!settled) throw new PairedAccountCheckTimeoutError();
       }
-      if (waiting !== undefined) waiting.dispatched = true;
+      if (waiting !== undefined) {
+        if (
+          device.state?.status !== 'connected' ||
+          device.state.codexPersistentEffort !== true
+        ) {
+          const target = inheritedPersistentPromptTarget(args[0]);
+          let refused = waiting.needsPersistentEffort;
+          if (target) {
+            const { projectId, worktreeId, chatId } = target;
+            const snapshot = await invokeDevice(
+              device.api,
+              deviceId,
+              'chat:get-state',
+              [{ projectId, worktreeId }],
+              isChatStateSnapshotPayload,
+            );
+            if (!fence.isCurrent() || accountUnconfirmed())
+              throw pairedComputerUnavailable('Paired computer chats');
+            if (waiting.stopped) throw new PairedSendStoppedError();
+            refused = chatStateUsesCodex(snapshot, chatId);
+          }
+          if (refused)
+            throw new Error(
+              'Update the paired computer to use Persistent effort.',
+            );
+        }
+        waiting.dispatched = true;
+      }
       return invokeDevice(device.api, deviceId, channel, args, isValid);
     });
   }
@@ -1791,7 +1824,16 @@ export function createPairedComputerChatBackendCore(
     // A send that would start a turn, waiting for the account check, is
     // stopped here, not on the paired computer, which hasn't seen it yet. A
     // follow-up behind a running turn leaves Stop to that turn.
-    const waiting: WaitingSend = { stopped: false, dispatched: false };
+    // The wire envelope is text-only, but the composer's request still
+    // knows its route when it asks this window to send.
+    const waiting: WaitingSend = {
+      stopped: false,
+      dispatched: false,
+      needsPersistentEffort: requestsCodexPersistentEffort(
+        IPC_CHANNELS.chatSendMessage,
+        req,
+      ),
+    };
     if (seededOptimisticTurn) sendsWaitingByChat.set(req.chatId, waiting);
     try {
       const result = await dispatchToDevice(

@@ -1,213 +1,153 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
-import { getGitHubRefreshLedgerFilePath } from './paths';
-import { worktreeSavedReferences } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import {
+  CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS,
+  type CanopyCallerDescriptor,
+  type CorePullRequestWatchLedgerEntry,
+  type CorePullRequestWatchLedgerOutcome,
+} from '@canopy/protocol/canopy-core';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from '../canopy-runtime/electron-daemon-access';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { getDataDir, isSameDataRoot } from './paths';
 
-const LEDGER_VERSION = 1;
-const MAX_LEDGER_ENTRIES = 2_000;
-const FAILURE_BACKOFF_BASE_MS = 2_000;
-const FAILURE_BACKOFF_MAX_MS = 20_000;
+/*
+ * The PR watcher's refresh ledger (`github_refresh_ledger`, CAN-9912) lives
+ * on core-daemon, its only reader and writer. The poller reads and records
+ * entries through `core.pullRequest.watchLedger.*` as the launching
+ * desktop's proven peer; main never opens the file.
+ *
+ * Unavailable daemon: every call rejects and the poller already tolerates
+ * that, so a worktree re-polls at its steady interval with no schedule
+ * hint. There is no in-process fallback.
+ */
 
-export interface GitHubRefreshLedgerEntry {
-  createdAt?: string;
-  lastAttemptAt?: string;
-  lastSuccessAt?: string;
-  dataUpdatedAt?: string;
-  nextDueAt?: string;
-  lastFailureAt?: string;
-  retryAfterAt?: string;
-  consecutiveFailures: number;
-}
+export type GitHubRefreshLedgerEntry = CorePullRequestWatchLedgerEntry;
 
-interface GitHubRefreshLedgerFile {
-  version: 1;
-  entries: Record<string, GitHubRefreshLedgerEntry>;
-}
+/** Every desktop platform routes; nothing here is POSIX-only. */
+export const DAEMON_PR_WATCH_LEDGER_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  win32: true,
+};
 
-let loadedLedger: GitHubRefreshLedgerFile | null = null;
-let loadPromise: Promise<GitHubRefreshLedgerFile> | null = null;
-let writeChain = Promise.resolve();
+/**
+ * The poller awaits a record before each GitHub read, so a stalled daemon
+ * delays one poll by at most this, then the poll goes ahead without it.
+ */
+export const DAEMON_PR_WATCH_LEDGER_CALL_TIMEOUT_MS = 5_000;
 
-function readProperty(value: object, key: string): unknown {
-  return Reflect.get(value, key);
-}
-
-function ledgerKey(projectId: string, worktreeId: string): string {
-  return `${projectId}/${worktreeId}`;
-}
-
-function parseTimestamp(value: unknown): string | undefined {
-  if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
-    return undefined;
-  }
-  return value;
-}
-
-function parseEntry(value: unknown): GitHubRefreshLedgerEntry | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+function hostPlatform(): PlatformOperatingSystem | null {
+  try {
+    return hostPlatformOperatingSystem();
+  } catch {
     return null;
   }
-  const createdAt = readProperty(value, 'createdAt');
-  const lastAttemptAt = parseTimestamp(readProperty(value, 'lastAttemptAt'));
-  const lastSuccessAt = parseTimestamp(readProperty(value, 'lastSuccessAt'));
-  const dataUpdatedAt = parseTimestamp(readProperty(value, 'dataUpdatedAt'));
-  const nextDueAt = parseTimestamp(readProperty(value, 'nextDueAt'));
-  const lastFailureAt = parseTimestamp(readProperty(value, 'lastFailureAt'));
-  const retryAfterAt = parseTimestamp(readProperty(value, 'retryAfterAt'));
-  const storedConsecutiveFailures = readProperty(value, 'consecutiveFailures');
-  const consecutiveFailures =
-    typeof storedConsecutiveFailures === 'number' &&
-    Number.isSafeInteger(storedConsecutiveFailures) &&
-    storedConsecutiveFailures >= 0
-      ? storedConsecutiveFailures
-      : 0;
-  return {
-    ...(typeof createdAt === 'string' ? { createdAt } : {}),
-    ...(lastAttemptAt ? { lastAttemptAt } : {}),
-    ...(lastSuccessAt ? { lastSuccessAt } : {}),
-    ...(dataUpdatedAt ? { dataUpdatedAt } : {}),
-    ...(nextDueAt ? { nextDueAt } : {}),
-    ...(lastFailureAt ? { lastFailureAt } : {}),
-    ...(retryAfterAt ? { retryAfterAt } : {}),
-    consecutiveFailures,
-  };
 }
 
-async function loadLedger(): Promise<GitHubRefreshLedgerFile> {
-  if (loadedLedger) {
-    return loadedLedger;
-  }
-  if (loadPromise) {
-    return loadPromise;
-  }
-  loadPromise = (async (): Promise<GitHubRefreshLedgerFile> => {
-    const entries: Record<string, GitHubRefreshLedgerEntry> = {};
-    try {
-      const parsed: unknown = JSON.parse(
-        await readFile(getGitHubRefreshLedgerFilePath(), 'utf8'),
+export function selectDaemonPrWatchLedger(
+  platform: PlatformOperatingSystem | null = hostPlatform(),
+): boolean {
+  return (
+    platform !== null &&
+    DAEMON_PR_WATCH_LEDGER_PLATFORMS[platform] &&
+    !getElectronDaemonHealth().isLatched()
+  );
+}
+
+/** One owner for every call, so calls share one session (see process PIDs). */
+const owner = new AbortController();
+
+function withinBound<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void =>
+      reject(new Error('core-daemon did not answer the ledger call in time.'));
+    if (signal.aborted) return onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    pending.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
+type DaemonClient = Awaited<
+  ReturnType<ReturnType<typeof getElectronDaemonConnections>['get']>
+>['client'];
+
+async function onDaemon<T>(
+  run: (client: DaemonClient, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (!selectDaemonPrWatchLedger())
+    throw new Error('The PR watch ledger is not routed to core-daemon here.');
+  const signal = AbortSignal.any([
+    owner.signal,
+    AbortSignal.timeout(DAEMON_PR_WATCH_LEDGER_CALL_TIMEOUT_MS),
+  ]);
+  return withinBound(
+    (async () => {
+      const context = await getElectronDaemonFilesContext();
+      if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir())))
+        throw new Error('core-daemon serves another data root.');
+      const caller: CanopyCallerDescriptor = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:pr-watch-ledger',
+        authorityId: context.authorityId,
+        interfaceKind: 'desktop',
+        grants: [CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS.host],
+      };
+      const { client } = await getElectronDaemonConnections().get(
+        caller,
+        owner.signal,
       );
-      if (
-        typeof parsed === 'object' &&
-        parsed !== null &&
-        !Array.isArray(parsed) &&
-        readProperty(parsed, 'version') === LEDGER_VERSION
-      ) {
-        const rawEntries = readProperty(parsed, 'entries');
-        if (
-          typeof rawEntries === 'object' &&
-          rawEntries !== null &&
-          !Array.isArray(rawEntries)
-        ) {
-          for (const [key, rawEntry] of Object.entries(rawEntries)) {
-            const entry = parseEntry(rawEntry);
-            if (entry) {
-              entries[key] = entry;
-            }
-          }
-        }
-      }
-    } catch {
-      // A missing or corrupt advisory ledger is a cold-cache miss.
-    }
-    loadedLedger = { version: LEDGER_VERSION, entries };
-    return loadedLedger;
-  })();
-  return loadPromise;
+      return run(client, signal);
+    })(),
+    signal,
+  );
 }
 
-function pruneEntries(entries: Record<string, GitHubRefreshLedgerEntry>): void {
-  const keys = Object.keys(entries);
-  if (keys.length <= MAX_LEDGER_ENTRIES) {
-    return;
-  }
-  keys
-    .sort((left, right) => {
-      const leftAt = Date.parse(
-        entries[left]?.lastAttemptAt ?? entries[left]?.lastSuccessAt ?? '',
-      );
-      const rightAt = Date.parse(
-        entries[right]?.lastAttemptAt ?? entries[right]?.lastSuccessAt ?? '',
-      );
-      return (leftAt || 0) - (rightAt || 0);
-    })
-    .slice(0, keys.length - MAX_LEDGER_ENTRIES)
-    .forEach((key) => delete entries[key]);
-}
-
-async function persistLedger(ledger: GitHubRefreshLedgerFile): Promise<void> {
-  const filePath = getGitHubRefreshLedgerFilePath();
-  await mkdir(dirname(filePath), { recursive: true });
-  pruneEntries(ledger.entries);
-  const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(tempPath, `${JSON.stringify(ledger, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    await rename(tempPath, filePath);
-  } finally {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-  }
-}
-
-async function updateEntry(
-  projectId: string,
-  worktreeId: string,
-  createdAt: string | undefined,
-  updater: (entry: GitHubRefreshLedgerEntry) => GitHubRefreshLedgerEntry,
+function record(
+  args: { projectId: string; worktreeId: string; createdAt?: string },
+  outcome: CorePullRequestWatchLedgerOutcome,
 ): Promise<GitHubRefreshLedgerEntry> {
-  let updated: GitHubRefreshLedgerEntry | undefined;
-  writeChain = writeChain
-    .catch(() => undefined)
-    .then(async () => {
-      const ledger = await loadLedger();
-      const candidateKeys = worktreeSavedReferences(projectId, worktreeId).map(
-        (savedWorktreeId) => ledgerKey(projectId, savedWorktreeId),
-      );
-      const existingKey = candidateKeys.find(
-        (candidateKey) => ledger.entries[candidateKey] !== undefined,
-      );
-      // Keep a found composite key in its saved form.
-      const key = existingKey ?? ledgerKey(projectId, worktreeId);
-      const stored = existingKey ? ledger.entries[existingKey] : undefined;
-      const current =
-        stored &&
-        (!createdAt || !stored.createdAt || stored.createdAt === createdAt)
-          ? stored
-          : { consecutiveFailures: 0 };
-      updated = updater({
-        ...current,
-        ...(createdAt ? { createdAt } : {}),
-      });
-      ledger.entries[key] = updated;
-      await persistLedger(ledger);
-    });
-  await writeChain;
-  return updated ?? { consecutiveFailures: 0 };
+  return onDaemon(async (client, signal) => {
+    const result = await client.instruction(
+      'core.pullRequest.watchLedger.record',
+      {
+        projectId: args.projectId,
+        worktreeId: args.worktreeId,
+        ...(args.createdAt ? { createdAt: args.createdAt } : {}),
+        outcome,
+      },
+      { signal },
+    );
+    return result.entry;
+  });
 }
 
-export async function readGitHubRefreshLedgerEntry(
+export function readGitHubRefreshLedgerEntry(
   projectId: string,
   worktreeId: string,
   createdAt?: string,
 ): Promise<GitHubRefreshLedgerEntry | null> {
-  await writeChain;
-  const ledger = await loadLedger();
-  const candidateKeys = worktreeSavedReferences(projectId, worktreeId).map(
-    (savedWorktreeId) => ledgerKey(projectId, savedWorktreeId),
-  );
-  const entryKey = candidateKeys.find(
-    (candidateKey) => ledger.entries[candidateKey] !== undefined,
-  );
-  const entry = entryKey ? ledger.entries[entryKey] : undefined;
-  if (
-    !entry ||
-    (createdAt && entry.createdAt && entry.createdAt !== createdAt)
-  ) {
-    return null;
-  }
-  return { ...entry };
+  return onDaemon(async (client, signal) => {
+    const result = await client.query(
+      'core.pullRequest.watchLedger.read',
+      { projectId, worktreeId, ...(createdAt ? { createdAt } : {}) },
+      { signal },
+    );
+    return result.entry;
+  });
 }
 
 export async function recordGitHubRefreshAttempt(args: {
@@ -216,15 +156,7 @@ export async function recordGitHubRefreshAttempt(args: {
   createdAt?: string;
   attemptedAt: number;
 }): Promise<void> {
-  await updateEntry(
-    args.projectId,
-    args.worktreeId,
-    args.createdAt,
-    (entry) => ({
-      ...entry,
-      lastAttemptAt: new Date(args.attemptedAt).toISOString(),
-    }),
-  );
+  await record(args, { kind: 'attempt', at: args.attemptedAt });
 }
 
 export async function recordGitHubRefreshSuccess(args: {
@@ -235,67 +167,33 @@ export async function recordGitHubRefreshSuccess(args: {
   dataChanged: boolean;
   nextDueAt: number;
 }): Promise<void> {
-  await updateEntry(
-    args.projectId,
-    args.worktreeId,
-    args.createdAt,
-    (entry) => ({
-      ...entry,
-      lastAttemptAt:
-        entry.lastAttemptAt ?? new Date(args.succeededAt).toISOString(),
-      lastSuccessAt: new Date(args.succeededAt).toISOString(),
-      dataUpdatedAt:
-        args.dataChanged || !entry.dataUpdatedAt
-          ? new Date(args.succeededAt).toISOString()
-          : entry.dataUpdatedAt,
-      nextDueAt: new Date(args.nextDueAt).toISOString(),
-      consecutiveFailures: 0,
-      lastFailureAt: undefined,
-      retryAfterAt: undefined,
-    }),
-  );
+  await record(args, {
+    kind: 'success',
+    at: args.succeededAt,
+    dataChanged: args.dataChanged,
+    nextDueAt: args.nextDueAt,
+  });
 }
 
-export async function recordGitHubRefreshFailure(args: {
+export function recordGitHubRefreshFailure(args: {
   projectId: string;
   worktreeId: string;
   createdAt?: string;
   failedAt: number;
 }): Promise<GitHubRefreshLedgerEntry> {
-  return updateEntry(
-    args.projectId,
-    args.worktreeId,
-    args.createdAt,
-    (entry) => {
-      const consecutiveFailures = entry.consecutiveFailures + 1;
-      const backoffMs = Math.min(
-        FAILURE_BACKOFF_BASE_MS * 2 ** (consecutiveFailures - 1),
-        FAILURE_BACKOFF_MAX_MS,
-      );
-      return {
-        ...entry,
-        lastAttemptAt:
-          entry.lastAttemptAt ?? new Date(args.failedAt).toISOString(),
-        lastFailureAt: new Date(args.failedAt).toISOString(),
-        retryAfterAt: new Date(args.failedAt + backoffMs).toISOString(),
-        consecutiveFailures,
-      };
-    },
-  );
+  return record(args, { kind: 'failure', at: args.failedAt });
 }
 
-/** Serialized with attempts/results, so retiring a worktree cannot lose a neighbor's write. */
+/** The daemon serializes it with records, so a neighbor's write is never lost. */
 export async function removeGitHubRefreshLedgerEntry(
   projectId: string,
   worktreeId: string,
 ): Promise<void> {
-  writeChain = writeChain
-    .catch(() => undefined)
-    .then(async () => {
-      const ledger = await loadLedger();
-      if (!(ledgerKey(projectId, worktreeId) in ledger.entries)) return;
-      delete ledger.entries[ledgerKey(projectId, worktreeId)];
-      await persistLedger(ledger);
-    });
-  await writeChain;
+  await onDaemon((client, signal) =>
+    client.instruction(
+      'core.pullRequest.watchLedger.remove',
+      { projectId, worktreeId },
+      { signal },
+    ),
+  );
 }

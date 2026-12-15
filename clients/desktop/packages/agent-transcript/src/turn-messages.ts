@@ -13,6 +13,7 @@ import type {
   CodexAgentState,
   CompactionInfoBlock,
   FileReference,
+  LiveShareCommentBlock,
   PersistedChatBlock,
   PersistedUserMessageSource,
   VoiceTurnBlock,
@@ -62,6 +63,8 @@ export type TurnBlock =
   | Extract<PersistedChatBlock, { type: 'wake_boundary' }>
   | { type: 'automation_info'; activityName?: string; timestamp: number }
   | VoiceTurnBlock
+  // Display-only: a live share viewer's message (CAN-10119).
+  | LiveShareCommentBlock
   // Compaction marker (mirrors {@link CompactionInfoBlock} from persisted
   // transcripts). Included so the renderer's `DisplayMessage[]` →
   // `TurnMessage[]` conversion does not have to filter the variant out;

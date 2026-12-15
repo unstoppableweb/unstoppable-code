@@ -2187,8 +2187,13 @@ export function syncTrackedWorktrees(
 function removeTrackedKey(key: string): void {
   const previous = tracked.get(key);
   if (previous)
+    // Best effort, like every other ledger call: if core-daemon is not
+    // reachable the row stays until the ledger's size cap prunes it.
     trackDetachedWork(() =>
-      removeGitHubRefreshLedgerEntry(previous.projectId, previous.worktreeId),
+      removeGitHubRefreshLedgerEntry(
+        previous.projectId,
+        previous.worktreeId,
+      ).catch(() => undefined),
     );
   tracked.delete(key);
   removeFromQueue(immediateQueue, key);
@@ -2297,6 +2302,8 @@ export function suspendTrackingForE2e(
 subscribeWorkspaceTargetRemoval((projectId, worktreeId) => {
   stopTracking(projectId, worktreeId);
   trackDetachedWork(() =>
-    removeGitHubRefreshLedgerEntry(projectId, worktreeId),
+    removeGitHubRefreshLedgerEntry(projectId, worktreeId).catch(
+      () => undefined,
+    ),
   );
 });

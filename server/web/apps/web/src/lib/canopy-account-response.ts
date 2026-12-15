@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
 import {
+  AI_GATEWAYS_INCLUDE,
+  gatewayActive,
+  ownerGatewaySwitches,
+  ownerGateways,
+} from '@/lib/model-gateway/gateways';
+import {
   personalGatewayConfig,
   personalGatewayKind,
 } from '@/lib/model-gateway/service';
@@ -112,8 +118,12 @@ export async function buildCanopyAccountResponseForApiUser(
               config: {
                 select: {
                   allowExternalContainerSharing: true,
+                  externalId: true,
                   modelGatewayBaseUrl: true,
+                  modelGatewayModels: true,
+                  modelGatewayEnforced: true,
                   enforceMemberModelGateway: true,
+                  aiGateways: AI_GATEWAYS_INCLUDE,
                 },
               },
             },
@@ -131,7 +141,11 @@ export async function buildCanopyAccountResponseForApiUser(
           resolveEnforcedSettingsForUser(user.id, tx),
           tx.organization.findUnique({
             where: { personalOwnerUserId: user.id },
-            select: { externalId: true, deletedAt: true, config: true },
+            select: {
+              externalId: true,
+              deletedAt: true,
+              config: { include: { aiGateways: AI_GATEWAYS_INCLUDE } },
+            },
           }),
           tx.organizationUser.findMany({
             where: {
@@ -258,26 +272,75 @@ export async function buildCanopyAccountResponseForApiUser(
   // tell the two apart, letting a desktop keep keys while a gateway is off and
   // delete them once it is removed or moved. An organization's URL reaches only
   // members it offers the gateway to, so its entry carries a fingerprint.
+  // `gateways` lists every gateway, the default first (CAN-10011); the
+  // fields beside it keep describing the default for older desktops.
   const organizationModelGatewayConfigs: OrganizationModelGatewayConfig[] =
     organizations.map((organization) => {
       const baseUrl = normalizeModelGatewayBaseUrl(
         organization.config?.modelGatewayBaseUrl,
       );
+      const offered = organization.config?.enforceMemberModelGateway === true;
+      const gateways = ownerGateways('organization', organization.config);
+      const defaultGateway = gateways[0];
       return {
         organizationId: organization.externalId,
         enabled:
           baseUrl !== null &&
-          organization.config?.enforceMemberModelGateway === true,
+          offered &&
+          (defaultGateway === undefined ||
+            gatewayActive('organization', defaultGateway, offered)),
         configured: baseUrl !== null,
         ...(baseUrl === null
           ? {}
-          : {
-              baseUrlFingerprint: createHash('sha256')
-                .update(baseUrl)
-                .digest('hex'),
-            }),
+          : { baseUrlFingerprint: baseUrlFingerprint(baseUrl) }),
+        gateways: gateways.map((gateway) => ({
+          gatewayId: gateway.gatewayId,
+          enabled: gatewayActive('organization', gateway, offered),
+          baseUrlFingerprint: baseUrlFingerprint(gateway.baseUrl),
+        })),
       };
     });
+  // Every switched-on Personal gateway, the default first (CAN-10011).
+  // `personalModelGateway` stays the default for older desktops.
+  const personalGatewaySwitches = ownerGatewaySwitches(
+    'personal',
+    personalOrganization?.config,
+  );
+  const personalGateways =
+    personalOrganization?.deletedAt === null
+      ? ownerGateways('personal', personalOrganization.config)
+      : [];
+  // Desktops read the list only when its first entry has the same gatewayId
+  // as `personalModelGateway`, so the default must carry its id.
+  // `ownerGateways` merges the legacy columns `personalModelGateway` is built
+  // from into its first gateway, so that gateway's id names what it describes.
+  // `personalModelGateway` is sent only while that gateway is on, and then the
+  // switched-on list below starts with it too.
+  const personalDefaultGatewayId = personalGateways[0]?.gatewayId;
+  // Undefined, not empty, without a Personal organization: desktops read an
+  // absent list as an older server.
+  const personalModelGateways =
+    personalOrganization?.deletedAt === null
+      ? personalGateways
+          .filter((gateway) => gateway.enabled)
+          .map((gateway) => ({
+            kind: 'model-gateway' as const,
+            organizationId: personalOrganization.externalId,
+            gatewayId: gateway.gatewayId,
+            baseUrl: gateway.baseUrl,
+            models: gateway.models.map((model) => ({
+              ...model,
+              supportedThinkingLevels: [...model.supportedThinkingLevels],
+            })),
+            enforced: personalGatewaySwitches.onlyThisGateway,
+            promptCachePassthrough:
+              personalGatewaySwitches.promptCachePassthrough,
+            ...(gateway.kind ? { gatewayKind: gateway.kind } : {}),
+            ...(gateway.displayName
+              ? { displayName: gateway.displayName }
+              : {}),
+          }))
+      : undefined;
   const personalGatewayBaseUrl = personalGateway?.baseUrl ?? null;
 
   return {
@@ -294,6 +357,7 @@ export async function buildCanopyAccountResponseForApiUser(
         }
       : {}),
     organizationModelGatewayConfigs,
+    ...(personalModelGateways === undefined ? {} : { personalModelGateways }),
     ...(personalGateway?.enabled && personalGateway.baseUrl
       ? {
           personalModelGateway: {
@@ -308,6 +372,9 @@ export async function buildCanopyAccountResponseForApiUser(
               : {}),
             ...(personalGateway.displayName
               ? { displayName: personalGateway.displayName }
+              : {}),
+            ...(personalDefaultGatewayId
+              ? { gatewayId: personalDefaultGatewayId }
               : {}),
           },
         }
@@ -339,4 +406,9 @@ export async function buildCanopyAccountResponseForApiUser(
         }
       : {}),
   };
+}
+
+/** A gateway URL as members who aren't offered it see it: its SHA-256. */
+function baseUrlFingerprint(baseUrl: string): string {
+  return createHash('sha256').update(baseUrl).digest('hex');
 }

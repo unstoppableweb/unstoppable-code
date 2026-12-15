@@ -356,3 +356,68 @@ export function toPlanRecord(plan: TrackedPlanData): PlanRecord | null {
   const repaired = PlanRecordSchema.safeParse(withoutHostPath);
   return repaired.success ? repaired.data : null;
 }
+
+function markDiagramsStale(
+  diagrams: PlanDiagramArtifacts | undefined,
+): PlanDiagramArtifacts | undefined {
+  if (!diagrams) return diagrams;
+  const next: PlanDiagramArtifacts = {};
+  if (diagrams.sequence) {
+    next.sequence = { ...diagrams.sequence, status: 'stale' };
+  }
+  if (diagrams.logicDiff) {
+    next.logicDiff = { ...diagrams.logicDiff, status: 'stale' };
+  }
+  if (diagrams.dataModelDiff) {
+    next.dataModelDiff = { ...diagrams.dataModelDiff, status: 'stale' };
+  }
+  return next;
+}
+
+export function reevaluateCommentAnchors(
+  threads: PlanCommentThread[] | undefined,
+  content: string,
+): PlanCommentThread[] | undefined {
+  if (!threads || threads.length === 0) {
+    return threads;
+  }
+  return threads.map((thread) => {
+    // Unanchored (general) comments have no plan passage to match against, so
+    // they can never go outdated.
+    if (thread.anchor.unanchored) {
+      return thread.anchorState === 'matched'
+        ? thread
+        : { ...thread, anchorState: 'matched' };
+    }
+    return content.includes(thread.anchor.quote)
+      ? thread.anchorState === 'matched'
+        ? thread
+        : { ...thread, anchorState: 'matched' }
+      : thread.anchorState === 'outdated'
+        ? thread
+        : { ...thread, anchorState: 'outdated' };
+  });
+}
+
+/**
+ * A plan whose content just changed, with the derived fields the plan engine
+ * does not own brought up to date: its diagrams go stale and its comment
+ * anchors are matched against the new content. The plans file's writer runs
+ * it as the engine's content hook.
+ */
+export function withContentDerivedFields(plan: StoredPlan): StoredPlan {
+  return {
+    ...plan,
+    ...(isPlanDiagramArtifacts(plan.diagrams)
+      ? { diagrams: markDiagramsStale(plan.diagrams) }
+      : {}),
+    ...(isPlanCommentThreadArray(plan.commentThreads)
+      ? {
+          commentThreads: reevaluateCommentAnchors(
+            plan.commentThreads,
+            plan.content,
+          ),
+        }
+      : {}),
+  };
+}

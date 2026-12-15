@@ -11,19 +11,17 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import type { ClaudeTerminalSessionService } from '../integration/claude-terminal-session-service';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
-import { logMainProcessWarn } from '../lib/main-process-logging';
+import {
+  createCallingTurnStopper,
+  type TerminalTurns,
+} from './desktop-calling-turn-stop';
 import {
   agentActionCaller,
   toAgentPortError,
 } from './desktop-environment-port';
 
 type Call = AgentActionCall<CanopyInjectedToolRuntime>;
-type TerminalTurns = Pick<
-  ClaudeTerminalSessionService,
-  'runningTurnUserMessageId' | 'interruptTurn'
->;
 
 // The grants the runs:comments channels present (ipc/runs.ts).
 const READ_GRANTS = [PUBLICATION_GRANTS.read, 'core.workspace.read'] as const;
@@ -154,51 +152,11 @@ export function createDesktopSharedRunCommentsPort(
   } = {},
 ): AgentSharedRunCommentsPort<CanopyInjectedToolRuntime> {
   const runtime = deps.runtime ?? getDesktopCanopyRuntime;
-  const terminal =
-    deps.terminal ??
-    (async (): Promise<TerminalTurns> =>
-      (
-        await import('../integration/claude-terminal-session-service')
-      ).getClaudeTerminalSessionService());
-  // Deny and stop ends the calling turn, and only it: the exact-turn Stop
-  // (CAN-5485) never ends a newer one. The surface names a keyed write's
-  // turn as `<chatId>:<userMessageId>`; with no known turn the write is
-  // refused and nothing stops.
-  const stopCallingTurn = async (call: Call): Promise<void> => {
-    const chatId = call.scope?.chatId;
-    if (chatId === undefined || !call.turnKey?.startsWith(`${chatId}:`)) return;
-    const turnId = call.turnKey.slice(chatId.length + 1);
-    // A managed Claude terminal turn has no agent session for the native
-    // Stop to reach, so its own terminal stops it.
-    const scope = call.scope;
-    const terminalTurns = await terminal();
-    const stop =
-      scope &&
-      terminalTurns.runningTurnUserMessageId(
-        scope.workspaceId,
-        scope.worktreeId,
-        chatId,
-      ) === turnId
-        ? terminalTurns.interruptTurn({
-            projectId: scope.workspaceId,
-            worktreeId: scope.worktreeId,
-            chatId,
-            userMessageId: turnId,
-          })
-        : runtime().instruction(
-            'core.chat.turn.cancel',
-            { chatId, turnId, reason: 'user' },
-            { caller: agentActionCaller(call, ['core.chat.write']) },
-          );
-    await stop
-      // The refusal stands either way; a failed Stop is only logged.
-      .catch((error: unknown) =>
-        logMainProcessWarn(
-          'Shared run comment: Deny and stop could not stop the turn.',
-          error,
-        ),
-      );
-  };
+  // With no known turn the write is refused and nothing stops.
+  const stopCallingTurn = createCallingTurnStopper(
+    { runtime, ...(deps.terminal ? { terminal: deps.terminal } : {}) },
+    'Shared run comment: Deny and stop could not stop the turn.',
+  );
   return {
     list: async (chat, call) => {
       try {

@@ -1,4 +1,10 @@
 import { CANOPY_COMPATIBILITY_VERSION } from '@canopy/plugin-interop';
+import { pluginHarnessCompatibility } from '@canopy/plugin-interop/harness-compatibility';
+import type {
+  HarnessCompatibility,
+  PluginDetails,
+} from '@canopy/protocol/plugins';
+import { loadCatalogPluginDetail } from '../catalog-plugin-detail';
 import { loadMarketplaceCatalog } from '../marketplace-catalog';
 
 const sha = 'a'.repeat(64);
@@ -52,9 +58,24 @@ const emptyCounts = {
   blueprint: 0,
   automation: 0,
 };
+let mockRows: { systemKey: string }[] = [row];
 jest.mock('@/lib/prisma', () => ({
-  prisma: { pluginMarketplace: { findMany: () => Promise.resolve([row]) } },
+  prisma: {
+    pluginMarketplace: {
+      findMany: ({ where }: { where: { systemKey?: unknown } }) =>
+        Promise.resolve(
+          mockRows.filter(
+            (item) =>
+              typeof where.systemKey !== 'string' ||
+              item.systemKey === where.systemKey,
+          ),
+        ),
+    },
+  },
 }));
+beforeEach(() => {
+  mockRows = [row];
+});
 jest.mock('@/lib/feature-flags/plugin-marketplaces', () => ({
   isCloudPluginMarketplacesEnabled: () => Promise.resolve(true),
 }));
@@ -114,3 +135,74 @@ test('a synced plugin with no harness compatibility renders the catalog view', a
   expect(plugin && 'harnessCompatibility' in plugin).toBe(false);
   expect(Object.values(plugin ?? {})).not.toContain(undefined);
 });
+
+// CAN-9979: both publisher manifests are in the repository, so ingestion
+// rates Claude, Codex and Cursor Native. A desktop row from one app's
+// official marketplace has only that app's facet and loads a converted copy
+// for the other; the plugin page must show the desktop's label or none.
+const skill = { name: 'review', description: 'Reviews', path: 'skills/review' };
+const hook = { event: 'PreToolUse', hookType: 'command', command: 'check' };
+const ingested: HarnessCompatibility = {
+  version: 1,
+  rulesVersion: 1,
+  harnesses: {
+    claude: { level: 'native' },
+    codex: { level: 'native' },
+    cursor: { level: 'native' },
+  },
+};
+const tree = [{ path: 'skills/review/SKILL.md', sha256: sha, size: 10 }];
+const dualRow = (systemKey: string) => ({
+  ...row,
+  systemKey,
+  plugins: [
+    {
+      ...row.plugins[0],
+      pluginKey: 'dual',
+      harnessCompatibility: ingested,
+      memberInventory: {
+        ...row.plugins[0]?.memberInventory,
+        skills: [skill],
+        hooks: [hook],
+      },
+      claudeTreeManifest: tree,
+      codexProjectionManifest: tree,
+    },
+  ],
+});
+// The same plugin as the desktop scans it, hook included.
+const scanned: PluginDetails = {
+  skills: [skill],
+  commands: [],
+  agents: [],
+  hooks: [hook],
+  mcpServers: [],
+  lspServers: [],
+  hasReadme: false,
+  rootApp: false,
+};
+
+test.each([
+  ['claude-plugins-official', 'claude-plugins-official', 'claude', 'codex'],
+  ['openai-plugins', 'openai-curated', 'codex', 'claude'],
+] as const)(
+  'a plugin with both manifests shows the desktop support label or none (%s)',
+  async (systemKey, marketplaceId, own, other) => {
+    mockRows = [dualRow(systemKey)];
+    const desktop = pluginHarnessCompatibility({
+      facets: { [own]: { name: 'dual', details: scanned } },
+      harnessCompatibility: ingested,
+    })?.harnesses;
+    const web = (await loadCatalogPluginDetail('canopy', marketplaceId, 'dual'))
+      ?.harnessCompatibility?.harnesses;
+
+    expect(desktop?.[own]).toEqual({ level: 'native' });
+    expect(desktop?.[other]).toEqual({ level: 'partial', missing: ['hooks'] });
+    expect(web?.[own]).toEqual({ level: 'native' });
+    expect(web?.[other]).toBeUndefined();
+    for (const harness of ['claude', 'codex', 'cursor'] as const) {
+      if (web?.[harness] !== undefined)
+        expect(web[harness]).toEqual(desktop?.[harness]);
+    }
+  },
+);

@@ -71,9 +71,9 @@ export interface CanopyDaemonHostLaunchOptions {
   /** Electron main only (CAN-5771): every spawn hands the daemon a fresh owner secret on stdin. */
   readonly ownerCredential?: DaemonOwnerCredential;
   /**
-   * Electron main on macOS and Linux (CAN-6986): with the owner secret, hand
-   * over this process's identity, so a later same-user desktop can take over
-   * once this process is gone.
+   * Electron main (CAN-6986): with the owner secret, hand over this process's
+   * identity, so a later same-user desktop can take over once this process is
+   * gone. Windows sends it too; its daemon composes no takeover yet.
    */
   readonly ownerHandover?: {
     readonly process: { readonly pid: number; readonly startIdentity: string };
@@ -397,28 +397,33 @@ export function createCanopyDaemonHostLaunch(
       if (command.executable !== executable)
         throw failure('Core executable is not the trusted host executable.');
       const { claimHandle } = command;
+      // CAN-5771: Windows plain spawns now accept stdin, but a pipe daemon
+      // refuses startup claims, so fail closed before any secret is minted.
+      if (platform === 'win32' && claimHandle && !options.migration)
+        throw failure('Core executable could not be started.');
       const migrationAuth = options.migration
         ? {
             secret: randomBytes(32).toString('hex'),
             dataRootHash: createHash('sha256').update(dataRoot).digest('hex'),
           }
         : undefined;
-      const ownerCredential = migrationAuth
-        ? undefined
-        : options.ownerCredential;
+      const { ownerCredential } = options;
+      // CAN-9055 B3-pre: a migration launch is owned too, so it carries the owner.
+      const owner = ownerCredential && {
+        secret: ownerCredential.rotate(),
+        ...(options.ownerHandover && {
+          pid: options.ownerHandover.process.pid,
+          startIdentity: options.ownerHandover.process.startIdentity,
+        }),
+      };
       const handoff = migrationAuth
-        ? JSON.stringify({ claim: claimHandle ?? null, auth: migrationAuth })
-        : ownerCredential
-          ? JSON.stringify({
-              claim: claimHandle ?? null,
-              owner: {
-                secret: ownerCredential.rotate(),
-                ...(options.ownerHandover && {
-                  pid: options.ownerHandover.process.pid,
-                  startIdentity: options.ownerHandover.process.startIdentity,
-                }),
-              },
-            })
+        ? JSON.stringify({
+            claim: claimHandle ?? null,
+            auth: migrationAuth,
+            ...(owner && { owner }),
+          })
+        : owner
+          ? JSON.stringify({ claim: claimHandle ?? null, owner })
           : claimHandle && JSON.stringify(claimHandle);
       if (handoff && Buffer.byteLength(handoff) > MAX_HANDOFF_BYTES)
         throw failure('Core startup claim handoff is too large.');
@@ -436,7 +441,12 @@ export function createCanopyDaemonHostLaunch(
             }
           : {}),
       };
-      for (const name of ['CANOPY_DATA_DIR', 'CANOPY_SECURE_DATA_DIR']) {
+      for (const name of [
+        'CANOPY_DATA_DIR',
+        'CANOPY_SECURE_DATA_DIR',
+        // The daemon honours it only in dev and test builds (CAN-7524).
+        'CANOPY_BUNDLED_RESOURCES_DIR',
+      ]) {
         const values = Object.entries(options.environmentSource)
           .filter(
             ([key, value]) =>
@@ -449,6 +459,89 @@ export function createCanopyDaemonHostLaunch(
         const value = values[0]?.trim();
         // Owned children need not inherit the launcher's working directory.
         if (value) env[name] = paths.resolve(value);
+      }
+      // CAN-9911 / CAN-9912: forward optional provider config locations so
+      // core-daemon reads the same Codex, Claude, T3 Code and OpenCode stores
+      // as its launcher (the external project presence probe reads all four).
+      // Omit conflicting case variants or control characters rather than
+      // blocking daemon startup.
+      for (const providerDirKey of [
+        'CODEX_HOME',
+        'CLAUDE_CONFIG_DIR',
+        'T3CODE_HOME',
+        'OPENCODE_DB',
+      ] as const) {
+        const values = Object.entries(options.environmentSource)
+          .filter(
+            ([key, value]) =>
+              (platform === 'win32' ? key.toUpperCase() : key) ===
+                providerDirKey && value !== undefined,
+          )
+          .map(([, value]) => value);
+        if (new Set(values).size === 1) {
+          const dirValue = values[0]?.trim();
+          if (
+            dirValue &&
+            Array.from(dirValue).every((ch) => ch >= ' ' && ch !== '\x7f')
+          ) {
+            env[providerDirKey] = paths.resolve(dirValue);
+          }
+        }
+      }
+      // CAN-9909: forward standard proxy environment variables and branded
+      // speech-model development override URLs to core-daemon. Control
+      // characters in proxy URLs are replaced with an explicit invalid
+      // sentinel so core-daemon fails closed instead of silently bypassing
+      // the configured proxy.
+      const isCleanEnvValue = (value: string): boolean =>
+        Array.from(value).every((ch) => ch >= ' ' && ch !== '\x7f');
+      const isCleanNoProxyValue = (value: string): boolean =>
+        Array.from(value).every(
+          (ch) => ch === '\t' || (ch >= ' ' && ch !== '\x7f'),
+        );
+      const PROXY_URL_NAMES = new Set([
+        'HTTP_PROXY',
+        'HTTPS_PROXY',
+        'ALL_PROXY',
+      ]);
+      for (const [key, rawValue] of Object.entries(options.environmentSource)) {
+        if (rawValue === undefined) continue;
+        const upper = key.toUpperCase();
+        const isProxyUrl = PROXY_URL_NAMES.has(upper);
+        const isNoProxy = upper === 'NO_PROXY';
+        if (isProxyUrl || isNoProxy) {
+          if (
+            platform !== 'win32' &&
+            key !== upper &&
+            key !== upper.toLowerCase()
+          ) {
+            continue;
+          }
+          const targetKey = platform === 'win32' ? upper : key;
+          if (env[targetKey] !== undefined && key !== upper) continue;
+          if (isNoProxy) {
+            const trimmed = rawValue.trim();
+            if (trimmed && isCleanNoProxyValue(trimmed)) {
+              env[targetKey] = trimmed;
+            }
+          } else {
+            if (!isCleanEnvValue(rawValue)) {
+              env[targetKey] = 'invalid://control-char-in-proxy-env';
+            } else {
+              const trimmed = rawValue.trim();
+              if (trimmed) {
+                env[targetKey] = trimmed;
+              }
+            }
+          }
+          continue;
+        }
+        if (/^[A-Z0-9_]+_DEV_SPEECH_MODEL_BASE_URL$/i.test(key)) {
+          const trimmed = rawValue.trim();
+          if (trimmed && isCleanEnvValue(trimmed)) {
+            env[key] = trimmed;
+          }
+        }
       }
       const children = options.ownedChildren;
       if (!children)
@@ -471,6 +564,9 @@ export function createCanopyDaemonHostLaunch(
         const launchDetails = canopyLaunchDetails({
           nativeStage: field(error, 'reason'),
           errno: field(error, 'spawnErrno'),
+          win32Error: field(error, 'spawnWin32'),
+          // Tells the process start's own refusal from another step's errno.
+          operation: 'spawn',
         });
         const details = Object.keys(launchDetails).length
           ? launchDetails

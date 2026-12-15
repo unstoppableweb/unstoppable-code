@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { access, readFile, rm } from 'node:fs/promises';
 import type {
   CreateTrackedPlanRequest,
   PlanComment,
   PlanCommentThread,
   PlanDiagramArtifact,
-  PlanDiagramArtifacts,
   PlanUsageEvent,
   SaveTrackedPlanCommentsRequest,
   WirePlanComment,
@@ -20,7 +19,6 @@ import type {
   UsageMetricProvider,
 } from '@canopy/desktop-shared/types';
 import {
-  isPlanDiagramArtifacts,
   isPlanCommentThreadArray,
   isTrackedPlanData,
 } from '@canopy/desktop-shared/types';
@@ -30,14 +28,15 @@ import {
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   createPlanEngine,
-  removePlanState,
+  storedPlanHash,
   withPlanStateLock,
-  writePlanStateText,
-  type PlanCommit,
   type PlanScopeIds,
-  type StoredPlan,
 } from '@canopy/core-runtime/node/plans';
-import { readablePlans, toTrackedPlan } from '@canopy/core-runtime/plans';
+import {
+  readablePlans,
+  reevaluateCommentAnchors,
+  toTrackedPlan,
+} from '@canopy/core-runtime/plans';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
@@ -47,12 +46,18 @@ import { getPlanExplorePlanFilePath } from './paths';
 import { isRecord } from './type-guards';
 import { logMainProcessWarn } from './main-process-logging';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
+import {
+  createPlanOnDaemon,
+  deletePlanOnDaemon,
+  updatePlanOnDaemon,
+  writePlanRecordOnDaemon,
+} from './daemon-plan-write-route';
 
 /**
- * Serializes read-modify-write operations on one tracked-plans file, so
- * concurrent writes cannot silently drop data. The lock and the atomic file
- * replacement are the core-runtime plan state file's (CAN-4165), the one
- * writer of this store.
+ * Serializes this process's writes to one tracked-plans file, so a merge
+ * reads the file as the last write left it and withTrackedPlanRevision holds
+ * every write off. The daemon is the file's only writer (CAN-9910): each
+ * write is sent to it under this lock, and main is its only client.
  */
 const withFileLock = withPlanStateLock;
 
@@ -225,20 +230,50 @@ export async function readTrackedPlansFileForIndex(
   return parsed;
 }
 
-async function writeTrackedPlansFile(
+/**
+ * Stores one plan this process merged under the file's lock, on the daemon,
+ * against the record it read; `file` is the file with it, as written.
+ */
+async function replaceTrackedPlan(
   projectId: string,
   worktreeId: string,
+  existing: TrackedPlanData,
+  updated: TrackedPlanData,
   file: TrackedPlansFile,
 ): Promise<void> {
-  const filePath = resolveTrackedPlansFilePath(projectId, worktreeId);
-  if (file.plans.length === 0) {
-    await removePlanState(filePath);
-    emitTrackedPlansWrite(projectId, worktreeId, file);
-    return;
-  }
-
-  await writePlanStateText(filePath, JSON.stringify(file, null, 2));
+  await writePlanRecordOnDaemon({
+    scope: { projectId, worktreeId },
+    write: {
+      kind: 'replace',
+      planId: existing.id,
+      expectedHash: storedPlanHash(existing),
+      plan: { ...updated },
+    },
+  });
   emitTrackedPlansWrite(projectId, worktreeId, file);
+}
+
+/**
+ * The file as the daemon left it, with the records desktop can read, in its
+ * order: what the write listeners hear after a write.
+ */
+async function readWrittenPlans(
+  projectId: string,
+  worktreeId: string,
+): Promise<TrackedPlansFile> {
+  try {
+    const parsed: unknown = JSON.parse(
+      await readFile(
+        resolveTrackedPlansFilePath(projectId, worktreeId),
+        'utf8',
+      ),
+    );
+    if (isRecord(parsed) && Array.isArray(parsed.plans))
+      return { version: 1, plans: parsed.plans.filter(isTrackedPlanData) };
+  } catch {
+    // Removed (its last plan deleted) or unreadable: no plans.
+  }
+  return { version: 1, plans: [] };
 }
 
 function emitTrackedPlansWrite(
@@ -255,48 +290,6 @@ function emitTrackedPlansWrite(
       // eslint-disable-next-line no-console
       console.error('Tracked-plans write listener failed:', error);
     }
-  });
-}
-
-function markDiagramsStale(
-  diagrams: PlanDiagramArtifacts | undefined,
-): PlanDiagramArtifacts | undefined {
-  if (!diagrams) return diagrams;
-  const next: PlanDiagramArtifacts = {};
-  if (diagrams.sequence) {
-    next.sequence = { ...diagrams.sequence, status: 'stale' };
-  }
-  if (diagrams.logicDiff) {
-    next.logicDiff = { ...diagrams.logicDiff, status: 'stale' };
-  }
-  if (diagrams.dataModelDiff) {
-    next.dataModelDiff = { ...diagrams.dataModelDiff, status: 'stale' };
-  }
-  return next;
-}
-
-function reevaluateCommentAnchors(
-  threads: PlanCommentThread[] | undefined,
-  content: string,
-): PlanCommentThread[] | undefined {
-  if (!threads || threads.length === 0) {
-    return threads;
-  }
-  return threads.map((thread) => {
-    // Unanchored (general) comments have no plan passage to match against, so
-    // they can never go outdated.
-    if (thread.anchor.unanchored) {
-      return thread.anchorState === 'matched'
-        ? thread
-        : { ...thread, anchorState: 'matched' };
-    }
-    return content.includes(thread.anchor.quote)
-      ? thread.anchorState === 'matched'
-        ? thread
-        : { ...thread, anchorState: 'matched' }
-      : thread.anchorState === 'outdated'
-        ? thread
-        : { ...thread, anchorState: 'outdated' };
   });
 }
 
@@ -492,7 +485,7 @@ export async function applyRemoteSharedPlanComments(
     file.plans = file.plans.map((plan) =>
       plan.id === planId ? updated : plan,
     );
-    await writeTrackedPlansFile(projectId, worktreeId, file);
+    await replaceTrackedPlan(projectId, worktreeId, existing, updated, file);
     return { plan: updated, changed: true };
   });
 }
@@ -561,39 +554,32 @@ function usageRequest(
   };
 }
 
+type PlanUsageInput = { chatId?: string; initiationSource?: string };
+
 /**
- * Usage events and listeners for a committed lifecycle write, in the order
- * they always ran: under the file's lock, after the write is durable.
+ * Usage events and listeners for a plan a create or update left as `plan`,
+ * from `previous` (none for a new plan); a plan the write left as it was (a
+ * replay) announces nothing.
  */
-function announceTrackedPlanCommit(
+function announcePlanWrite(
   scope: PlanScopeIds,
-  plans: readonly StoredPlan[],
-  commit: PlanCommit,
-  input: { chatId?: string; initiationSource?: string } | undefined,
+  previous: TrackedPlanData | undefined,
+  plan: TrackedPlanData | undefined,
+  after: TrackedPlansFile,
+  input: PlanUsageInput,
 ): void {
-  if (commit.kind === 'cleared') return;
-  emitTrackedPlansWrite(scope.projectId, scope.worktreeId, {
-    version: 1,
-    plans: plans.filter((plan) => isTrackedPlanData(plan)),
-  });
-  if (commit.kind === 'diagram') {
-    const plan = toTrackedPlan(commit.plan);
-    if (plan) emitPlanDiagramArtifactChange(plan);
+  if (!plan || (previous && JSON.stringify(previous) === JSON.stringify(plan)))
     return;
-  }
+  emitTrackedPlansWrite(scope.projectId, scope.worktreeId, after);
   const request = usageRequest(input);
-  if (commit.kind === 'created') {
-    const plan = toTrackedPlan(commit.plan);
-    if (!plan) return;
+  if (!previous) {
     recordPlanUsageEvent('plan_created', plan, request);
     emitPlanContentChange(plan);
     emitPlanShareChange(plan);
     return;
   }
-  if (commit.kind !== 'updated') return;
-  const existing = toTrackedPlan(commit.previous);
-  const updated = toTrackedPlan(commit.plan);
-  if (!existing || !updated) return;
+  const existing = previous;
+  const updated = plan;
   const contentChanged =
     updated.latestRevisionNumber > existing.latestRevisionNumber;
   const becameApproved =
@@ -627,35 +613,57 @@ function announceTrackedPlanCommit(
 }
 
 /**
- * The tracked-plan lifecycle (CAN-4165): the core-runtime plan engine, over
- * the same state file, lock and atomic writes as the rest of this module.
- * Comment threads and diagrams stay desktop's until CAN-4166 and CAN-4167
- * move them; the engine carries them and this host updates them when the
- * content changes.
+ * One write sent to the daemon under this process's lock on the file, then
+ * its announcements, in the order they always ran: under the lock, once the
+ * write is durable. `announce` gets the send's answer, the plans as they were
+ * before it, and the file as the daemon left it.
+ */
+async function lifecycleWrite<T, R>(
+  scope: PlanScopeIds,
+  send: () => Promise<T>,
+  announce: (
+    sent: T,
+    previous: (planId: string) => TrackedPlanData | undefined,
+    after: TrackedPlansFile,
+  ) => R,
+): Promise<R> {
+  const { projectId, worktreeId } = scope;
+  return withFileLock(
+    resolveTrackedPlansFilePath(projectId, worktreeId),
+    async () => {
+      const before = await readWrittenPlans(projectId, worktreeId);
+      const sent = await send();
+      return announce(
+        sent,
+        (planId) => before.plans.find((plan) => plan.id === planId),
+        await readWrittenPlans(projectId, worktreeId),
+      );
+    },
+  );
+}
+
+const findPlan = (
+  file: TrackedPlansFile,
+  planId: string,
+): TrackedPlanData | undefined => file.plans.find((plan) => plan.id === planId);
+
+/** A title the wire carries: the engine trims it and derives an empty one. */
+function wireTitle(title: string | undefined): string | undefined {
+  return title?.trim().slice(0, 512) || undefined;
+}
+
+/**
+ * The tracked-plan reads (CAN-4165): the core-runtime plan engine over the
+ * file the daemon writes.
  */
 const trackedPlanEngine = createPlanEngine({
   statePath: ({ projectId, worktreeId }) =>
     resolveTrackedPlansFilePath(projectId, worktreeId),
-  onContentChange: (plan) => ({
-    ...plan,
-    ...(isPlanDiagramArtifacts(plan.diagrams)
-      ? { diagrams: markDiagramsStale(plan.diagrams) }
-      : {}),
-    ...(isPlanCommentThreadArray(plan.commentThreads)
-      ? {
-          commentThreads: reevaluateCommentAnchors(
-            plan.commentThreads,
-            plan.content,
-          ),
-        }
-      : {}),
-  }),
   onSkippedRecords: ({ projectId, worktreeId }, skipped) =>
     logMainProcessWarn(
       `[tracked-plans] skipped ${skipped} unreadable plan record${skipped === 1 ? '' : 's'}`,
       { projectId, worktreeId, skipped },
     ),
-  afterCommit: announceTrackedPlanCommit,
 });
 
 export async function listTrackedPlans(
@@ -692,31 +700,40 @@ export async function getTrackedPlan(
   );
 }
 
-function storedTrackedPlan(plan: StoredPlan): TrackedPlanData {
-  const tracked = toTrackedPlan(plan);
-  if (!tracked) throw new Error('The stored plan could not be read.');
-  return tracked;
+function writtenPlan(plan: TrackedPlanData | undefined): TrackedPlanData {
+  if (!plan) throw new Error('The stored plan could not be read.');
+  return plan;
 }
 
 export async function createTrackedPlan(
   request: CreateTrackedPlanRequest,
 ): Promise<TrackedPlanData> {
-  return storedTrackedPlan(
-    await trackedPlanEngine.create({
-      projectId: request.projectId,
-      worktreeId: request.worktreeId,
-      source: request.source,
-      content: request.content,
-      title: request.title,
-      id: request.id,
-      proposalRequestId: request.proposalRequestId,
-      reviewStatus: request.reviewStatus,
-      linkedExecutionId: request.linkedExecutionId,
-      chatId: request.chatId,
-      initiationSource: request.initiationSource,
-      sourceFilePath: request.sourceFilePath,
-      sourceRepoId: request.sourceRepoId,
-    }),
+  const scope = {
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+  };
+  return lifecycleWrite(
+    scope,
+    () =>
+      createPlanOnDaemon({
+        scope,
+        source: request.source,
+        content: request.content,
+        title: wireTitle(request.title),
+        planId: request.id,
+        proposalRequestId: request.proposalRequestId,
+        reviewStatus: request.reviewStatus,
+        linkedExecutionId: request.linkedExecutionId,
+        chatId: request.chatId,
+        sourceFilePath: request.sourceFilePath,
+        sourceRepoId: request.sourceRepoId,
+      }),
+    ({ plan: written }, previous, after) => {
+      if (!written) return writtenPlan(undefined);
+      const plan = findPlan(after, written.id);
+      announcePlanWrite(scope, previous(written.id), plan, after, request);
+      return writtenPlan(plan);
+    },
   );
 }
 
@@ -790,27 +807,38 @@ export async function updateTrackedPlan(
     expectedReviewStatus?: TrackedPlanData['reviewStatus'];
   },
 ): Promise<TrackedPlanData | null> {
-  const plan = await trackedPlanEngine.update({
+  const scope = {
     projectId: request.projectId,
     worktreeId: request.worktreeId,
-    planId: request.planId,
-    expectedRevision: request.expectedRevision,
-    expectedSource: request.expectedSource,
-    expectedReviewStatus: request.expectedReviewStatus,
-    proposalRequestId: request.proposalRequestId,
-    content: request.content,
-    title: request.title,
-    source: request.source,
-    reviewStatus: request.reviewStatus,
-    linkedExecutionId: request.linkedExecutionId,
-    approvedAt: request.approvedAt,
-    dismissedAt: request.dismissedAt,
-    hidden: request.hidden,
-    chatId: request.chatId,
-    initiationSource: request.initiationSource,
-    lastEditSource: request.lastEditSource,
-  });
-  return plan ? storedTrackedPlan(plan) : null;
+  };
+  return lifecycleWrite(
+    scope,
+    () =>
+      updatePlanOnDaemon({
+        scope,
+        planId: request.planId,
+        expectedRevision: request.expectedRevision,
+        expectedSource: request.expectedSource,
+        expectedReviewStatus: request.expectedReviewStatus,
+        proposalRequestId: request.proposalRequestId,
+        content: request.content,
+        title: wireTitle(request.title),
+        source: request.source,
+        reviewStatus: request.reviewStatus,
+        linkedExecutionId: request.linkedExecutionId,
+        approvedAt: request.approvedAt,
+        dismissedAt: request.dismissedAt,
+        hidden: request.hidden,
+        chatId: request.chatId,
+        lastEditSource: request.lastEditSource,
+      }),
+    ({ plan: stored }, previous, after) => {
+      if (!stored) return null;
+      const plan = findPlan(after, stored.id);
+      announcePlanWrite(scope, previous(stored.id), plan, after, request);
+      return writtenPlan(plan);
+    },
+  );
 }
 
 export async function setTrackedPlanShareState(
@@ -840,7 +868,7 @@ export async function setTrackedPlanShareState(
     file.plans = file.plans.map((plan) =>
       plan.id === planId ? updated : plan,
     );
-    await writeTrackedPlansFile(projectId, worktreeId, file);
+    await replaceTrackedPlan(projectId, worktreeId, existing, updated, file);
     return updated;
   });
 }
@@ -877,7 +905,13 @@ export async function saveTrackedPlanComments(
     file.plans = file.plans.map((plan) =>
       plan.id === request.planId ? updated : plan,
     );
-    await writeTrackedPlansFile(request.projectId, request.worktreeId, file);
+    await replaceTrackedPlan(
+      request.projectId,
+      request.worktreeId,
+      existing,
+      updated,
+      file,
+    );
     return updated;
   });
 }
@@ -1205,7 +1239,13 @@ export async function appendPlanCommentReply(
     file.plans = file.plans.map((plan) =>
       plan.id === request.planId ? updated : plan,
     );
-    await writeTrackedPlansFile(request.projectId, request.worktreeId, file);
+    await replaceTrackedPlan(
+      request.projectId,
+      request.worktreeId,
+      existing,
+      updated,
+      file,
+    );
     return { ok: true, plan: updated };
   });
 }
@@ -1223,25 +1263,56 @@ export async function setPlanDiagramArtifact(
   key: 'sequence' | 'logicDiff' | 'dataModelDiff',
   artifact: PlanDiagramArtifact<unknown>,
 ): Promise<TrackedPlanData | null> {
-  return diagramWrite(() =>
-    trackedPlanEngine.writeDiagram(
-      { projectId, worktreeId },
-      planId,
-      key,
-      artifact,
-    ),
-  );
+  return diagramWrite({ projectId, worktreeId }, planId, {
+    kind: 'diagram',
+    planId,
+    key,
+    artifact,
+  });
 }
 
 /**
- * A diagram write over a plans file that can't be read writes nothing and
- * answers null, as diagram writes always have; every other failure throws.
+ * A diagram write on the daemon. One over a plans file that can't be read
+ * writes nothing and answers null, as diagram writes always have; every
+ * other failure throws. A diagram the plan refused announces nothing.
  */
 async function diagramWrite(
-  write: () => Promise<StoredPlan | null>,
+  scope: PlanScopeIds,
+  planId: string,
+  write:
+    | {
+        kind: 'diagram';
+        planId: string;
+        key: 'sequence' | 'logicDiff' | 'dataModelDiff';
+        artifact: PlanDiagramArtifact<unknown>;
+      }
+    | {
+        kind: 'removeDataModelDiagram';
+        planId: string;
+        expectedRevision: number;
+      },
 ): Promise<TrackedPlanData | null> {
   try {
-    return toTrackedPlan(await write());
+    return await lifecycleWrite(
+      scope,
+      () =>
+        writePlanRecordOnDaemon({
+          scope,
+          write:
+            write.kind === 'diagram'
+              ? { ...write, artifact: { ...write.artifact } }
+              : write,
+        }),
+      ({ plan }, previous, after) => {
+        if (!isTrackedPlanData(plan)) return null;
+        const before = previous(planId);
+        if (before && JSON.stringify(before) !== JSON.stringify(plan)) {
+          emitTrackedPlansWrite(scope.projectId, scope.worktreeId, after);
+          emitPlanDiagramArtifactChange(plan);
+        }
+        return plan;
+      },
+    );
   } catch (error) {
     if (
       error instanceof CanopyOperationError &&
@@ -1258,13 +1329,11 @@ export async function removePlanDiagramArtifact(
   planId: string,
   expectedRevision: number,
 ): Promise<TrackedPlanData | null> {
-  return diagramWrite(() =>
-    trackedPlanEngine.removeDataModelDiagram(
-      { projectId, worktreeId },
-      planId,
-      expectedRevision,
-    ),
-  );
+  return diagramWrite({ projectId, worktreeId }, planId, {
+    kind: 'removeDataModelDiagram',
+    planId,
+    expectedRevision,
+  });
 }
 
 export async function deleteTrackedPlan(
@@ -1272,14 +1341,53 @@ export async function deleteTrackedPlan(
   worktreeId: string,
   planId: string,
 ): Promise<boolean> {
-  return trackedPlanEngine.delete({ projectId, worktreeId }, planId);
+  const scope = { projectId, worktreeId };
+  return lifecycleWrite(
+    scope,
+    () => deletePlanOnDaemon({ scope, planId }),
+    ({ deleted }, _previous, after) => {
+      if (deleted) emitTrackedPlansWrite(projectId, worktreeId, after);
+      return deleted;
+    },
+  );
 }
 
+/**
+ * Removes the worktree's plans file on the daemon. A worktree with no plans
+ * file has nothing to remove, so it is done without the daemon: under this
+ * lock no write can create the file, every one being this process's. A
+ * worktree being deleted loses its plans even when no daemon can be reached:
+ * a clear the daemon refused before it was sent removes the file here, under
+ * the same lock. No daemon write can land meanwhile; each is sent under it.
+ */
 export async function deleteTrackedPlansForWorktree(
   projectId: string,
   worktreeId: string,
 ): Promise<void> {
-  await trackedPlanEngine.clear({ projectId, worktreeId });
+  const scope = { projectId, worktreeId };
+  const filePath = resolveTrackedPlansFilePath(projectId, worktreeId);
+  await withFileLock(filePath, async () => {
+    try {
+      await access(filePath);
+    } catch (error) {
+      if (isMissingFileError(error)) return;
+    }
+    try {
+      await writePlanRecordOnDaemon({ scope, write: { kind: 'clear' } });
+    } catch (error) {
+      if (!isClearNotSent(error)) throw error;
+      await rm(filePath, { force: true });
+    }
+  });
+}
+
+/** A clear the daemon route refused before sending: nothing can land. */
+function isClearNotSent(error: unknown): boolean {
+  return (
+    error instanceof CanopyOperationError &&
+    error.payload.kind === 'unavailable' &&
+    error.payload.retry.kind === 'never'
+  );
 }
 
 /**
@@ -1293,11 +1401,17 @@ export async function installRestoredTrackedPlans(
   worktreeId: string,
   plans: TrackedPlanData[],
 ): Promise<void> {
-  await trackedPlanEngine.install(
-    { projectId, worktreeId },
-    plans.map((plan) => ({
-      ...plan,
-      revisions: plan.revisions.map((revision) => ({ ...revision })),
-    })),
+  if (plans.length === 0) return;
+  const scope = { projectId, worktreeId };
+  await lifecycleWrite(
+    scope,
+    () =>
+      writePlanRecordOnDaemon({
+        scope,
+        write: { kind: 'install', plans: plans.map((plan) => ({ ...plan })) },
+      }),
+    (_sent, _previous, after) => {
+      emitTrackedPlansWrite(projectId, worktreeId, after);
+    },
   );
 }

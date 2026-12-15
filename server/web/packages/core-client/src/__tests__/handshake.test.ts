@@ -8,13 +8,22 @@ import {
   buildCanopyInitializeParams,
   toCanopyInitializeError,
 } from '../handshake';
-import { canonicalInitializeResult } from './fixtures/canonical-core';
+import {
+  canonicalInitializeResult,
+  serveCanonicalCore,
+} from './fixtures/canonical-core';
 import { createInMemoryFramedPair } from '@canopy/core-transport';
 import {
+  CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
   CORE_ERROR_REFERENCE_CAPABILITY,
+  CORE_QUERY_DEFINITIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+  WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION,
+  WORKER_GIT_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { createCanopyClient } from '../index';
+import type { CanopyClient } from '../types';
 import { FakeLeaseCore } from './fixtures/lease-core';
 
 const accept = { protocolVersions: [1], connectionId: 'conn-1' } as const;
@@ -378,5 +387,286 @@ describe('failure references a connection asked for (CAN-8606)', () => {
       message: REFUSAL.message,
       retry: REFUSAL.retry,
     });
+  });
+});
+
+const LIST = 'worker.git.branch.list';
+const params = {
+  scope: { workspaceId: 'workspace-1' },
+  repository: { kind: 'reference' },
+} as const;
+const answer = {
+  branches: [],
+  defaultBranch: null,
+  defaultBranchSource: null,
+};
+
+/**
+ * CAN-9912: a revision-2 core that answers each branch list only when the
+ * test releases it, as a live connection whose handler is still draining.
+ */
+async function silentCore(): Promise<{
+  client: CanopyClient<typeof WORKER_GIT_QUERY_DEFINITIONS>;
+  held: Array<(value: unknown) => void>;
+}> {
+  const held: Array<(value: unknown) => void> = [];
+  const { client: connection, server } = await createInMemoryFramedPair();
+  serveCanonicalCore(
+    server,
+    {
+      [LIST]: () => new Promise((resolve) => held.push(resolve)),
+    },
+    {
+      initialize: canonicalInitializeResult({
+        capabilities: {
+          operations: [LIST],
+          events: [],
+          streams: [],
+          schemaRevisions: { [LIST]: WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION },
+        },
+      }),
+    },
+  );
+  const client = await createCanopyClient({
+    connection,
+    clientName: 'branch-list-cancel-test',
+    clientVersion: '1.0.0',
+    definitions: {
+      queries: WORKER_GIT_QUERY_DEFINITIONS,
+      instructions: {},
+      streams: {},
+    },
+  });
+  return { client, held };
+}
+
+function settledFlag(promise: Promise<unknown>): () => boolean {
+  let settled = false;
+  promise.then(
+    () => (settled = true),
+    () => (settled = true),
+  );
+  return () => settled;
+}
+
+const later = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+describe('CAN-9912 revision-2 branch-list cancellation stays bounded', () => {
+  it('waits for the core after a cancel, but no longer than the deadline, and a late answer harms no sibling', async () => {
+    const { client, held } = await silentCore();
+    try {
+      const controller = new AbortController();
+      const deadlineAt = new Date(Date.now() + 400).toISOString();
+      const pending = client.query(LIST, params, {
+        signal: controller.signal,
+        metadata: { deadlineAt },
+      });
+      const settled = settledFlag(pending);
+      while (held.length === 0) await later(5);
+      controller.abort();
+      // The core has not answered: the cancel waits for it.
+      await later(40);
+      expect(settled()).toBe(false);
+      // The deadline still bounds that wait on a live, silent connection.
+      await expect(pending).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      // Its late answer is retired as abandoned, not taken as a protocol fault.
+      held[0]?.(answer);
+      const sibling = client.query(LIST, params);
+      while (held.length < 2) await later(5);
+      held[1]?.(answer);
+      await expect(sibling).resolves.toEqual(answer);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('settles at its own deadline on a silent live connection, and a late answer harms no sibling', async () => {
+    const { client, held } = await silentCore();
+    try {
+      const startedAt = Date.now();
+      const pending = client.query(LIST, params, {
+        metadata: { deadlineAt: new Date(startedAt + 300).toISOString() },
+      });
+      await expect(pending).rejects.toMatchObject({
+        payload: { kind: 'deadline_exceeded' },
+      });
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      // It reached the core, which is still silent: the deadline settled it.
+      for (let tries = 0; tries < 100 && held.length === 0; tries += 1)
+        await later(5);
+      expect(held).toHaveLength(1);
+      held[0]?.(answer);
+      const sibling = client.query(LIST, params);
+      while (held.length < 2) await later(5);
+      held[1]?.(answer);
+      await expect(sibling).resolves.toEqual(answer);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('settles a cancel as soon as the core answers it, before the deadline', async () => {
+    const { client, held } = await silentCore();
+    try {
+      const controller = new AbortController();
+      const pending = client.query(LIST, params, {
+        signal: controller.signal,
+        metadata: { deadlineAt: new Date(Date.now() + 60_000).toISOString() },
+      });
+      const settled = settledFlag(pending);
+      while (held.length === 0) await later(5);
+      controller.abort();
+      await later(20);
+      expect(settled()).toBe(false);
+      held[0]?.(answer);
+      await expect(pending).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+const SEARCH = 'core.chat.transcript.search';
+const SEARCH_DEFINITIONS = {
+  [SEARCH]: CORE_QUERY_DEFINITIONS[SEARCH],
+} as const;
+const searchParams = {
+  scope: { workspaceId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1' },
+  query: 'needle',
+} as const;
+const searchAnswer = { matches: [], totalCount: 0 };
+
+/**
+ * CAN-9199: a core that serves transcript search at `revision` (none for
+ * revision 1), holds every search until the test answers it, and records the
+ * notifications the client sends.
+ */
+async function searchCore(revision?: number): Promise<{
+  client: CanopyClient<typeof SEARCH_DEFINITIONS>;
+  notifications: Array<{ method: string; params: unknown }>;
+  held: Array<(result: unknown) => Promise<void>>;
+}> {
+  const { client: connection, server } = await createInMemoryFramedPair();
+  const notifications: Array<{ method: string; params: unknown }> = [];
+  const held: Array<(result: unknown) => Promise<void>> = [];
+  void (async (): Promise<void> => {
+    for (;;) {
+      const message = await server.receive().catch(() => null);
+      if (!message) return;
+      if (!('method' in message)) continue;
+      if (!('id' in message)) {
+        notifications.push({ method: message.method, params: message.params });
+        continue;
+      }
+      const { id } = message;
+      if (message.method === 'core.runtime.initialize') {
+        await server.send({
+          jsonrpc: '2.0',
+          id,
+          result: canonicalInitializeResult({
+            capabilities: {
+              operations: [SEARCH],
+              events: [],
+              streams: [],
+              ...(revision === undefined
+                ? {}
+                : { schemaRevisions: { [SEARCH]: revision } }),
+            },
+          }),
+        });
+        continue;
+      }
+      held.push((result) => server.send({ jsonrpc: '2.0', id, result }));
+    }
+  })();
+  const client = await createCanopyClient({
+    connection,
+    clientName: 'search-cancel-test',
+    clientVersion: '1.0.0',
+    definitions: { queries: SEARCH_DEFINITIONS, instructions: {}, streams: {} },
+  });
+  return { client, notifications, held };
+}
+
+describe('CAN-9199 revision-2 transcript search cancellation', () => {
+  it('settles at once on abort, tells the core to stop, and a late answer harms no sibling', async () => {
+    const { client, notifications, held } = await searchCore(
+      CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
+    );
+    try {
+      const controller = new AbortController();
+      const pending = client.query(SEARCH, searchParams, {
+        signal: controller.signal,
+        metadata: { deadlineAt: new Date(Date.now() + 60_000).toISOString() },
+      });
+      while (held.length === 0) await later(5);
+      controller.abort();
+      // A read has no writes to drain: no wait for the core.
+      await expect(pending).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      for (let tries = 0; tries < 100 && notifications.length === 0; tries += 1)
+        await later(5);
+      expect(notifications).toEqual([
+        {
+          method: CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+          params: { requestId: expect.anything() as unknown },
+        },
+      ]);
+      await held[0]?.(searchAnswer);
+      const sibling = client.query(SEARCH, searchParams);
+      while (held.length < 2) await later(5);
+      await held[1]?.(searchAnswer);
+      await expect(sibling).resolves.toEqual(searchAnswer);
+      expect(notifications).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('keeps the local abandon and sends no cancel to a revision-1 core', async () => {
+    const { client, notifications, held } = await searchCore();
+    try {
+      const controller = new AbortController();
+      const pending = client.query(SEARCH, searchParams, {
+        signal: controller.signal,
+      });
+      while (held.length === 0) await later(5);
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      await later(30);
+      expect(notifications).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('tells the core to stop when the deadline settles a search', async () => {
+    const { client, notifications, held } = await searchCore(
+      CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
+    );
+    try {
+      const pending = client.query(SEARCH, searchParams, {
+        metadata: { deadlineAt: new Date(Date.now() + 200).toISOString() },
+      });
+      await expect(pending).rejects.toMatchObject({
+        payload: { kind: 'deadline_exceeded' },
+      });
+      for (let tries = 0; tries < 100 && notifications.length === 0; tries += 1)
+        await later(5);
+      expect(held).toHaveLength(1);
+      expect(notifications.map(({ method }) => method)).toEqual([
+        CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+      ]);
+    } finally {
+      await client.close();
+    }
   });
 });

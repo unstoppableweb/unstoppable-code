@@ -1,6 +1,9 @@
 import 'server-only';
+import type { ReactElement } from 'react';
+import { ImageResponse } from 'next/og';
 import { after } from 'next/server';
 import { z } from 'zod';
+import type { WebBrandRuntime } from '@canopy/protocol/brand';
 import {
   CORE_SHARED_ARTIFACT_INSTRUCTIONS,
   CORE_SHARED_ARTIFACT_QUERIES,
@@ -9,13 +12,17 @@ import {
   SharedArtifactReportBodySchema,
   type CanopyErrorPayload,
 } from '@canopy/protocol/canopy-core';
-import { SHARED_ARTIFACT_MEDIA_TYPE_HEADER } from '@canopy/protocol/shared-artifacts';
+import {
+  MAX_SHARED_ARTIFACT_POSTER_DIMENSION,
+  SHARED_ARTIFACT_MEDIA_TYPE_HEADER,
+} from '@canopy/protocol/shared-artifacts';
 import { safeErrorMeta } from '@canopy/backend-logging';
 import {
   loadCurrentAccountUser,
   type CurrentAccountUser,
 } from '@/lib/account/auth-gate-service';
 import { CANOPY_API_KEY_PREFIX, getBearerToken } from '@/lib/api-keys';
+import { getBrandForCurrentRequest } from '@/lib/brand';
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { resolveTrustedClientIp } from '@/lib/client-ip';
 import { loggerFor } from '@/lib/logger';
@@ -32,10 +39,24 @@ import { callWebCoreOperation } from '@/lib/web-core/in-process';
 import { WebCoreError } from '@/lib/web-core/operations';
 import { isSharedArtifactPublicationDisabled } from './config';
 import {
+  SHARED_ARTIFACT_LINK_PREVIEW_SIZE,
+  isSharedArtifactEffectivelyPublic,
+  sharedArtifactKindPhrase,
+} from './link-preview';
+import { SHARED_ARTIFACT_GENERIC_TITLE } from './link-preview-title';
+import {
+  buildSharedArtifactCard,
+  buildSharedArtifactGenericCard,
+  type SharedArtifactCardPoster,
+} from './link-preview-card';
+import {
   sharedArtifactReadBudget,
   sharedArtifactReadReservationBytes,
 } from './memory-budget';
 import {
+  sharedArtifactCardArtifactLimiter,
+  sharedArtifactCardIpLimiter,
+  sharedArtifactCardRenderPodLimiter,
   sharedArtifactContentReadIpLimiter,
   sharedArtifactContentReadPodLimiter,
   sharedArtifactContentReadViewerLimiter,
@@ -48,8 +69,10 @@ import {
 import {
   authorizeSharedArtifactContent,
   authorizeSharedArtifactPoster,
+  readSharedArtifactCardSource,
   readSharedArtifactForPage,
   type AuthorizedSharedArtifactContent,
+  type SharedArtifactCardSource,
   recordSharedArtifactView,
   resolveSharedArtifactReadViewer,
   sharedArtifactViewerKey,
@@ -442,6 +465,250 @@ export async function handleSharedArtifactContent(
       afterResponse(() => recordSharedArtifactView(content, viewerKey));
     },
   });
+}
+
+/**
+ * A card is rendered by us (the poster is decoded and drawn again, never
+ * passed through), so unlike content and posters it is served as the image
+ * it is. Five minutes bounds how long a link made private or taken down
+ * still has its card cached. A card drawn without its poster because reads
+ * were busy or failed isn't cached, so the next fetch can draw it whole.
+ */
+const CARD_HEADERS: Readonly<Record<string, string>> = {
+  'content-type': 'image/png',
+  'cache-control': 'public, max-age=300',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'x-robots-tag': 'noindex',
+};
+const DEGRADED_CARD_HEADERS: Readonly<Record<string, string>> = {
+  ...CARD_HEADERS,
+  'cache-control': 'no-store',
+};
+const GENERIC_CARD_HEADERS: Readonly<Record<string, string>> = {
+  ...CARD_HEADERS,
+  'cache-control': 'public, max-age=3600',
+};
+
+/**
+ * What a poster card holds beyond the poster's own read buffers: the decoded
+ * poster (upload refuses a poster whose header declares a side over
+ * `MAX_SHARED_ARTIFACT_POSTER_DIMENSION`) and the card's canvas, both RGBA.
+ */
+const CARD_RENDER_RESERVATION_BYTES =
+  MAX_SHARED_ARTIFACT_POSTER_DIMENSION *
+    MAX_SHARED_ARTIFACT_POSTER_DIMENSION *
+    4 +
+  SHARED_ARTIFACT_LINK_PREVIEW_SIZE.width *
+    SHARED_ARTIFACT_LINK_PREVIEW_SIZE.height *
+    4;
+
+/**
+ * The poster's copies on its way into the render: the base64 data URI the
+ * card carries, and the bytes the renderer decodes back out of it.
+ */
+function cardPosterCopyBytes(byteLength: number): number {
+  return Math.ceil(byteLength / 3) * 4 + byteLength;
+}
+
+function cardRefusal(
+  status: number,
+  extra: Readonly<Record<string, string>> = {},
+): Response {
+  return new Response(null, {
+    status,
+    headers: { ...JSON_HEADERS, 'x-robots-tag': 'noindex', ...extra },
+  });
+}
+
+/** Limits a card request by client IP before any lookup. */
+function limitCardRequest(clientIp: string | null): Response | null {
+  const limited = sharedArtifactCardIpLimiter.consume(
+    `ip:${clientIp ?? 'unknown'}`,
+  );
+  return limited.ok
+    ? null
+    : cardRefusal(429, { 'retry-after': String(limited.retryAfterSeconds) });
+}
+
+/**
+ * Rasterizes a card now. `next/og` otherwise draws inside its body stream
+ * after the handler returns, outside every slot and budget the caller holds,
+ * and a failure there would stream a broken 200. No fonts are passed, so
+ * every brand draws in `next/og`'s built-in font, whose coverage
+ * `drawableCardTitle` keeps the title within: a card never fetches a font.
+ */
+async function renderCardPng(card: ReactElement): Promise<ArrayBuffer> {
+  return new ImageResponse(
+    card,
+    SHARED_ARTIFACT_LINK_PREVIEW_SIZE,
+  ).arrayBuffer();
+}
+
+function cardResponse(
+  png: ArrayBuffer,
+  headers: Readonly<Record<string, string>>,
+): Response {
+  return new Response(png, {
+    status: 200,
+    headers: { ...headers, 'content-length': String(png.byteLength) },
+  });
+}
+
+/**
+ * A public artifact's card as PNG bytes. With a PNG poster, the poster is
+ * read and the card drawn under the content read's slots and memory budget,
+ * held until the render is done; at a read cap, or when the read fails, it
+ * is drawn as the text card instead (`degraded`). Only PNG is decoded; a
+ * WebP poster gets the text card.
+ */
+async function drawPublicCard(
+  brand: WebBrandRuntime,
+  source: SharedArtifactCardSource,
+  clientIp: string | null,
+): Promise<{ readonly png: ArrayBuffer; readonly degraded: boolean }> {
+  const { artifact } = source;
+  const text = {
+    title: artifact.title,
+    caption: sharedArtifactKindPhrase(artifact),
+  };
+  const textCard = async (degraded: boolean) => ({
+    png: await renderCardPng(buildSharedArtifactCard(brand, text, null)),
+    degraded,
+  });
+  // Only a PNG poster is drawn; the DTO says which, before any query.
+  if (artifact.latestRevision.poster?.mediaType !== 'image/png')
+    return textCard(false);
+  const stored = await source.readPoster();
+  if (stored === null || stored.mediaType !== 'image/png')
+    return textCard(false);
+  const releaseViewerSlot = acquireViewerReadSlot(null, clientIp, artifact.id);
+  if (releaseViewerSlot === null) return textCard(true);
+  const releasePodSlot = sharedArtifactContentReadPodLimiter.acquire('pod');
+  if (releasePodSlot === null) {
+    releaseViewerSlot();
+    return textCard(true);
+  }
+  const reservation = sharedArtifactReadBudget.reserve(
+    'pod',
+    sharedArtifactReadReservationBytes(stored.byteLength) +
+      cardPosterCopyBytes(stored.byteLength) +
+      CARD_RENDER_RESERVATION_BYTES,
+  );
+  if (!reservation.ok) {
+    releasePodSlot();
+    releaseViewerSlot();
+    return textCard(true);
+  }
+  try {
+    let bytes: Buffer<ArrayBuffer>;
+    try {
+      bytes = await readSharedArtifactObject(stored);
+    } catch (error) {
+      logger.warn('Shared artifact card poster could not be read', {
+        artifactId: artifact.id,
+        ...safeErrorMeta(error),
+      });
+      return await textCard(true);
+    }
+    const poster: SharedArtifactCardPoster = {
+      dataUri: `data:image/png;base64,${bytes.toString('base64')}`,
+      fit:
+        artifact.kind === 'image' || artifact.kind === 'pdf'
+          ? 'contain'
+          : 'cover',
+    };
+    return {
+      png: await renderCardPng(buildSharedArtifactCard(brand, text, poster)),
+      degraded: false,
+    };
+  } finally {
+    releasePodSlot();
+    reservation.release();
+    releaseViewerSlot();
+  }
+}
+
+/**
+ * `GET /api/v1/shared-artifacts/<id>/card`: a public artifact's link preview
+ * image, 1200 × 630 PNG. Always read signed out, whatever the caller sends,
+ * so it never shows more than the public link does; anything not public is
+ * 404, as a missing artifact is. Not a view. The `v` query only busts
+ * unfurlers' caches (`sharedArtifactCardVersion`). Renders run under the
+ * pod's render cap; past it, or when a render fails, 503.
+ */
+export async function handleSharedArtifactCard(
+  request: Request,
+  rawArtifactId: string,
+): Promise<Response> {
+  const clientIp = resolveTrustedClientIp(request);
+  const limited = limitCardRequest(clientIp);
+  if (limited !== null) return limited;
+  if (!isUuid(rawArtifactId)) return cardRefusal(404);
+  const source = await readSharedArtifactCardSource(
+    rawArtifactId.toLowerCase(),
+  );
+  if (source === null || !isSharedArtifactEffectivelyPublic(source.artifact))
+    return cardRefusal(404);
+  const perArtifact = sharedArtifactCardArtifactLimiter.consume(
+    `artifact:${source.artifact.id}`,
+  );
+  if (!perArtifact.ok)
+    return cardRefusal(429, {
+      'retry-after': String(perArtifact.retryAfterSeconds),
+    });
+  const releaseRender = sharedArtifactCardRenderPodLimiter.acquire('pod');
+  if (releaseRender === null) return cardRefusal(503, { 'retry-after': '1' });
+  try {
+    const brand = await getBrandForCurrentRequest();
+    const { png, degraded } = await drawPublicCard(brand, source, clientIp);
+    return cardResponse(png, degraded ? DEGRADED_CARD_HEADERS : CARD_HEADERS);
+  } catch (error) {
+    logger.error('Shared artifact card could not be rendered', {
+      artifactId: source.artifact.id,
+      ...safeErrorMeta(error),
+    });
+    return cardRefusal(503, { 'retry-after': '1' });
+  } finally {
+    releaseRender();
+  }
+}
+
+/** The generic card's PNG per brand, rendered once per process. */
+const genericCardPngs = new Map<string, Promise<ArrayBuffer>>();
+
+function genericCardPng(brand: WebBrandRuntime): Promise<ArrayBuffer> {
+  const cached = genericCardPngs.get(brand.id);
+  if (cached !== undefined) return cached;
+  const rendered = renderCardPng(
+    buildSharedArtifactGenericCard(brand, SHARED_ARTIFACT_GENERIC_TITLE),
+  );
+  genericCardPngs.set(brand.id, rendered);
+  // A failed render is retried by the next request rather than kept.
+  rendered.catch(() => genericCardPngs.delete(brand.id));
+  return rendered;
+}
+
+/**
+ * `GET /api/v1/shared-artifacts/card`: the link preview image of every
+ * share link that isn't public (or doesn't exist). Names no artifact, so it
+ * is drawn once per brand and served from memory.
+ */
+export async function handleSharedArtifactGenericCard(
+  request: Request,
+): Promise<Response> {
+  const limited = limitCardRequest(resolveTrustedClientIp(request));
+  if (limited !== null) return limited;
+  const brand = await getBrandForCurrentRequest();
+  try {
+    return cardResponse(await genericCardPng(brand), GENERIC_CARD_HEADERS);
+  } catch (error) {
+    logger.error('Shared artifact generic card could not be rendered', {
+      brandId: brand.id,
+      ...safeErrorMeta(error),
+    });
+    return cardRefusal(503, { 'retry-after': '1' });
+  }
 }
 
 /**

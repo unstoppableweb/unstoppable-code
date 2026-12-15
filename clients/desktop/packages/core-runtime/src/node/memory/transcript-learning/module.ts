@@ -13,6 +13,7 @@ import {
 } from '../../../kernel/runtime-profile-graph';
 import {
   createChatLearningCoordinator,
+  type ChatLearningCoordinator,
   type ChatLearningPorts,
   type ChatLearningTargetScope,
 } from './learn';
@@ -50,6 +51,8 @@ export interface CoreMemoryChatsLearnModuleOptions {
   readonly isLockError?: (error: unknown) => boolean;
   /** Predicate identifying path containment errors from `@canopy/memory-store`. */
   readonly isPathNotContainedError?: (error: unknown) => boolean;
+  /** Receives the coordinator so the daemon scheduler can learn first (O6). */
+  readonly onCoordinator?: (coordinator: ChatLearningCoordinator) => void;
   /** Called during stop phase 3 (e.g. flushing pending usage). */
   readonly onStop?: () => Promise<void> | void;
 }
@@ -98,6 +101,7 @@ export function createCoreMemoryChatsLearnModule(
   let stopped = false;
   const stopController = new AbortController();
   const coordinator = createChatLearningCoordinator(options.ports);
+  options.onCoordinator?.(coordinator);
 
   return defineRuntimeModule({
     name: 'core.memory.chats.learn',

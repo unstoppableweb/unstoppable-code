@@ -3,7 +3,6 @@
   "projected": {
     "app-advisor:get-state": ["url"],
     "app-advisor:settings-view": ["sourceUrl", "url"],
-    "canopy-json:read": ["url"],
     "chat-project:blueprints-list": ["url"],
     "chat-project:blueprints-refresh": ["url"],
     "chat-project:create": ["url"],
@@ -36,7 +35,6 @@
     "repo:get-remote-url": ["remoteUrl"],
     "resource-monitor:get-snapshot": ["displayUrl"],
     "resource-monitor:snapshot": ["displayUrl"],
-    "standalone-chat:import-project": ["url"],
     "start-page:resolve": ["url"],
     "workspace:add-from-folder": ["manifestUrl", "url"],
     "workspace:add-from-remote": ["manifestUrl", "url"],

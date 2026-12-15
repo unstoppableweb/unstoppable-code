@@ -80,7 +80,7 @@ const ACTION_TYPES: SharedAutomationActionType[] = [
 
 function queryString(input: ListCuratedAutomationsRequest): string {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    throw new Error('Invalid curated automation query.');
+    throw new Error('Invalid curated workflow query.');
   }
   const query = new URLSearchParams();
   const limit = input.limit ?? 25;
@@ -151,7 +151,7 @@ export async function listCuratedAutomations(
     });
     if (!isCuratedAutomationListResponse(raw)) {
       throw new InvalidCatalogResponseError(
-        'Invalid curated automation catalog response.',
+        'Invalid curated workflow catalog response.',
       );
     }
     const response: CuratedAutomationListResponse = {
@@ -182,7 +182,7 @@ export async function listCuratedAutomations(
 
 function validateKey(key: unknown): asserts key is string {
   if (typeof key !== 'string' || key.length > 64 || !isCuratedCatalogKey(key)) {
-    throw new Error('Invalid curated automation key.');
+    throw new Error('Invalid curated workflow key.');
   }
 }
 
@@ -197,7 +197,7 @@ async function fetchDetailUncached(
   );
   await assertCurrentCuratedCatalogCredentials(context);
   if (!isCuratedAutomationDetail(raw) || raw.key !== key) {
-    throw new Error('Invalid curated automation content.');
+    throw new Error('Invalid curated workflow content.');
   }
   const bytes = serializedByteLength(raw.automation);
   const hash = createHash('sha256')
@@ -205,7 +205,7 @@ async function fetchDetailUncached(
     .digest('hex');
   if (bytes !== raw.contentSizeBytes || hash !== raw.contentHash) {
     throw new Error(
-      'Curated automation content failed verification. Refresh the catalog and try again.',
+      'Curated workflow content failed verification. Refresh the catalog and try again.',
     );
   }
   return {

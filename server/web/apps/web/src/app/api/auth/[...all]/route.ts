@@ -20,6 +20,7 @@ import { isServiceAccountEmail } from '@/lib/admin/service-accounts-service';
 import { isEmailPasswordAuthEnabledForAnonymous } from '@/lib/feature-flags/email-password-auth';
 import { resolveMobileProviderErrorCallback } from '@/lib/mobile/oauth-service';
 import { resolveWebProviderErrorCallback } from '@/lib/web-signin/provider-error-callback';
+import { resolveDesktopProviderErrorCallback } from '@/lib/desktop-auth/flow-service';
 import { toBackendAuthPublicRequest } from '@/lib/backend-api/auth';
 import { isBackendApiGatewayIngress } from '@/lib/backend-api/config';
 import { getOAuthTokenStorageMode } from '@/lib/oauth-token-storage-mode';
@@ -169,14 +170,19 @@ async function redirectProviderAuthorizationError(
   // generic sanitized fallback.
   const mobileErrorCallback =
     await resolveMobileProviderErrorCallback(requestUrl);
-  const webErrorCallback = mobileErrorCallback
+  const desktopErrorCallback = mobileErrorCallback
     ? null
-    : await resolveWebProviderErrorCallback(requestUrl);
+    : await resolveDesktopProviderErrorCallback(requestUrl);
+  const webErrorCallback =
+    mobileErrorCallback || desktopErrorCallback
+      ? null
+      : await resolveWebProviderErrorCallback(requestUrl);
   return new Response(null, {
     status: 302,
     headers: {
       location:
         mobileErrorCallback?.toString() ??
+        desktopErrorCallback ??
         webErrorCallback ??
         resolveWebOAuthErrorCallback(requestUrl),
     },

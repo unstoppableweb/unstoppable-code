@@ -72,7 +72,7 @@ const RETRY_LABEL = 'Try again';
 const PIPELINES_HEADING = 'Pipelines';
 const PIPELINES_HELPER =
   'Recipients get their own copy of each pipeline when they install.';
-const ACTION_PIPELINE_LABEL = 'Runs this automation';
+const ACTION_PIPELINE_LABEL = 'Runs this workflow';
 const SUGGESTED_PIPELINE_HINT = 'The prompt mentions it by name';
 const ADD_PIPELINE_LABEL = 'Add a pipeline';
 const ADD_PIPELINE_PLACEHOLDER = 'Add a pipeline…';

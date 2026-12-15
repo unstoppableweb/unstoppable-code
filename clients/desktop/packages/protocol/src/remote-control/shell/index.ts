@@ -2836,8 +2836,6 @@ export interface RemoteControlAppAdvisorSettings {
   availableModels: ModelCatalog;
   providerAvailability: RemoteControlChatProviderAvailability;
   pluginCatalog: RemoteControlPluginCatalog;
-  /** Desktop-global dismissal state for the composer approvals notice. */
-  approvalsUpgradeNoticeDismissed: boolean;
   /** Absent when the paired desktop predates project-agent access settings. */
   projectAgentAccess?: RemoteControlAppAdvisorProjectAgentAccess;
   /** Absent when the paired desktop predates project-agent access settings. */
@@ -2878,7 +2876,6 @@ export interface RemoteControlAppAdvisorSettingsSavePayload {
   instructions?: OrchestratorInstructionsDraft;
   archiveRetentionDays?: number | null;
   autoArchiveDays?: number | null;
-  approvalsUpgradeNoticeDismissed?: boolean;
   projectAgentAccess?: RemoteControlAppAdvisorProjectAgentAccess;
 }
 
@@ -10141,6 +10138,8 @@ export interface RemoteControlChatSummaryEntity {
    * per-provider selectability is gated by {@link providerAvailability}.
    */
   availableModels?: ModelCatalog;
+  /** This compact row's current model supports Persistent on this chat's route. */
+  codexPersistentAvailable?: true;
   /**
    * Optional turn-group skeleton for this chat. One entry per user-message
    * turn, in chronological order. Renderers can use this to collapse

@@ -37,6 +37,13 @@ import type {
   DaemonAgentHostOptions,
 } from './agent-host';
 import { DAEMON_AGENT_HOST_SERVICE } from './agent-host-health';
+import type { DaemonChatBotArchiveStates } from './chat-bot-archive-state';
+import { createDaemonChatLiveSessions } from './chat-live-sessions';
+import {
+  createDaemonChatTurnLaunchModule,
+  DAEMON_CHAT_TURN_LAUNCH_OPERATIONS,
+  type DaemonChatTurnAttempts,
+} from './chat-turn-launch';
 import {
   DAEMON_CHAT_ARCHIVE_OPERATIONS,
   type DaemonChatArchivePorts,
@@ -45,6 +52,7 @@ import {
   createDaemonChatTurnFrameSink,
   type DaemonChatTurnFrameSink,
 } from './chat-host-frames';
+import { CORE_SEARCH_INDEX_CHANGED_EVENT } from '@canopy/protocol/canopy-core';
 import {
   DaemonChatPortsInUseError,
   installDaemonChatHostPorts,
@@ -71,7 +79,7 @@ import {
   type DaemonChatLiveSessions,
   type DaemonChatTransientRetries,
 } from './chat-host-sessions';
-import type { DaemonChatResetCheckouts } from './chat-host-reset';
+import type { DaemonChatResetCheckoutsSeam } from './chat-host-reset';
 import {
   createDaemonChatLiveTurnModule,
   DAEMON_CHAT_LIVE_TURN_OPERATIONS,
@@ -110,6 +118,8 @@ import {
   createDaemonChatContentReadsModule,
   DAEMON_CHAT_CONTENT_READ_OPERATIONS,
 } from './chat-host-reads-content';
+import { daemonBotStorageAuthority } from './chat-repository-port';
+import type { DaemonLiveShareQuotes } from './chat-live-share-quotes';
 import {
   createDaemonChatSearchEngine,
   createDaemonChatSearchModule,
@@ -131,6 +141,10 @@ import {
   checkDaemonChatWriterAuthority,
   type DaemonChatWriterAuthority,
 } from './chat-writer-authority';
+import {
+  createDaemonChatTurnOwnership,
+  type DaemonChatTurnOwnership,
+} from './chat-turn-ownership';
 import { DAEMON_OPERATION_LEDGER_SERVICE } from './operation-ledger-health';
 
 /**
@@ -198,7 +212,8 @@ export interface DaemonChatHostSeams {
   /**
    * Live provider sessions (CAN-9909 8-C C/D): session reads, destroy, and
    * the live side of model, settings and approval changes (CAN-9199 B2-B).
-   * Production composes none: each refuses `execution_uncomposed`.
+   * Absent, a host with turn attempts composes them over the attempt store
+   * (D5c-L); otherwise each refuses `execution_uncomposed`.
    */
   readonly liveSessions?: DaemonChatLiveSessions;
   /**
@@ -208,16 +223,47 @@ export interface DaemonChatHostSeams {
   readonly transientRetry?: DaemonChatTransientRetries;
   /**
    * The worktree checkouts and Git steps a chat reset restores through
-   * (CAN-9199 B3-E). Production composes none: a reset refuses
-   * `execution_uncomposed` (it also needs live sessions for its turn guard).
+   * (CAN-9199 B3-E). The default seams compose none: a reset refuses
+   * `execution_uncomposed`. The daemon's composed block passes the recorded
+   * Git hosts' checkouts (CAN-9909 D5c-R); a reset still needs live sessions
+   * for its turn guard.
    */
-  readonly resetCheckouts?: DaemonChatResetCheckouts;
+  readonly resetCheckouts?: DaemonChatResetCheckoutsSeam;
   /**
    * The scopes' file-root catalog for file tabs (CAN-9199 B2-B); the daemon
    * composes its `worker.filesystem` catalog. Without it a file reference
    * refuses and only an empty file tab is created.
    */
   readonly fileRoots?: DaemonChatFileRoots;
+  /**
+   * The chat turn attempts (CAN-9909 8-C S31b + D2): the only path that may
+   * start a daemon chat turn. Without them (or `turnAttemptsFrom`) a standard
+   * send keeps its `turnDispatch: 'failed'` end.
+   */
+  readonly turnAttempts?: DaemonChatTurnAttempts;
+  /**
+   * D5a: builds the turn attempts over this host's repository, once, at
+   * composition. `daemon.ts` passes it only inside the block every agent
+   * namespace row gates; `DAEMON_CHAT_HOST_SEAMS` composes none.
+   */
+  readonly turnAttemptsFrom?: (host: {
+    readonly getRepository: () => ChatStateV2Repository | undefined;
+    /** D3 wiring: the turn ownership this host's queue admits by. */
+    readonly ownership: DaemonChatTurnOwnership;
+  }) => DaemonChatTurnAttempts;
+  /**
+   * Bot archive states (CAN-9909 8-C D5a, Ruling 09:03 OQ-10): `daemon.ts`
+   * composes the daemon Bot registry's. Nothing in the host reads it yet; the
+   * queue drain will refuse a Bot chat in any state but `active` (OQ-11).
+   */
+  readonly botArchiveState?: DaemonChatBotArchiveStates;
+  /**
+   * CAN-10172: the daemon's live share comments. A standard send quoting one
+   * (Attach to prompt) is admitted only when it is in this chat's own store;
+   * without them such a send is refused. `daemon.ts` passes the same store
+   * to the turn attempts, whose launch resolves the quote by id.
+   */
+  readonly liveShareQuotes?: DaemonLiveShareQuotes;
 }
 
 /** A quit's interruption record when no chat owner channel is composed. */
@@ -315,6 +361,7 @@ export const DAEMON_CHAT_HOST_SERVED: readonly string[] = [
   ...DAEMON_CHAT_SCOPE_OPERATIONS,
   ...DAEMON_CHAT_SESSION_OPERATIONS,
   ...DAEMON_CHAT_TURN_CANCEL_OPERATIONS,
+  ...DAEMON_CHAT_TURN_LAUNCH_OPERATIONS,
   ...DAEMON_CHAT_EVENTS_OPERATIONS,
 ].sort();
 
@@ -360,6 +407,7 @@ function compose(
   seams: DaemonChatHostSeams,
   onError: (error: unknown, context: string) => void,
   releasePorts: () => void,
+  ownership: DaemonChatTurnOwnership | undefined,
 ): ComposedChatHost {
   const { operations } = options;
   if (composedOn.has(operations))
@@ -403,12 +451,33 @@ function compose(
     isScopeFenced: (scope) => fences.isFenced(scope),
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
     onError,
+    // CAN-9199 B1: the custom Bots the index covers, from the same registry
+    // view the Bot storage guard reads.
+    customBotProjectIds: () =>
+      daemonBotStorageAuthority(
+        options.canonicalDataRoot,
+      ).customBotProjectIds(),
+    // CAN-9199 B2: Electron main relays this to its windows as the palette's
+    // chat-search-updated notice.
+    onIndexChanged: (indexRevision) =>
+      seams.events?.append({
+        name: CORE_SEARCH_INDEX_CHANGED_EVENT,
+        scope: {},
+        occurredAt: new Date().toISOString(),
+        payload: { indexRevision },
+      }),
   });
   searchRef.current = search;
+  // CAN-9199 B1: the daemon, once the index's writer, deletes the builds
+  // before schema 12 at start, as main's startup purge did.
+  void search
+    .purgeLegacyIndex()
+    .catch((error: unknown) => onError(error, 'chat-host:legacy-search-purge'));
   const queue = createDaemonChatQueueService({
     repository,
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
     onError,
+    ...(ownership && { ownership: ownership.port }),
   });
   queueRef.current = queue.service;
   const unsubscribeChildSearch = repository.subscribeChildSearchDirty(
@@ -607,6 +676,20 @@ export function composeDaemonChatHost(
   let quit: AgentHostQuitResult | undefined;
   // This process's stopped-turn resume offers; none survive a restart.
   const resumes = new StoppedTurnResumeService();
+  // D3 wiring: only a host that composes its own turn attempts owns turns.
+  const ownership =
+    seams.turnAttempts || !seams.turnAttemptsFrom
+      ? undefined
+      : createDaemonChatTurnOwnership({
+          getRepository: () => (stopped ? undefined : host?.repository),
+        });
+  const turnAttempts =
+    seams.turnAttempts ??
+    (ownership &&
+      seams.turnAttemptsFrom?.({
+        getRepository: () => (stopped ? undefined : host?.repository),
+        ownership,
+      }));
   const interruptions =
     seams.interruptions === DAEMON_CHAT_REPOSITORY_INTERRUPTIONS
       ? createDaemonInterruptedChatRecorder({
@@ -691,6 +774,15 @@ export function composeDaemonChatHost(
     );
     return { ...admitted, handlers: { ...admitted.handlers, instructions } };
   };
+  // CAN-9909 8-C D5c-L: live sessions over the turn attempt store, only
+  // where turn attempts compose; default seams compose neither.
+  const liveSessions =
+    seams.liveSessions ??
+    (turnAttempts &&
+      createDaemonChatLiveSessions({
+        attempts: turnAttempts,
+        getRepository: () => (stopped ? undefined : host?.repository),
+      }));
   // CAN-9199 S20: chat create and update writes, gated by the same rows.
   // CAN-9199 S27a: admitted through the scope deletion fences.
   const lifecycleModule = createDaemonChatLifecycleModule({
@@ -702,7 +794,7 @@ export function composeDaemonChatHost(
     ...(seams.archive && { archive: seams.archive }),
     onError,
     commandFingerprints,
-    ...(seams.liveSessions && { liveSessions: seams.liveSessions }),
+    ...(liveSessions && { liveSessions }),
     ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
     admit: admitScope,
   });
@@ -712,7 +804,7 @@ export function composeDaemonChatHost(
     dataRoot: options.canonicalDataRoot,
     ownership: options.ownership,
     getQueue: () => (stopped ? undefined : host?.queue.service),
-    ...(seams.liveSessions && { liveSessions: seams.liveSessions }),
+    ...(liveSessions && { liveSessions }),
     ...(seams.transientRetry && { transientRetry: seams.transientRetry }),
     // CAN-9199 B3-E: core.chat.resetToPoint reads and commits here.
     getRepository: () => (stopped ? undefined : host?.repository),
@@ -769,6 +861,27 @@ export function composeDaemonChatHost(
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
     commandFingerprints,
     admit: admitScope,
+    ...(turnAttempts && { turnAttempts }),
+    ...(seams.liveShareQuotes && { liveShareQuotes: seams.liveShareQuotes }),
+    // CAN-9909 D3 (AQ-6): a send queued behind a running turn joins the queue.
+    admitQueued: (_scope, row) => {
+      if (!stopped)
+        host?.queue.service.hydratePersistedInput(
+          row.request,
+          row.id,
+          row.origin,
+          row.enqueuedAtMs,
+        );
+    },
+    admittedUserMessageIds: (target) =>
+      stopped ? undefined : host?.queue.service.admittedUserMessageIds(target),
+  });
+  // CAN-9909 8-C S31b: the turn launch, the only path that starts a daemon
+  // chat turn; refuses execution_uncomposed until D5a composes attempts.
+  const turnLaunchModule = createDaemonChatTurnLaunchModule({
+    ...(turnAttempts && { attempts: turnAttempts }),
+    ownership: options.ownership,
+    admit: admitScope,
   });
   // CAN-9199 CQ-2a: a live write whose params name no scope (a question
   // answer, a turn cancel) is admitted under the scope its lookup found.
@@ -806,6 +919,7 @@ export function composeDaemonChatHost(
     onError,
     admitScope: admitFoundScope,
     admit: admitLiveScope,
+    ...(turnAttempts && { turnAttempts }),
   });
   const health = (): RuntimeHealthCheck => {
     if (refused) {
@@ -843,6 +957,8 @@ export function composeDaemonChatHost(
         failures,
         // Every frame is answered `not_ingested` until turn-frame ingestion composes.
         frames: { ...host.frames.counts() },
+        // D5a: closed-bucket counts of this process's launch attempts.
+        ...(turnAttempts && { turnAttempts: turnAttempts.counts() }),
         ...(quit && { quitRecord: quit.record }),
       },
     };
@@ -865,6 +981,7 @@ export function composeDaemonChatHost(
       eventsModule,
       queueModule,
       messagingModule,
+      turnLaunchModule,
     ],
     runs: () =>
       host && {
@@ -926,7 +1043,13 @@ export function composeDaemonChatHost(
           }
           let composed: ComposedChatHost;
           try {
-            composed = compose(options, seams, onError, releasePorts);
+            composed = compose(
+              options,
+              seams,
+              onError,
+              releasePorts,
+              ownership,
+            );
           } catch (error) {
             releasePorts();
             throw error;
@@ -971,6 +1094,7 @@ export function composeDaemonChatHost(
         },
         5: (): Promise<void> => {
           stopped = true;
+          ownership?.dispose();
           return stopComposed();
         },
       },

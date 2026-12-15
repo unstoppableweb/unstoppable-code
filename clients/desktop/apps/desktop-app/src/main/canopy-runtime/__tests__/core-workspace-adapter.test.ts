@@ -3174,6 +3174,7 @@ import type * as WorkspaceFailClosedAccess from '../electron-daemon-access';
 import type * as WorkspaceFailClosedConnection from '../electron-daemon-connection';
 import type * as WorkspaceFailClosedRoute from '../../lib/daemon-workspace-read-route';
 import type * as WorkspaceFailClosedCoreClient from '@canopy/core-client';
+import { registerCoworkFolderForwardSuite } from './cowork-folder-forward-suite';
 
 describe('workspace reads fail closed on a daemon outage for a local window (CAN-9913 PR 7.11n)', () => {
   const WINDOW: CanopyCallerDescriptor = {
@@ -3666,6 +3667,22 @@ describe('workspace reads fail closed on a daemon outage for a local window (CAN
         ).toEqual({ 'ws/wt': CLEAN });
       });
     });
+  });
+
+  // CAN-9912 L6: the Cowork folder check rides the same sessions, daemon only.
+  registerCoworkFolderForwardSuite({
+    route: () => route,
+    connect,
+    query,
+    sessionSignal: () => sessionSignal.signal,
+    window: WINDOW,
+    outages,
+    notFound: () =>
+      new CanopyClientError({
+        kind: 'not_found',
+        message: 'Chat project not found',
+        retry: { kind: 'never' },
+      }),
   });
 });
 

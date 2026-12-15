@@ -7,9 +7,9 @@
 // `@canopy/protocol/collections`; this file re-exports them and defines only
 // the on-disk file envelopes and the preload-side API surface.
 //
-// `BundleConfig`, `BundleSkillRef`, and `BundlesAPI` remain as deprecated
-// aliases (see `./bundles.ts`) so older persisted state and downstream
-// consumers can migrate at their own pace.
+// `BundleConfig` and `BundleSkillRef` remain as deprecated aliases (see
+// `./bundles.ts`) so older persisted state and downstream consumers can
+// migrate at their own pace.
 // ---------------------------------------------------------------------------
 
 import type { ShareOperationResult } from '@canopy/protocol/sharing';
@@ -150,7 +150,7 @@ export interface DeleteSharedCollectionRequest {
  * Preload API surface for Collections. Exposes both local CRUD and the
  * Canopy Cloud-backed shared CRUD operations.
  *
- * Local methods mirror the historical `BundlesAPI` shape with renamed
+ * Local methods mirror the retired `window.bundles` bridge with renamed
  * channels; the shared methods proxy through the configured Canopy Cloud
  * backend.
  */

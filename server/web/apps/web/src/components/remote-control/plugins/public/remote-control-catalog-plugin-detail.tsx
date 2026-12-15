@@ -294,6 +294,7 @@ export function RemoteControlCatalogPluginDetail({
             : { body: model.readme, truncated: model.readmeTruncated }
         }
         harnessRows={harnessRows}
+        harnessCompatibility={model.harnessCompatibility}
         alternatives={model.alternatives}
         onOpenEntryId={(id) => router.push(id)}
         onOpenSource={onOpenSource}

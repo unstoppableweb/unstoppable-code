@@ -1,7 +1,10 @@
 import { type JSX } from 'react';
 import { CreditCard } from '../icons/AppIcons';
 import { AI_CREDITS_LABEL } from './aiCreditsLabel';
-import { AI_CREDITS_PURCHASE_LABEL } from './creditsPromptCopy';
+import {
+  AI_CREDITS_BALANCE_CHECKING_LABEL,
+  AI_CREDITS_PURCHASE_LABEL,
+} from './creditsPromptCopy';
 import {
   MenuItem,
   MenuItemIcon,
@@ -118,6 +121,13 @@ export interface SidebarAiCreditsMenuItemProps {
    * fund the pool keeps the pill.
    */
   canPurchase?: boolean;
+  /**
+   * The host is re-reading this balance after a payment may have changed it.
+   * A zero or unknown balance then says it is checking instead of offering
+   * the purchase or hiding the row; a positive one keeps its pill. Defaults
+   * to `false`.
+   */
+  checking?: boolean;
   'data-testid'?: string;
 }
 
@@ -133,6 +143,10 @@ export interface SidebarAiCreditsMenuItemProps {
  * trailing label when the viewer can buy. Selecting it still opens the
  * wallet's billing, and its accessible name still states the balance. An
  * unknown, negative or positive balance renders as before.
+ *
+ * While `checking`, a zero, unknown or negative balance shows a neutral
+ * checking label and is never hidden, so a purchase that may be landing is
+ * neither offered again nor dropped from the menu.
  */
 export function SidebarAiCreditsMenuItem({
   balanceCredits,
@@ -140,21 +154,25 @@ export function SidebarAiCreditsMenuItem({
   selected = false,
   otherBillingSourceReady = false,
   canPurchase = false,
+  checking = false,
   'data-testid': dataTestId = 'sidebar-account-menu-item-ai-credits',
 }: SidebarAiCreditsMenuItemProps): JSX.Element | null {
   const balance = normalizeBalance(balanceCredits);
   const label = AI_CREDITS_LABEL;
   const zero = balance === 0;
-  if (zero && otherBillingSourceReady) return null;
-  const offerPurchase = zero && canPurchase;
+  const showChecking = checking && (balance === null || balance <= 0);
+  if (zero && otherBillingSourceReady && !showChecking) return null;
+  const offerPurchase = zero && canPurchase && !showChecking;
   return (
     <MenuItem
       onClick={onSelect}
       selected={selected}
       aria-label={
-        balance === null
-          ? label
-          : `${label}, ${WHOLE_FORMAT.format(balance)} available`
+        showChecking
+          ? `${label}, checking balance`
+          : balance === null
+            ? label
+            : `${label}, ${WHOLE_FORMAT.format(balance)} available`
       }
       data-testid={dataTestId}
     >
@@ -162,7 +180,11 @@ export function SidebarAiCreditsMenuItem({
         <CreditCard size="xl" aria-hidden="true" />
       </MenuItemIcon>
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      {offerPurchase ? (
+      {showChecking ? (
+        <MenuItemTrailing data-testid={`${dataTestId}-checking`}>
+          {AI_CREDITS_BALANCE_CHECKING_LABEL}
+        </MenuItemTrailing>
+      ) : offerPurchase ? (
         <MenuItemTrailing data-testid={`${dataTestId}-buy`}>
           {AI_CREDITS_PURCHASE_LABEL}
         </MenuItemTrailing>

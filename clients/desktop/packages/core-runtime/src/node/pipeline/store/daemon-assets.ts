@@ -7,6 +7,7 @@ import {
   assertAdmittedWriter,
   assertStorageWriteAllowed,
   isStorageOutcomeUnknownError,
+  type StorageHostPlatform,
   type StorageOwnershipRow,
 } from '../../../storage';
 import { pruneDamagedCopies } from '../../damaged-copies';
@@ -49,6 +50,8 @@ export interface DaemonPipelineAssetEnvironmentOptions {
   readonly flushDirectorySync: (directory: string) => void;
   /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
+  /** The daemon's own OS, which decides the platform-scoped rows (CAN-7524). */
+  readonly platform: StorageHostPlatform;
 }
 
 /**
@@ -69,6 +72,7 @@ export function createDaemonPipelineAssetEnvironment(
     writer: 'daemon' as const,
     module: DAEMON_PIPELINE_ASSETS_MODULE,
     ...(options.ownership && { ownership: options.ownership }),
+    platform: options.platform,
   };
   const admit = (): void => {
     assertAdmittedWriter(
@@ -76,6 +80,7 @@ export function createDaemonPipelineAssetEnvironment(
       claim.writer,
       claim.module,
       ownership,
+      options.platform,
     );
   };
   const assetsDir = (id: string): string =>
@@ -84,8 +89,18 @@ export function createDaemonPipelineAssetEnvironment(
     assetsDir,
     manifestPath: (id) => pipelineAssetsManifestPath(options.dataRoot, id),
     assertWritable: () => {
-      assertStorageWriteAllowed('pipeline_definitions', 'daemon', ownership);
-      assertStorageWriteAllowed('pipeline_data', 'daemon', ownership);
+      assertStorageWriteAllowed(
+        'pipeline_definitions',
+        'daemon',
+        ownership,
+        options.platform,
+      );
+      assertStorageWriteAllowed(
+        'pipeline_data',
+        'daemon',
+        ownership,
+        options.platform,
+      );
     },
     createAssetFolder: (id, relativeFolder) => {
       admit();
@@ -175,6 +190,8 @@ export interface DaemonPipelineInstallJournalEnvironmentOptions<TReceipt> {
   readonly flushDirectorySync: (directory: string) => void;
   /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
+  /** The daemon's own OS, which decides the platform-scoped rows (CAN-7524). */
+  readonly platform: StorageHostPlatform;
   /** The daemon's definitions store, written under its own writer. */
   readonly definitions: PipelineInstallJournalEnvironment<
     TReceipt,
@@ -224,6 +241,7 @@ export function createDaemonPipelineInstallJournalEnvironment<TReceipt>(
     writer: 'daemon' as const,
     module: DAEMON_PIPELINE_ASSETS_MODULE,
     ...(options.ownership && { ownership: options.ownership }),
+    platform: options.platform,
   });
   const admit = (namespace: JournalNamespace): void => {
     assertAdmittedWriter(
@@ -231,6 +249,7 @@ export function createDaemonPipelineInstallJournalEnvironment<TReceipt>(
       'daemon',
       DAEMON_PIPELINE_ASSETS_MODULE,
       ownership,
+      options.platform,
     );
   };
   /** The store a path belongs to; refuses any other path. */
@@ -309,12 +328,23 @@ export function createDaemonPipelineInstallJournalEnvironment<TReceipt>(
     getPipelineAssetsManifestPath: (definitionId) =>
       join(dirname(assetsDir(definitionId)), 'assets.json'),
     assertWritable: () => {
-      assertStorageWriteAllowed('pipeline_definitions', 'daemon', ownership);
-      assertStorageWriteAllowed('pipeline_data', 'daemon', ownership);
+      assertStorageWriteAllowed(
+        'pipeline_definitions',
+        'daemon',
+        ownership,
+        options.platform,
+      );
+      assertStorageWriteAllowed(
+        'pipeline_data',
+        'daemon',
+        ownership,
+        options.platform,
+      );
       assertStorageWriteAllowed(
         'pipeline_install_intents',
         'daemon',
         ownership,
+        options.platform,
       );
       return assertRowWritable(dataRoot, 'pipeline_install_intents', 'daemon');
     },

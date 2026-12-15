@@ -412,7 +412,7 @@ const SCHEDULE_CHANGE_NOTE =
  * artifact itself, with no editor step.
  */
 const ARTIFACT_REPUBLISH_AGENT_NOTE =
-  'artifactRepublish: { artifactId } gives the automation a standing grant to publish new revisions of that shared artifact (one the signed-in person can edit); null removes it. Each run then calls shared_artifact.republish with the file or visual it built, and the link stays the same. It works for a local worktree_prompt, standalone_prompt or worktree_session_prompt, or a worktree_pipeline running a saved workflow (pipelineSource "user"), including one you created or edited with pipeline.create or pipeline.update; in a workflow, a dangerous_all Claude or Codex agent step makes the call. The result reports artifactRepublishFailure when the grant could not be issued (for example signed out); the automation itself is still saved.';
+  'artifactRepublish: { artifactId } gives the schedule a standing grant to publish new revisions of that shared artifact (one the signed-in person can edit); null removes it. Each run then calls shared_artifact.republish with the file or visual it built, and the link stays the same. It works for a local worktree_prompt, standalone_prompt or worktree_session_prompt, or a worktree_pipeline running a saved workflow (pipelineSource "user"), including one you created or edited with pipeline.create or pipeline.update; in a workflow, a dangerous_all Claude or Codex agent step makes the call. The result reports artifactRepublishFailure when the grant could not be issued (for example signed out); the schedule itself is still saved.';
 
 const SKILL_SUPPORTING_FILES_DESCRIPTION =
   'Supporting text files saved beside SKILL.md. Each path is skill-relative with forward slashes, such as references/api.md or scripts/run.sh: no absolute paths, no "..", and not SKILL.md. Content is the full UTF-8 text. The Skills editor limits apply: up to 100 files, 2,000,000 characters each. skills.share_custom and skills.update_shared share these files with the skill.';
@@ -1197,13 +1197,13 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
             .map((page) => `'${page}'`)
             .join(' | '),
           true,
-          'Available destination page. Workflows has three tabs: workflows opens Runs, workflows-schedule opens the calendar of scheduled automations and workflows-library opens the Library of pipelines and automations. The older ids still work: automations opens Library filtered to scheduled and one-time triggers, pipelines opens Library filtered to pipeline triggers, and watchers opens Runs filtered to watchers. For compatibility, mcp-account-connections opens MCP servers in Customize; prefer plugins.open_management with section mcp. Likewise, environments opens Settings → Terminal at the Environments list; prefer navigation.open_settings with section environment.',
+          'Available destination page. Workflows has three tabs: workflows opens Runs, workflows-schedule opens the calendar of schedules and workflows-library opens the Library of workflows and their schedules. The older ids still work: automations opens Library filtered to scheduled and one-time triggers, pipelines opens Library filtered to pipeline triggers, and watchers opens Runs filtered to watchers. For compatibility, mcp-account-connections opens MCP servers in Customize; prefer plugins.open_management with section mcp. Likewise, environments opens Settings → Terminal at the Environments list; prefer navigation.open_settings with section environment.',
         ),
         field(
           'tab',
           "'scheduled' | 'watchers' | 'shared'",
           false,
-          `Optional legacy tab when page is automations: scheduled opens Library filtered to scheduled and one-time triggers, watchers opens Runs filtered to watchers, shared opens ${CUSTOMIZE_LABEL} → Automations filtered to Shared by me.`,
+          `Optional legacy tab when page is automations: scheduled opens Library filtered to scheduled and one-time triggers, watchers opens Runs filtered to watchers, shared opens ${CUSTOMIZE_LABEL} → Workflows filtered to Shared by me.`,
         ),
       ],
       example: {
@@ -7933,7 +7933,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       example: {
         type: 'advisor-chat.create_chat',
         workEntryId: 'entry-1',
-        text: 'Check the latest automation runs.',
+        text: 'Check the latest scheduled runs.',
       },
       keywords: [
         'app advisor',
@@ -8585,7 +8585,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'section',
           '"definition" | "trigger" | "runs"',
           false,
-          'Editor section to show. Defaults to definition; trigger lists the automations that run the pipeline, runs lists its runs.',
+          'Editor section to show. Defaults to definition; trigger lists the schedules that run the pipeline, runs lists its runs.',
         ),
       ],
       example: { type: 'pipeline.open_editor', pipelineId: 'build' },
@@ -9726,7 +9726,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         "The 'ledger' panel, titled Feed, shows the Feed of the selected worktree or Work Entry. It requires the Feed to be turned on, and a worktree has at most one.",
         "The 'cost' panel, titled Cost, shows the observed cost of the selected worktree or Work Entry by chat and pipeline run; a worktree has at most one. The 'session-breakdown' panel shows one chat's cost, context and activity and requires chatId; an open breakdown for that chat is revealed where it is instead of being added again.",
         "Usage tabs require variant: 'all', 'active-chat', 'codex', 'claude', 'cursor', or 'copilot'. The 'cursor' and 'copilot' variants require their harness rollouts to be enabled.",
-        "Automations tabs require variant: 'full', 'upcoming', 'overview', or 'completed'.",
+        "Workflows tabs (kind 'automations') require variant: 'full', 'upcoming', 'overview', or 'completed'.",
         "A 'mod-pane' tab shows one pane a Claude Mod has open in a chat of the selected worktree and requires chatId and paneId. A Mod's panes open as tabs on their own, and the current UI state's panels list each pane tab with its chatId and paneId; this reveals one, or, given a paneId the chat's Mod still has open, opens it again after the person closed its tab. It fails when the chat has no open pane with that id.",
         "Plan tabs require planId. A plan's panel that is already open is revealed where it is instead of being added again; the result reports its panelId.",
         'An open Subagents panel is revealed where it is instead of being added again; subagent chats open from their subagents, not as blank tabs.',
@@ -10041,8 +10041,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'automation.open_editor',
       category: 'automations',
-      summary:
-        'Open the Automations page and show one triggered activity in its editor.',
+      summary: 'Open Workflows and show one triggered activity in its editor.',
       fields: [
         field(
           'id',
@@ -10071,7 +10070,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'automation.open_shared_pipeline_review',
       category: 'automations',
       summary:
-        'Open the review for an automation whose shared pipeline was updated. This only navigates; approval remains an explicit user action in the modal.',
+        'Open the review for a schedule whose shared pipeline was updated. This only navigates; approval remains an explicit user action in the modal.',
       fields: [
         field(
           'id',
@@ -10097,7 +10096,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'automation.list',
       category: 'automations',
       summary:
-        'List the user’s triggered activities, including scheduled worktree chat messages, optional If Command gates, and optionally recent run history from the Automations page.',
+        'List the user’s triggered activities, including scheduled worktree chat messages, optional If Command gates, and optionally recent run history from Workflows.',
       fields: [
         field(
           'targetBotId',
@@ -10240,7 +10239,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         {
           type: 'automation.create',
           input: {
-            name: 'Nightly worktree automation prompt',
+            name: 'Nightly worktree scheduled prompt',
             schedule: {
               kind: 'cron',
               expression: '0 22 * * *',
@@ -10346,7 +10345,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'reminder',
         'remind',
         'new',
-        'worktree automation prompt',
+        'worktree scheduled prompt',
         'existing worktree',
         'same-worktree handoff',
         'workspace',
@@ -10370,20 +10369,20 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'action variants are app_advisor_prompt { botId?, workEntryId?, sidebarGroupName?, prompt, approvalMode? }, standalone_prompt { chatProjectId, workEntryId?, sidebarGroupName?, prompt, approvalMode? }, worktree_prompt { workspaceId, baseWorktreeId?, baseBranch?, existingBranch?, existingWorktreeId?, sidebarGroupName?, prompt, planMode?, interfaceMode?, approvalMode? }, or worktree_pipeline { target?, workspaceId?, baseWorktreeId?, repoId?, pipelineId, pipelineSource?, inputs? }.',
         'app_advisor_prompt botId is the Bot that runs the prompt (a Bot ID from bots.list); omit it for the Orchestrator, the default Bot. A custom Bot needs Bots turned on in Labs, runs only as a workflow, and takes no sidebarGroupName.',
         'To schedule a workflow, use worktree_pipeline with its pipelineId, its pipelineSource from pipeline.list and inputs for the inputs it declares. For a saved workflow (pipelineSource "user") this is what Add schedule on the workflow\'s Trigger tab creates, and the schedule shows on that page. Choose the target from where the user wants it to run: { kind: "global" } only for no project (the workflow must declare scope: global), otherwise the project\'s workspaceId with a project, new_worktree or task target. A repository workflow (pipelineSource "project") needs the project\'s workspaceId and, in a multi-repository project, the repoId of the repository it lives in. Schedule a shared workflow only as an installed copy the person has reviewed (pipelineSource "user"), never the live share, which its publisher can change. Pass the projects, tasks, chats and bots the workflow acts on as inputs (project_id, task_id, chat_id, bot_id), not fixed IDs in its steps. When no workflow fits multi-step work, create one with pipeline.create first.',
-        "A schedule an agent creates runs its workflow as Manual (dispatch), so a workflow an agent creates for schedules declares dispatch and workflow with the same inputs. An existing workflow without dispatch is refused with \"This workflow has no Manual trigger, which an agent's schedules and runs need.\" Do not add dispatch to it unasked: that changes how its existing schedules run and drops the person's approval they need. Read its on block with pipeline.get and includeYaml: true. For a saved workflow that declares workflow but not dispatch, the person selects Approve for schedules on its page, then uses Add schedule on its Trigger tab (before approval a schedule can only be saved paused); a workflow from a package installed with an automation can\'t be approved, so the person asks its publisher for a version with a Manual trigger and reinstalls it; a workflow with neither trigger needs one added. A repository or shared workflow that declares workflow but not dispatch cannot run on a schedule for anyone until it has a Manual trigger (or a shared one is installed and the copy scheduled). Never recreate the work as a chat prompt automation. A workflow whose only trigger is Workflow runs on a schedule only after a person approves it on its page; agents cannot approve it, and a pipeline.create or pipeline.update write clears the approval (a workflow assistant edit saved in the editor counts as the person's save and approves it). The app also refuses an agent's schedule on a workflow someone installed, or on one another agent wrote with authority granted to it.",
-        'In the automation editor, the destination plus a Chat/Pipeline choice picks the variant: Orchestrator is app_advisor_prompt, code project + Chat is worktree_prompt, code project + Pipeline is worktree_pipeline, cowork project + Chat is standalone_prompt (chatProjectId IS the cowork project id), and cowork project + Pipeline is worktree_pipeline with the cowork workspaceId.',
+        "A schedule an agent creates runs its workflow as Manual (dispatch), so a workflow an agent creates for schedules declares dispatch and workflow with the same inputs. An existing workflow without dispatch is refused with \"This workflow has no Manual trigger, which an agent's schedules and runs need.\" Do not add dispatch to it unasked: that changes how its existing schedules run and drops the person's approval they need. Read its on block with pipeline.get and includeYaml: true. For a saved workflow that declares workflow but not dispatch, the person selects Approve for schedules on its page, then uses Add schedule on its Trigger tab (before approval a schedule can only be saved paused); a workflow from a package installed with a schedule can\'t be approved, so the person asks its publisher for a version with a Manual trigger and reinstalls it; a workflow with neither trigger needs one added. A repository or shared workflow that declares workflow but not dispatch cannot run on a schedule for anyone until it has a Manual trigger (or a shared one is installed and the copy scheduled). Never recreate the work as a chat prompt schedule. A workflow whose only trigger is Workflow runs on a schedule only after a person approves it on its page; agents cannot approve it, and a pipeline.create or pipeline.update write clears the approval (a workflow assistant edit saved in the editor counts as the person's save and approves it). The app also refuses an agent's schedule on a workflow someone installed, or on one another agent wrote with authority granted to it.",
+        'In the schedule editor, the destination plus a Chat/Pipeline choice picks the variant: Orchestrator is app_advisor_prompt, code project + Chat is worktree_prompt, code project + Pipeline is worktree_pipeline, cowork project + Chat is standalone_prompt (chatProjectId IS the cowork project id), and cowork project + Pipeline is worktree_pipeline with the cowork workspaceId.',
         'worktree_pipeline with a cowork workspaceId runs the pipeline directory-scoped at the cowork root without creating a worktree; baseWorktreeId and repoId must be omitted, and worktree-only pipelines (YAML scope: worktree) are rejected. On code projects the run provisions a fresh worktree (optionally from baseWorktreeId) and is worktree-scoped.',
         'worktree_pipeline target chooses where it runs; omit target to keep the behavior above. { kind: "global" } runs with no project in its own scratch folder: omit workspaceId, baseWorktreeId, repoId, and projectPipelineFilename; the pipeline must declare scope: global and cannot be a project pipeline (pipelineSource "project"). { kind: "new_worktree" } creates a fresh worktree each run on a code project. { kind: "task", taskId } runs in an existing worktree (code) or Work Entry (cowork) of workspaceId without creating anything. { kind: "project" } runs directory-scoped in the project folder of workspaceId without creating a task. Every kind except global requires workspaceId; baseWorktreeId applies only to new_worktree.',
-        "A pipeline automation with no project is owned by the caller: a code or cowork agent creates it in its own project's owner, Orchestrator in the selected owner. It keeps that owner when it is turned on, run, or edited, and a user pipeline it names must belong to the same owner. Do not pass executionContext.",
-        'Agent-dispatched automation.create cannot configure an If Command gate because it would execute host shell content. Configure trusted gates manually in the Automations UI.',
+        "A pipeline schedule with no project is owned by the caller: a code or cowork agent creates it in its own project's owner, Orchestrator in the selected owner. It keeps that owner when it is turned on, run, or edited, and a user pipeline it names must belong to the same owner. Do not pass executionContext.",
+        'Agent-dispatched automation.create cannot configure an If Command gate because it would execute host shell content. Configure trusted gates manually in Workflows.',
         ARTIFACT_REPUBLISH_AGENT_NOTE,
-        'For prompt actions, model accepts agent_model_<id>@<model-id> for any Agent, overriding its default with a selectable, compatible, policy-allowed model under normal approval. Optional model, modelConfig, pluginSelections, legacy portable plugins, and approvalMode mirror the Automations page chat settings; omit model/modelConfig/approvalMode to use the destination defaults. pluginSelections uses the full chat picker shape: collectionIds, skillRefs, pluginRefs, and mcpServerRefs. worktree_prompt also supports planMode and interfaceMode; baseBranch creates a fresh branch from an existing local/remote branch, while existingBranch checks out that branch directly. baseWorktreeId, baseBranch, and existingBranch are mutually exclusive.',
-        'worktree_prompt existingWorktreeId opens the NEW chat on that already-existing worktree with no provisioning (no worktree row, no setup scripts); the run fails when the worktree does not exist in the target project. It cannot be combined with baseWorktreeId, baseBranch, or existingBranch. Get a worktree id from a prior automation run result ({ worktreeId } — the same-worktree handoff case) or from projects.list_tasks for the code project: the returned taskId is the worktree id, scoped by projectId. This still opens a fresh chat tab; it never injects into an existing chat session.',
-        'app_advisor_prompt and standalone_prompt workEntryId likewise open the NEW chat inside that already-existing Work Entry (an Orchestrator Work Entry, or a Work Entry of the cowork project) instead of creating a Work Entry per run; the run fails when the entry no longer exists. The Automations page authors these, and existingWorktreeId, as its "Existing chat" Run-in mode with "New chat" picked.',
-        `sidebarGroupName is an optional destination-local group name for prompt actions; each newly created Work Entry or worktree joins that group (created if needed). Blank is absent, names are trimmed to at most ${SIDEBAR_ITEM_GROUP_NAME_LIMIT} Unicode code points, existing Work Entry/worktree targets ignore it, and this local customization is not included in a shared automation document.`,
+        'For prompt actions, model accepts agent_model_<id>@<model-id> for any Agent, overriding its default with a selectable, compatible, policy-allowed model under normal approval. Optional model, modelConfig, pluginSelections, legacy portable plugins, and approvalMode mirror the chat settings of the Workflows schedule editor; omit model/modelConfig/approvalMode to use the destination defaults. pluginSelections uses the full chat picker shape: collectionIds, skillRefs, pluginRefs, and mcpServerRefs. worktree_prompt also supports planMode and interfaceMode; baseBranch creates a fresh branch from an existing local/remote branch, while existingBranch checks out that branch directly. baseWorktreeId, baseBranch, and existingBranch are mutually exclusive.',
+        'worktree_prompt existingWorktreeId opens the NEW chat on that already-existing worktree with no provisioning (no worktree row, no setup scripts); the run fails when the worktree does not exist in the target project. It cannot be combined with baseWorktreeId, baseBranch, or existingBranch. Get a worktree id from a prior scheduled run result ({ worktreeId } — the same-worktree handoff case) or from projects.list_tasks for the code project: the returned taskId is the worktree id, scoped by projectId. This still opens a fresh chat tab; it never injects into an existing chat session.',
+        'app_advisor_prompt and standalone_prompt workEntryId likewise open the NEW chat inside that already-existing Work Entry (an Orchestrator Work Entry, or a Work Entry of the cowork project) instead of creating a Work Entry per run; the run fails when the entry no longer exists. The Workflows schedule editor authors these, and existingWorktreeId, as its "Existing chat" Run-in mode with "New chat" picked.',
+        `sidebarGroupName is an optional destination-local group name for prompt actions; each newly created Work Entry or worktree joins that group (created if needed). Blank is absent, names are trimmed to at most ${SIDEBAR_ITEM_GROUP_NAME_LIMIT} Unicode code points, existing Work Entry/worktree targets ignore it, and this local customization is not included in a shared schedule document.`,
         'worktree_prompt is an automation-owned worktree prompt and is not a scheduled send into an existing chat tab/session. If the user asks to schedule a message, response, or Continue into the current/existing worktree chat, use projects.schedule_message instead.',
         'Do not create worktree_session_prompt activities through generic automation.create. Scheduled worktree chat messages are created from projects.schedule_message, the target chat composer, or the usage-limit banner, then managed as triggered activities with automation.list / automation.get / automation.update / automation.disable / automation.delete / automation.run_now.',
-        'A chat prompt automation (worktree_prompt, standalone_prompt, app_advisor_prompt) may be stored, and read back by automation.list / automation.get, as a worktree_pipeline with target { kind: "global" } that runs a workflow the automation owns, built from create-task, send-message and wait-for-reply steps. Its runs send the same chat. Create it with the chat action either way; a prompt that sets plugins (directly or through a prompt reference) or an approval mode, and an Orchestrator prompt that sets a model, is stored as the chat action.',
+        'A chat prompt schedule (worktree_prompt, standalone_prompt, app_advisor_prompt) may be stored, and read back by automation.list / automation.get, as a worktree_pipeline with target { kind: "global" } that runs a workflow the schedule owns, built from create-task, send-message and wait-for-reply steps. Its runs send the same chat. Create it with the chat action either way; a prompt that sets plugins (directly or through a prompt reference) or an approval mode, and an Orchestrator prompt that sets a model, is stored as the chat action.',
       ],
     },
     {
@@ -10467,11 +10466,11 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'republish',
       ],
       notes: [
-        'sidebarGroupName remains a destination-local prompt-action customization when its destination is unchanged; it is not included in a shared automation document.',
+        'sidebarGroupName remains a destination-local prompt-action customization when its destination is unchanged; it is not included in a shared schedule document.',
         'For existing worktree_session_prompt activities, use automation.get first, then include the same workspaceId, worktreeId, chatId, and purpose in any action patch. You may update prompt, fileReferences, attachmentPaths, attachmentPromptContexts, inputMode, schedule, name, or enabled. Creating, converting, retargeting, or changing purpose for worktree_session_prompt is blocked.',
         'Agent-dispatched automation.update cannot add or replace an If Command gate. If the activity already has one, only enabled: false is allowed unless the patch also sets ifCommand to an empty string to clear the gate.',
         ARTIFACT_REPUBLISH_AGENT_NOTE,
-        'An automation stored as a worktree_pipeline with target { kind: "global" } running a workflow it owns stands for a chat action. Patch name, schedule or enabled as usual, or send a chat action (worktree_prompt, standalone_prompt, app_advisor_prompt) to change what it sends; it may then be stored as the chat action again. Edit the owned workflow with pipeline.update only for what a chat action cannot express; once it was changed that way, a chat action patch is refused.',
+        'A schedule stored as a worktree_pipeline with target { kind: "global" } running a workflow it owns stands for a chat action. Patch name, schedule or enabled as usual, or send a chat action (worktree_prompt, standalone_prompt, app_advisor_prompt) to change what it sends; it may then be stored as the chat action again. Edit the owned workflow with pipeline.update only for what a chat action cannot express; once it was changed that way, a chat action patch is refused.',
       ],
     },
     {
@@ -10569,9 +10568,9 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         teamId: 'team-1',
       },
       notes: [
-        'This action cannot resolve local plugin selections, so it shares the activity without them. To keep them, share from the Automations page, where selections are resolved against the plugin catalog.',
-        'Stored target requirements are preserved. This action has no control for narrowing pipeline targets; review or change the requirement in the automation sharing flow.',
-        'Shares from this action never include the run-condition command. Only the Automations page can include one, after the author reviews it.',
+        'This action cannot resolve local plugin selections, so it shares the activity without them. To keep them, share from Workflows, where selections are resolved against the plugin catalog.',
+        'Stored target requirements are preserved. This action has no control for narrowing pipeline targets; review or change the requirement in the Workflows sharing flow.',
+        'Shares from this action never include the run-condition command. Only Workflows can include one, after the author reviews it.',
         'A shared activity never carries an approval mode. Recipients get their own default.',
       ],
       keywords: [
@@ -10587,15 +10586,10 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'automation.list_shared',
       category: 'automations',
-      summary: `List shared Automations visible on the configured ${cloudName} account.`,
+      summary: `List shared schedules visible on the configured ${cloudName} account.`,
       fields: [
         field('query', 'string', false, 'Optional search query.'),
-        field(
-          'limit',
-          'number',
-          false,
-          'Maximum shared Automations to return.',
-        ),
+        field('limit', 'number', false, 'Maximum shared schedules to return.'),
         field(
           'cursor',
           'string',
@@ -10606,7 +10600,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'createdBy',
           "'me' | 'anyone'",
           false,
-          'Filter shared Automations by creator.',
+          'Filter shared schedules by creator.',
         ),
       ],
       example: { type: 'automation.list_shared', query: 'review' },
@@ -10623,13 +10617,13 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'automation.read_shared',
       category: 'automations',
       summary:
-        'Read one shared Automation, including its full portable document, owner, and lineage.',
+        'Read one shared schedule, including its full portable document, owner, and lineage.',
       fields: [
         field(
           'automationId',
           'string',
           true,
-          'Shared automation id from automation.list_shared.',
+          'Shared schedule id from automation.list_shared.',
         ),
       ],
       example: {
@@ -10642,13 +10636,13 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'automation.unshare',
       category: 'automations',
       summary:
-        'Delete (unshare) a shared Automation the user created. Installed copies on other machines are untouched; the local source activity keeps working and its share link is cleared.',
+        'Delete (unshare) a shared schedule the user created. Installed copies on other machines are untouched; the local source activity keeps working and its share link is cleared.',
       fields: [
         field(
           'automationId',
           'string',
           true,
-          'Shared automation id from automation.list_shared.',
+          'Shared schedule id from automation.list_shared.',
         ),
       ],
       example: { type: 'automation.unshare', automationId: 'automation-123' },

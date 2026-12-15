@@ -248,8 +248,13 @@ describe('web core connection gate keeps the pool (CAN-6096)', () => {
 
 describe('web core admission timings (CAN-6737)', () => {
   it('logs a call that waited 100 ms or more to be admitted, with its method and timings only', async () => {
+    // On the fake clock, as below: a stall on wall time could push the first
+    // call past 100 ms and log every call.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] });
     const ids = Array.from({ length: 20 }, (_, id) => id);
-    await Promise.all(ids.map((id) => call(ONE, id)));
+    const replies = Promise.all(ids.map((id) => call(ONE, id)));
+    await jest.advanceTimersByTimeAsync(1_000);
+    await replies;
     const admissions = mockLogged.filter(
       ({ message }) => message === 'web core admission',
     );
@@ -288,14 +293,17 @@ describe('web core admission timings (CAN-6737)', () => {
   });
 
   it('logs a call admitted at once whose handler took 1 s or more, so its time is put on the handler', async () => {
-    await expect(
-      serveWebCoreMessage(session, ONE, {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'core.chat.turn.cancel',
-        params: {},
-      }),
-    ).resolves.toEqual(answer(1));
+    // The timings read performance.now(), which the fake clock drives: on
+    // wall time a stalled CI shard put 1.4 s on this call's admission.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] });
+    const reply = serveWebCoreMessage(session, ONE, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'core.chat.turn.cancel',
+      params: {},
+    });
+    await jest.advanceTimersByTimeAsync(1_100);
+    await expect(reply).resolves.toEqual(answer(1));
     const [logged] = mockLogged
       .filter(({ message }) => message === 'web core admission')
       .map(({ fields }) => Object(fields) as Record<string, unknown>);

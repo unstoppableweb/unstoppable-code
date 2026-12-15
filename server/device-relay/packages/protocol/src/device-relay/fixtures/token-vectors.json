@@ -52,5 +52,21 @@
     },
     "secret": "relay-compatibility-vector-secret",
     "token": "eyJ2IjoxLCJ1c2VySWQiOiJ2ZWN0b3ItdXNlciIsImRldmljZUlkIjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQSIsImV4cGlyZXNBdCI6MTcwMDAwMDAwMDAwMCwia2luZCI6Imhvc3RlZCJ9.0pkrz8TGoACuaEWcGAaV53DmD-FZcXYntdmqIbc64gI"
+  },
+  {
+    "claims": {
+      "v": 2,
+      "userId": "vector-viewer",
+      "deviceId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "expiresAt": 1700000000000,
+      "kind": "desktop",
+      "liveShare": {
+        "grantId": "11111111-2222-4333-8444-555555555555",
+        "hostUserId": "vector-owner",
+        "hostDeviceId": "BBBBBBBBBBBBBBBBBBBBBB"
+      }
+    },
+    "secret": "relay-compatibility-vector-secret",
+    "token": "eyJ2IjoyLCJ1c2VySWQiOiJ2ZWN0b3Itdmlld2VyIiwiZGV2aWNlSWQiOiJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIiwiZXhwaXJlc0F0IjoxNzAwMDAwMDAwMDAwLCJraW5kIjoiZGVza3RvcCIsImxpdmVTaGFyZSI6eyJncmFudElkIjoiMTExMTExMTEtMjIyMi00MzMzLTg0NDQtNTU1NTU1NTU1NTU1IiwiaG9zdFVzZXJJZCI6InZlY3Rvci1vd25lciIsImhvc3REZXZpY2VJZCI6IkJCQkJCQkJCQkJCQkJCQkJCQkJCQkIifX0.h72UVj4H_3bHWN_8eojfB-fM0cQS7S2f_jJiNlp3eMg"
   }
 ]

@@ -497,13 +497,19 @@ export async function processClaimedExport(
     if (uploaded) await deleteQuietly(deps, objectKey);
     if (leaseLost || reason instanceof LeaseLostError) return 'lease_lost';
     if (reason instanceof ExportPermanentError) {
-      return fail(row, runId, deps, reason.reason, safeErrorSummary(reason));
+      return await fail(
+        row,
+        runId,
+        deps,
+        reason.reason,
+        safeErrorSummary(reason),
+      );
     }
     if (reason instanceof DeadlineError) {
       // Narrowing the range is the remedy, so the last attempt reads as too large.
       return row.attempts >= EXPORT_MAX_ATTEMPTS
-        ? fail(row, runId, deps, 'too_large', 'DeadlineError')
-        : requeue(row, runId, 'DeadlineError', clock);
+        ? await fail(row, runId, deps, 'too_large', 'DeadlineError')
+        : await requeue(row, runId, 'DeadlineError', clock);
     }
     // Reading the stored transcripts failed after retries: "couldn't read
     // stored transcripts". Anything else (the upload, the bucket): "storage
@@ -512,14 +518,14 @@ export async function processClaimedExport(
       reason instanceof OrgTranscriptError &&
       reason.kind === 'storage_unavailable';
     return row.attempts >= EXPORT_MAX_ATTEMPTS
-      ? fail(
+      ? await fail(
           row,
           runId,
           deps,
           readFailed ? 'unreadable' : 'storage_unavailable',
           safeErrorSummary(reason),
         )
-      : requeue(row, runId, safeErrorSummary(reason), clock);
+      : await requeue(row, runId, safeErrorSummary(reason), clock);
   } finally {
     clearTimeout(deadline);
     clearInterval(heartbeat);

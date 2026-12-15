@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { readDisplayAccount } from '@/lib/mountReads';
 import { isConclusiveAccountRead } from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import type { CanopyCloudAccountPublicState } from '@canopy/desktop-shared/types';
@@ -41,8 +42,7 @@ export function useCanopyCloudAccountState(): CanopyCloudAccountState {
     const refresh = (): void => {
       const seq = ++latest;
       const stale = (): boolean => cancelled || seq !== latest;
-      void window.api
-        .loadCanopyCloudAccount()
+      void readDisplayAccount(seq === 1 ? 'mount' : 'refresh')
         .then((next) => {
           if (stale()) return;
           setReadError(next.read === 'error');

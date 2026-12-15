@@ -13,6 +13,12 @@ import {
   useDesktopBotModesEnabled,
 } from '@/lib/bots/desktop-bot-mode';
 import {
+  holdBotModeIntroOnScreen,
+  isBotModeIntroOwed,
+  setBotModeIntroOwed,
+  useBotModeIntroOwed,
+} from '@/lib/bots/bot-mode-intro-pending';
+import {
   recordDesktopBotModeIntroSeen,
   saveDesktopBotMode,
 } from '@/lib/bots/desktop-bots-client';
@@ -23,14 +29,14 @@ import {
  * first recorded as shown in the Bot's settings and appears only if this
  * window recorded it, so it shows once per Bot. A failed read or write shows
  * nothing. Keyed by the Bot by its caller.
+ *
+ * This host alone keeps the card's owed and on-screen marks
+ * (`bot-mode-intro-pending`): it holds "on screen" exactly while it renders
+ * the card, or is about to render an owed one again, and drops "owed" once
+ * the offer is gone, whatever took it away (a badge change, an override,
+ * another window).
  */
 
-/**
- * Cards this window showed that the person hasn't acted on yet. A remount
- * (the container viewer, a layout change, another Bot and back) shows them
- * again until Switch, Not now or Settings; a new launch doesn't.
- */
-const pendingIntroCards = new Set<string>();
 export function DesktopBotModeIntroHost({
   botId,
   botName,
@@ -129,7 +135,7 @@ function DesktopBotModeIntroBody({
       return;
     }
     if (settings === null || view === null) return;
-    const pending = pendingIntroCards.has(botId);
+    const pending = isBotModeIntroOwed(botId);
     if (!offered(settings, view, pending ? null : settings.seenAt)) {
       setPhase('hidden');
       return;
@@ -144,7 +150,7 @@ function DesktopBotModeIntroBody({
     recordStarted.current = true;
     recordDesktopBotModeIntroSeen(botId)
       .then((recorded) => {
-        if (recorded) pendingIntroCards.add(botId);
+        if (recorded) setBotModeIntroOwed(botId, true);
         if (mounted.current) setPhase(recorded ? 'shown' : 'hidden');
       })
       .catch((error: unknown) => {
@@ -153,8 +159,33 @@ function DesktopBotModeIntroBody({
       });
   }, [phase, loadFailed, settings, view, botId]);
 
+  // The card hides whenever its offer fails with it counted as shown. It ends
+  // for good (owed dropped) only on a definite change: another mode, an
+  // override, a default or a known organization maximum. An organization
+  // that couldn't be read just now (a focus re-read while offline) only
+  // hides it until a read succeeds, as the card's offer says.
+  const withdrawn =
+    settings !== null && view !== null && !offered(settings, view, null);
+  const ended = withdrawn && (view.org === null || view.org.known);
+  useEffect(() => {
+    if (!ended) return;
+    setBotModeIntroOwed(botId, false);
+    if (phase === 'shown') setPhase('hidden');
+  }, [ended, phase, botId]);
+
+  const owed = useBotModeIntroOwed(botId);
+  const visible =
+    phase === 'shown' && settings !== null && view !== null && !withdrawn;
+  // On screen while the card renders, and while an owed card is read again
+  // after a remount, so the streak card doesn't flash in between.
+  const holdsScreen = visible || (phase === 'deciding' && owed);
+  useEffect(() => {
+    if (!holdsScreen) return undefined;
+    return holdBotModeIntroOnScreen(botId);
+  }, [holdsScreen, botId]);
+
   const dismiss = (): void => {
-    pendingIntroCards.delete(botId);
+    setBotModeIntroOwed(botId, false);
     setPhase('hidden');
   };
 
@@ -163,7 +194,7 @@ function DesktopBotModeIntroBody({
     setSaveFailed(false);
     saveDesktopBotMode(botId, 'autopilot')
       .then((saved) => {
-        if (saved === 'autopilot') pendingIntroCards.delete(botId);
+        if (saved === 'autopilot') setBotModeIntroOwed(botId, false);
         if (!mounted.current) return;
         if (saved === 'autopilot') setPhase('hidden');
         else setSaveFailed(true);
@@ -181,10 +212,7 @@ function DesktopBotModeIntroBody({
 
   return (
     <>
-      {phase === 'shown' &&
-      settings !== null &&
-      view !== null &&
-      offered(settings, view, null) ? (
+      {visible ? (
         <div className="px-3 pt-2">
           <BotModeIntroCard
             confirming={confirming}

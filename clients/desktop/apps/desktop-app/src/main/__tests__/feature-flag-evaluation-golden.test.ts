@@ -11,6 +11,9 @@
 // deliberate re-record, and the suite runs on its own data and secure
 // directories, never inherited ones.
 import {
+  existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -20,10 +23,21 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import type * as FsPromises from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { BrowserWindow } from 'electron';
 import { CanopyOperationError } from '@canopy/core-runtime';
+import type * as LabsRuntime from '@canopy/core-runtime/node/labs';
+import {
+  LABS_WRITER_MODULE,
+  LabsChoicesWriteUncertainError,
+  createLabsStorage,
+  type LabsStorage,
+  type LabsStoragePorts,
+} from '@canopy/core-runtime/node/labs';
+import type * as Storage from '@canopy/core-runtime/storage';
 import {
   CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS,
   CLIENT_FEATURE_FLAGS,
@@ -54,6 +68,7 @@ import {
   createFlagDaemon,
   type FlagDaemon,
 } from './feature-flag-daemon-harness';
+import { registerSpaceNotificationMirrorSuite } from './space-notifications-daemon-suite';
 
 // The first import of ipc/settings takes several seconds.
 jest.setTimeout(60_000);
@@ -289,6 +304,22 @@ afterAll(async () => {
 async function settle(): Promise<void> {
   for (let i = 0; i < 20; i++) {
     await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/**
+ * Waits on real timers until `done` holds or the deadline passes, so a slow
+ * runner gets as long as a retry chain needs instead of one fixed sleep. The
+ * caller's expects then report what actually happened.
+ */
+async function settleUntil(
+  done: () => boolean,
+  deadlineMs = 20_000,
+): Promise<void> {
+  const until = Date.now() + deadlineMs;
+  while (!done() && Date.now() < until) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await settle();
   }
 }
 
@@ -1333,9 +1364,15 @@ describe('core-daemon is the one evaluator (CAN-9905)', () => {
       UNAVAILABLE_DEFAULTS[SAMPLE_FLAG] === true,
     );
 
-    // The CLI exits; the mirror's backoff takes the daemon over.
+    // The CLI exits; the mirror's backoff (first retry after 1 s) takes the
+    // daemon over. A loaded runner can need longer than that for the
+    // takeover, publish and refresh, so wait for them, not a fixed time.
     mockOwnership.cliAlive = false;
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    await settleUntil(
+      () =>
+        daemon.evaluator.getTargetingVersion() > 0 &&
+        service.getSnapshot().status === 'ready',
+    );
     await settle();
     expect(daemon.evaluator.getTargetingVersion()).toBeGreaterThan(0);
     expect(service.getSnapshot().status).toBe('ready');
@@ -2696,25 +2733,33 @@ describe('Labs experiments on core-daemon (CAN-9905)', () => {
       }),
       { mode: 0o600 },
     );
-    // Core-daemon is another process: its own choices writer, held mid-write.
-    const CHOICE = '@canopy/core-platform/local-sandbox/labs-choice';
+    // Core-daemon is another process: its Labs store's choices.json write,
+    // held mid-write.
+    const STORE = '@canopy/core-runtime/node/labs';
     let release = (): void => undefined;
     const writeHeld = new Promise<void>((resolve) => (release = resolve));
     let writing = false;
     let labs: { module: unknown; service: { flush(): Promise<void> } } | null =
       null;
     await jest.isolateModulesAsync(async () => {
-      jest.doMock(CHOICE, () => {
-        const actual = jest.requireActual<Record<string, unknown>>(CHOICE);
-        const write = actual.writeLocalLabsChoices as (
-          ...args: unknown[]
-        ) => Promise<void>;
+      jest.doMock(STORE, () => {
+        const actual = jest.requireActual<typeof LabsRuntime>(STORE);
         return {
           ...actual,
-          writeLocalLabsChoices: async (...args: unknown[]): Promise<void> => {
-            writing = true;
-            await writeHeld;
-            return write(...args);
+          createLabsStorage: (
+            ...args: Parameters<typeof actual.createLabsStorage>
+          ): ReturnType<typeof actual.createLabsStorage> => {
+            const storage = actual.createLabsStorage(...args);
+            return {
+              ...storage,
+              write: async (path, data, options): Promise<void> => {
+                if (path === storage.choicesPath) {
+                  writing = true;
+                  await writeHeld;
+                }
+                return storage.write(path, data, options);
+              },
+            };
           },
         };
       });
@@ -2726,7 +2771,7 @@ describe('Labs experiments on core-daemon (CAN-9905)', () => {
         cloudBaseUrl: null,
       }) as never;
     });
-    jest.dontMock(CHOICE);
+    jest.dontMock(STORE);
     if (!labs) throw new Error('no daemon Labs');
     const daemonLabs: { module: unknown; service: { flush(): Promise<void> } } =
       labs;
@@ -2965,20 +3010,39 @@ describe('Labs experiments on core-daemon (CAN-9905)', () => {
     await expect(gate.readDesktopLocalSandboxEnabled(dataRoot)).resolves.toBe(
       true,
     );
-    // Core-daemon is another process, with its own module state: it commits
-    // 'hidden', and its snapshot has not reached main.
-    let daemonChoice: typeof gate | null = null;
+    // Core-daemon is another process, with its own module state: its Labs
+    // store commits 'hidden', and its snapshot has not reached main.
+    type DaemonSide = { gate: typeof gate; storage: LabsStorage };
+    let daemonSide: DaemonSide | null = null;
     await jest.isolateModulesAsync(async () => {
-      daemonChoice =
-        await import('@canopy/core-platform/local-sandbox/labs-choice');
+      const module =
+        await import('../../../../core-daemon/src/labs-experiments-module');
+      daemonSide = {
+        gate: await import('@canopy/core-platform/local-sandbox/labs-choice'),
+        storage: module.createDaemonLabsStorage(dataRoot),
+      };
     });
-    if (!daemonChoice) throw new Error('no daemon writer');
-    const writer: typeof gate = daemonChoice;
-    await writer.writeLocalLabsChoices(dataRoot, file('hidden'));
+    if (!daemonSide) throw new Error('no daemon writer');
+    const daemonProcess: DaemonSide = daemonSide;
+    await daemonProcess.storage.write(
+      daemonProcess.storage.choicesPath,
+      JSON.stringify(file('hidden')),
+    );
     // Admission after the commit sees it: the file is the barrier.
     await expect(gate.readDesktopLocalSandboxEnabled(dataRoot)).resolves.toBe(
       false,
     );
+    // In the daemon, the store notes its own install in that process's gate
+    // cache (noteChoices port): its gate keeps the committed value without a
+    // disk read, even after the file changes under it.
+    writeFileSync(
+      join(dataRoot, 'labs-experiments', 'choices.json'),
+      JSON.stringify(file('offered')),
+      { mode: 0o600 },
+    );
+    await expect(
+      daemonProcess.gate.readDesktopLocalSandboxEnabled(dataRoot),
+    ).resolves.toBe(false);
   });
 
   it('revokes write admission at stop: a hosted load settling during shutdown persists nothing (Run 3 MF5)', async () => {
@@ -3212,10 +3276,392 @@ describe('Labs experiments on core-daemon (CAN-9905)', () => {
     };
     walk(main);
     const offenders = sources.filter((file) =>
-      /writeLocalLabsChoices|pending-sync\.json|labs-experiments-cache\.json|getLabsExperimentChoicesPath\(|labs-experiments-service/.test(
+      /writeLocalLabsChoices|pending-sync\.json|labs-experiments-cache\.json|getLabsExperimentChoicesPath\(|labs-experiments-service|node\/labs['/]|createLabsStorage|labs-choice-cache|noteDesktopLocalSandboxChoices/.test(
         readFileSync(file, 'utf8'),
       ),
     );
     expect(offenders.map((file) => relative(main, file))).toEqual([]);
   });
 });
+
+describe('Labs store in core-runtime (CAN-9905 follow-up A)', () => {
+  // CAN-9905 follow-up A: core-runtime's Labs store is the one admitted writer
+  // of choices.json, pending-sync.json and labs-experiments-cache.json.
+  class InvalidState extends Error {}
+
+  let root = '';
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'labs-store-'));
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function ports(
+    overrides: Partial<LabsStoragePorts> = {},
+  ): LabsStoragePorts & {
+    noted: unknown[];
+  } {
+    const noted: unknown[] = [];
+    return {
+      noted,
+      flushDirectory: () => Promise.resolve(),
+      noteChoices: (_dataRoot, installed) => void noted.push(installed),
+      sandbox: {
+        operation: (work) => work(),
+        stateFile: (dataRoot, parts, create) => {
+          const path = join(dataRoot, ...parts);
+          if (create) mkdirSync(join(path, '..'), { recursive: true });
+          if (existsSync(path)) {
+            const stat = lstatSync(path);
+            if (stat.isSymbolicLink() || stat.nlink !== 1)
+              return Promise.reject(new Error('unsafe_sandbox_path'));
+          }
+          return Promise.resolve(path);
+        },
+        readJson: async (path, maxBytes) => {
+          if (!existsSync(path)) return undefined;
+          const text = await readFile(path, 'utf8');
+          if (Buffer.byteLength(text) > maxBytes)
+            throw new InvalidState('too large');
+          try {
+            return JSON.parse(text) as unknown;
+          } catch {
+            throw new InvalidState('Could not decode sandbox state.');
+          }
+        },
+        invalid: (message) => new InvalidState(message),
+        isInvalid: (error) => error instanceof InvalidState,
+      },
+      ...overrides,
+    };
+  }
+
+  const choicesFile = (): string =>
+    join(root, 'labs-experiments', 'choices.json');
+  const leftovers = (dir: string): string[] =>
+    existsSync(dir)
+      ? readdirSync(dir).filter((name) => name.endsWith('.tmp'))
+      : [];
+
+  it('names the module the three rows admit', () => {
+    expect(LABS_WRITER_MODULE).toBe(
+      'packages/core-runtime/src/node/labs/store.ts',
+    );
+  });
+
+  it('installs pending-sync and the availability cache durably, mode 0600, flushing the folder', async () => {
+    const flushed: string[] = [];
+    const storage = createLabsStorage(
+      root,
+      ports({
+        flushDirectory: (dir) => {
+          flushed.push(dir);
+          return Promise.resolve();
+        },
+      }),
+    );
+    await storage.write(storage.pendingSyncPath, '{"version":1,"accounts":{}}');
+    await storage.write(
+      storage.availabilityPath,
+      '{"version":1,"contexts":{}}',
+    );
+    expect(storage.read(storage.pendingSyncPath)).toEqual({
+      version: 1,
+      accounts: {},
+    });
+    expect(storage.read(storage.availabilityPath)).toEqual({
+      version: 1,
+      contexts: {},
+    });
+    if (process.platform !== 'win32')
+      expect(statSync(storage.availabilityPath).mode & 0o777).toBe(0o600);
+    expect(flushed).toEqual([
+      join(root, 'labs-experiments'),
+      join(root, 'feature-flags'),
+    ]);
+    expect(leftovers(join(root, 'feature-flags'))).toEqual([]);
+    await expect(storage.write(join(root, 'other.json'), '{}')).rejects.toThrow(
+      'Not a Labs store file.',
+    );
+  });
+
+  it('refuses every write when the rows do not admit the module, before anything is created', async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('@canopy/core-runtime/storage', () => {
+        const actual = jest.requireActual<typeof Storage>(
+          '@canopy/core-runtime/storage',
+        );
+        return {
+          ...actual,
+          STORAGE_OWNERSHIP: actual.STORAGE_OWNERSHIP.map((row) =>
+            row.id.startsWith('labs_experiment_')
+              ? { ...row, admittedWriters: ['packages/other/writer.ts'] }
+              : row,
+          ),
+        };
+      });
+      const { createLabsStorage: create } =
+        await import('@canopy/core-runtime/node/labs');
+      const { StorageWriteRefusedError: Refused } =
+        await import('@canopy/core-runtime/storage');
+      const storage = create(root, ports());
+      for (const path of [
+        storage.choicesPath,
+        storage.pendingSyncPath,
+        storage.availabilityPath,
+      ])
+        await expect(
+          storage.write(path, '{"version":1,"accounts":{}}'),
+        ).rejects.toBeInstanceOf(Refused);
+    });
+    jest.dontMock('@canopy/core-runtime/storage');
+    expect(readdirSync(root)).toEqual([]);
+  });
+
+  it('merges choices.json like the old writer: other desktop keys and accounts are kept, sandbox keys replaced', async () => {
+    const p = ports();
+    const storage = createLabsStorage(root, p);
+    mkdirSync(join(root, 'labs-experiments'));
+    writeFileSync(
+      choicesFile(),
+      JSON.stringify({
+        version: 1,
+        accounts: { local: { bots: true } },
+        desktop: {
+          'local-sandbox': true,
+          localSandboxAvailability: 'offered',
+          other: true,
+        },
+      }),
+    );
+    await storage.write(
+      storage.choicesPath,
+      JSON.stringify({ version: 1, accounts: { local: { bots: false } } }),
+    );
+    expect(JSON.parse(readFileSync(choicesFile(), 'utf8'))).toEqual({
+      version: 1,
+      accounts: { local: { bots: false } },
+      desktop: { other: true },
+    });
+    await storage.write(
+      storage.choicesPath,
+      JSON.stringify({
+        version: 1,
+        accounts: { local: { bots: false } },
+        desktop: { 'local-sandbox': true, localSandboxAvailability: 'on' },
+      }),
+    );
+    const installed = {
+      other: true,
+      'local-sandbox': true,
+      localSandboxAvailability: 'on',
+    };
+    expect(
+      (JSON.parse(readFileSync(choicesFile(), 'utf8')) as { desktop: unknown })
+        .desktop,
+    ).toEqual(installed);
+    expect(p.noted).toEqual([
+      { desktop: { other: true } },
+      { desktop: installed },
+    ]);
+    expect(leftovers(join(root, 'labs-experiments'))).toEqual([]);
+  });
+
+  it('refuses an invalid installed file unless disabling the sandbox recovers it', async () => {
+    const storage = createLabsStorage(root, ports());
+    mkdirSync(join(root, 'labs-experiments'));
+    writeFileSync(choicesFile(), '{not json');
+    const enable = JSON.stringify({
+      version: 1,
+      accounts: {},
+      desktop: { 'local-sandbox': true },
+    });
+    await expect(storage.write(storage.choicesPath, enable)).rejects.toThrow(
+      InvalidState,
+    );
+    expect(readFileSync(choicesFile(), 'utf8')).toBe('{not json');
+    const disable = JSON.stringify({
+      version: 1,
+      accounts: {},
+      desktop: { 'local-sandbox': false },
+    });
+    await expect(storage.write(storage.choicesPath, disable)).rejects.toThrow(
+      InvalidState,
+    );
+    await storage.write(storage.choicesPath, disable, {
+      recoverByDisablingSandbox: true,
+    });
+    expect(JSON.parse(readFileSync(choicesFile(), 'utf8'))).toEqual({
+      version: 1,
+      accounts: {},
+      desktop: { 'local-sandbox': false },
+    });
+  });
+
+  it('writes nothing when the path port refuses the file (symlink or hard link)', async () => {
+    const storage = createLabsStorage(root, ports());
+    mkdirSync(join(root, 'labs-experiments'));
+    const target = join(root, 'target.json');
+    writeFileSync(target, '{"version":1,"accounts":{}}');
+    linkSync(target, choicesFile());
+    await expect(
+      storage.write(
+        storage.choicesPath,
+        JSON.stringify({ version: 1, accounts: { a: {} } }),
+      ),
+    ).rejects.toThrow('unsafe_sandbox_path');
+    expect(readFileSync(target, 'utf8')).toBe('{"version":1,"accounts":{}}');
+    expect(leftovers(join(root, 'labs-experiments'))).toEqual([]);
+  });
+
+  it('refuses choices over 512 KiB', async () => {
+    const storage = createLabsStorage(root, ports());
+    const accounts = Object.fromEntries(
+      Array.from({ length: 6000 }, (_, i) => [
+        `scope-${i}-${'x'.repeat(80)}`,
+        { bots: true },
+      ]),
+    );
+    await expect(
+      storage.write(
+        storage.choicesPath,
+        JSON.stringify({ version: 1, accounts }),
+      ),
+    ).rejects.toThrow('Sandbox state exceeds its size limit.');
+    expect(existsSync(choicesFile())).toBe(false);
+  });
+
+  it('reports an unknown outcome with the file read back when the flush fails', async () => {
+    const p = ports({
+      flushDirectory: () => Promise.reject(new Error('EIO')),
+    });
+    const storage = createLabsStorage(root, p);
+    const value = {
+      version: 1,
+      accounts: {},
+      desktop: { 'local-sandbox': true, localSandboxAvailability: 'on' },
+    };
+    const error: unknown = await storage
+      .write(storage.choicesPath, JSON.stringify(value))
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(LabsChoicesWriteUncertainError);
+    expect((error as LabsChoicesWriteUncertainError).installed).toEqual({
+      desktop: value.desktop,
+    });
+    expect((error as Error).message).toBe(
+      'Could not access local sandbox state.',
+    );
+    expect(p.noted).toEqual([{ desktop: value.desktop }]);
+    await expect(
+      storage.write(storage.pendingSyncPath, '{}'),
+    ).rejects.toMatchObject({
+      stage: 'directory_flush',
+      namespaceId: 'labs_experiment_pending_sync',
+    });
+  });
+
+  it('drops the gate cache when the install is unknown and unreadable', async () => {
+    const p = ports({
+      flushDirectory: () => {
+        writeFileSync(choicesFile(), '{broken');
+        return Promise.reject(new Error('EIO'));
+      },
+    });
+    const storage = createLabsStorage(root, p);
+    const error: unknown = await storage
+      .write(
+        storage.choicesPath,
+        JSON.stringify({
+          version: 1,
+          accounts: {},
+          desktop: { 'local-sandbox': true },
+        }),
+      )
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(LabsChoicesWriteUncertainError);
+    expect((error as LabsChoicesWriteUncertainError).installed).toBeUndefined();
+    expect(p.noted).toEqual([undefined]);
+  });
+
+  it('retries a rename Windows refuses (EPERM) and then installs', async () => {
+    await jest.isolateModulesAsync(async () => {
+      let failures = 2;
+      jest.doMock('node:fs/promises', () => {
+        const actual =
+          jest.requireActual<typeof FsPromises>('node:fs/promises');
+        return {
+          ...actual,
+          rename: (from: string, to: string): Promise<void> => {
+            if (failures-- > 0)
+              return Promise.reject(
+                Object.assign(new Error('busy'), { code: 'EPERM' }),
+              );
+            return actual.rename(from, to);
+          },
+        };
+      });
+      const { createLabsStorage: create } =
+        await import('@canopy/core-runtime/node/labs');
+      const storage = create(root, ports());
+      await storage.write(storage.pendingSyncPath, '{"version":1}');
+      expect(failures).toBe(-1);
+      expect(storage.read(storage.pendingSyncPath)).toEqual({ version: 1 });
+    });
+    jest.dontMock('node:fs/promises');
+    expect(leftovers(join(root, 'labs-experiments'))).toEqual([]);
+  });
+
+  // CAN-9905 follow-up A, Ruling 14:07: the hook that seeds the Local sandbox
+  // gate cache is daemon-only. Electron main (or any other interface) seeding it
+  // could make its own gate admit a choices.json state the daemon never wrote.
+  const ROOT = resolve(__dirname, '../../../../..');
+  const HOOK =
+    /@canopy\/core-platform\/local-sandbox\/labs-choice-cache\b|noteDesktopLocalSandboxChoices/;
+  const ALLOWED = new Set([
+    'apps/core-daemon/src/labs-experiments-module.ts',
+    'packages/core-platform/src/local-sandbox/labs-choice-cache.ts',
+  ]);
+
+  function hookSources(dir: string, out: string[]): string[] {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '__tests__') continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) hookSources(full, out);
+      else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name))
+        out.push(full);
+    }
+    return out;
+  }
+
+  it('lets only core-daemon import the Labs choices cache hook', () => {
+    const roots = ['apps', 'packages'].flatMap((group) =>
+      readdirSync(join(ROOT, group), { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => join(ROOT, group, entry.name, 'src')),
+    );
+    const offenders = roots
+      .flatMap((root) => {
+        try {
+          return hookSources(root, []);
+        } catch {
+          return [];
+        }
+      })
+      .map((file) => relative(ROOT, file).split('\\').join('/'))
+      .filter((file) => !ALLOWED.has(file))
+      .filter((file) => HOOK.test(readFileSync(join(ROOT, file), 'utf8')));
+    expect(offenders).toEqual([]);
+    // The gate's own module reaches the cache only by its sibling path.
+    expect(
+      readFileSync(
+        join(ROOT, 'packages/core-platform/src/local-sandbox/labs-choice.ts'),
+        'utf8',
+      ),
+    ).not.toMatch(/noteDesktopLocalSandboxChoices/);
+  });
+});
+
+// CAN-9905 S2: main mirrors core-daemon's space notification policy the same
+// way it mirrors the feature flag evaluator, failing closed while it is away.
+registerSpaceNotificationMirrorSuite();

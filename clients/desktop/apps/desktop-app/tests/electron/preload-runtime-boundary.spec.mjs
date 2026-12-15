@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -1822,5 +1823,89 @@ test.describe('native background service recovery', () => {
 
   test('degraded startup offers Restart app and refuses Files reads', async () => {
     await exerciseRecovery(true);
+  });
+
+  test('a security policy that kills the daemon at launch says so and gives IT its details', async () => {
+    test.setTimeout(150_000);
+    // Endpoint Security clients end a denied daemon with SIGKILL before it is
+    // ready (CAN-10181); the classification is macOS's and Windows's alone.
+    test.skip(process.platform !== 'darwin', 'macOS launch classification');
+    test.skip(
+      process.env.CANOPY_E2E_DAEMON_FILES_DRY_RUN === '1',
+      'Intentional daemon outage cannot run in the zero-fallback Files dry-run lane',
+    );
+    const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url));
+    const sourceSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    }).trim();
+    const owner = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'cn8-')));
+    const runtimeRoot = path.join(owner, 'app');
+    const userDataDir = path.join(owner, 'data');
+    const supervision = createSupervisionServices(process.platform);
+    let bridge;
+    let launched;
+    let killer;
+    try {
+      bridge = stageRecoveryRuntime({
+        repoRoot,
+        runtimeRoot,
+        userDataDir,
+        sourceSha,
+      });
+      seedRecoveryProject({ owner, userDataDir });
+      expect(bridge.remove('packaged daemon')).toBe('removed');
+      // Stands in for a security tool that kills the daemon as it starts.
+      killer = bridge.executable;
+      mkdirSync(path.dirname(killer), { recursive: true });
+      writeFileSync(killer, '#!/bin/sh\nkill -KILL $$\n', { mode: 0o755 });
+      launched = await launchCanopy({ rootPath: runtimeRoot, userDataDir });
+      const window = await launched.electronApp.firstWindow();
+      // background-service:status, through the production preload.
+      await expect
+        .poll(
+          () => window.evaluate(() => window.api.backgroundService.getStatus()),
+          { timeout: 60_000 },
+        )
+        .toMatchObject({
+          state: 'unavailable',
+          reason: 'security_policy_blocked',
+          handoff: 'security_policy_blocked',
+          recovery: 'restart_app',
+          // A kill before ready makes a security policy likely, not certain.
+          securityPolicyLikely: true,
+          launch: { refusal: 'exited_before_ready', signal: 'SIGKILL' },
+        });
+      const notice = window.getByTestId('git-gate-error');
+      const { securityTools } = await window.evaluate(() =>
+        window.api.backgroundService.getStatus(),
+      );
+      // The copy hedges unless this computer's own security tool is named.
+      await expect(notice).toContainText(
+        securityTools === undefined
+          ? "most likely your computer's security policy"
+          : 'Blocked by a security policy',
+      );
+      await expect(notice).toContainText(/ask your IT team to allow the app/i);
+      await expect(
+        notice.getByRole('button', { name: 'Copy details for IT' }),
+      ).toBeVisible();
+      // Read over background-service:it-details, local text never part of
+      // the status. Main's bounded tool probe (execFile) ran after the block.
+      const details = await window.evaluate(() =>
+        window.api.backgroundService.getItDetails(),
+      );
+      expect(details).toContain(`Background service path: ${killer}`);
+      expect(details).toContain('SIGKILL before it was ready');
+    } finally {
+      if (killer) rmSync(killer, { force: true });
+      await cleanUpRecoveryFixture({
+        launched,
+        userDataDir,
+        supervision,
+        bridge,
+        owner,
+      });
+    }
   });
 });

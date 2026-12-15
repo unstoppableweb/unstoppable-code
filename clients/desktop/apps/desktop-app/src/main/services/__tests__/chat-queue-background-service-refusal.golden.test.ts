@@ -9,6 +9,7 @@ import {
 } from '../../agent-runs/background-service-refusal';
 import { TurnWorkerUnavailableError } from '../../agent-runs/turn-runs';
 import { TaskChatSettingsUnservedError } from '@canopy/core-runtime/node/chat/host/turn-edges/discovery-errors';
+import { OrdinarySteerFallbackError } from '../chat-input-delivery-coordinator';
 import { ChatSendAuthorizationRevokedError } from '../chat-dispatch-authorization';
 import { TurnAuthPreflightBlockedError } from '../../lib/auth-preflight-error';
 import { AutoModelRoutingInProgressError } from '../../model-routing/in-progress-error';
@@ -259,6 +260,81 @@ describe("a queued row whose chat's settings another host serves (CAN-10147)", (
     expect(queuedRowIds(harness)).toEqual(['queued']);
   });
 });
+
+it.each(['accepted', 'unpaired', 'refused', 'save failed', 'stopped'] as const)(
+  'retries a parked row only after an accepted Steer fallback (%s)',
+  async (outcome) => {
+    let paired = true;
+    const attempts: string[] = [];
+    const sent: string[] = [];
+    const harness = createQueueHarness({
+      dispatch: (request) => {
+        attempts.push(request.userMessageId);
+        if (attempts.length === 1)
+          return Promise.reject(new TurnAuthPreflightBlockedError([]));
+        sent.push(request.userMessageId);
+        return Promise.resolve();
+      },
+      steerQueued: () => {
+        if (outcome === 'refused')
+          return Promise.reject(new Error('Steer refused'));
+        if (outcome === 'unpaired') paired = false;
+        if (outcome === 'save failed')
+          harness.failNextPersistence(new Error('Restore failed'));
+        if (outcome === 'stopped')
+          harness.service.invalidatePendingInputOperations(target);
+        return Promise.reject(new OrdinarySteerFallbackError());
+      },
+    });
+    const { service } = harness;
+    for (const id of ['first', 'next'])
+      service.hydratePersistedInput(
+        queuedRequest(target, id),
+        id,
+        'desktop',
+        1,
+      );
+    service.releaseInputOwnership(target);
+    await harness.flush();
+    expect(attempts).toEqual(['first']);
+    const steer = service.steer(
+      target,
+      'first',
+      {
+        commandId: 'steer-first',
+        outcome: 'applied',
+        entityId: target.chatId,
+      },
+      undefined,
+      () => paired,
+    );
+    if (outcome === 'accepted') {
+      await expect(steer).resolves.toBe('applied');
+      await harness.flush();
+      expect(sent).toEqual(['first']);
+      harness.finishTurn(target);
+      await harness.flush();
+      harness.finishTurn(target);
+      await harness.flush();
+      expect(sent).toEqual(['first', 'next']);
+      expect(queuedRowIds(harness)).toEqual([]);
+    } else {
+      if (outcome === 'unpaired')
+        await expect(steer).rejects.toBeInstanceOf(
+          ChatSendAuthorizationRevokedError,
+        );
+      if (outcome === 'refused')
+        await expect(steer).rejects.toThrow('Steer refused');
+      if (outcome === 'save failed')
+        await expect(steer).rejects.toThrow('Restore failed');
+      if (outcome === 'stopped') await expect(steer).resolves.toBe('busy');
+      service.releaseInputOwnership(target);
+      await harness.flush();
+      expect(attempts).toEqual(['first']);
+      expect(queuedRowIds(harness)).toEqual(['first', 'next']);
+    }
+  },
+);
 
 describe("a controller's Run now (chat:queue-force) authority over a queued row (CAN-9227)", () => {
   /** What the next dispatch of the remote row does. */

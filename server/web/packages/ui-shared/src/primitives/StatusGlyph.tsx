@@ -78,8 +78,6 @@ export interface StatusGlyphProps {
   /** Placement only: margin, alignment and flex participation. */
   readonly className?: string;
   readonly dataTestId?: string;
-  /** Keep state color, or neutralize every state except failures. */
-  readonly tone?: 'state' | 'neutral-except-failure';
 }
 
 /**
@@ -96,18 +94,13 @@ export function StatusGlyph({
   label,
   className = '',
   dataTestId,
-  tone = 'state',
 }: StatusGlyphProps): JSX.Element {
   const spec = STATUS_GLYPHS[state];
   const box = BOX_CLASS[size];
   const spinnerPx = spinnerSize ?? SPINNER_PX[size];
-  const ink =
-    tone === 'neutral-except-failure' && state !== 'failed'
-      ? 'fg-tertiary'
-      : spec.ink;
   return (
     <span
-      className={`inline-flex shrink-0 items-center justify-center ${box} ${ink} ${className}`}
+      className={`inline-flex shrink-0 items-center justify-center ${box} ${spec.ink} ${className}`}
       data-status-glyph={state}
       data-testid={dataTestId}
       {...(label === undefined

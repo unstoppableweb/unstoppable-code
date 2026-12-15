@@ -1,3 +1,5 @@
+import type { CodexSpeedCatalog } from '@canopy/execution-engine/types/codex-speed-capabilities';
+import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
 /**
  * One-window `chat.create_tab` (CAN-7907) driven end-to-end through the real
  * `chat:command` IPC handler (`registerChatStateHandlers`), `core.chat.create`
@@ -248,12 +250,15 @@ jest.mock('../../mcp/pending-requests', () => {
 });
 
 const oneWindowSenders = new Set<number>();
+const legacyEffortSenders = new Set<number>();
 const commitGuardBySender = new Map<number, () => boolean>();
 // Bridges this computer's pairing record names a device for (CAN-7947).
 const pairedDeviceBySender = new Map<number, string>();
 // Each bridge's session's edit hold owner (CAN-8548).
 const holdOwnerBySender = new Map<number, string>();
 jest.mock('../host/bridge-window', () => ({
+  remoteBridgeHasLegacyEffort: (sender: { id: number }): boolean =>
+    legacyEffortSenders.has(sender.id),
   remoteBridgeIsOneWindow: (sender: { id: number }): boolean =>
     oneWindowSenders.has(sender.id),
   // What the queue does with a hold owner is chat-state-service's golden.
@@ -498,6 +503,10 @@ const mockNativeAuthCheck = jest.fn<Promise<boolean>, ['claude' | 'codex']>(
   (provider) => Promise.resolve(mockNativeAuth[provider] === true),
 );
 jest.mock('../../auth/provider-auth-state', () => ({
+  getCachedCodexAuthStatusObserved: (): Promise<{
+    authenticated: boolean | undefined;
+  }> => Promise.resolve({ authenticated: mockNativeAuth.codex }),
+  peekProviderAccountIdentity: (): null => null,
   isProviderNativelyAuthenticatedForRouting: (
     provider: 'claude' | 'codex',
   ): Promise<boolean> => mockNativeAuthCheck(provider),
@@ -638,9 +647,47 @@ jest.mock('../../lib/secure-storage-policy', () => ({
   getSecureStorageFailure: (): null => null,
 }));
 
+const mockPersistentCatalog = (): CodexSpeedCatalog => ({
+  generation: 1,
+  status: 'ready',
+  fetchedAt: Date.now() - 1,
+  expiresAt: Date.now() + 300_000,
+  truncated: false,
+  denials: [],
+  models: [
+    {
+      id: DEFAULT_CODEX_MODEL,
+      model: DEFAULT_CODEX_MODEL,
+      tiers: null,
+      source: 'unknown',
+      hidden: false,
+      reasoningEfforts: ['persistent'],
+    },
+  ],
+});
 jest.mock('../../model-routing/codex-account-models', () => ({
   peekCodexAccountModelIds: (): null => null,
-  readCodexSpeedCatalog: (): Promise<undefined> => Promise.resolve(undefined),
+  readCodexSpeedCatalog: (): Promise<CodexSpeedCatalog> =>
+    Promise.resolve(mockPersistentCatalog()),
+  getCodexSpeedCatalogSnapshot: (): CodexSpeedCatalog =>
+    mockPersistentCatalog(),
+}));
+jest.mock('@canopy/core-runtime/node/agent/providers/codex', () => ({
+  ...jest.requireActual<object>(
+    '@canopy/core-runtime/node/agent/providers/codex',
+  ),
+  predictCodexSpeedRouteFacts: ({
+    model,
+  }: {
+    model: string;
+  }): Promise<CodexSpeedRouteFacts> =>
+    Promise.resolve({
+      modelSelection: 'explicit',
+      runtimeModel: model,
+      modelSource: 'codex-managed',
+      harness: 'codex',
+      routeProfile: 'codex-native',
+    }),
 }));
 
 jest.mock('../../lib/web-contents-send', () => ({
@@ -7346,6 +7393,7 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
 
     afterEach(() => {
+      legacyEffortSenders.clear();
       setCoreChatSettingsHost(null);
       jest.restoreAllMocks();
     });
@@ -7456,6 +7504,74 @@ describe("one-window session's new chat (CAN-7907)", () => {
       } finally {
         stop();
       }
+    });
+
+    it('changes only speed from an older controller when the chat uses Persistent', async () => {
+      legacyEffortSenders.add(ONE_WINDOW_SENDER_ID);
+      mockNativeAuth.codex = true;
+      await seed('persistent-codex-chat', {
+        model: DEFAULT_CODEX_MODEL,
+        providerType: 'codex',
+        executionHarness: 'codex',
+        modelConfig: {
+          thinkingLevel: 'persistent',
+          contextWindow: 'maximum',
+          speed: 'standard',
+        },
+      });
+      await expect(
+        patch('persistent-codex-chat', { modelConfig: { speed: 'fast' } }),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      expect((await tab('persistent-codex-chat'))?.modelConfig).toEqual({
+        thinkingLevel: 'persistent',
+        contextWindow: 'maximum',
+        speed: 'fast',
+        fastMode: true,
+      });
+      expect(effects.speed).toHaveBeenCalledTimes(1);
+      expect(effects.speed).toHaveBeenCalledWith(
+        { ...SCOPE, chatId: 'persistent-codex-chat' },
+        'fast',
+      );
+      expect(effects.thinkingLevel).not.toHaveBeenCalled();
+    });
+
+    it('preserves a local Persistent selection committed while an older controller waited for the settings lock', async () => {
+      legacyEffortSenders.add(ONE_WINDOW_SENDER_ID);
+      mockNativeAuth.codex = true;
+      let release = (): void => undefined;
+      heldLock = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const waiting = patch('codex-chat', {
+        modelConfig: { thinkingLevel: 'high' },
+      });
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await expect(
+          service().command({
+            schemaVersion: 1,
+            commandId: 'local-persistent-while-legacy-waits',
+            ...SCOPE,
+            command: {
+              type: 'chat.patch_tab_settings',
+              tabId: 'codex-chat',
+              patch: { modelConfig: { thinkingLevel: 'persistent' } },
+            },
+          }),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+      } finally {
+        release();
+      }
+      await expect(waiting).resolves.toMatchObject({
+        outcome: 'rejected',
+        reason:
+          'This chat uses Persistent effort. Update this controller or choose another effort on the paired computer.',
+      });
+      expect((await tab('codex-chat'))?.modelConfig?.thinkingLevel).toBe(
+        'persistent',
+      );
+      expect(effects.thinkingLevel).not.toHaveBeenCalled();
     });
 
     it('commits each through the settings host and applies it to the live session', async () => {

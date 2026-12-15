@@ -3890,3 +3890,7 @@ describe('a model preset share needs no prepared Codex copy of an installed Clau
     expect(missing(await container([], [agent]))).toEqual(neither);
   });
 });
+
+import { registerSkillStoreHostSuite } from './skill-store-host-suite';
+
+registerSkillStoreHostSuite();

@@ -58,7 +58,7 @@ export function resolveLocalAutomationTargetRequirement(
     return {
       status: 'error',
       contexts: [],
-      error: 'Choose an accessible project or chat in the automation editor.',
+      error: 'Choose an accessible project or chat in the workflow editor.',
     };
   return resolveAutomationTargetRequirement(
     type,
@@ -76,7 +76,7 @@ export function automationTargetMismatchMessage(
     worktree: 'Code project',
     app_advisor: ORCHESTRATOR_LABEL,
   };
-  return `Edit this automation and choose a compatible target: ${contexts.map((context) => labels[context]).join(' or ')}.`;
+  return `Edit this workflow and choose a compatible target: ${contexts.map((context) => labels[context]).join(' or ')}.`;
 }
 
 function targetBinding(

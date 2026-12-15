@@ -89,7 +89,6 @@ export function createGitTabFailedLoadPreferences(): PreferencesData {
     claudeModAdmissions: [],
     claudeModsDisabled: false,
     globalApprovalRules: [],
-    approvalsUpgradeNoticeDismissed: false,
     suggestions: { enabled: true, dismissed: {} },
     onboardingTipsDismissed: {},
     summaryModel: defaultSummaryModel(),

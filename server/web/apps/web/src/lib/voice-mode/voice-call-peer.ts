@@ -25,6 +25,8 @@ export interface VoiceCallPeer {
   setMicrophoneEnabled(enabled: boolean): void;
   /** The microphone's level now, from 0 to 1. */
   level(): number;
+  /** The computer's voice playing now, from 0 to 1; 0 before it plays. */
+  outputLevel(): number;
   /** Closes the connection, stops playback and releases the microphone. */
   close(): void;
 }

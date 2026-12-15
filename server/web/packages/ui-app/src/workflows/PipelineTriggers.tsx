@@ -263,7 +263,13 @@ export function ScheduleAddedByLine({
   let who: ReactNode;
   if (actor.kind === 'you') who = 'you';
   else if (actor.kind === 'bot')
-    who = actor.deleted ? `${actor.name} (deleted)` : actor.name;
+    // A Bot's name is user-authored, so session replay masks it.
+    who = (
+      <>
+        <span className={REPLAY_MASK_CLASS}>{actor.name}</span>
+        {actor.deleted ? ' (deleted)' : null}
+      </>
+    );
   else if (actor.projectName === undefined) who = 'an agent';
   else
     // A project's title is user-authored, so session replay masks it.
@@ -554,12 +560,12 @@ export function PipelineTriggers({
       ) : null}
 
       {schedules ? null : (
-        <Section id="automations" title="Automations">
+        <Section id="automations" title="Schedules">
           {automations.length === 0 ? (
             <EmptyRow testId="pipeline-trigger-automations-empty">
               {manual
-                ? 'No automations run this workflow.'
-                : 'Automations only run workflows with a Manual trigger.'}
+                ? 'No schedules run this workflow.'
+                : 'Schedules only run workflows with a Manual trigger.'}
             </EmptyRow>
           ) : (
             <Surface variant="outline">

@@ -169,6 +169,7 @@ export * from './SidebarAiCreditsMenuItem';
 export { isFreeOnlyAiCredits } from './aiCreditsLabel';
 export * from '../primitives/TextLink';
 export * from './PluginHarnessConnections';
+export * from './AccountRowDetails';
 export * from './PluginAccountConnection';
 export * from './PluginConfigurationButton';
 export * from '../primitives/Menu';

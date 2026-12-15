@@ -47,6 +47,11 @@ export const REMOTE_IPC_CHANNELS = {
   botsArchive: 'bots:archive',
   botsArchiveProgress: 'bots:archive-progress',
   botsUnarchive: 'bots:unarchive',
+  // CAN-9877: the organization's suggested Bots not added on the computer,
+  // and the cue to read them again, for a host that announces
+  // `suggestedBots`.
+  organizationSuggestedBotsChanged: 'organization-suggested-bots:changed',
+  organizationSuggestedBotsList: 'organization-suggested-bots:list',
   // CAN-9847: an agent's Slack interest terms and the removal of one, for a
   // host that announces `slackInterestTerms`.
   slackInterestListTerms: 'slack-interest:list-terms',

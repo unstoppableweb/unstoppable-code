@@ -1303,6 +1303,11 @@ describe('CAN-8422 preferences format v2', () => {
 
     let dir = '';
     let launched: Store[] = [];
+    // Each load() imports the store's module graph into a fresh isolated
+    // registry: about 1 s idle, up to 5 s on one busy core, and a save
+    // through the handler lazily imports more of Electron main. Cases that do
+    // either outrun Jest's 5 s default under CI load (CAN-10174).
+    const LOADS_MODULES_MS = 30_000;
 
     function mockDataRoot(): void {
       // Mocked only inside this describe's isolated loads, so the rest of the
@@ -1460,60 +1465,72 @@ describe('CAN-8422 preferences format v2', () => {
       await fsPromises.rm(dir, { recursive: true, force: true });
     });
 
-    it('writes a fresh profile at envelope version 1 and takes no pre-format copy', async () => {
-      const store = await load('this-build');
-      await store.readPreferencesFile();
-      await store.updatePreferencesFile(() => ({ fileAutoSave: false }));
-      await quit(store);
+    it(
+      'writes a fresh profile at envelope version 1 and takes no pre-format copy',
+      async () => {
+        const store = await load('this-build');
+        await store.readPreferencesFile();
+        await store.updatePreferencesFile(() => ({ fileAutoSave: false }));
+        await quit(store);
 
-      expect(await readJson('preferences.json')).toMatchObject({
-        version: PREFERENCES_ENVELOPE_WRITE_VERSION,
-        preferences: { fileAutoSave: false },
-      });
-      expect(await readJson('preferences.last-good.json')).toMatchObject({
-        version: PREFERENCES_ENVELOPE_WRITE_VERSION,
-      });
-      expect(PREFERENCES_ENVELOPE_WRITE_VERSION).toBe(1);
-      expect(await copies()).toEqual([]);
-    });
+        expect(await readJson('preferences.json')).toMatchObject({
+          version: PREFERENCES_ENVELOPE_WRITE_VERSION,
+          preferences: { fileAutoSave: false },
+        });
+        expect(await readJson('preferences.last-good.json')).toMatchObject({
+          version: PREFERENCES_ENVELOPE_WRITE_VERSION,
+        });
+        expect(PREFERENCES_ENVELOPE_WRITE_VERSION).toBe(1);
+        expect(await copies()).toEqual([]);
+      },
+      LOADS_MODULES_MS,
+    );
 
-    it('keeps a version 1 profile at version 1 through later saves, with no copy', async () => {
-      await seedVersion1(FULL_SET);
-      const first = await load('this-build');
-      await first.updatePreferencesFile(() => ({ fileAutoSave: false }));
-      await quit(first);
-      const again = await load('this-build');
-      await again.updatePreferencesFile(() => ({ fileAutoSave: true }));
-      await quit(again);
+    it(
+      'keeps a version 1 profile at version 1 through later saves, with no copy',
+      async () => {
+        await seedVersion1(FULL_SET);
+        const first = await load('this-build');
+        await first.updatePreferencesFile(() => ({ fileAutoSave: false }));
+        await quit(first);
+        const again = await load('this-build');
+        await again.updatePreferencesFile(() => ({ fileAutoSave: true }));
+        await quit(again);
 
-      expect(await readJson('preferences.json')).toMatchObject({
-        version: 1,
-        preferences: { fileAutoSave: true },
-      });
-      expect(await readJson('preferences.last-good.json')).toMatchObject({
-        version: 1,
-      });
-      expect(await copies()).toEqual([]);
-    });
+        expect(await readJson('preferences.json')).toMatchObject({
+          version: 1,
+          preferences: { fileAutoSave: true },
+        });
+        expect(await readJson('preferences.last-good.json')).toMatchObject({
+          version: 1,
+        });
+        expect(await copies()).toEqual([]);
+      },
+      LOADS_MODULES_MS,
+    );
 
-    it('reads a version 2 file with every field and saves it back at version 1', async () => {
-      await seedVersion1(FULL_SET);
-      const version2Writer = await load('version-2');
-      const served = await version2Writer.readPreferencesFile();
-      await version2Writer.updatePreferencesFile(() => ({}));
-      await quit(version2Writer);
-      const version2 = await readJson('preferences.json');
-      expect(version2.version).toBe(2);
+    it(
+      'reads a version 2 file with every field and saves it back at version 1',
+      async () => {
+        await seedVersion1(FULL_SET);
+        const version2Writer = await load('version-2');
+        const served = await version2Writer.readPreferencesFile();
+        await version2Writer.updatePreferencesFile(() => ({}));
+        await quit(version2Writer);
+        const version2 = await readJson('preferences.json');
+        expect(version2.version).toBe(2);
 
-      const store = await load('this-build');
-      expect(await store.readPreferencesFile()).toEqual(served);
-      await store.updatePreferencesFile(() => ({}));
-      await quit(store);
-      const saved = await readJson('preferences.json');
-      expect(saved.version).toBe(1);
-      expect(saved.preferences).toEqual(version2.preferences);
-      expect(await copies()).toEqual([]);
-    });
+        const store = await load('this-build');
+        expect(await store.readPreferencesFile()).toEqual(served);
+        await store.updatePreferencesFile(() => ({}));
+        await quit(store);
+        const saved = await readJson('preferences.json');
+        expect(saved.version).toBe(1);
+        expect(saved.preferences).toEqual(version2.preferences);
+        expect(await copies()).toEqual([]);
+      },
+      LOADS_MODULES_MS,
+    );
 
     describe('through the preferences:save handler', () => {
       let ipc: typeof PreferencesIpcModule | undefined;
@@ -1578,52 +1595,60 @@ describe('CAN-8422 preferences format v2', () => {
         await fsPromises.rm(saveRoot, { recursive: true, force: true });
       });
 
-      it('a preferences:save (savePreferencesPatch) over a version 1 profile writes version 1 and takes no copy', async () => {
-        if (!ipc || !store)
-          throw new Error('the preferences save did not load');
+      it(
+        'a preferences:save (savePreferencesPatch) over a version 1 profile writes version 1 and takes no copy',
+        async () => {
+          if (!ipc || !store)
+            throw new Error('the preferences save did not load');
+          await seedVersion1(FULL_SET);
+          launched.push(store);
+          await expect(
+            ipc.savePreferencesPatch({ fileAutoSave: false }),
+          ).resolves.toMatchObject({ fileAutoSave: false });
+          await quit(store);
+          expect(await readJson('preferences.json')).toMatchObject({
+            version: 1,
+            preferences: { fileAutoSave: false },
+          });
+          expect(await copies()).toEqual([]);
+        },
+        LOADS_MODULES_MS,
+      );
+    });
+
+    it(
+      'fails closed on a version it cannot read: it latches and leaves the family byte-identical',
+      async () => {
         await seedVersion1(FULL_SET);
-        launched.push(store);
-        await expect(
-          ipc.savePreferencesPatch({ fileAutoSave: false }),
-        ).resolves.toMatchObject({ fileAutoSave: false });
-        await quit(store);
-        expect(await readJson('preferences.json')).toMatchObject({
-          version: 1,
-          preferences: { fileAutoSave: false },
+        // Version 3 is to this build what version 2 is to v1.17 through v1.26.
+        const unreadable = JSON.stringify(
+          { version: 3, generation: 9, preferences: FULL_SET },
+          null,
+          2,
+        );
+        await fsPromises.writeFile(file('preferences.json'), unreadable);
+        const before = await tree(dir);
+
+        const older = await load('this-build');
+        await older.readPreferencesFile();
+        expect(older.peekPreferencesLoadError()).toMatchObject({
+          reason: 'version',
         });
+        await expect(
+          older.updatePreferencesFile(() => ({ fileAutoSave: false })),
+        ).rejects.toThrow();
+        await quit(older);
+        expect(
+          await fsPromises.readFile(file('preferences.json'), 'utf8'),
+        ).toBe(unreadable);
+        const after = await tree(dir);
+        for (const name of Object.keys(before).filter((key) =>
+          key.startsWith('preferences.'),
+        ))
+          expect(after[name]).toBe(before[name]);
         expect(await copies()).toEqual([]);
-      });
-    });
-
-    it('fails closed on a version it cannot read: it latches and leaves the family byte-identical', async () => {
-      await seedVersion1(FULL_SET);
-      // Version 3 is to this build what version 2 is to v1.17 through v1.26.
-      const unreadable = JSON.stringify(
-        { version: 3, generation: 9, preferences: FULL_SET },
-        null,
-        2,
-      );
-      await fsPromises.writeFile(file('preferences.json'), unreadable);
-      const before = await tree(dir);
-
-      const older = await load('this-build');
-      await older.readPreferencesFile();
-      expect(older.peekPreferencesLoadError()).toMatchObject({
-        reason: 'version',
-      });
-      await expect(
-        older.updatePreferencesFile(() => ({ fileAutoSave: false })),
-      ).rejects.toThrow();
-      await quit(older);
-      expect(await fsPromises.readFile(file('preferences.json'), 'utf8')).toBe(
-        unreadable,
-      );
-      const after = await tree(dir);
-      for (const name of Object.keys(before).filter((key) =>
-        key.startsWith('preferences.'),
-      ))
-        expect(after[name]).toBe(before[name]);
-      expect(await copies()).toEqual([]);
-    });
+      },
+      LOADS_MODULES_MS,
+    );
   });
 });

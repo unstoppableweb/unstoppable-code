@@ -502,6 +502,18 @@ async function anyPathExists(paths: readonly string[]): Promise<boolean> {
   return false;
 }
 
+async function syncDeletionParent(path: string): Promise<void> {
+  let directory = dirname(path);
+  // A never-initialized scope has no storage folders. Sync its surviving
+  // ancestor so a retry also persists any earlier directory removal.
+  while (!(await anyPathExists([directory]))) {
+    const parent = dirname(directory);
+    if (parent === directory) break;
+    directory = parent;
+  }
+  await fsyncDirectory(directory);
+}
+
 function isOperatingSystemFailure(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 8 && current instanceof Error; depth += 1) {
@@ -601,6 +613,7 @@ interface ScopeEntry {
   inFlightTurns: number;
   /** Delegate-log writes that continue after their scope lease is released. */
   outOfLeaseReservations: number;
+  mutationGuards?: Set<ChatMutationGuard>;
   /** The one-shot idle unload timer. */
   idleUnloadTimer?: ReturnType<typeof setTimeout>;
   /** Observers see applied commits strictly in revision order per scope. */
@@ -635,6 +648,11 @@ interface ScopeEntry {
   /** This residency reported the scope's set-aside legacy files (CAN-8009). */
   setAsideReported?: boolean;
 }
+
+type ChatMutationGuard = (
+  current: CanonicalChatState,
+  mutations: readonly ChatCoreMutation[],
+) => void;
 
 function hasVisualOwner(
   recovery: ChatRecoveryIndex,
@@ -1414,6 +1432,7 @@ export class ChatStateV2Repository {
       [entry.inFlightTurns !== ownTurns, 'turns'],
       [entry.pendingPublications !== 0, 'publications'],
       [entry.outOfLeaseReservations !== 0, 'delegate-log-appends'],
+      [(entry.mutationGuards?.size ?? 0) !== 0, 'mutation-guard'],
       [
         this.hasRegistryLockForDirectory(entry.store.directory),
         'registry-lock',
@@ -2751,6 +2770,10 @@ export class ChatStateV2Repository {
       (receipt) => receipt.commandId === commandId,
     );
   }
+  /** The scope's chat turn launch attempts (CAN-9909 8-C D2), as committed. */
+  public async getTurnLaunchAttempts(scope: ChatScopeKey): Promise<unknown> {
+    return (await this.recovery(scope)).turnLaunchAttempts;
+  }
   public async getRemoteControlSendReceipt(
     scope: ChatScopeKey,
     userMessageId: string,
@@ -2827,6 +2850,29 @@ export class ChatStateV2Repository {
     return this.transactInternal(scope, build, options);
   }
 
+  /**
+   * Check committed state and guard subsequent mutations in the same scope
+   * admission turn. The caller releases the guard after its external effect.
+   * No repository turn is held during that effect, which can commit state.
+   */
+  public acquireMutationGuard(
+    scope: ChatScopeKey,
+    guard: ChatMutationGuard,
+  ): Promise<() => void> {
+    const entry = this.entry(scope);
+    return this.serialized(entry, async () => {
+      this.assertWritable(entry);
+      await this.load(scope, entry);
+      this.assertPresent(entry);
+      guard(await entry.backend.state(), []);
+      (entry.mutationGuards ??= new Set()).add(guard);
+      return (): void => {
+        if (entry.mutationGuards?.delete(guard))
+          this.restartIdleUnloadTimer(entry);
+      };
+    });
+  }
+
   public async transactProviderEventWith(
     scope: ChatScopeKey,
     build: (
@@ -2865,6 +2911,8 @@ export class ChatStateV2Repository {
       const admit = async (
         built: ChatCoreMutation[],
       ): Promise<ChatCoreMutation[]> => {
+        if (built.length > 0)
+          for (const guard of entry.mutationGuards ?? []) guard(current, built);
         const mutations = preparePrimaryRoleMutations(
           current,
           built,
@@ -5143,9 +5191,9 @@ export class ChatStateV2Repository {
       // Empty metadata is already durable. Removing authority first ensures a
       // crash can leave only an unselected orphan, never a missing live log.
       await rm(entry.store.manifestPath, { force: true });
-      await fsyncDirectory(dirname(entry.store.manifestPath));
+      await syncDeletionParent(entry.store.manifestPath);
       await rm(entry.store.directory, { recursive: true, force: true });
-      await fsyncDirectory(dirname(entry.store.directory));
+      await syncDeletionParent(entry.store.directory);
       // The scope is gone; its cross-process writer lock and lock file go
       // with it, so a deleted scope leaves no file behind.
       await removeChatScopeWriterLock(entry.store.directory);
@@ -5622,4 +5670,83 @@ export async function readChatArchiveIndexFromPaths(
       tab: { ...entry.tab, messages: [] },
     })),
   };
+}
+
+/** One archived chat's committed V2 entry, transcript included. */
+export type ChatArchivedEntryOfDirectory =
+  CanonicalChatState['archivesFile']['archived'][number];
+
+/**
+ * Reads one archived chat's committed V2 entry from its own storage directory.
+ * Undefined when the directory is not V2-authoritative or holds no archived
+ * entry for the chat. Keeps store construction inside core-runtime so hosts
+ * (core daemon, desktop CLI) never import the desktop chat store.
+ */
+export async function readChatArchivedEntryOfDirectory(
+  directory: string,
+  chatId: string,
+  ownershipRows: readonly StorageOwnershipRow[],
+): Promise<ChatArchivedEntryOfDirectory | undefined> {
+  const store = new ChatStorageV2(directory, chatId, [
+    join(directory, 'conversation.json'),
+  ]);
+  if ((await store.authority()) !== 'v2') return undefined;
+  const state = await new ChatStateV2Backend(store, {
+    writerPrincipal: 'daemon',
+    ownershipRows,
+  }).committedState({ chatIds: [chatId], fullTranscript: true });
+  return state.archivesFile.archived.find((entry) => entry.tab.id === chatId);
+}
+
+/**
+ * Every committed chat, live and archived, of one storage directory whose
+ * scope id is `scopeId` (CAN-9199 B2: an archived container), transcripts
+ * included. Read-only through the lease-free committed view: nothing is
+ * migrated, leased or repaired. Undefined when the directory is not
+ * V2-authoritative. Keeps store construction inside core-runtime (S4).
+ */
+export async function readCommittedChatStateOfDirectory(
+  directory: string,
+  scopeId: string,
+  legacy: LegacyChatScopePaths,
+  ownershipRows: readonly StorageOwnershipRow[],
+): Promise<CanonicalChatState | undefined> {
+  const store = new ChatStorageV2(directory, scopeId, [
+    legacy.tabs,
+    legacy.archives,
+    legacy.journal,
+  ]);
+  if ((await store.authority()) !== 'v2') return undefined;
+  const { live, archive } = await store.indexes();
+  return new ChatStateV2Backend(store, {
+    writerPrincipal: 'daemon',
+    ownershipRows,
+  }).committedState({
+    chatIds: [
+      ...live.tabs.map((tab) => tab.id),
+      ...archive.archived.map((entry) => entry.tab.id),
+    ],
+    fullTranscript: true,
+  });
+}
+
+/**
+ * Migrates one directory's legacy (v1) chat files to V2 storage under
+ * `scopeId`, for hosts that may not import the desktop chat store (S4).
+ */
+export async function migrateLegacyChatDirectory(
+  directory: string,
+  scopeId: string,
+  legacy: LegacyChatScopePaths,
+  options: Parameters<typeof migrateLegacyChatScope>[2] = {},
+): Promise<void> {
+  await migrateLegacyChatScope(
+    new ChatStorageV2(directory, scopeId, [
+      legacy.tabs,
+      legacy.archives,
+      legacy.journal,
+    ]),
+    legacy,
+    options,
+  );
 }

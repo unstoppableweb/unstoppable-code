@@ -262,6 +262,8 @@ export function readModelCatalogPayload(
       option.supportedThinkingLevels =
         Array.isArray(levels) && levels.every(isThinkingLevel) ? levels : [];
     }
+    if (optionPayload.codexPersistentAvailable === true)
+      option.codexPersistentAvailable = true;
     const contextWindow = readNumber(optionPayload, 'contextWindow');
     if (contextWindow !== undefined) option.contextWindow = contextWindow;
     const family = readString(optionPayload, 'family');

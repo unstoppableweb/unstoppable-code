@@ -174,6 +174,12 @@ import {
   isAdvisorChatAction,
 } from './advisor-chat-actions';
 
+/**
+ * App Advisor's calls run its own chats' turns: the Bot mode declaration
+ * (CAN-10162 C4) of every session, fork and watcher row its runtime starts.
+ */
+const ADVISOR_CHAT_TURN = { chatTurn: true } as const;
+
 // Only explicit code-worktree fields belong here. Process handles, bot Work
 // Entries and omitted selection fallbacks retain their existing semantics.
 const ACTION_WORKTREE_FIELDS: Partial<
@@ -715,7 +721,7 @@ export function createAppAdvisorToolRuntime(
   });
   const runtime: AppAdvisorToolRuntime = {
     watcherDestination: destination,
-    worktreeWatcherRuntime: destination,
+    worktreeWatcherRuntime: { ...destination, ...ADVISOR_CHAT_TURN },
     // Hosted settings live in the main window, even when the Advisor runs in
     // its own window.
     settingsWindow: () => surfaces.getMainWindow(),
@@ -766,6 +772,7 @@ export function createAppAdvisorToolRuntime(
                 appAdvisorSurfaces: surfaces,
                 ...(signal ? { signal } : {}),
               },
+              ADVISOR_CHAT_TURN,
             );
           },
         }),
@@ -1423,6 +1430,7 @@ export function createAppAdvisorToolRuntime(
               {
                 caller: { kind: 'app_advisor', source: destination },
                 watcherDestination: destination,
+                watcherChatTurn: ADVISOR_CHAT_TURN.chatTurn,
                 toolUseId: requestId,
                 surfaces,
               },
@@ -1841,6 +1849,7 @@ export function createAppAdvisorToolRuntime(
           const receipt = await dispatchAgentChatSend(sendAction, {
             caller: { kind: 'app_advisor', source: destination },
             watcherDestination: destination,
+            watcherChatTurn: ADVISOR_CHAT_TURN.chatTurn,
             toolUseId: requestId,
             surfaces,
           });
@@ -1900,6 +1909,7 @@ export function createAppAdvisorToolRuntime(
           const receipt = await dispatchAgentChatCreation(action, {
             caller: { kind: 'app_advisor', source: destination },
             watcherDestination: destination,
+            watcherChatTurn: ADVISOR_CHAT_TURN.chatTurn,
             toolUseId: requestId,
             surfaces,
             // CAN-9023: the canonical receipt names its scope, so the
@@ -2244,12 +2254,17 @@ export function createAppAdvisorToolRuntime(
             ok: false,
             error: {
               code: 'execution_failed',
-              message: `Inline watcher setup failed, so the automation was not run: ${setup.error}`,
+              message: `Inline watcher setup failed, so the schedule was not run: ${setup.error}`,
             },
           };
         }
         preArmedRunNow = setup;
       }
+      // CAN-10162 C1c: a send the renderer makes for this call carries the
+      // calling turn's Bots, read now from durable chat state.
+      const botModeOrigins = await (
+        await import('../bots/bot-mode-origins')
+      ).routedSendBotModeOrigins(rendererAction, destination);
       const rendererRequest: AppAdvisorRendererToolRequest = {
         kind: 'dispatch_action',
         requestId,
@@ -2261,6 +2276,7 @@ export function createAppAdvisorToolRuntime(
           ? { expectedWorkflowAssistantRoute }
           : {}),
         originChatTabId: destination.chatId,
+        ...(botModeOrigins === undefined ? {} : { botModeOrigins }),
       };
       const actionSurfaces = mainWindowOnlyToolSurfaces(surfaces.getMainWindow);
       const dispatchAutomation = async (
@@ -2454,7 +2470,7 @@ export function createAppAdvisorToolRuntime(
                 ({
                   code: 'execution_failed',
                   message:
-                    'Automation watcher was armed, but the automation could not be enabled.',
+                    'Schedule watcher was armed, but the schedule could not be enabled.',
                 } as const),
             };
           }
@@ -2483,6 +2499,7 @@ export function createAppAdvisorToolRuntime(
         projectId: destination.projectId,
         worktreeId: destination.worktreeId,
         chatId: destination.chatId,
+        ...ADVISOR_CHAT_TURN,
         provider: context?.providerType ?? 'claude',
         workspaceRoot: getDataDir(),
         mode: 'ask',
@@ -2523,6 +2540,7 @@ export function createAppAdvisorToolRuntime(
         projectId: destination.projectId,
         worktreeId: destination.worktreeId,
         chatId: destination.chatId,
+        ...ADVISOR_CHAT_TURN,
         provider: context?.providerType ?? 'claude',
         workspaceRoot: getDataDir(),
         mode: context?.approvalMode ?? 'ask',
@@ -2608,6 +2626,7 @@ export function createAppAdvisorToolRuntime(
         },
         destination,
         context?.toolUseId ?? randomUUID(),
+        ADVISOR_CHAT_TURN,
         input.followUpInstruction,
       ),
     watchCommand: async (input, toolContext) => {
@@ -2634,6 +2653,7 @@ export function createAppAdvisorToolRuntime(
         policyProjectId: target.projectId,
         worktreeId: destination.worktreeId,
         chatId: destination.chatId,
+        ...ADVISOR_CHAT_TURN,
         provider: context?.providerType ?? 'claude',
         workspaceRoot: cwd,
         mode: context?.approvalMode ?? 'ask',
@@ -2671,6 +2691,7 @@ export function createAppAdvisorToolRuntime(
         },
         destination,
         toolContext?.toolUseId ?? randomUUID(),
+        ADVISOR_CHAT_TURN,
         input.followUpInstruction,
         executionScope,
       );
@@ -2684,12 +2705,17 @@ export function createAppAdvisorToolRuntime(
         ...(context?.toolUseId
           ? { createdByToolUseId: context.toolUseId }
           : {}),
+        ...ADVISOR_CHAT_TURN,
       }),
 
     setupWatchers: (
       input: SetupAppAdvisorWatchersInput,
       context?: { toolUseId?: string },
-    ) => getAppAdvisorWatcherService().setup(input, destination, context),
+    ) =>
+      getAppAdvisorWatcherService().setup(input, destination, {
+        ...context,
+        armedByAgentTurn: ADVISOR_CHAT_TURN,
+      }),
 
     watchGitHubItems: async (
       input: WatchGitHubItemsInput,
@@ -2706,7 +2732,7 @@ export function createAppAdvisorToolRuntime(
       return getAppAdvisorWatcherService().watchGitHubItems(
         input,
         destination,
-        { ...context, repositoryCandidates },
+        { ...context, ...ADVISOR_CHAT_TURN, repositoryCandidates },
       );
     },
 

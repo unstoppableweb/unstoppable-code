@@ -18,7 +18,13 @@ export interface SettingsMarkLabelProps {
    * subtitle has no room for (a provider still in Labs).
    */
   readonly badge?: ReactNode;
-  /** The row's state or detail, in words. No status dot beside the name. */
+  /**
+   * A `ProviderStatusDot` after the title, for a connection whose state the
+   * person scans for (Linear's key). The subtitle still says the state in
+   * words.
+   */
+  readonly status?: ReactNode;
+  /** The row's state or detail, in words. */
   readonly subtitle?: ReactNode;
 }
 
@@ -34,6 +40,7 @@ export function SettingsMarkLabel({
   markFit = 'icon',
   title,
   badge,
+  status,
   subtitle,
 }: SettingsMarkLabelProps): JSX.Element {
   return (
@@ -53,9 +60,10 @@ export function SettingsMarkLabel({
           its container (a failure notice) gets the row's width, not the
           title's. */}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        {badge ? (
+        {badge || status ? (
           <span className="flex min-w-0 items-center gap-2">
             <span className="min-w-0">{title}</span>
+            {status}
             {badge}
           </span>
         ) : (

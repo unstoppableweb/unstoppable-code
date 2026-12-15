@@ -10,14 +10,26 @@ import {
 
 const NO_PROJECTS: SidebarItem[] = [];
 
+export interface BotPinProjects {
+  /**
+   * What a Bot's settings offer as Pinned projects (CAN-7405): the
+   * sidebar's projects in its selected context.
+   */
+  readonly offered: readonly BotIdentityProject[];
+  /**
+   * Every saved project, in any context (CAN-10216): a Bot's pins stay its
+   * own whichever context the sidebar shows, so their names come from here.
+   */
+  readonly all: readonly BotIdentityProject[];
+}
+
 /**
- * The projects a Bot's settings offer as Pinned projects (CAN-7405): the
- * sidebar's projects in its selected context. The main window loads the
- * sidebar list at start. The Bot window and the docked Bot page never do,
- * so there this reads the saved projects once, as the sidebar list does,
- * rather than loading the whole sidebar (its drift and pull request reads).
+ * The projects for a Bot's pins. The main window loads the sidebar list at
+ * start. The Bot window and the docked Bot page never do, so there this
+ * reads the saved projects once, as the sidebar list does, rather than
+ * loading the whole sidebar (its drift and pull request reads).
  */
-export function useBotPinProjects(): BotIdentityProject[] {
+export function useBotPinProjects(): BotPinProjects {
   const sidebarLoaded = useProjectsStore((state) => state.hasHydratedProjects);
   const sidebarProjects = useProjectsStore((state) => state.projects);
   const [read, setRead] = useState<SidebarItem[] | null>(null);
@@ -34,11 +46,16 @@ export function useBotPinProjects(): BotIdentityProject[] {
       cancelled = true;
     };
   }, [sidebarLoaded]);
-  const inContext = useProjectsInSidebarContext(
-    sidebarLoaded ? sidebarProjects : (read ?? NO_PROJECTS),
-  );
+  const saved = sidebarLoaded ? sidebarProjects : (read ?? NO_PROJECTS);
+  const inContext = useProjectsInSidebarContext(saved);
   return useMemo(
-    () => inContext.map((project) => ({ id: project.id, name: project.name })),
-    [inContext],
+    () => ({
+      offered: inContext.map((project) => ({
+        id: project.id,
+        name: project.name,
+      })),
+      all: saved.map((project) => ({ id: project.id, name: project.name })),
+    }),
+    [inContext, saved],
   );
 }

@@ -1,3 +1,4 @@
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import {
   isAntigravityModel,
   getRawAntigravityModelId,
@@ -1221,13 +1222,13 @@ export function getEffectiveSupportedThinkingLevelsForModel(
  * When no supported level is at or below the request, use the weakest
  * supported tier (e.g. `off → low` on a model that requires thinking).
  */
-export function clampThinkingLevelForModel(
-  level: ThinkingLevel,
+export function clampThinkingLevelForModel<T extends ThinkingLevel>(
+  level: T,
   model: string | undefined,
   providerFallback?: AgentProviderType,
   aiCreditsRouted = false,
   supportedThinkingLevels?: readonly ThinkingLevel[],
-): ThinkingLevel {
+): T | StandardThinkingLevel {
   const supported =
     supportedThinkingLevels ??
     getEffectiveSupportedThinkingLevelsForModel(

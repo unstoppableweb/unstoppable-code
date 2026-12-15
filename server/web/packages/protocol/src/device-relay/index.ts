@@ -9,6 +9,11 @@
  * frames between them. Frame payloads are end-to-end encrypted by the
  * desktops; the relay never parses them.
  *
+ * The one cross-account route is live share (CAN-10166): a viewer's socket,
+ * opened with a live-share token minted for one grant, exchanges frames only
+ * with the host device that grant names, and only once that host advertises
+ * {@link DEVICE_RELAY_FEATURE_LIVE_SHARE}. See "Live share" below.
+ *
  * Design: docs/planning/2026-10-05-device-remote-control/README.md
  *
  * Environment-neutral: types, constants, pure framing and validation only.
@@ -22,6 +27,12 @@ export const DEVICE_RELAY_PROTOCOL_VERSION = 2;
 export const DEVICE_KINDS = ['desktop', 'mobile', 'browser', 'hosted'] as const;
 export type DeviceKind = (typeof DEVICE_KINDS)[number];
 export const DEVICE_RELAY_FEATURE_DEVICE_KIND = 'device-kind';
+/**
+ * Live share (CAN-10166). In `ready.features`, the relay accepts live-share
+ * tokens. In a device's `hello` or `device.update` `features`, the device
+ * serves live-share viewers, so the relay may tell it about them.
+ */
+export const DEVICE_RELAY_FEATURE_LIVE_SHARE = 'live-share';
 
 /** Missing kind is the legacy desktop profile, never a platform inference. */
 export function deviceKindOrDefault(device: { kind?: DeviceKind }): DeviceKind {
@@ -121,6 +132,14 @@ export const DeviceRelayTokenRequestSchema = z.object({
    * it only when {@link isDeviceRelayInstallId} accepts it.
    */
   installId: z.string().min(1).max(128).optional(),
+  /**
+   * Asks for a live-share viewer token for one grant (CAN-10166). Desktop
+   * only. Web mints it only while the grant stands, for its recipient, with
+   * the claims of {@link DeviceRelayLiveShareTokenClaimsSchema}. A web app
+   * that predates live share strips the field and mints an ordinary token,
+   * so a viewer checks the minted claims before it connects.
+   */
+  liveShare: z.strictObject({ grantId: z.uuid() }).optional(),
 });
 export type DeviceRelayTokenRequest = z.infer<
   typeof DeviceRelayTokenRequestSchema
@@ -156,6 +175,12 @@ export const DesktopKeyRevokeRequestSchema = z.object({
 
 /** Revocations in one page of the relay's pull; bounds each pulled body. */
 export const DEVICE_RELAY_REVOCATIONS_PAGE_SIZE = 1000;
+/**
+ * How long the relay waits for one page of a revocation pull. A first page
+ * that runs past it fails the whole cycle, so the web app keeps the work it
+ * does before answering (live share rechecks) well under it.
+ */
+export const DEVICE_RELAY_REVOCATIONS_PULL_TIMEOUT_MS = 5_000;
 /** Query parameter naming the id after which a page starts. */
 export const DEVICE_RELAY_REVOCATIONS_AFTER_PARAM = 'after';
 
@@ -191,6 +216,11 @@ export const DEVICE_RELAY_TOKEN_ERROR_CODES = [
   'entitlement_unavailable',
   /** Too many requests for one account at once (CAN-7468); retry shortly. */
   'busy',
+  /**
+   * No live grant: it was removed, its share or host changed, or live share
+   * is off for its owner (CAN-10166). Not retried with the same grant.
+   */
+  'live_share_unavailable',
 ] as const;
 export type DeviceRelayTokenErrorCode =
   (typeof DEVICE_RELAY_TOKEN_ERROR_CODES)[number];
@@ -209,10 +239,11 @@ export const DeviceRelayTokenResponseSchema = z.object({
 });
 
 /**
- * Claims carried by a relay token. Encoded as
+ * Claims carried by an ordinary relay token: one device of one account.
+ * Encoded as
  * `base64url(JSON(claims)) + '.' + base64url(HMAC-SHA256(secret, firstPart))`.
  */
-export const DeviceRelayTokenClaimsSchema = z.object({
+export const DeviceRelayDeviceTokenClaimsSchema = z.object({
   v: z.literal(1),
   userId: z.string().min(1),
   deviceId: z.string().regex(DEVICE_ID_PATTERN),
@@ -220,9 +251,56 @@ export const DeviceRelayTokenClaimsSchema = z.object({
   expiresAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   kind: z.enum(DEVICE_KINDS).optional(),
 });
+
+/** The grant a live-share token was minted for (CAN-10166). */
+export const DeviceRelayLiveShareGrantSchema = z.strictObject({
+  /** The grant's external ID. */
+  grantId: z.uuid(),
+  /** The owner's account (its external ID), whose device hosts the share. */
+  hostUserId: z.string().min(1),
+  /** The owner's device the grant names; the only device this socket reaches. */
+  hostDeviceId: z.string().regex(DEVICE_ID_PATTERN),
+});
+export type DeviceRelayLiveShareGrant = z.infer<
+  typeof DeviceRelayLiveShareGrantSchema
+>;
+
+/**
+ * Claims of a live-share viewer token (CAN-10166): the viewer's account and
+ * desktop, plus the grant. Version 2, so a relay that predates live share
+ * refuses it instead of reading it as an ordinary token for the viewer's own
+ * account. Same encoding and lifetime as version 1.
+ */
+export const DeviceRelayLiveShareTokenClaimsSchema = z.object({
+  v: z.literal(2),
+  /** The viewer's account (its external ID). */
+  userId: z.string().min(1),
+  /** The viewer's desktop. */
+  deviceId: z.string().regex(DEVICE_ID_PATTERN),
+  /** Milliseconds since the epoch. */
+  expiresAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  kind: z.literal('desktop'),
+  liveShare: DeviceRelayLiveShareGrantSchema,
+});
+export type DeviceRelayLiveShareTokenClaims = z.infer<
+  typeof DeviceRelayLiveShareTokenClaimsSchema
+>;
+
+/** Claims carried by a relay token, ordinary or live share. */
+export const DeviceRelayTokenClaimsSchema = z.union([
+  DeviceRelayDeviceTokenClaimsSchema,
+  DeviceRelayLiveShareTokenClaimsSchema,
+]);
 export type DeviceRelayTokenClaims = z.infer<
   typeof DeviceRelayTokenClaimsSchema
 >;
+
+/** The live-share grant of a token's claims, or null for an ordinary token. */
+export function deviceRelayLiveShareGrant(
+  claims: DeviceRelayTokenClaims,
+): DeviceRelayLiveShareGrant | null {
+  return claims.v === 2 ? claims.liveShare : null;
+}
 
 // ===========================================================================
 // Control messages (JSON text frames)
@@ -243,15 +321,27 @@ export const DeviceRelayDeviceInfoSchema = z.object({
 });
 export type DeviceRelayDeviceInfo = z.infer<typeof DeviceRelayDeviceInfoSchema>;
 
+/**
+ * What a device serves beyond plain relaying, for example
+ * {@link DEVICE_RELAY_FEATURE_LIVE_SHARE}. A relay that predates a feature
+ * strips the field. Not shown to peers.
+ */
+const DeviceRelayClientFeaturesSchema = z
+  .array(z.string().min(1).max(64))
+  .max(32)
+  .optional();
+
 export const DeviceRelayClientMessageSchema = z.discriminatedUnion('type', [
   /** First message after the upgrade: the device this token was minted for. */
   z.object({
     type: z.literal('hello'),
     device: DeviceRelayDeviceInfoSchema,
+    features: DeviceRelayClientFeaturesSchema,
   }),
   z.object({
     type: z.literal('device.update'),
     device: DeviceRelayDeviceInfoSchema,
+    features: DeviceRelayClientFeaturesSchema,
   }),
   z.object({ type: z.literal('ping'), sentAt: z.number() }),
 ]);
@@ -318,6 +408,30 @@ export const DeviceRelayServerMessageSchema = z.discriminatedUnion('type', [
     deviceId: z.string().regex(DEVICE_ID_PATTERN),
   }),
   z.object({ type: z.literal('pong'), sentAt: z.number() }),
+  /**
+   * Live share (CAN-10166), sent only to the host device a grant names and
+   * only while it advertises {@link DEVICE_RELAY_FEATURE_LIVE_SHARE}: a
+   * viewer's desktop connected for `grantId`, or changed. `userId` is the
+   * viewer's account as the relay verified it from the token; the host checks
+   * the grant against its own list before it admits the viewer.
+   */
+  z.object({
+    type: z.literal('live-share.peer.online'),
+    grantId: z.uuid(),
+    userId: z.string().min(1),
+    peer: DeviceRelayDeviceInfoSchema,
+  }),
+  z.object({
+    type: z.literal('live-share.peer.offline'),
+    grantId: z.uuid(),
+    deviceId: z.string().regex(DEVICE_ID_PATTERN),
+  }),
+  /** The host addressed a live-share viewer that is not connected. */
+  z.object({
+    type: z.literal('live-share.undeliverable'),
+    grantId: z.uuid(),
+    deviceId: z.string().regex(DEVICE_ID_PATTERN),
+  }),
   z.object({
     type: z.literal('error'),
     code: z.enum(DEVICE_RELAY_ERROR_CODES),
@@ -398,4 +512,148 @@ export function decodeDeviceRelayDataFrame(
   }
   if (!isDeviceId(deviceId)) return null;
   return { deviceId, payload: frame.subarray(2 + idLength) };
+}
+
+// ===========================================================================
+// Live share (CAN-10166)
+// ===========================================================================
+//
+// A viewer connects with a live-share token (version 2 claims). Its socket
+// is registered apart from every account's devices, keyed by grant and
+// viewer device, and is never shown to the viewer's or the owner's other
+// devices. It sends ordinary data frames addressed to the grant's host
+// device and receives ordinary data frames from it; its `ready` and presence
+// list only that host, while the host advertises live share.
+//
+// The host advertises DEVICE_RELAY_FEATURE_LIVE_SHARE in `hello` or
+// `device.update` `features`. Only then does the relay send it
+// `live-share.peer.*` notices and forward viewer frames to it, as
+// live-share data frames that name the grant and the viewer's device. The
+// host answers with live-share data frames naming the same pair; the relay
+// delivers them only to a viewer socket registered for that grant whose
+// token names this host account and device. A desktop that never
+// advertises the feature never sees a live-share notice or frame: an older
+// desktop's closed schemas would drop a whole message naming one.
+
+/**
+ * Binary live-share data frame between the relay and a host:
+ * `[kind=0x02][grantId ASCII, 36 bytes][idLength][deviceId ASCII][payload]`.
+ * The device ID is the viewer's desktop.
+ */
+export const DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_KIND = 0x02;
+
+const GRANT_ID_LENGTH = 36;
+const GRANT_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Bytes a live-share data frame adds around its payload. */
+export const DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_OVERHEAD_BYTES =
+  1 + GRANT_ID_LENGTH + 1 + 22;
+
+/**
+ * Largest payload a live-share leg may carry in one frame, in either
+ * direction: the relay re-frames a viewer's frame with the larger live-share
+ * header for the host, and the result must still fit the frame limit. The
+ * relay refuses a larger viewer frame.
+ */
+export const DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES =
+  DEVICE_RELAY_MAX_FRAME_BYTES -
+  DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_OVERHEAD_BYTES;
+
+export interface DeviceRelayLiveShareDataFrame {
+  grantId: string;
+  deviceId: string;
+  payload: Uint8Array;
+}
+
+export function encodeDeviceRelayLiveShareDataFrame(
+  grantId: string,
+  deviceId: string,
+  payload: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  if (!GRANT_ID_PATTERN.test(grantId)) {
+    throw new Error('Invalid grant ID for live-share data frame.');
+  }
+  if (!isDeviceId(deviceId)) {
+    throw new Error('Invalid device ID for live-share data frame.');
+  }
+  const header = 1 + GRANT_ID_LENGTH + 1 + deviceId.length;
+  const frame = new Uint8Array(header + payload.byteLength);
+  frame[0] = DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_KIND;
+  for (let index = 0; index < GRANT_ID_LENGTH; index += 1) {
+    frame[1 + index] = grantId.charCodeAt(index);
+  }
+  frame[1 + GRANT_ID_LENGTH] = deviceId.length;
+  for (let index = 0; index < deviceId.length; index += 1) {
+    frame[2 + GRANT_ID_LENGTH + index] = deviceId.charCodeAt(index);
+  }
+  frame.set(payload, header);
+  return frame;
+}
+
+export function decodeDeviceRelayLiveShareDataFrame(
+  frame: Uint8Array,
+): DeviceRelayLiveShareDataFrame | null {
+  if (
+    frame.byteLength < 2 + GRANT_ID_LENGTH ||
+    frame[0] !== DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_KIND
+  ) {
+    return null;
+  }
+  let grantId = '';
+  for (let index = 0; index < GRANT_ID_LENGTH; index += 1) {
+    grantId += String.fromCharCode(frame[1 + index] ?? 0);
+  }
+  if (!GRANT_ID_PATTERN.test(grantId)) return null;
+  const idLength = frame[1 + GRANT_ID_LENGTH] ?? 0;
+  const header = 2 + GRANT_ID_LENGTH + idLength;
+  if (frame.byteLength < header) return null;
+  let deviceId = '';
+  for (let index = 0; index < idLength; index += 1) {
+    deviceId += String.fromCharCode(frame[2 + GRANT_ID_LENGTH + index] ?? 0);
+  }
+  if (!isDeviceId(deviceId)) return null;
+  return { grantId, deviceId, payload: frame.subarray(header) };
+}
+
+// ---------------------------------------------------------------------------
+// Grant revocations (CAN-10166)
+// ---------------------------------------------------------------------------
+
+/**
+ * One page of the web app's revoked live-share grants, pulled by the relay
+ * beside the device list: every live-share token for the grant minted at or
+ * before `revokedAt` is refused and its open connections are closed.
+ * Paging matches {@link DeviceRelayRevocationsResponseSchema}.
+ */
+export const DeviceRelayLiveShareRevocationsResponseSchema = z.object({
+  revocations: z
+    .array(
+      z.object({
+        grantId: z.uuid(),
+        /** Milliseconds since the epoch. */
+        revokedAt: z.number().int().nonnegative(),
+      }),
+    )
+    .max(DEVICE_RELAY_REVOCATIONS_PAGE_SIZE),
+  nextAfter: z.number().int().nonnegative().nullable(),
+});
+export type DeviceRelayLiveShareRevocationsResponse = z.infer<
+  typeof DeviceRelayLiveShareRevocationsResponseSchema
+>;
+
+/**
+ * Where the relay pulls grant revocations: the device revocations endpoint
+ * with its last path segment replaced, so one setting configures both pulls.
+ * A trailing slash and the query string are kept as configured.
+ */
+export function deviceRelayLiveShareRevocationsUrl(
+  deviceRevocationsUrl: string,
+): string {
+  const url = new URL(deviceRevocationsUrl);
+  url.pathname = url.pathname.replace(
+    /[^/]+(\/?)$/,
+    (_segment, slash: string) => `live-share-revocations${slash}`,
+  );
+  return url.toString();
 }

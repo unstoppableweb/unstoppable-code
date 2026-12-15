@@ -285,6 +285,8 @@ export async function savePluginSelectionsOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
   pluginSelections: Record<string, unknown>,
+  /** The stamp of the defaults the picker showed (CAN-9977). */
+  basedOnDefaultsRevision?: string,
 ): Promise<Record<string, unknown> | null | undefined> {
   if (
     (connection.schemaRevision?.('core.chat.update') ?? 1) <
@@ -296,7 +298,13 @@ export async function savePluginSelectionsOverWebCore(
     connection,
     'core.chat.update',
     target,
-    { type: 'chat.patch_tab_settings', patch: { pluginSelections } },
+    {
+      type: 'chat.patch_tab_settings',
+      patch: { pluginSelections },
+      ...(basedOnDefaultsRevision === undefined
+        ? {}
+        : { basedOnDefaultsRevision }),
+    },
     { revision: CORE_CHAT_UPDATE_SCHEMA_REVISION },
   );
   return isRecord(result) && isRecord(result.capabilities)

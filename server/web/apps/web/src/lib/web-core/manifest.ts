@@ -48,11 +48,15 @@ import {
   CORE_WORKSPACE_CREATE_SCHEMA_REVISION,
   CORE_INTEGRATION_HOST_GRANT,
   CORE_INTEGRATION_PROVIDER_KEY_GRANT,
+  FEEDBACK_GRANTS,
+  LIVE_SHARE_OWNER_GRANT,
+  LIVE_SHARE_VIEWER_GRANT,
   ORG_TRANSCRIPTS_GRANT,
   PIPELINE_SCHEDULE_FIRED_THROUGH_REVISION,
   SHARED_ARTIFACT_GRANTS,
   SHARED_WITH_ME_TASK_REVISION,
   SHARING_READ_GRANT,
+  VOICE_SPEECH_GRANT,
   VOICE_TURN_GRANT,
   SLACK_INTEREST_PROFILE_GRANT,
   WORKER_GIT_COMMIT_SCHEMA_REVISION,
@@ -75,6 +79,7 @@ import { WEB_CORE_CLOUD_ENVIRONMENT_OPERATIONS } from '@/lib/web-core/cloud-envi
 import { WEB_CORE_MANAGED_DELEGATION_OPERATIONS } from '@/lib/web-core/managed-delegation-operations';
 import { WEB_CORE_PIPELINE_SCHEDULE_OPERATIONS } from '@/lib/web-core/pipeline-schedules';
 import { WEB_CORE_MCP_HOST_OPERATIONS } from '@/lib/web-core/mcp-host-requests';
+import { WEB_CORE_MCP_SCOPE_ACCOUNT_OPERATIONS } from '@/lib/web-core/mcp-scope-accounts';
 import type { WebCoreAuth, WebCoreSession } from '@/lib/web-core/connections';
 import { WEB_CORE_PIPELINE_DEFINITION_OPERATIONS } from '@/lib/web-core/pipeline-definitions';
 import { WEB_CORE_PUBLICATION_OPERATIONS } from '@/lib/web-core/publication-operations';
@@ -97,9 +102,12 @@ import { WEB_CORE_CLOUD_RUN_COST_OPERATIONS } from '@/lib/web-core/cloud-run-cos
 import { WEB_CORE_PULL_REQUEST_REVIEW_OPERATIONS } from '@/lib/web-core/pull-request-reviews';
 import { WEB_CORE_ORGANIZATION_TRANSCRIPT_OPERATIONS } from '@/lib/web-core/organization-transcripts';
 import { WEB_CORE_SHARING_OPERATIONS } from '@/lib/web-core/sharing';
+import { WEB_CORE_LIVE_SHARE_OPERATIONS } from '@/lib/web-core/live-share';
 import { WEB_CORE_SHARED_ARTIFACT_OPERATIONS } from '@/lib/web-core/shared-artifacts';
 import { WEB_CORE_VOICE_TURN_OPERATIONS } from '@/lib/web-core/voice-turn-credentials';
+import { WEB_CORE_VOICE_SPEECH_OPERATIONS } from '@/lib/web-core/voice-speech';
 import { WEB_CORE_SLACK_INTEREST_PROFILE_OPERATIONS } from '@/lib/web-core/slack-interest-profile';
+import { WEB_CORE_FEEDBACK_OPERATIONS } from '@/lib/web-core/feedback';
 import { WEB_CORE_OPERATION_OPERATIONS } from '@/lib/web-core/operation-get';
 import { WEB_CORE_PULL_REQUEST_OPERATIONS } from '@/lib/web-core/pull-requests';
 import type { WebCoreDomainOperation } from '@/lib/web-core/operations';
@@ -216,6 +224,9 @@ export const WEB_CORE_HANDLERS: Readonly<
   ...WEB_CORE_PIPELINE_SCHEDULE_OPERATIONS,
   // Desktop-key connections only (CAN-6176).
   ...WEB_CORE_MCP_HOST_OPERATIONS,
+  // The person's "All projects" accounts (CAN-7661); a signed-in browser or
+  // desktop key only. No client calls it yet.
+  ...WEB_CORE_MCP_SCOPE_ACCOUNT_OPERATIONS,
   ...WEB_CORE_PIPELINE_DEFINITION_OPERATIONS,
   ...WEB_CORE_PUBLICATION_OPERATIONS,
   ...WEB_CORE_WORKSPACE_TEMPLATE_SHARE_OPERATIONS,
@@ -233,15 +244,25 @@ export const WEB_CORE_HANDLERS: Readonly<
   // Browser sessions only; no flag beyond the connection route's, since the
   // REST lists they mirror have none. Every call reauthorizes membership.
   ...WEB_CORE_SHARING_OPERATIONS,
+  // Live share (CAN-10166): desktop keys only through `available`; the owner
+  // operations also behind `canopy-live-share` for the owner. Every call
+  // reauthorizes the share's owner or the grant's recipient.
+  ...WEB_CORE_LIVE_SHARE_OPERATIONS,
   // Active, signed-in browser and desktop-key sessions through each
   // operation's `available`; every call reauthorizes (CAN-8016).
   ...WEB_CORE_SHARED_ARTIFACT_OPERATIONS,
   // Desktop keys only, behind `canopy-shared-phone-voice-calls` and the TURN
   // host and secret through `available` (voice-turn-credentials.ts).
   ...WEB_CORE_VOICE_TURN_OPERATIONS,
+  // Desktop keys only, behind `canopy-billing-enabled` and the gateway key
+  // through `available` (voice-speech.ts).
+  ...WEB_CORE_VOICE_SPEECH_OPERATIONS,
   // Desktop keys only, while Slack is configured, through `available`
   // (slack-interest-profile.ts, CAN-9803).
   ...WEB_CORE_SLACK_INTEREST_PROFILE_OPERATIONS,
+  // A person's own turn and memory feedback (CAN-4171 B3c); signed-in
+  // browser sessions and desktop keys through `available` (feedback.ts).
+  ...WEB_CORE_FEEDBACK_OPERATIONS,
 };
 
 // Read per call, so a test can register fixture operations.
@@ -303,6 +324,11 @@ export function webCoreGrants(
           // The cloud chats shared with and by a person: a browser session
           // only, never a desktop key or an agent session (sharing.ts).
           ...(auth?.kind === 'browser' ? [SHARING_READ_GRANT] : []),
+          // Live share: a desktop key only, the one host and viewer in v1,
+          // never a browser or agent session (live-share.ts, CAN-10166).
+          ...(auth?.kind === 'desktop-key'
+            ? [LIVE_SHARE_OWNER_GRANT, LIVE_SHARE_VIEWER_GRANT]
+            : []),
           // Shared artifacts: a browser session or desktop key, never an
           // agent session (shared-artifacts.ts). `moderate` protects nothing
           // alone: the takedown handler authorizes every call.
@@ -317,6 +343,14 @@ export function webCoreGrants(
           // (desktop main), never a browser or agent session
           // (voice-turn-credentials.ts).
           ...(auth?.kind === 'desktop-key' ? [VOICE_TURN_GRANT] : []),
+          // Paid cloud speech: a desktop key only, the one caller (desktop
+          // main), never a browser or agent session (voice-speech.ts).
+          ...(auth?.kind === 'desktop-key' ? [VOICE_SPEECH_GRANT] : []),
+          // A person's own turn and memory feedback: a browser session or
+          // desktop key, never an agent session (feedback.ts, CAN-4171).
+          ...(auth?.kind === 'browser' || auth?.kind === 'desktop-key'
+            ? [FEEDBACK_GRANTS.read, FEEDBACK_GRANTS.write]
+            : []),
           // A person's Slack interest profile: a desktop key only, the one
           // caller (desktop main), never a browser or agent session
           // (slack-interest-profile.ts, CAN-9803).
@@ -405,6 +439,8 @@ export function webCoreGrants(
           'core.bots.placement.write',
           'core.bots.archive.write',
           'core.bots.monitors.write',
+          'core.bots.sharedUpdates.read',
+          'core.bots.sharedUpdates.write',
         ]
       : [],
   );

@@ -23,6 +23,7 @@ import {
   CORE_HOOK_RUN_OUTPUT_LINE_MAX_LENGTH,
   CORE_HOOK_RUN_OUTPUT_MAX_LINES,
   CORE_HOOK_RUN_QUERY_DEFINITIONS,
+  CORE_HOOK_RUN_SCHEMA_REVISIONS,
   CORE_HOOK_RUN_STREAM_DEFINITIONS,
   CoreHookActionSchema,
   CoreScriptCommandShellSchema,
@@ -97,7 +98,8 @@ import {
 /*
  * CAN-3166: Daemon-hosted hook runner (`core.initiatedWork.hookRun.*`).
  *
- * Runs manual hook command actions as child processes in `core-daemon`,
+ * Runs manual hook command actions, and automatic command-only firings Electron
+ * main already admitted (CAN-9909 H1), as child processes in `core-daemon`,
  * persists run logs to `worktree-data/<key>/hook-invocations/<runId>/` via
  * `HookInvocationStore`, streams live `started`, `output` and `complete`
  * events over `core.initiatedWork.hookRun.events`, stops active runs cleanly
@@ -423,9 +425,12 @@ function buildHookEnv(args: {
   worktreeId: string;
   worktreeDataDir: string;
   hook: CoreHookDescriptor;
-  snapshot: PersistedPrSnapshotSummary;
-  currentSnapshotPath: string;
-  previousSnapshotPath?: string;
+  /** Absent for a firing that carries no PR (CAN-9909 H1). */
+  pullRequest?: {
+    snapshot: PersistedPrSnapshotSummary;
+    currentSnapshotPath: string;
+    previousSnapshotPath?: string;
+  };
 }): Record<string, string> {
   const env: Record<string, string> = {
     ...args.baseEnv,
@@ -442,62 +447,50 @@ function buildHookEnv(args: {
       args.hook.repoId,
     );
   }
-  if (args.previousSnapshotPath) {
+  const pullRequest = args.pullRequest;
+  if (!pullRequest) return env;
+  const { snapshot } = pullRequest;
+  if (pullRequest.previousSnapshotPath) {
     setPrefixedEnv(
       env,
       args.prefixes,
       'PR_PREV_FILE',
-      args.previousSnapshotPath,
+      pullRequest.previousSnapshotPath,
     );
   }
   setPrefixedEnv(
     env,
     args.prefixes,
     'PR_CURRENT_FILE',
-    args.currentSnapshotPath,
+    pullRequest.currentSnapshotPath,
   );
-  setPrefixedEnv(
-    env,
-    args.prefixes,
-    'PR_BRANCH',
-    args.snapshot.branch.headRefName,
-  );
+  setPrefixedEnv(env, args.prefixes, 'PR_BRANCH', snapshot.branch.headRefName);
   setPrefixedEnv(
     env,
     args.prefixes,
     'PR_BASE_BRANCH',
-    args.snapshot.branch.baseRefName,
+    snapshot.branch.baseRefName,
   );
-  setPrefixedEnv(
-    env,
-    args.prefixes,
-    'PR_REPO_NAME',
-    args.snapshot.repository.name,
-  );
+  setPrefixedEnv(env, args.prefixes, 'PR_REPO_NAME', snapshot.repository.name);
   setPrefixedEnv(
     env,
     args.prefixes,
     'PR_REPO_OWNER',
-    args.snapshot.repository.owner,
+    snapshot.repository.owner,
   );
-  setPrefixedEnv(
-    env,
-    args.prefixes,
-    'PR_NUMBER',
-    String(args.snapshot.pr.number),
-  );
-  setPrefixedEnv(env, args.prefixes, 'PR_ID', String(args.snapshot.pr.number));
-  setPrefixedEnv(env, args.prefixes, 'PR_URL', args.snapshot.pr.htmlUrl);
+  setPrefixedEnv(env, args.prefixes, 'PR_NUMBER', String(snapshot.pr.number));
+  setPrefixedEnv(env, args.prefixes, 'PR_ID', String(snapshot.pr.number));
+  setPrefixedEnv(env, args.prefixes, 'PR_URL', snapshot.pr.htmlUrl);
   if (args.hook.triggerName === 'pr:queue:entered') {
     setPrefixedEnv(
       env,
       args.prefixes,
       'PR_QUEUE_ENTRY_ID',
-      boundedQueueEntryId(args.snapshot.mergeQueue?.lastEntered?.entryId),
+      boundedQueueEntryId(snapshot.mergeQueue?.lastEntered?.entryId),
     );
     setPrefixedEnv(env, args.prefixes, 'PR_QUEUE_REMOVAL_REASON', '');
   } else if (args.hook.triggerName === 'pr:queue:removed') {
-    const removed = args.snapshot.mergeQueue?.lastRemoved;
+    const removed = snapshot.mergeQueue?.lastRemoved;
     setPrefixedEnv(
       env,
       args.prefixes,
@@ -1071,7 +1064,9 @@ export function createDaemonHookRunsService(
     params: CoreHookRunStartParams,
     context: CanopyHandlerContext,
   ): Promise<CoreHookRunStartResult> {
-    const { target, triggerName } = params;
+    const { target, triggerName, firing } = params;
+    // A firing without a PR (a pre-commit failure) neither reads nor needs one.
+    const needsPullRequest = firing?.pullRequest ?? true;
     try {
       validateId(target.workspaceId, 'projectId');
       validateId(target.worktreeId, 'worktreeId');
@@ -1131,7 +1126,7 @@ export function createDaemonHookRunsService(
     };
 
     let plan: Awaited<ReturnType<typeof resolveRunPlan>>;
-    let snapshotRef: Awaited<ReturnType<typeof readPrSnapshot>>;
+    let snapshotRef: Awaited<ReturnType<typeof readPrSnapshot>> | null = null;
     try {
       plan = await resolveRunPlan(target, triggerName);
       if (runController.signal.aborted) {
@@ -1157,17 +1152,19 @@ export function createDaemonHookRunsService(
         });
       }
 
-      snapshotRef = await readPrSnapshot(
-        target.workspaceId,
-        target.worktreeId,
-        plan.repoStorageKey,
-      );
+      snapshotRef = needsPullRequest
+        ? await readPrSnapshot(
+            target.workspaceId,
+            target.worktreeId,
+            plan.repoStorageKey,
+          )
+        : null;
       if (runController.signal.aborted) {
         resolveExit(cancelledBeforeStart);
         unregister();
         return { runId: null, result: cancelledBeforeStart };
       }
-      if (!snapshotRef.snapshot) {
+      if (needsPullRequest && !snapshotRef?.snapshot) {
         throw new CanopyOperationError({
           kind: 'failed_precondition',
           code: 'core.initiatedWork.hookRun.noActivePr',
@@ -1185,7 +1182,10 @@ export function createDaemonHookRunsService(
     }
 
     const hook = plan.hook;
-    const snapshot = snapshotRef.snapshot;
+    const prSnapshot =
+      snapshotRef?.snapshot != null
+        ? { ...snapshotRef, snapshot: snapshotRef.snapshot }
+        : null;
 
     const targetQueueKey = `${target.workspaceId}\0${target.worktreeId}\0${target.kind}\0${target.kind === 'workspace-repo' ? target.repoId : ''}`;
     const previous = targetQueues.get(targetQueueKey) ?? Promise.resolve();
@@ -1227,20 +1227,23 @@ export function createDaemonHookRunsService(
           projectId: target.workspaceId,
           worktreeId: target.worktreeId,
           hook,
-          invocation: 'manual',
+          invocation: firing?.invocation ?? 'manual',
+          ...(firing ? { operationId: firing.operationId } : {}),
           runId,
         });
 
         let finalResult: CoreHookRunResult = { ...NOOP_SUCCESS };
         try {
-          const copiedSnapshots = await copyInvocationSnapshots({
-            workspaceId: target.workspaceId,
-            worktreeId: target.worktreeId,
-            runId,
-            snapshot,
-            currentSnapshotPath: snapshotRef.currentSnapshotPath,
-            previousSnapshotPath: snapshotRef.previousSnapshotPath,
-          });
+          const copiedSnapshots = prSnapshot
+            ? await copyInvocationSnapshots({
+                workspaceId: target.workspaceId,
+                worktreeId: target.worktreeId,
+                runId,
+                snapshot: prSnapshot.snapshot,
+                currentSnapshotPath: prSnapshot.currentSnapshotPath,
+                previousSnapshotPath: prSnapshot.previousSnapshotPath,
+              })
+            : null;
 
           emitEvent({
             kind: 'started',
@@ -1263,9 +1266,14 @@ export function createDaemonHookRunsService(
               target.worktreeId,
             ),
             hook,
-            snapshot,
-            currentSnapshotPath: copiedSnapshots.currentSnapshotPath,
-            previousSnapshotPath: copiedSnapshots.previousSnapshotPath,
+            ...(prSnapshot && copiedSnapshots
+              ? {
+                  pullRequest: {
+                    snapshot: prSnapshot.snapshot,
+                    ...copiedSnapshots,
+                  },
+                }
+              : {}),
           });
 
           if (runController.signal.aborted) {
@@ -1741,6 +1749,8 @@ export function createCoreInitiatedWorkHookRunModule(
       instructions: CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS,
       streams: CORE_HOOK_RUN_STREAM_DEFINITIONS,
     },
+    // CAN-9909 H1: `hookRun.start` accepts an admitted automatic `firing`.
+    schemaRevisions: CORE_HOOK_RUN_SCHEMA_REVISIONS,
     handlers: {
       queries: {
         'core.initiatedWork.hookRun.list': (params) => service.list(params),

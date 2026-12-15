@@ -84,6 +84,8 @@ jest.mock('../../canopy-runtime/electron-daemon-health', () => {
     noteBackupWarning: () => undefined,
     noteSettingsHeld: () => undefined,
     noteOperationTrackingLost: () => undefined,
+    noteSecurityTools: () => undefined,
+    noteSecurityPolicyLikely: () => undefined,
     beginRecovery: () => undefined,
     recovery: new AbortController().signal,
     getHold: () => 'none',

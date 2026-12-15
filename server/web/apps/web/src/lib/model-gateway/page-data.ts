@@ -3,11 +3,7 @@ import {
   readOrganizationTeamPageData,
   toOrganizationTeamPageDto,
 } from '@/lib/settings/organization-team-page-data';
-import {
-  personalGatewayConfig,
-  personalGatewayKind,
-  personalGatewayUseInCloudChats,
-} from './service';
+import { personalAiGatewayRead } from './service';
 import type { z } from 'zod';
 import type { aiGatewaySettingsRouteSchema } from '@canopy/protocol/model-gateway';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
@@ -20,14 +16,12 @@ export async function readAiGatewayPageData(
   if (route.scope === 'account') {
     await requireGatewaySettings(user.id);
     const scope = await resolvePersonalGatewayScope(user.id);
-    const gateway = personalGatewayConfig(scope.externalId, scope.config);
     return {
       kind: 'account.ai-gateway' as const,
       data: {
         organizationId: scope.externalId,
-        gateway,
-        useInCloudChats: personalGatewayUseInCloudChats(scope.config),
-        gatewayKind: personalGatewayKind(scope.config),
+        // `gateway` is the default; `gateways` lists all of them (CAN-10011).
+        ...personalAiGatewayRead(scope.externalId, scope.config),
       },
     };
   }

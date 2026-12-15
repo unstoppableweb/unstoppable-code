@@ -1,7 +1,7 @@
 import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { DEFAULT_VOICE_DICTATION_ENABLED } from '@canopy/desktop-shared/constants/preferences';
 import type {
+  PreferencesData,
   VoiceIsSupportedResponse,
   VoiceMicrophoneAccess,
 } from '@canopy/desktop-shared/types';
@@ -11,14 +11,20 @@ import {
 } from '@canopy/desktop-shared/platform-capabilities';
 import {
   Button,
+  SettingsRowFailureActions,
+  SettingsRowFailureText,
   StatusLabel,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
 import { MICROPHONE_PRIVACY_SETTINGS_URL } from '@/lib/voice/voice-error';
-import { notifyVoiceDictationEnabledChanged } from '@/lib/voice/voice-dictation-pref';
+import {
+  beginVoiceDictationChange,
+  syncVoiceDictationPreference,
+} from '@/lib/voice/voice-dictation-pref';
 import { localPlatform } from '@/lib/local-platform';
 import { SettingsRow } from './SettingsLayout';
 import { SpeechModelRow } from './SpeechModelSection';
+import { useStoredPreference } from './stored-preference-reads';
 
 const ENABLE_TOGGLE_ID = 'settings-dictation-enabled-toggle';
 const LABEL = 'Dictation';
@@ -107,12 +113,24 @@ export function DictationSettingRows(): JSX.Element | null {
   return <DictationRows systemAccess={isVoiceSystemAccessPlatform(platform)} />;
 }
 
+function selectDictationEnabled(preferences: PreferencesData): boolean {
+  return preferences.voiceDictationEnabled;
+}
+
 function DictationRows({
   systemAccess,
 }: {
   readonly systemAccess: boolean;
 }): JSX.Element {
-  const [enabled, setEnabled] = useState(DEFAULT_VOICE_DICTATION_ENABLED);
+  const {
+    value: enabled,
+    current,
+    save,
+    saving,
+    loadFailure,
+  } = useStoredPreference(selectDictationEnabled, 'settings-dictation-load', {
+    recheckOnSaveFailure: true,
+  });
   const [support, setSupport] = useState<SupportState>({ status: 'checking' });
   const [microphone, setMicrophone] = useState<VoiceMicrophoneAccess | null>(
     null,
@@ -152,15 +170,8 @@ function DictationRows({
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    void window.api.loadPreferences().then((prefs) => {
-      if (!cancelled) setEnabled(prefs.voiceDictationEnabled);
-    });
     void readSupport(false);
     void readMicrophone();
-    return (): void => {
-      cancelled = true;
-    };
   }, [readMicrophone, readSupport]);
 
   // A permission granted in System Settings shows when the person comes back.
@@ -177,11 +188,20 @@ function DictationRows({
     void readMicrophone();
   }, [readMicrophone, readSupport]);
 
-  const handleToggle = useCallback((next: boolean): void => {
-    setEnabled(next);
-    void window.api.savePreferences({ voiceDictationEnabled: next });
-    notifyVoiceDictationEnabledChanged(next);
-  }, []);
+  const handleToggle = useCallback(
+    async (next: boolean): Promise<void> => {
+      const finish = beginVoiceDictationChange();
+      await save(next, { voiceDictationEnabled: next });
+      // After a lost reply the row rechecks storage. Stay off until the
+      // host confirms the outcome of the latest toggle.
+      finish(current() ?? false);
+    },
+    [current, save],
+  );
+
+  useEffect(() => {
+    if (!saving && enabled !== null) syncVoiceDictationPreference(enabled);
+  }, [enabled, saving]);
 
   const handleModelInstalledChange = useCallback((): void => {
     void readSupport(true);
@@ -198,7 +218,9 @@ function DictationRows({
         htmlFor={ENABLE_TOGGLE_ID}
         dataTestId={DICTATION_SETTING_ROW_ID}
         description={
-          problem ? (
+          loadFailure ? (
+            <SettingsRowFailureText failure={loadFailure} />
+          ) : problem ? (
             <StatusLabel tone="attention" data-testid="dictation-readiness">
               {problem.text}
             </StatusLabel>
@@ -208,6 +230,9 @@ function DictationRows({
         }
         control={
           <>
+            {loadFailure ? (
+              <SettingsRowFailureActions failure={loadFailure} />
+            ) : null}
             {problem?.fix ? (
               <Button
                 size="compact"
@@ -221,7 +246,9 @@ function DictationRows({
             ) : null}
             <ToggleSwitch
               id={ENABLE_TOGGLE_ID}
-              checked={enabled}
+              checked={enabled === true}
+              busy={enabled === null && loadFailure === null}
+              disabled={enabled === null}
               label={LABEL}
               onChange={handleToggle}
               dataTestId="dictation-enabled-toggle"

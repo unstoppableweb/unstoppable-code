@@ -107,12 +107,12 @@ import {
   getWorkspaceChatHistoryRootDir,
   getWorkspaceChatHistorySummaryFilePath,
   getWorkspaceChatTabsFilePath,
-  getWorkspaceTrackedPlansFilePath,
   getWorktreeSummaryFilePath,
   getWorkspaceScriptRunDir,
   preferencesReadPaths,
   w5RecordReadPaths,
 } from '../lib/paths';
+import { trackedPlansFileUnder } from '@canopy/core-runtime/node/plans';
 import { worktreeSavedReferences } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { listWorkEntryIds } from '../lib/cowork-work-entries';
@@ -805,6 +805,17 @@ async function includeAppLogs(builder: FeedbackBundleBuilder): Promise<void> {
       ? { scrubOptions: { redactPathUserNames: windowsAccountNames() } }
       : {}),
   });
+  if (platform === 'win32') return;
+  // Background-service start records (CAN-10181): closed launch facts and a
+  // stderr tail already sanitized when written, one JSON record per line.
+  for (const name of ['background-service.log', 'background-service.log.1']) {
+    const path = join(app.getPath('logs'), name);
+    await builder.addFileIfSafe(
+      path,
+      posix.join('system-logs', uiLogDirName, name),
+      { sourceRoot: dirname(path), scrub: 'jsonl-records' },
+    );
+  }
 }
 
 /** The account names a Windows profile path can hold. */
@@ -1843,14 +1854,14 @@ async function includeWorktreeChatDetails(
             ),
             { sourceRoot: dataDir },
           );
+          const trackedPlansFile = trackedPlansFileUnder(
+            dataDir,
+            selection.workspaceId,
+            worktreeId,
+          );
           await builder.addFileIfSafe(
-            getWorkspaceTrackedPlansFilePath(selection.workspaceId, worktreeId),
-            dataRelativeZipPath(
-              getWorkspaceTrackedPlansFilePath(
-                selection.workspaceId,
-                worktreeId,
-              ),
-            ),
+            trackedPlansFile,
+            dataRelativeZipPath(trackedPlansFile),
             { sourceRoot: dataDir },
           );
         }),

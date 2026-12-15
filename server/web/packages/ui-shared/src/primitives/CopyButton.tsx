@@ -133,7 +133,10 @@ function CopyButtonControl({
     (event: MouseEvent<HTMLButtonElement>): void => {
       event.stopPropagation();
       event.preventDefault();
-      void copy(value);
+      // Write through the window the button is in: a button in a pulled-out
+      // window or the desktop overlay layer is in a document other than the
+      // global one, and only the focused document can write the clipboard.
+      void copy(value, event.currentTarget.ownerDocument);
     },
     [copy, value],
   );

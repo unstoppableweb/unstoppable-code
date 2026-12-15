@@ -168,7 +168,7 @@ export function readAutomationKey(key: string): string {
         {
           path: 'key',
           code: 'invalid_value',
-          message: 'Invalid curated automation key',
+          message: 'Invalid curated workflow key',
         },
       ],
     );

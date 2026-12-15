@@ -1,3 +1,5 @@
+import { LiveShareCommentActionsContext } from '@/live-share/live-share-comments';
+import { useOwnerLiveShareComments } from '@/live-share/useOwnerLiveShareComments';
 import {
   Surface,
   ChatEmptyState,
@@ -30,7 +32,11 @@ import type {
   ChatAttachmentPromptContext,
   FileReference,
 } from '@canopy/desktop-shared/types';
-import { useChatStore, type QueuedChatMessage } from '@/stores/chatStore';
+import {
+  useChatStore,
+  type ChatMessage,
+  type QueuedChatMessage,
+} from '@/stores/chatStore';
 import { canRetryChatAntigravityDefault } from '@/stores/chat/context';
 import { hasPendingApprovalForChat } from '@/stores/chat/pending-approvals';
 import { useShallow } from 'zustand/react/shallow';
@@ -223,6 +229,8 @@ function FallbackChatStateNotices({
   );
 }
 
+const NO_MESSAGES: ChatMessage[] = [];
+
 export function ChatContent({
   transcript,
   composerTab,
@@ -309,6 +317,15 @@ export function ChatContent({
         ? { projectId: target.projectId, worktreeId: target.worktreeId }
         : null;
     }),
+  );
+
+  // Messages live share viewers wrote in this chat (CAN-10119): merged for
+  // display only, with the owner's Attach to prompt and Delete.
+  const liveShareComments = useOwnerLiveShareComments(
+    readOnly ? null : recoveryScope,
+    transcript?.id,
+    transcript?.messages ?? NO_MESSAGES,
+    transcript?.transcriptWindow?.before !== undefined,
   );
 
   // The dock's pending approvals pause this chat's running turn timer in the
@@ -723,65 +740,69 @@ export function ChatContent({
                 <LegacyTranscriptSearchContext.Provider
                   value={searchOpen && !canonicalSearchEnabled}
                 >
-                  <ChatMessageList
-                    // Hosts with `hideComposer` draw the composer themselves; only
-                    // a read-only scope has none below the transcript.
-                    composerBelow={!readOnly}
-                    canonicalSearch={canonicalSearchEnabled}
-                    searchSelection={transcriptSearch.selection}
-                    pagingControls={pageControls}
-                    transcriptTurns={transcript.transcriptWindow?.turns}
-                    transcriptMessageOrdinals={
-                      transcript.transcriptWindow?.messageOrdinals
-                    }
-                    onLoadTurn={loadTurn}
-                    turnPageId={turnPageId}
-                    turnLoading={pageLoading}
-                    turnError={pageError}
-                    messages={transcript.messages}
-                    loadedBytesEstimate={estimateTranscriptWindowBytes(
-                      transcript.transcript ?? {
-                        committedByteLength: 0,
-                        committedMessageCount: 0,
-                      },
-                      transcript.messages.length,
-                    )}
-                    pendingTurnTimerId={transcript.pendingTurnTimerId}
-                    startingTurnUserMessageId={
-                      transcript.startingTurnUserMessageId
-                    }
-                    startingTurnPresentationKey={
-                      transcript.startingTurnPresentationKey
-                    }
-                    waitingForApproval={waitingForApproval}
-                    queuedMessages={transcript.queuedMessages}
-                    chatId={transcript.id}
-                    agentUsage={transcript.agentUsage}
-                    turnDiffs={transcript.turnDiffs}
-                    memoryByMessageId={transcript.memoryByMessageId}
-                    onClearQueuedMessage={onClearQueuedMessage}
-                    onForceQueuedMessage={onForceQueuedMessage}
-                    onEditQueuedMessage={onEditQueuedMessage}
-                    pendingQueuedMessageEditId={
-                      transcript.pendingQueuedMessageEditId
-                    }
-                    editingQueuedMessageIndex={
-                      transcript.editingQueuedMessageIndex
-                    }
-                    onResetToPoint={readOnly ? undefined : onResetToPoint}
-                    targetOverride={targetOverride}
-                    hideBranchActions={hideBranchActions}
-                    containerRef={messageContainerRef}
-                    searchActive={searchOpen}
-                    suppressAutoScroll={searchOpen && search.totalCount > 0}
-                    scheduledMessages={scheduledMessages}
-                    onEditScheduledMessage={onEditScheduledMessage}
-                    onClearScheduledMessage={onClearScheduledMessage}
-                    onSendScheduledMessageNow={onSendScheduledMessageNow}
-                    editingScheduledMessageId={editingScheduledMessageId}
-                    runningScheduledMessageIds={runningScheduledMessageIds}
-                    enableForkedFromLink
-                  />
+                  <LiveShareCommentActionsContext.Provider
+                    value={liveShareComments.actions}
+                  >
+                    <ChatMessageList
+                      // Hosts with `hideComposer` draw the composer themselves; only
+                      // a read-only scope has none below the transcript.
+                      composerBelow={!readOnly}
+                      canonicalSearch={canonicalSearchEnabled}
+                      searchSelection={transcriptSearch.selection}
+                      pagingControls={pageControls}
+                      transcriptTurns={transcript.transcriptWindow?.turns}
+                      transcriptMessageOrdinals={
+                        transcript.transcriptWindow?.messageOrdinals
+                      }
+                      onLoadTurn={loadTurn}
+                      turnPageId={turnPageId}
+                      turnLoading={pageLoading}
+                      turnError={pageError}
+                      messages={liveShareComments.messages}
+                      loadedBytesEstimate={estimateTranscriptWindowBytes(
+                        transcript.transcript ?? {
+                          committedByteLength: 0,
+                          committedMessageCount: 0,
+                        },
+                        transcript.messages.length,
+                      )}
+                      pendingTurnTimerId={transcript.pendingTurnTimerId}
+                      startingTurnUserMessageId={
+                        transcript.startingTurnUserMessageId
+                      }
+                      startingTurnPresentationKey={
+                        transcript.startingTurnPresentationKey
+                      }
+                      waitingForApproval={waitingForApproval}
+                      queuedMessages={transcript.queuedMessages}
+                      chatId={transcript.id}
+                      agentUsage={transcript.agentUsage}
+                      turnDiffs={transcript.turnDiffs}
+                      memoryByMessageId={transcript.memoryByMessageId}
+                      onClearQueuedMessage={onClearQueuedMessage}
+                      onForceQueuedMessage={onForceQueuedMessage}
+                      onEditQueuedMessage={onEditQueuedMessage}
+                      pendingQueuedMessageEditId={
+                        transcript.pendingQueuedMessageEditId
+                      }
+                      editingQueuedMessageIndex={
+                        transcript.editingQueuedMessageIndex
+                      }
+                      onResetToPoint={readOnly ? undefined : onResetToPoint}
+                      targetOverride={targetOverride}
+                      hideBranchActions={hideBranchActions}
+                      containerRef={messageContainerRef}
+                      searchActive={searchOpen}
+                      suppressAutoScroll={searchOpen && search.totalCount > 0}
+                      scheduledMessages={scheduledMessages}
+                      onEditScheduledMessage={onEditScheduledMessage}
+                      onClearScheduledMessage={onClearScheduledMessage}
+                      onSendScheduledMessageNow={onSendScheduledMessageNow}
+                      editingScheduledMessageId={editingScheduledMessageId}
+                      runningScheduledMessageIds={runningScheduledMessageIds}
+                      enableForkedFromLink
+                    />
+                  </LiveShareCommentActionsContext.Provider>
                 </LegacyTranscriptSearchContext.Provider>
               </Suspense>
               {scheduledMessageError && (

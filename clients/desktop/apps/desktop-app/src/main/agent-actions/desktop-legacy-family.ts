@@ -30,6 +30,7 @@ import { worktreeChatCoreWrites } from '../canopy-tools/worktree-chat-core-write
 import { isRecord } from '../lib/type-guards';
 import {
   automationWatcherRefusal,
+  worktreeWatcherChatTurn,
   worktreeWatcherDestination,
 } from './desktop-watcher-port';
 
@@ -97,7 +98,7 @@ async function dispatchDesktopLegacyAction(
         text: JSON.stringify(
           {
             ok: false,
-            error: `Inline watcher setup failed, so the automation was not run: ${preArmedRunNowWatchers.error}`,
+            error: `Inline watcher setup failed, so the schedule was not run: ${preArmedRunNowWatchers.error}`,
             ...(preArmedRunNowWatchers.code
               ? { code: preArmedRunNowWatchers.code }
               : {}),
@@ -163,7 +164,7 @@ async function dispatchDesktopLegacyAction(
           context,
         )
       : failedInlineAutomationWatcherSetup(
-          'Automation was created, but its id could not be read for inline watcher setup.',
+          'Schedule was created, but its id could not be read for inline watcher setup.',
         );
     if (automationId && watcherSetup.ok && requestedCreateEnabled) {
       // The agent asked for this create turned on; it was saved off until
@@ -187,7 +188,7 @@ async function dispatchDesktopLegacyAction(
               ok: false,
               error:
                 enableResponse.error ??
-                'Automation watcher was armed, but the automation could not be enabled.',
+                'Schedule watcher was armed, but the schedule could not be enabled.',
               result: response.result,
               inlineWatcherSetup: watcherSetup.json,
             },
@@ -317,6 +318,7 @@ async function setupInlineAutomationWatchers(
       destination,
       {
         toolUseId: context?.toolUseId,
+        armedByAgentTurn: { chatTurn: worktreeWatcherChatTurn(runtime) },
         ...(context?.signal ? { signal: context.signal } : {}),
       },
     );
@@ -335,7 +337,7 @@ async function setupInlineAutomationWatchers(
     return failedInlineAutomationWatcherSetup(
       error instanceof Error
         ? error.message
-        : 'Inline automation watcher setup failed.',
+        : 'Inline schedule watcher setup failed.',
     );
   }
 }

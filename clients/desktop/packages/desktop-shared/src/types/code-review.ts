@@ -107,17 +107,6 @@ export interface CodeReviewUpdatedEvent {
   skippedCommentThreads?: number;
 }
 
-/**
- * Register the real project and worktree a code-review chat scope runs
- * against. The code-review scope uses `projectId = CODE_REVIEW_CHAT_PROJECT_ID`
- * and `worktreeId = buildCodeReviewScopeKey(projectId, worktreeId)`; main
- * builds that key and maps it back to the real ids.
- */
-export interface RegisterCodeReviewRequest {
-  worktreeId: string;
-  projectId: string;
-}
-
 export interface CodeReviewModalOpenRequest extends CodeReviewScopeRequest {
   open: boolean;
   consumerId?: string;
@@ -132,7 +121,6 @@ export interface CodeReviewApi {
   saveComments(
     request: CodeReviewSaveCommentsRequest,
   ): Promise<CodeReviewFile | null>;
-  registerTarget(request: RegisterCodeReviewRequest): Promise<void>;
   setModalOpen(request: CodeReviewModalOpenRequest): Promise<void>;
   onUpdated(callback: (event: CodeReviewUpdatedEvent) => void): () => void;
 }

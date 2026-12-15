@@ -4,6 +4,7 @@ import {
 } from '@canopy/desktop-shared/lib/automations';
 import { isDeepStrictEqual } from 'node:util';
 import { isBotsExperimentEnabled } from '../bots/gate';
+import { startedWorkBotModeOrigins } from '../bots/bot-mode-origins';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 import { filterAutomationTargets } from '@canopy/desktop-shared/lib/workflow-target';
 import { createHash } from 'node:crypto';
@@ -330,16 +331,30 @@ function definitionScope(runtime: AgentResourceActionRuntime): {
   return runtime.definitionScope ?? { workspaceId: runtime.projectId };
 }
 
-function agentAuthorForRuntime(
+function authorChatForRuntime(
   runtime: AgentResourceActionRuntime,
-): PipelineAgentAuthor {
-  return {
-    chat: runtime.authorChat ?? {
+): PipelineAgentAuthor['chat'] {
+  return (
+    runtime.authorChat ?? {
       projectId: runtime.projectId,
       worktreeId: runtime.worktreeId,
       chatId: runtime.chatId,
-    },
+    }
+  );
+}
+
+/**
+ * The author a write records, with the writing turn's Bot mode origins
+ * (CAN-10162 R3 c, g), so runs of what it wrote carry them.
+ */
+async function agentAuthorForRuntime(
+  runtime: AgentResourceActionRuntime,
+): Promise<PipelineAgentAuthor> {
+  const chat = authorChatForRuntime(runtime);
+  return {
+    chat,
     recordedAt: new Date().toISOString(),
+    botModeOrigins: await startedWorkBotModeOrigins(chat),
   };
 }
 
@@ -347,22 +362,25 @@ function agentAuthorForRuntime(
  * The author a schedule write records: the agent's, or none in a turn the
  * person started, with the history naming the chat either way.
  */
-function scheduleWriteAuthor(runtime: AgentResourceActionRuntime): {
+async function scheduleWriteAuthor(
+  runtime: AgentResourceActionRuntime,
+): Promise<{
   agentAuthor: PipelineAgentAuthor | null;
   provenance: WorkflowProvenanceAuthor;
-} {
-  const author = agentAuthorForRuntime(runtime);
+}> {
   return {
-    agentAuthor: runtime.personTurn ? null : author,
-    provenance: workflowAuthorForAgentChat(author.chat),
+    agentAuthor: runtime.personTurn
+      ? null
+      : await agentAuthorForRuntime(runtime),
+    provenance: workflowAuthorForAgentChat(authorChatForRuntime(runtime)),
   };
 }
 
-function agentPipelineMarker(
+async function agentPipelineMarker(
   runtime: AgentResourceActionRuntime,
   owner?: string,
-): RequiredUserPipelineMarker {
-  const author = agentAuthorForRuntime(runtime);
+): Promise<RequiredUserPipelineMarker> {
+  const author = await agentAuthorForRuntime(runtime);
   return {
     author,
     owner,
@@ -1613,7 +1631,7 @@ async function pipelineAction(
           const saved = await saveUserPipeline(
             saveData,
             PIPELINE_DEFINITION_AGENT_CALLER,
-            agentPipelineMarker(runtime, owner.owner),
+            await agentPipelineMarker(runtime, owner.owner),
           );
           if (!saved.success || !saved.data) {
             const message = saved.error ?? 'Failed to create pipeline.';
@@ -1671,7 +1689,7 @@ async function pipelineAction(
               expectedRevision: current.info.revision ?? 0,
             },
             PIPELINE_DEFINITION_AGENT_CALLER,
-            agentPipelineMarker(runtime),
+            await agentPipelineMarker(runtime),
           );
           if (!saved.success || !saved.data) {
             const message = saved.error ?? 'Failed to update pipeline.';
@@ -1756,7 +1774,7 @@ async function pipelineAction(
           // provenance. A project file found from this runtime's directory is
           // saved through core from the content read here, as core reads
           // project definitions by worktree scope.
-          const marker = agentPipelineMarker(runtime, owner.owner);
+          const marker = await agentPipelineMarker(runtime, owner.owner);
           const saved =
             current.info.source === 'project'
               ? await saveAgentProjectCopy(
@@ -1906,7 +1924,7 @@ async function pipelineAction(
               ...(hasAffectedAutomations
                 ? {
                     message:
-                      'People using this pipeline in their automations will need to approve your changes before they run again.',
+                      'People using this pipeline in their schedules will need to approve your changes before they run again.',
                   }
                 : {}),
             }),
@@ -2007,7 +2025,7 @@ function hasAutomationTerminalInterfaceMode(
 function automationInterfaceModeFailure(): AppAdvisorActionResponse {
   return failure(
     'validation_failed',
-    'Claude terminal chat mode cannot be configured for automations while it is unavailable.',
+    'Claude terminal chat mode cannot be configured for schedules while it is unavailable.',
   );
 }
 
@@ -2031,7 +2049,7 @@ function hiddenAutomationNotFound(id: string): AppAdvisorActionResponse {
 }
 
 const AUTOMATION_OWNER_UNKNOWN_MESSAGE =
-  'The project owner could not be confirmed, so automation access is unavailable for agents in this project.';
+  'The project owner could not be confirmed, so schedule access is unavailable for agents in this project.';
 
 function automationOwnerUnavailable(): AppAdvisorActionResponse {
   return failure('owner_context_unavailable', AUTOMATION_OWNER_UNKNOWN_MESSAGE);
@@ -2649,7 +2667,7 @@ async function automationAction(
         createInput,
         {
           authorize,
-          ...scheduleWriteAuthor(runtime),
+          ...(await scheduleWriteAuthor(runtime)),
           ...(owner === undefined ? {} : { owner }),
           botScheduleLimit: true,
         },
@@ -2733,7 +2751,7 @@ async function automationAction(
         {
           authorize,
           ...(callerContext ? { callerContext } : {}),
-          ...scheduleWriteAuthor(runtime),
+          ...(await scheduleWriteAuthor(runtime)),
           botScheduleLimit: true,
           // Converting back writes an Orchestrator prompt natively, which
           // needs the caller's Orchestrator access, as a native create does.
@@ -2780,9 +2798,7 @@ async function automationAction(
         authorize,
         callerContext,
         {
-          provenance: workflowAuthorForAgentChat(
-            agentAuthorForRuntime(runtime).chat,
-          ),
+          provenance: workflowAuthorForAgentChat(authorChatForRuntime(runtime)),
         },
       );
       if (guardRefusal) return guardRefusal;
@@ -2820,7 +2836,7 @@ async function automationAction(
         deleteRequest,
         authorize,
         callerContext,
-        workflowAuthorForAgentChat(agentAuthorForRuntime(runtime).chat),
+        workflowAuthorForAgentChat(authorChatForRuntime(runtime)),
       );
       if (guardRefusal) return guardRefusal;
       return respondMutation(action.type, response, false);
@@ -2850,7 +2866,13 @@ async function automationAction(
         runRequest,
         authorize,
         callerContext,
-        { agent: true },
+        // The calling turn's Bots join this run only (CAN-10162 R4).
+        {
+          agent: true,
+          botModeOrigins: await startedWorkBotModeOrigins(
+            authorChatForRuntime(runtime),
+          ),
+        },
       );
       if (guardRefusal) return guardRefusal;
       if (!response.ok && response.error === 'Activity not found.') {

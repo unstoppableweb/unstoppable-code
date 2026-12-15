@@ -57,6 +57,12 @@ export interface FormFieldProps {
    * field (docs/design/forms.md).
    */
   readonly error?: ReactNode;
+  /**
+   * Announce the error when it appears (`role="alert"` on `FieldError`). Set
+   * it when the message arrives after an action (a submit, a failed save, a
+   * stale value) rather than as the person types.
+   */
+  readonly announce?: boolean;
   /** The error's id; `${id}-error` by default. */
   readonly errorId?: string;
   /** Margin-free action aligned with the control row, independent of errors. */
@@ -110,6 +116,7 @@ export function FormField({
   labelId,
   description,
   error,
+  announce = false,
   errorId: errorIdProp,
   trailingAction,
   dataTestId,
@@ -142,6 +149,7 @@ export function FormField({
   const errorContent = showError ? (
     <FieldError
       id={errorId}
+      announce={announce}
       data-testid={dataTestId ? `${dataTestId}-error` : undefined}
     >
       {error}

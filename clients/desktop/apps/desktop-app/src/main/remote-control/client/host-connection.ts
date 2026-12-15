@@ -37,6 +37,7 @@ import {
   REMOTE_PROTOCOL_MISMATCH_CODE,
   REMOTE_EVENTS,
   REMOTE_METHODS,
+  requestsCodexPersistentEffort,
   REMOTE_TRANSPORT_RESUME_VERSION,
   REMOTE_TUNNEL_VERSION,
   SessionEndedParamsSchema,
@@ -454,6 +455,12 @@ export class RemoteHostConnection {
 
   /** Sends on the session open now, in this turn; dropped without one. */
   postOnOpenSession(channel: string, args: unknown[]): void {
+    if (
+      this.helloValue?.features?.codexPersistentEffort !== true &&
+      requestsCodexPersistentEffort(channel, args[0])
+    )
+      return;
+
     const rpc = this.rpc;
     if (rpc && !rpc.isClosed)
       rpc.notify(REMOTE_EVENTS.ipcSend, { channel, args });
@@ -468,6 +475,11 @@ export class RemoteHostConnection {
     surface: RemoteSurface,
     timeoutMs: number | null = null,
   ): Promise<unknown> {
+    if (
+      this.helloValue?.features?.codexPersistentEffort !== true &&
+      requestsCodexPersistentEffort(channel, args[0])
+    )
+      throw new Error('Update the paired computer to use Persistent effort.');
     // A host released before CAN-7788 refuses MCP sign-ins from here.
     if (
       channel === MCP_SERVER_CHANNELS.START_OAUTH_LOGIN &&
@@ -834,6 +846,7 @@ export class RemoteHostConnection {
         version: this.options.version,
         ...(controller ? { controller } : {}),
         exactWorktreeBaseBranch: true,
+        codexPersistentEffort: true,
         // Its core calls beyond updates carry an expiry (CAN-4182).
         expiries: true,
         transport: { resume: REMOTE_TRANSPORT_RESUME_VERSION },

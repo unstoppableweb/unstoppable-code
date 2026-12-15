@@ -87,3 +87,7 @@ export {
   type CoreObservabilityHandlers,
   type ObservabilityReadModel,
 } from './handlers';
+export {
+  contentFreeSessionDiagnostic,
+  contentFreeSessionDiagnosticLine,
+} from './session-diagnostic-projection';

@@ -280,6 +280,10 @@ export function isPersistedChatBlock(
         (value.receiverAgents === undefined ||
           isRecordOf(value.receiverAgents, isCodexReceiverAgent))
       );
+    // Display-only (CAN-10119): a live share viewer's message is merged into
+    // the display list from the comment store and must never be stored.
+    case 'live_share_comment':
+      return false;
     default:
       return false;
   }

@@ -13,7 +13,7 @@ import {
   TabBar,
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { BOTS_COPY } from '../bots/bots-copy';
+import { BOT_TRIGGERS_COPY, BOTS_COPY } from '../bots/bots-copy';
 import {
   SLACK_INTEREST_COPY,
   SlackInterestTermsPanel,
@@ -24,6 +24,7 @@ export type OrchestratorSettingsTab =
   | 'defaults'
   | 'instructions'
   | 'slack'
+  | 'triggers'
   | 'advanced';
 type SettingsTab = OrchestratorSettingsTab;
 
@@ -45,6 +46,8 @@ export interface OrchestratorSettingsModalProps {
   readonly defaultsLabel?: string;
   /** An action above the instructions editor ("Insert orchestration guidance"). */
   readonly instructionsAction?: ReactNode;
+  /** A custom Bot's Triggers tab (CAN-10216); absent, no Triggers tab. */
+  readonly triggers?: ReactNode;
   /** More under Advanced, after retention (a custom Bot's Delete). */
   readonly advancedExtra?: ReactNode;
   /**
@@ -87,6 +90,7 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: 'defaults', label: 'Defaults' },
   { id: 'instructions', label: 'Instructions' },
   { id: 'slack', label: SLACK_INTEREST_COPY.tab },
+  { id: 'triggers', label: BOT_TRIGGERS_COPY.tab },
   { id: 'advanced', label: 'Advanced' },
 ];
 const DEFAULT_DAYS = 7;
@@ -99,6 +103,7 @@ export function OrchestratorSettingsModal({
   sections,
   defaultsLabel,
   instructionsAction,
+  triggers,
   advancedExtra,
   slackAgent,
   testIdPrefix: prefix,
@@ -140,6 +145,7 @@ export function OrchestratorSettingsModal({
   const tabs = TABS.filter(
     (tab) =>
       (sections === undefined || sections.includes(tab.id)) &&
+      (tab.id !== 'triggers' || triggers !== undefined) &&
       (tab.id !== 'slack' ||
         (slack.view.status !== 'hidden' &&
           (slack.view.status !== 'notListening' || connectionSlot !== null))),
@@ -233,6 +239,7 @@ export function OrchestratorSettingsModal({
             testIdPrefix={prefix}
           />
         ) : null}
+        {contentReady && activeTab === 'triggers' ? triggers : null}
         {contentReady && activeTab === 'advanced' ? (
           <Stack gap="group">
             <OrchestratorRetentionCard

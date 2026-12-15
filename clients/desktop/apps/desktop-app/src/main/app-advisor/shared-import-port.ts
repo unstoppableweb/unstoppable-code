@@ -6,8 +6,8 @@ import { installSkillsThroughCore } from '../canopy-runtime/skill-catalog-dispat
 import {
   addMarketplaceForCaller,
   recordMarketplaceShare,
-  installBuiltInPluginForCaller,
-  installPluginForCaller,
+  installBuiltInPluginForImport,
+  installPluginForImport,
   installSharedPluginForCaller,
   readSharedPluginPin,
   refreshMarketplacesForCaller,
@@ -80,7 +80,7 @@ export function mainSharedImportPort(options: {
               sourceUrl,
               remote: options.remote,
             }),
-      installBuiltInPlugin: (request) => installBuiltInPluginForCaller(request),
+      installBuiltInPlugin: (request) => installBuiltInPluginForImport(request),
     },
     receiptsEnforced: () => organizationProjectsAvailable(),
   };
@@ -99,7 +99,7 @@ async function installOrganizationPlugin(
     sourceUrl: string;
     remote: boolean;
   },
-): ReturnType<typeof installPluginForCaller> {
+): ReturnType<typeof installPluginForImport> {
   let revision: string | undefined;
   try {
     ({ revision } = readSharedPluginPin(fromShare));
@@ -110,7 +110,7 @@ async function installOrganizationPlugin(
     return revision === undefined
       ? { success: true }
       : { success: false, error: SHARED_PLUGIN_PIN_UNAVAILABLE };
-  const result = await installPluginForCaller({
+  const result = await installPluginForImport({
     ...target,
     ...(revision === undefined ? {} : { revision }),
   });

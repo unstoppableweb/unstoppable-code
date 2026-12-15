@@ -1,3 +1,9 @@
+import { assertPersistentPromptDispatch } from '../model-routing/codex-persistent-prompt';
+import {
+  carriesLiveShareQuote,
+  resolveLiveShareQuoteContext,
+} from '../live-share/quote-attachment';
+import { LEGACY_PERSISTENT_EFFORT_REFUSAL } from '../remote-control/host/persistent-effort-compatibility';
 import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { turnAccountResolution } from '@canopy/core-runtime/node/agent/session';
@@ -1092,6 +1098,8 @@ export interface DispatchWorktreeChatTurnOptions<
   turnDispatchTiming?: TurnDispatchTiming;
   /** Run with the live session's settings (Run now, generated deliveries). */
   useLiveSessionSettings?: true;
+  legacyCodexEffort?: true;
+  turnOverride?: ChatSendMessageRequest['turnOverride'];
   /** Trusted quota continuation: refuse any other billing connection. */
   requiredAccountProxyConnectionId?: string;
   countsTowardSkillUsage?: boolean;
@@ -1743,7 +1751,10 @@ export async function prepareWorktreeTurnSession<
     );
   }
   await preparationOptions.beforeSessionConfiguration?.();
-  const normalizedModelConfig = normalizeAgentModelConfig(options.modelConfig);
+  const normalizedModelConfig = normalizeAgentModelConfig(
+    options.modelConfig,
+    'chat',
+  );
   let repoRulesBlockPromise: Promise<string> | undefined;
   const resolveSessionConfiguration = async (
     advertised: boolean,
@@ -1888,6 +1899,20 @@ export async function prepareWorktreeTurnSession<
     const effectiveModelConfig = options.quickTurn
       ? quickTurnModelConfig(chatModelConfig, effectiveExecutionHarness)
       : chatModelConfig;
+    if (
+      options.legacyCodexEffort &&
+      chatModelConfig.thinkingLevel === 'persistent'
+    )
+      throw new Error(LEGACY_PERSISTENT_EFFORT_REFUSAL);
+    if (
+      chatModelConfig.thinkingLevel === 'persistent' &&
+      (options.modelSelectionMode === 'auto' ||
+        !options.model ||
+        options.model !== selectedModel ||
+        effectiveExecutionHarness !== 'codex')
+    ) {
+      throw new Error('Choose a specific Codex model to use Persistent.');
+    }
     const liveModelConfig = chatModelConfig;
     // A live-settings turn keeps the live session's instructions while its
     // native background work runs: an app-side change (such as a code graph
@@ -2122,6 +2147,8 @@ export function worktreeTurnLaunchPrompt(
 ): string | null {
   return options.hiddenDeferredContinuation ||
     options.hiddenContext !== undefined ||
+    // An attached live share message is resolved host-side (CAN-10119).
+    carriesLiveShareQuote(options.text) ||
     (options.pendingSystemInstructions?.length ?? 0) > 0 ||
     (options.attachmentPaths?.length ?? 0) > 0 ||
     (options.fileReferences?.length ?? 0) > 0 ||
@@ -4008,12 +4035,19 @@ async function dispatchHeldWorktreeChatTurn<
       model: options.model,
     });
     if (preparation.cancelled) return;
+    // CAN-10119: the live share message the person attached, resolved from
+    // core by the marker's comment id and wrapped as untrusted data there.
+    const liveShareQuote = options.hiddenDeferredContinuation
+      ? null
+      : await resolveLiveShareQuoteContext(options);
+    if (preparation.cancelled) return;
     const submittedText = composeSubmittedText(
       instructedSubmittedText,
       joinHiddenBlocks(
         providerSwitchSeed?.text,
         migrationNotice?.text,
         options.hiddenContext?.text,
+        liveShareQuote?.text,
       ),
       joinHiddenBlocks(memory?.renderedBlock, localMemory.value?.renderedBlock),
     );
@@ -4030,6 +4064,12 @@ async function dispatchHeldWorktreeChatTurn<
     const assertAuthorityCurrent = (): void => {
       if (options.authorization) assertCurrentDispatch(options.authorization);
       assertChatPairingAuthorized(pairingGuard);
+      assertPersistentPromptDispatch(
+        options,
+        runtimeModel,
+        effectiveExecutionHarness,
+        effectiveModelConfig.thinkingLevel,
+      );
     };
     // A refusal before handoff drops this attempt's prepared destination.
     // The discard matches owner and epoch, so another attempt's pending
@@ -4368,6 +4408,9 @@ async function dispatchHeldWorktreeChatTurn<
       turnDispatchTiming.measureSync('enqueue', () =>
         turnRun.executeSync(() =>
           session.sendMessage(submittedText, {
+            ...(effectiveExecutionHarness === 'codex'
+              ? { codexThinkingLevel: effectiveModelConfig.thinkingLevel }
+              : {}),
             userInitiatedTurn:
               isDirectChatTurn(
                 options,

@@ -23,6 +23,7 @@ import {
 } from '../../storage/chat-delta-journal/reader';
 import { ChatDeltaJournalIntegrityError } from '../../storage/chat-delta-journal/format';
 import { ChatStorageIndexRevisionMismatchError } from '../../storage/chat-storage-indexes';
+import { ChatTurnLaunchAttemptsView } from '../../storage/chat-turn-launch-attempts';
 import {
   DELEGATION_COMPATIBILITY_NOTICES,
   DELEGATION_COMPATIBILITY_PAGE_LIMITS,
@@ -142,6 +143,7 @@ import {
   sameToolOutputReference,
   type CapturedTranscriptPreview,
   type TranscriptFieldMode,
+  deepFreeze,
 } from '../../storage/chat-transcript-log';
 import {
   ChatTranscriptArtifacts,
@@ -1492,28 +1494,40 @@ export class ChatTranscriptNotLoadedError extends Error {
   }
 }
 
+/**
+ * The prototype of a tab whose transcript a read did not select: its
+ * `messages` throws. Inherited, not defined on each tab: an own accessor put
+ * every tab of every view into V8's dictionary mode, about 1.7 KB per tab
+ * (CAN-10236). Spreads, JSON and structured clones still omit `messages`.
+ */
+class UnloadedTranscriptTab {
+  declare public readonly id: string;
+  public get messages(): never {
+    throw new ChatTranscriptNotLoadedError(this.id);
+  }
+}
+
+function withUnloadedTranscript<T extends { id: string }>(
+  tab: T,
+): T & UnloadedTranscriptTab {
+  Object.setPrototypeOf(tab, UnloadedTranscriptTab.prototype);
+  if (tab instanceof UnloadedTranscriptTab) return tab;
+  throw new Error('Chat tab prototype was not replaced');
+}
+
 function metadataTab(
   entry: ChatIndexEntry,
   guarded: boolean,
 ): PersistedChatTab {
   const { transcript, ...metadata } = entry;
-  const tab: PersistedChatTab = normalizeLegacyPersistedChatTab({
-    ...metadata,
-    messages: [],
-  });
-  Object.defineProperty(
-    tab,
-    'messages',
-    guarded
-      ? {
-          enumerable: false,
-          configurable: true,
-          get: (): never => {
-            throw new ChatTranscriptNotLoadedError(entry.id);
-          },
-        }
-      : { enumerable: true, configurable: true, writable: true, value: [] },
-  );
+  let tab: PersistedChatTab;
+  if (guarded) {
+    const unloaded = withUnloadedTranscript({ ...metadata });
+    const normalized = normalizeLegacyPersistedChatTab(unloaded);
+    // A legacy tab is normalized into a plain copy, without the prototype.
+    tab =
+      normalized === unloaded ? unloaded : withUnloadedTranscript(normalized);
+  } else tab = normalizeLegacyPersistedChatTab({ ...metadata, messages: [] });
   // Internal readers can inspect counts without loading the body. Transport
   // snapshots attach this explicitly rather than serializing a guarded tab.
   Object.defineProperty(tab, 'transcript', {
@@ -1523,23 +1537,28 @@ function metadataTab(
   return tab;
 }
 
+/**
+ * Tabs whose chat `guarded` names get the unloaded-transcript guard. The
+ * others are plain objects with an own `messages`, which a read that selects
+ * them fills in place, so selected tabs keep their key order and prototype.
+ */
 function metadataState(
   indexes: ChatStorageIndexes,
-  guarded: boolean,
+  guarded: (chatId: string) => boolean,
 ): CanonicalChatState {
   const { tabs, runtimeByChatId, ...live } = indexes.live;
   return {
     tabsFile: {
       ...live,
       version: 1,
-      tabs: tabs.map((tab) => metadataTab(tab, guarded)),
+      tabs: tabs.map((tab) => metadataTab(tab, guarded(tab.id))),
     },
     archivesFile: {
       version: 1,
       revision: indexes.archive.revision,
       archived: indexes.archive.archived.map((entry) => ({
         ...entry,
-        tab: metadataTab(entry.tab, guarded),
+        tab: metadataTab(entry.tab, guarded(entry.tab.id)),
       })),
     },
     runtimeByChatId,
@@ -1547,12 +1566,17 @@ function metadataState(
 }
 
 /**
- * A view's private copy of `indexes`, except each tab's turn history: those
- * fields hold megabytes in long chats and every writer replaces them through
- * a spread, never edits them, so views share them with the committed indexes.
+ * A view's private copy of `indexes` for the chats it selects. Every writer
+ * replaces an entry or runtime through a spread and the reducer never edits
+ * one, so views share the rest with the committed indexes: a scope holds
+ * hundreds of chats, and a copy of all of them per read or commit filled main's
+ * heap whenever callers kept results (CAN-10236). Selected chats are copied
+ * except their turn history, which holds megabytes in long chats and is
+ * replaced the same way. The recovery index is shared; views never expose it.
  */
-function cloneSharingTurnHistory(
+function cloneSelectedEntries(
   indexes: ChatStorageIndexes,
+  selected: ReadonlySet<string>,
 ): ChatStorageIndexes {
   const withoutHistory = ({
     turnDiffs: _turnDiffs,
@@ -1576,34 +1600,40 @@ function cloneSharingTurnHistory(
       ? {}
       : { agentArtifactCarryByTurn }),
   });
-  const copy = structuredClone({
-    ...indexes,
-    live: { ...indexes.live, tabs: indexes.live.tabs.map(withoutHistory) },
-    archive: {
-      ...indexes.archive,
-      archived: indexes.archive.archived.map((entry) => ({
-        ...entry,
-        tab: withoutHistory(entry.tab),
-      })),
-    },
-  });
+  const entry = (tab: ChatIndexEntry): ChatIndexEntry =>
+    selected.has(tab.id)
+      ? withHistory(structuredClone(withoutHistory(tab)), tab)
+      : tab;
+  const { tabs, runtimeByChatId, ...live } = indexes.live;
+  const { archived, ...archive } = indexes.archive;
+  // Tests hold the sharing rule: a reader or writer that edits a shared value
+  // in place throws in the goldens instead of changing committed state.
+  if (process.env.NODE_ENV === 'test') {
+    for (const tab of tabs) if (!selected.has(tab.id)) deepFreeze(tab);
+    for (const archivedEntry of archived)
+      if (!selected.has(archivedEntry.tab.id)) deepFreeze(archivedEntry);
+    for (const [chatId, runtime] of Object.entries(runtimeByChatId))
+      if (!selected.has(chatId)) deepFreeze(runtime);
+  }
   return {
-    ...copy,
+    recovery: indexes.recovery,
     live: {
-      ...copy.live,
-      tabs: copy.live.tabs.map((tab, index) =>
-        withHistory(tab, indexes.live.tabs[index] ?? tab),
+      ...structuredClone(live),
+      tabs: tabs.map(entry),
+      runtimeByChatId: Object.fromEntries(
+        Object.entries(runtimeByChatId).map(([chatId, runtime]) => [
+          chatId,
+          selected.has(chatId) ? structuredClone(runtime) : runtime,
+        ]),
       ),
     },
     archive: {
-      ...copy.archive,
-      archived: copy.archive.archived.map((entry, index) => ({
-        ...entry,
-        tab: withHistory(
-          entry.tab,
-          indexes.archive.archived[index]?.tab ?? entry.tab,
-        ),
-      })),
+      ...structuredClone(archive),
+      archived: archived.map(({ tab, ...rest }) =>
+        selected.has(tab.id)
+          ? { ...structuredClone(rest), tab: entry(tab) }
+          : { ...rest, tab },
+      ),
     },
   };
 }
@@ -5998,8 +6028,11 @@ export class ChatStateV2Backend {
     const transcriptsOf =
       readFrom ?? ((): ChatTranscriptLog => this.storage.transcripts);
     recordChatStorageIndexClone();
-    const state = metadataState(cloneSharingTurnHistory(indexes), true);
     const selected = new Set(selection.chatIds ?? []);
+    const state = metadataState(
+      cloneSelectedEntries(indexes, selected),
+      (chatId) => !selected.has(chatId),
+    );
     for (const tab of [
       ...state.tabsFile.tabs,
       ...state.archivesFile.archived.map((entry) => entry.tab),
@@ -6244,9 +6277,14 @@ export class ChatStateV2Backend {
         ].map((tab) => tab.id),
       );
       let mutations: ChatCoreMutation[];
+      const launchAttempts = new ChatTurnLaunchAttemptsView(
+        current.recovery.turnLaunchAttempts,
+        baseRevision + 1,
+      );
       try {
         mutations = await build(view, baseRevision, {
           activeTabRevision: current.recovery.activeTabRevision ?? 0,
+          turnLaunchAttempts: launchAttempts,
           getRemoteControlSendReceipt: (userMessageId) =>
             current.recovery.receipts.find(
               (receipt) => receipt.portalSend?.userMessageId === userMessageId,
@@ -6290,7 +6328,8 @@ export class ChatStateV2Backend {
         await created.discard();
         throw error;
       }
-      if (!mutations.length) {
+      // A launch attempt transition commits on its own (CAN-9909 8-C D2).
+      if (!mutations.length && !launchAttempts.dirty) {
         await created.discard();
         return unapplied();
       }
@@ -6593,7 +6632,7 @@ export class ChatStateV2Backend {
           }
         }
         const nextState = reduceChatState(
-          metadataState(current, false),
+          metadataState(current, () => false),
           metadataMutations,
         );
         const inputLedgerTextChanges: InputLedgerTextChange[] = [];
@@ -6700,6 +6739,8 @@ export class ChatStateV2Backend {
           ? { ...options.commandResult, revision }
           : undefined;
         commandResult = receipt;
+        if (launchAttempts.dirty)
+          indexes.recovery.turnLaunchAttempts = launchAttempts.toLedger();
         if (receipt)
           indexes.recovery.receipts = [
             ...indexes.recovery.receipts.filter(

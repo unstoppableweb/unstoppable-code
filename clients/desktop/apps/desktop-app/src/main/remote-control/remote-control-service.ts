@@ -255,7 +255,8 @@ export interface RemoteControlServiceDeps {
     readonly refresh: () => void;
   };
   /**
-   * A chat's Bot for a phone's `chat:get-state`, from the Bots registry as
+   * A chat's Bot for a phone's `chat:get-state`, and the Orchestrator's
+   * avatar for its hello (CAN-10020), from the Bots registry as
    * `orchestratorName.refresh` last loaded it. Absent, phones get no Bot
    * identity and fall back to their own marks.
    */
@@ -338,6 +339,7 @@ export interface RemoteControlServiceDeps {
     fullControl: boolean,
     /** The controller's kind: a browser's voice calls open quietly. */
     controllerKind: DeviceKind,
+    supportsCodexPersistentEffort: boolean,
   ) => Promise<HostBridge>;
   /**
    * Releases the queued-message edit holds a closed session took
@@ -2435,7 +2437,8 @@ export class RemoteControlService {
               this.webPreviewBudget(attributedDeviceId).limits.maxStreams,
           }
         : {};
-    // Before the phone's hello, which names its Orchestrator (CAN-10102).
+    // Before the phone's hello, which names its Orchestrator and carries its
+    // avatar (CAN-10102, CAN-10020).
     if (grant.kind === 'mobile') this.deps.orchestratorName?.refresh();
     // Every window of the session takes and releases edit holds as one owner.
     const holdOwner = `remote-session:${randomUUID()}`;
@@ -2459,6 +2462,7 @@ export class RemoteControlService {
             grant.rootDeviceId === null &&
             !hostSession.isOneWindow,
           grant.kind,
+          hostSession.supportsCodexPersistentEffort,
         ),
       onAppAdvisorWindowState: (state): void => appAdvisor?.applyState(state),
       mainWindowPushes: this.deps.mainWindowPushes,

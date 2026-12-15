@@ -847,21 +847,6 @@ export async function forceDeviceMcpRemoval(
   }
 }
 
-/**
- * A device server as stored, secret values included, read inside its
- * mutation lease; for copying it to the cloud account in main (CAN-6176
- * PR 4a). Never sent to a renderer.
- */
-export async function readMcpServerForCloudCopy(
-  serverId: string,
-): Promise<McpServerData | null> {
-  if (!SAFE_ID_RE.test(serverId)) return null;
-  return configRepository.withServerMutation(serverId, async () => {
-    const current = await configRepository.readServerForMutation(serverId);
-    return current?.server ?? null;
-  });
-}
-
 /** Serialized device deletion; cloud connections retain their own credentials. */
 export async function deleteMcpServer(id: string): Promise<void> {
   if (!id || !SAFE_ID_RE.test(id)) throw new Error('Invalid MCP server id.');

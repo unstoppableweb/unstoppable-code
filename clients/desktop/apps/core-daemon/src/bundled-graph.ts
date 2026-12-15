@@ -1,3 +1,4 @@
+import { CANOPY_DAEMON_OWNER_PRINCIPAL_ID } from '@canopy/protocol/canopy-core';
 import { canopyPermissionDeniedError } from '@canopy/core-runtime';
 import type { AgentSessionEventHub } from '@canopy/core-runtime/node/agent/session-events';
 import { WORKER_GIT_FACT_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
@@ -199,7 +200,7 @@ export const DAEMON_REPLAYED_KEYED_INSTRUCTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /** The caller principal id only a proven owner connection gets (CAN-5771). */
-export const DAEMON_OWNER_PRINCIPAL_ID = 'desktop-owner';
+export const DAEMON_OWNER_PRINCIPAL_ID = CANOPY_DAEMON_OWNER_PRINCIPAL_ID;
 
 /**
  * The dispatch tag bounds of the daemon's worker receipts: every tag principal
@@ -560,6 +561,7 @@ export function daemonWorkerCaller(
     readonly delegationSubagentControl?: boolean;
     readonly antigravityRuntime?: boolean;
     readonly agentProviders?: boolean;
+    readonly agentHelpers?: boolean;
   } = {},
 ): CanopyCallerDescriptor {
   return {
@@ -601,6 +603,10 @@ export function daemonWorkerCaller(
       // CAN-9909: and worker-plane provider platform support.
       ...(options.antigravityRuntime ? [ANTIGRAVITY_RUNTIME_GRANT] : []),
       ...(options.agentProviders ? [WORKER_AGENT_GRANTS.read] : []),
+      // CAN-9909 H: and the owner's agent host requests and portable helper
+      // requests, where the helper host is composed. The core admits only
+      // callers that hold worker.agent.host (the owner) before forwarding.
+      ...(options.agentHelpers ? [WORKER_AGENT_GRANTS.host] : []),
     ],
   };
 }
@@ -686,6 +692,11 @@ interface DaemonCoreOptions {
    * reads through this daemon's own filesystem scope readers.
    */
   readonly liveShareHost?: RuntimeModule;
+  /**
+   * `core.liveShareComment.*` (CAN-10119): live share viewers' comments,
+   * admitted with the host's grant list.
+   */
+  readonly liveShareComment?: RuntimeModule;
   /** CAN-9905: the one writer of external memory imports. */
   readonly memoryImport?: RuntimeModule;
   /** Read-only `core.config.*` queries over the data root (CAN-3166). */
@@ -719,6 +730,8 @@ interface DaemonCoreOptions {
   readonly featureFlags?: RuntimeModule;
   /** `core.featureFlag.labs.*`, Labs experiments over that evaluator (CAN-9905). */
   readonly labsExperiments?: RuntimeModule;
+  /** CAN-9905: space notification policy + served campaign config. */
+  readonly notifications?: RuntimeModule;
   /**
    * `core.bots.share.*` Share, Publish update, Stop sharing and a delete's
    * share steps (CAN-9910): only where the daemon's Cloud-account authority
@@ -735,6 +748,10 @@ interface DaemonCoreOptions {
    * reader (CAN-9912): the daemon is the workspace_repo_rules writer.
    */
   readonly workspaceRepoRules?: RuntimeModule;
+  /** `core.workspace.externalProviderPresence.get` (CAN-9912 L6). */
+  readonly externalProviderPresence?: RuntimeModule;
+  /** `core.workspace.cowork.folder.check` (CAN-9912 L6). */
+  readonly coworkFolderCheck?: RuntimeModule;
   /**
    * `core.initiatedWork.source.get` over the data root (CAN-9076), bundled or
    * split; binding an organization's hooks stays with Electron main.
@@ -757,8 +774,6 @@ interface DaemonCoreOptions {
   readonly annotationWrites?: RuntimeModule;
   /** Pipeline package installs/readiness reads and dismissals store (CAN-9910 S6). */
   readonly pipelinePackages?: RuntimeModule;
-  /** Automation run archive reads (CAN-9910 S8). */
-  readonly automationRuns?: RuntimeModule;
   /**
    * `core.archive.container.list` over the data root (CAN-4098), bundled or
    * split; Electron main keeps every archive write.
@@ -771,17 +786,29 @@ interface DaemonCoreOptions {
   readonly archiveExecutionReads?: RuntimeModule;
   /** The plugin cache's source list, read-only (CAN-9057); the writes stay with Electron main. */
   readonly catalogSourceList?: RuntimeModule;
+  /** Project workflow discovery and its share-link catalog (CAN-9910 S1). */
+  readonly pipelineProjects?: RuntimeModule;
+  /** The skill list, read-only, for the launching desktop's peer (CAN-4483). */
+  readonly skillCatalogList?: RuntimeModule;
   /** Local MCP server lifecycle & probes (CAN-3166 S11a). */
   readonly mcpServers?: RuntimeModule;
   /** `core.catalog.plugin.shared.*` cloud CRUD ops (CAN-9911). */
   readonly pluginShared?: RuntimeModule;
+  /** `core.orgProject.catalog.*` catalog owner (CAN-9912 L6 A1). */
+  readonly orgProjectCatalog?: RuntimeModule;
   readonly pipelineShared?: RuntimeModule;
+  /** `core.automation.shared.*` cloud reads, writes and public links (CAN-9910). */
+  readonly automationShared?: RuntimeModule;
   /** Plugin and marketplace reads and operation-progress stream (CAN-3166 S8). */
   readonly pluginReads?: RuntimeModule;
   /** MCP curated catalog, remote image cache, read-only removal candidates and inspection, and recommended connectors (CAN-3166 S11b). */
   readonly catalogMcpCurated?: RuntimeModule;
+  /** The catalog snapshot and selections, with main's interim facts (CAN-9911 T05). */
+  readonly catalogSelection?: RuntimeModule;
   /** The org shared connections relay, `core.integration.sharedConnection.*` (CAN-9911). */
   readonly integrationSharedConnections?: RuntimeModule;
+  /** The catalog install alias on the T08 install service (CAN-9911 I3). */
+  readonly catalogPluginInstall?: RuntimeModule;
   /** Curated Cowork blueprint catalog (CAN-9199 S38). */
   readonly catalogBlueprints?: RuntimeModule;
   /** Local Agent definitions (`core.agentDefinitions.*`), bundled or split (CAN-3166). */
@@ -807,15 +834,23 @@ interface DaemonCoreOptions {
    * catalogCollections' store and the daemon's operation ledger.
    */
   readonly catalogCollectionEntries?: RuntimeModule;
+  /** Catalog source upsert and delete for main's peer (CAN-9911 L5). */
+  readonly catalogSourceWrites?: RuntimeModule;
   /** Stars the build brand's repository with the bundled `gh` (CAN-9907). */
   readonly integrationSourceRepository?: RuntimeModule;
-  /** Model harness overrides (CAN-9905); the daemon is the file's one writer. */
-  readonly modelHarnessOverrides?: RuntimeModule;
+  /**
+   * `core.providerAuth.*` (CAN-9909 A3); the daemon is the one writer of the
+   * native Claude and Codex auth state.
+   */
+  readonly providerAuth?: RuntimeModule;
+  readonly automationStore?: RuntimeModule;
+  /** Automation run archive reads (CAN-9910 S8). */
+  readonly automationRuns?: RuntimeModule;
   /** AI Gateway model catalog refresh (CAN-9909); the daemon owns the cache. */
   readonly modelGatewayCatalog?: RuntimeModule;
   /**
    * Model harness assignments over main's published catalog (CAN-9905,
-   * CAN-5092); shares the overrides store.
+   * CAN-5092); the overrides file's one writer.
    */
   readonly modelHarnessAssignments?: RuntimeModule;
   /**
@@ -864,12 +899,18 @@ interface DaemonCoreOptions {
    * writer is this daemon, bundled or split.
    */
   readonly ledgerStore?: RuntimeModule;
+  /** The Agent Ledger service and host channel (CAN-9905 LG-3a). */
+  readonly ledger?: RuntimeModule;
+  /** The Agent Ledger lifecycle and session-end sweep (CAN-9905 LG-3b1). */
+  readonly ledgerLifecycle?: RuntimeModule;
   /** Shared custom Agent operations (`core.agentSharing.*`), bundled or split (CAN-9909). */
   readonly agentSharing?: RuntimeModule;
   /** Deferred tools search/load and host bridge (`core.agent.deferredTools.*`), bundled or split (CAN-9909). */
   readonly agentDeferredTools?: RuntimeModule;
   /** Electron main's Claude CLI and Codex app-server PID records (CAN-9909). */
   readonly agentProcessPids?: RuntimeModule;
+  /** Electron main's PR watcher refresh ledger (CAN-9912). */
+  readonly githubRefreshLedger?: RuntimeModule;
   /**
    * `core.catalog.mcpAccount.*` daemon-served cloud operations (CAN-3166 S12):
    * read queries (`get`, `list`, `tools.listUpstream`) and narrow-grant writes
@@ -887,6 +928,8 @@ interface DaemonCoreOptions {
    * write, live overview reads and the audit list's enrichment.
    */
   readonly observabilityReads?: RuntimeModule;
+  /** The diagnostics log's one writer (CAN-9905). */
+  readonly observabilityDiagnostics?: RuntimeModule;
   /** `core.managedDelegation.*` read queries and change streams over the data root (CAN-3166). */
   readonly delegationReads?: RuntimeModule;
   readonly identity: CanopyRuntimeIdentity;
@@ -945,6 +988,8 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * (CAN-3166). The bundled composition only.
    */
   readonly hookRuns?: RuntimeModule;
+  /** The hook queue and hook chat claims over the ledger (CAN-9909 H2 A). */
+  readonly hookQueue?: RuntimeModule;
   /**
    * `core.script.definition.list` and `.get` with the scripts module
    * (CAN-7973). The bundled composition only.
@@ -1059,6 +1104,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.memoryMaintenanceReads ? [options.memoryMaintenanceReads] : []),
     ...(options.approvalRules ? [options.approvalRules] : []),
     ...(options.liveShareHost ? [options.liveShareHost] : []),
+    ...(options.liveShareComment ? [options.liveShareComment] : []),
     ...(options.memoryImport ? [options.memoryImport] : []),
     ...(options.configReads ? [options.configReads] : []),
     ...(options.memoryExplorer ? [options.memoryExplorer] : []),
@@ -1077,25 +1123,35 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.botsShareWrites ? [options.botsShareWrites] : []),
     ...(options.featureFlags ? [options.featureFlags] : []),
     ...(options.labsExperiments ? [options.labsExperiments] : []),
+    ...(options.notifications ? [options.notifications] : []),
     ...(options.workspaceInstructions ? [options.workspaceInstructions] : []),
     ...(options.workspaceRepoRules ? [options.workspaceRepoRules] : []),
+    ...(options.coworkFolderCheck ? [options.coworkFolderCheck] : []),
+    ...(options.externalProviderPresence
+      ? [options.externalProviderPresence]
+      : []),
     ...(options.hookSources ? [options.hookSources] : []),
     ...(options.hookConfig ? [options.hookConfig] : []),
     ...(options.annotationReads ? [options.annotationReads] : []),
     ...(options.annotationWrites ? [options.annotationWrites] : []),
     ...(options.pipelinePackages ? [options.pipelinePackages] : []),
-    ...(options.automationRuns ? [options.automationRuns] : []),
     ...(options.archiveReads ? [options.archiveReads] : []),
     ...(options.archiveExecutionReads ? [options.archiveExecutionReads] : []),
     ...(options.catalogSourceList ? [options.catalogSourceList] : []),
+    ...(options.pipelineProjects ? [options.pipelineProjects] : []),
+    ...(options.skillCatalogList ? [options.skillCatalogList] : []),
     ...(options.mcpServers ? [options.mcpServers] : []),
     ...(options.pluginShared ? [options.pluginShared] : []),
+    ...(options.orgProjectCatalog ? [options.orgProjectCatalog] : []),
     ...(options.pipelineShared ? [options.pipelineShared] : []),
+    ...(options.automationShared ? [options.automationShared] : []),
     ...(options.pluginReads ? [options.pluginReads] : []),
     ...(options.catalogMcpCurated ? [options.catalogMcpCurated] : []),
+    ...(options.catalogSelection ? [options.catalogSelection] : []),
     ...(options.integrationSharedConnections
       ? [options.integrationSharedConnections]
       : []),
+    ...(options.catalogPluginInstall ? [options.catalogPluginInstall] : []),
     ...(options.catalogBlueprints ? [options.catalogBlueprints] : []),
     ...(options.agentDefinitions ? [options.agentDefinitions] : []),
     ...(options.pluginWrites ? [options.pluginWrites] : []),
@@ -1107,10 +1163,13 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.catalogCollectionEntries
       ? [options.catalogCollectionEntries]
       : []),
+    ...(options.catalogSourceWrites ? [options.catalogSourceWrites] : []),
     ...(options.integrationSourceRepository
       ? [options.integrationSourceRepository]
       : []),
-    ...(options.modelHarnessOverrides ? [options.modelHarnessOverrides] : []),
+    ...(options.providerAuth ? [options.providerAuth] : []),
+    ...(options.automationStore ? [options.automationStore] : []),
+    ...(options.automationRuns ? [options.automationRuns] : []),
     ...(options.modelHarnessAssignments
       ? [options.modelHarnessAssignments]
       : []),
@@ -1123,12 +1182,18 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.workspaceContext ? [options.workspaceContext] : []),
     ...(options.costReads ? [options.costReads] : []),
     ...(options.ledgerStore ? [options.ledgerStore] : []),
+    ...(options.ledger ? [options.ledger] : []),
+    ...(options.ledgerLifecycle ? [options.ledgerLifecycle] : []),
     ...(options.agentSharing ? [options.agentSharing] : []),
     ...(options.agentDeferredTools ? [options.agentDeferredTools] : []),
     ...(options.agentProcessPids ? [options.agentProcessPids] : []),
+    ...(options.githubRefreshLedger ? [options.githubRefreshLedger] : []),
     ...(options.mcpAccountOps ? [options.mcpAccountOps] : []),
     ...(options.delegationControl ? [options.delegationControl] : []),
     ...(options.observabilityReads ? [options.observabilityReads] : []),
+    ...(options.observabilityDiagnostics
+      ? [options.observabilityDiagnostics]
+      : []),
     ...(options.delegationReads ? [options.delegationReads] : []),
   ];
 }
@@ -1157,6 +1222,7 @@ export async function createCanopyDaemonGraph(
     delegationSubagentControl: options.delegationSubagentControl !== undefined,
     antigravityRuntime: options.antigravityRuntime !== undefined,
     agentProviders: options.agentProviders !== undefined,
+    agentHelpers: options.agentHelpers !== undefined,
   });
   const workerBinding = await (
     options.createWorkerPair ?? createBundledWorkerPair
@@ -1181,6 +1247,7 @@ export async function createCanopyDaemonGraph(
       ...(options.scripts ? [options.scripts] : []),
       ...(options.worktreeSetup ? [options.worktreeSetup] : []),
       ...(options.hookRuns ? [options.hookRuns] : []),
+      ...(options.hookQueue ? [options.hookQueue] : []),
       ...(options.scriptDefinitions ? [options.scriptDefinitions] : []),
       ...(options.pullRequestReads ? [options.pullRequestReads] : []),
       ...(options.pipelines ? [options.pipelines] : []),

@@ -1,4 +1,4 @@
-import { forwardRef, type JSX, type ReactNode } from 'react';
+import { forwardRef, type JSX, type ReactNode, type Ref } from 'react';
 import { ControlButton } from './Button';
 import {
   splitButtonDividerClassName,
@@ -28,7 +28,9 @@ export interface SplitButtonProps {
   /** Opens or closes the chevron's menu. The caller renders the menu, anchored to `ref`. */
   readonly onMenuToggle: () => void;
   readonly disabled?: boolean;
-  /** Tags the capsule; its halves get `-action` and `-menu-trigger`. */
+  /** The action half, for callers that move focus to it. */
+  readonly actionRef?: Ref<HTMLButtonElement>;
+  /** Tags the action half, like a plain `Button`; the chevron gets `-menu-trigger`. */
   readonly 'data-testid'?: string;
 }
 
@@ -49,22 +51,21 @@ export const SplitButton = forwardRef<HTMLButtonElement, SplitButtonProps>(
       menuOpen,
       onMenuToggle,
       disabled = false,
+      actionRef,
       'data-testid': testId,
     },
     menuRef,
   ): JSX.Element {
     const appearance = { variant, size };
     return (
-      <div
-        data-testid={testId}
-        className={splitButtonShellClassName(appearance)}
-      >
+      <div className={splitButtonShellClassName(appearance)}>
         <ControlButton
+          ref={actionRef}
           presentation="split-button-action"
           appearance={appearance}
           disabled={disabled}
           onClick={onClick}
-          data-testid={testId ? `${testId}-action` : undefined}
+          data-testid={testId}
         >
           {children}
         </ControlButton>
@@ -80,7 +81,7 @@ export const SplitButton = forwardRef<HTMLButtonElement, SplitButtonProps>(
           onClick={onMenuToggle}
           data-testid={testId ? `${testId}-menu-trigger` : undefined}
         >
-          <ChevronDownMediumIcon size={16} className="shrink-0" />
+          <ChevronDownMediumIcon size="sm" className="shrink-0" />
         </ControlButton>
       </div>
     );

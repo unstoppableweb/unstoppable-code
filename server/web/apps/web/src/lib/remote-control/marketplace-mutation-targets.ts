@@ -62,11 +62,18 @@ export function dispatchMarketplaceStatus(
   return setInstalledStatus(target, status);
 }
 
+/**
+ * Dispatch only against the current committed authority for the row. The
+ * `companions` are the linked copies the confirmation listed (CAN-9864):
+ * they fold under the item's row and have no row of their own here, so the
+ * computer alone guards them, removing only copies the item still links.
+ */
 export function dispatchMarketplaceUninstall(
   authorized: MarketplaceCommandBinding,
   current: MarketplaceCommandBinding | null,
   onDispatch: () => void,
   target: InstalledItemUninstallTarget,
+  companions?: Parameters<InstalledItemStatusController['uninstall']>[1],
 ): ReturnType<InstalledItemStatusController['uninstall']> {
   if (
     current?.scope !== authorized.scope ||
@@ -75,5 +82,5 @@ export function dispatchMarketplaceUninstall(
   )
     return Promise.resolve({ ok: false, notices: [] });
   onDispatch();
-  return current.uninstallInstalled(target);
+  return current.uninstallInstalled(target, companions);
 }

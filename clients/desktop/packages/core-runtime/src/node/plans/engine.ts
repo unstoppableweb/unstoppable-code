@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   PLAN_ERROR_CODES,
   PLAN_RESOURCE,
@@ -103,7 +103,9 @@ export type PlanCommit =
   | { kind: 'cleared' }
   | { kind: 'installed' }
   /** Only the plan's derived diagrams changed (CAN-4167). */
-  | { kind: 'diagram'; plan: StoredPlan; key: PlanDiagramKey };
+  | { kind: 'diagram'; plan: StoredPlan; key: PlanDiagramKey }
+  /** One record replaced whole by its host (share state, comments). */
+  | { kind: 'replaced'; plan: StoredPlan };
 
 export interface PlanEngineHost {
   /** The worktree's plans file, from the host's canonical path helper. */
@@ -187,6 +189,24 @@ export interface PlanEngine {
     planId: string,
     expectedRevision: number,
   ): Promise<StoredPlan | null>;
+  /**
+   * Replaces one stored record with `plan` if the stored one still hashes to
+   * `expectedHash` ({@link storedPlanHash}); a record already equal to `plan`
+   * is answered as it is, so a repeat is not a conflict. Null when the scope
+   * does not have the plan. For the fields a host merges itself (share state,
+   * comment threads); no content hook runs.
+   */
+  replace(
+    scope: PlanScopeIds,
+    planId: string,
+    expectedHash: string,
+    plan: StoredPlan,
+  ): Promise<StoredPlan | null>;
+}
+
+/** The hash a record replacement is checked against. */
+export function storedPlanHash(plan: object): string {
+  return createHash('sha256').update(JSON.stringify(plan)).digest('hex');
 }
 
 function diagramFits(
@@ -780,6 +800,32 @@ export function createPlanEngine(host: PlanEngineHost): PlanEngine {
           { kind: 'diagram', plan: updated, key: 'dataModelDiff' },
         );
         return updated;
+      });
+    },
+
+    async replace(scope, planId, expectedHash, plan) {
+      const path = host.statePath(scope);
+      return withPlanStateLock(path, async () => {
+        const plans = await readForWrite(path);
+        const existing = plans.find((entry) => entry.id === planId);
+        if (!existing) return null;
+        const replacement: StoredPlan = {
+          ...plan,
+          id: existing.id,
+          projectId: existing.projectId,
+          worktreeId: existing.worktreeId,
+        };
+        const current = storedPlanHash(existing);
+        if (current === storedPlanHash(replacement)) return existing;
+        if (current !== expectedHash)
+          throw revisionConflict(existing.latestRevisionNumber);
+        await commit(
+          scope,
+          path,
+          plans.map((entry) => (entry.id === planId ? replacement : entry)),
+          { kind: 'replaced', plan: replacement },
+        );
+        return replacement;
       });
     },
 

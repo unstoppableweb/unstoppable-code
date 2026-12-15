@@ -299,7 +299,11 @@ function nearestSupportedLevel(
   supported: readonly ThinkingLevel[],
 ): ThinkingLevel | undefined {
   if (level === undefined || supported.includes(level)) return level;
-  for (let at = CANONICAL_THINKING_LEVELS.indexOf(level); at >= 0; at -= 1) {
+  for (
+    let at = CANONICAL_THINKING_LEVELS.findIndex((entry) => entry === level);
+    at >= 0;
+    at -= 1
+  ) {
     const candidate = CANONICAL_THINKING_LEVELS[at];
     if (candidate !== undefined && supported.includes(candidate)) {
       return candidate;
@@ -435,12 +439,21 @@ export function ComposerStatusLabPage(): JSX.Element {
   const contextWindow = getModelContextWindow(modelId) ?? 200_000;
   // The chosen model's own effort levels, as the composer resolves them: a
   // hosted model (or one billed to AI Credits) takes the catalog's set.
-  const thinkingLevels = getEffectiveSupportedThinkingLevelsForModel(
+  const modelLevels = getEffectiveSupportedThinkingLevelsForModel(
     modelId,
     modelRoute.billing === 'ai-credits' || isGatewayOnlyModel(modelId),
     isCodex ? 'codex' : 'claude',
     modelRoute.harness,
   );
+  // Simulate a native catalog that advertises Persistent for one model.
+  const thinkingLevels: readonly ThinkingLevel[] =
+    iteration >= 2 &&
+    modelId === 'gpt-6.3-astra' &&
+    !autoModel &&
+    modelRoute.billing !== 'ai-credits' &&
+    (modelRoute.harness ?? 'codex') === 'codex'
+      ? [...modelLevels, 'persistent']
+      : modelLevels;
   // A level the new model lacks shows as its nearest lower one, as the
   // composer displays it, or the model's first level.
   const shownThinking = nearestSupportedLevel(thinking, thinkingLevels);

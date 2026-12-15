@@ -108,6 +108,9 @@ module.exports = {
     '^react-dom$': reactDomDirectory,
     '^react-dom/(.*)$': `${reactDomDirectory}/$1`,
   },
+  // Generates the mapped .cache/brand modules when they are missing, so a
+  // direct `jest <file>` run needs no pretest hook (CAN-9907).
+  globalSetup: '<rootDir>/../../scripts/lib/jest-brand-cache.mjs',
   setupFiles: [
     '<rootDir>/src/test/jest.setup.ts',
     '<rootDir>/src/test/jest.next-navigation.setup.ts',

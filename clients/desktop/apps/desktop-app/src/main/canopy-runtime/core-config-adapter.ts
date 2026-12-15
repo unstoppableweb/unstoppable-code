@@ -38,10 +38,7 @@ import {
   readConfigNamespaceInDaemon,
   readConfigNamespaceInDaemonFailClosed,
 } from './daemon-config-read-route';
-import {
-  isDaemonRoutableCaller,
-  isDaemonRoutableWindowCaller,
-} from './daemon-routable-caller';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
 import { remoteBridgeOfCaller } from './desktop-ipc-caller';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import {
@@ -483,23 +480,6 @@ async function updateNamespace(
 }
 
 /**
- * Whether `caller` is a local desktop caller eligible to take the daemon
- * `core.config.update` route: main's own window IPC callers, or a local
- * agent-action caller ({@link isLocalAgentActionCaller}); the namespace gate
- * still applies. Renderer
- * relay surfaces, Remote Control bridges, and foreign authorities stay off
- * this route.
- */
-function isRoutableConfigUpdateCaller(
-  caller: CanopyCallerDescriptor | undefined,
-): boolean {
-  if (caller === undefined) return false;
-  const isStandardRoute: boolean = isDaemonRoutableWindowCaller(caller);
-  if (isStandardRoute) return true;
-  return isLocalAgentActionCaller(caller);
-}
-
-/**
  * Whether a `core.config.update` call can run directly in the daemon:
  * - `appAdvisor` writes `app-advisor/settings.json` under Electron main's lock;
  * - `agent` and `memory` values carry model and thinking-level fields that
@@ -510,8 +490,8 @@ function isRoutableConfigUpdateCaller(
  *   with `agent.managedDelegationMode`'s live delegate revocation, stay here
  *   until the daemon discovers models itself (CAN-6995).
  * `ledger`, `profile`, `navigation` and `accountProxy` updates go directly to
- * `core.config.update` on the daemon. Only local agent actions retain the
- * outage fallback. Window IPC updates fail closed.
+ * `core.config.update` on the daemon for every caller main admits, and fail
+ * closed on an outage (CAN-9913 L7 S5).
  */
 export function isDaemonRoutableConfigUpdate(
   params: ConfigUpdateParams,
@@ -603,9 +583,9 @@ const updateInDaemon: DaemonConfigUpdate = (params, context, inProcess) =>
  * (`agent`, `memory`); local agent-action reads (App Advisor) route only for
  * the namespaces whose updates commit in the daemon. An update names the revision it read and is checked
  * against the stored settings inside the commit that writes them. Eligible
- * preference updates from local desktop callers route to `core.config.update`
- * on the core daemon (macOS, Linux, and Windows when main is the daemon's
- * proven peer) unless a test injects `overrides`.
+ * preference updates from every caller main admits route to
+ * `core.config.update` on the core daemon (macOS, Linux, and Windows when main
+ * is the daemon's proven peer) unless a test injects `overrides`.
  */
 export function createCoreConfigAdapter(
   overrides: Partial<CoreConfigHost> = {},
@@ -684,13 +664,12 @@ export function createCoreConfigAdapter(
             },
             () => updateNamespace(host, params),
           );
-        if (
-          daemonRoute === null ||
-          !isRoutableConfigUpdateCaller(context.caller) ||
-          !isDaemonRoutableConfigUpdate(params)
-        ) {
+        if (daemonRoute === null || !isDaemonRoutableConfigUpdate(params))
           return inProcess();
-        }
+        // Window IPC and local agent-action callers take this route as their
+        // own; relay surfaces take it too (Ruling 15:41 Q3).
+        // DEBT(CAN-9913 R1): interim main-forward on proven-peer session; remove when caller binds its own daemon identity
+        // (Remote Control bridge, wire and main callers main already admits).
         return (async (): Promise<ConfigDocument> => {
           let servedInProcess = false;
           const committed = await daemonRoute(params, context, () => {

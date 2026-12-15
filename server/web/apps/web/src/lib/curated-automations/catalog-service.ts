@@ -384,7 +384,7 @@ export async function getCuratedAutomation(
     throw new AutomationCatalogError(
       404,
       'NOT_FOUND',
-      'Curated automation not found',
+      'Curated workflow not found',
     );
   }
   const { rawAutomation, packageLink, ...summary } = row;
@@ -412,7 +412,7 @@ export async function getAdminCuratedAutomation(
     throw new AutomationCatalogError(
       404,
       'NOT_FOUND',
-      'Curated automation not found',
+      'Curated workflow not found',
     );
   }
   const { rawAutomation, packageLink, ...summary } = row;

@@ -42,6 +42,7 @@ const STALE_REQUEST_KEYS = {
   'standalone-chat.workspace-summaries':
     'request.standalone-chat.workspace-summaries',
   'standalone-chat.removals': 'request.standalone-chat.removals',
+  'standalone-chat.queue': 'request.standalone-chat.queue',
   'standalone-chat.summary-entity': 'request.standalone-chat.summary-entity',
   'split-pr.set': 'request.split-pr.set',
   'split-pr.clear': 'request.split-pr.clear',
@@ -52,6 +53,7 @@ const STALE_REQUEST_KEYS = {
   'worktree-setup.begin': 'request.worktree-setup.begin',
   'worktree-setup.end': 'request.worktree-setup.end',
   'provider-setup.facts': 'request.provider-setup.facts',
+  'model-catalog.codex-persistent': 'request.model-catalog.codex-persistent',
   'model-registry.updated': 'request.model-registry.updated',
 } as const;
 

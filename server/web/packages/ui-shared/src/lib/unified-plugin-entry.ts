@@ -10,6 +10,7 @@ import type {
 } from '@canopy/protocol/pipelines';
 import {
   ITEM_INSTALL_HARNESSES,
+  OFFICIAL_CODEX_MARKETPLACE_IDS,
   officialMarketplaceRepository,
   type HarnessCompatibility,
   type HarnessCompatibilityHarness,
@@ -295,12 +296,7 @@ export function officialMarketplaceProvider(
   if (marketplaceId === 'claude-plugins-official') return 'Claude';
   // Codex 0.169+ lists its official catalog as `openai-api-curated` while
   // signed out (CAN-8488).
-  if (
-    marketplaceId === 'openai-curated' ||
-    marketplaceId === 'openai-api-curated' ||
-    marketplaceId === 'openai-curated-remote'
-  )
-    return 'Codex';
+  if (OFFICIAL_CODEX_MARKETPLACE_IDS.has(marketplaceId)) return 'Codex';
   return undefined;
 }
 
@@ -371,6 +367,8 @@ export function describeMarketplaceVariant(
 /** The share a local collection was added from, as last seen by the viewer. */
 export interface UnifiedEntrySharedSource {
   remoteId: string;
+  /** Installed from a public link; its latest state comes from that link. */
+  fromPublicShare?: true;
   /** The share's content hash when this copy was added or last updated. */
   installedContentHash?: string;
   /** Absent when the share is no longer visible to the viewer. */

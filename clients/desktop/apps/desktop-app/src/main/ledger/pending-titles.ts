@@ -17,9 +17,8 @@ import {
   type BackgroundHelperPriority,
 } from '../lib/background-helper-queue';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
-import { notifyLedgerEntryChanged } from './change-events';
 import { ledgerDatabaseMayExist } from './lifecycle';
-import { getLedgerStoreClient } from './storage-client';
+import { LEDGER_PENDING_TITLES_ON_DAEMON } from './daemon-ledger-lifecycle-route';
 import { ledgerTaskViewScopeForContainer } from './view-scope';
 import { generateChatSummary } from '@canopy/core-runtime/node/agent/session';
 
@@ -565,32 +564,37 @@ export function startDesktopPendingTitleOrchestrator(options: {
   const host: PendingTitleOrchestratorHost = {
     databaseMayExist: ledgerDatabaseMayExist,
     isEnabled: options.isEnabled,
-    listPendingTitles: (): Promise<LedgerPendingTitleRecord[]> =>
-      getLedgerStoreClient().listPendingTitles(),
-    recordPendingTitleAttempt: (input: {
-      readonly entryId: string;
-    }): Promise<LedgerPendingTitleRecord | null> =>
-      getLedgerStoreClient().recordPendingTitleAttempt(input),
+    // Gap fix 3 (LG-3b2): the store is the daemon's, so each step is one
+    // of its operations.
+    listPendingTitles: () => LEDGER_PENDING_TITLES_ON_DAEMON.list(),
+    recordPendingTitleAttempt: ({ entryId }) =>
+      LEDGER_PENDING_TITLES_ON_DAEMON.attempt(entryId),
     readEntry: async (record): Promise<PendingTitleEntryContext | null> => {
-      const store = getLedgerStoreClient();
-      const [scope, result] = await Promise.all([
-        store.getScope(record.ledgerId),
-        store.getEntry({ ledgerId: record.ledgerId, entryId: record.entryId }),
-      ]);
-      if (scope === null || result.titlePending !== true) return null;
+      const read = await LEDGER_PENDING_TITLES_ON_DAEMON.read(
+        record.ledgerId,
+        record.entryId,
+      );
+      return read === null
+        ? null
+        : {
+            container: read.container,
+            entry: { entryId: read.entryId, content: read.content },
+            titlePending: true,
+          };
+    },
+    resolvePendingTitle: async ({ entryId, title }) => {
+      const { resolved, entry } = await LEDGER_PENDING_TITLES_ON_DAEMON.resolve(
+        entryId,
+        title,
+      );
       return {
-        container: scope.scope.container,
-        entry: result.entry,
-        titlePending: true,
+        resolved,
+        entry:
+          entry === null
+            ? null
+            : { ...entry, scope: { container: entry.container } },
       };
     },
-    resolvePendingTitle: (input: {
-      readonly entryId: string;
-      readonly title: string | null;
-    }): Promise<{
-      readonly resolved: boolean;
-      readonly entry: PendingTitleResolvedEntry | null;
-    }> => getLedgerStoreClient().resolvePendingTitle(input),
   };
 
   // Cache-only: with the provider signed out and nothing to pay for the
@@ -629,7 +633,8 @@ export function startDesktopPendingTitleOrchestrator(options: {
         priority,
         task,
       }),
-    notifyResolved: notifyLedgerEntryChanged,
+    // The daemon reports a resolved title on core.ledger.changes.
+    notifyResolved: (): void => undefined,
   });
   desktopOrchestrator.start();
 }

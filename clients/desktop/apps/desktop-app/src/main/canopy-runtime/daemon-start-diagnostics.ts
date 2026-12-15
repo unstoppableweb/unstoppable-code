@@ -38,6 +38,8 @@ export interface DaemonHandoffFacts extends LaunchFacts {
   readonly refusal?: string;
 }
 interface Options {
+  /** The hosts whose owned-child addon captures the daemon's stderr. */
+  readonly os: 'darwin' | 'linux';
   readonly directory: string;
   readonly appVersion: string;
   readonly home: string;
@@ -140,7 +142,7 @@ export function createDaemonStartDiagnostics(options: Options): {
         v: 1,
         kind,
         at: new Date().toISOString(),
-        os: 'linux',
+        os: options.os,
         appVersion: options.appVersion,
         ...facts,
       }) + '\n';

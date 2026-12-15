@@ -23,7 +23,6 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { openDaemonChatSession } from './daemon-chat-session';
 import {
   admitChatReader,
-  isDaemonRoutableChatReadCaller,
   unservedChatReader,
   type ChatReadAdmission,
 } from './daemon-routable-caller';
@@ -53,11 +52,11 @@ import {
  * read sends it.
  *
  * CAN-9199 (Ruling 16:09 Dec 13): transcript search is routed only for
- * callers main vouches for (its windows, its relay surfaces and its own
- * read-only features; never a Remote Control bridge), and only to a daemon
- * whose search honors the wire cancel, so an abandoned search stops
- * scanning there. Every other routed read admits by caller too (CAN-9199
- * read admission, `isDaemonRoutableChatReader`); `admit` is required.
+ * callers main vouches for (never a Remote Control bridge), and only to a
+ * daemon whose search honors the wire cancel, so an abandoned search stops
+ * scanning there. Every routed read, search included (CAN-9913, Mike Q4),
+ * admits by caller (CAN-9199 read admission, `isDaemonRoutableChatReader`);
+ * `admit` is required.
  */
 
 type RoutedChatQueryName =
@@ -362,7 +361,9 @@ export function routeChatStateQueries(
       'core.chat.snapshot.get': admitChatReader('core.chat.snapshot.get'),
       'core.chat.list': admitChatReader('core.chat.list'),
       // CAN-9199: Remote Control search stays refused (Ruling 16:09 Q2).
-      'core.chat.transcript.search': isDaemonRoutableChatReadCaller,
+      'core.chat.transcript.search': admitChatReader(
+        'core.chat.transcript.search',
+      ),
       'core.chat.transcript.page': admitChatReader('core.chat.transcript.page'),
       'core.chat.transcript.blocks.page': admitChatReader(
         'core.chat.transcript.blocks.page',

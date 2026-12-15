@@ -475,6 +475,8 @@ function directComposite(
     // CAN-8299: ...and Bot archive, so Archive, Unarchive and the running
     // archive reach their channels.
     botsArchiveSupport: () => 'supported',
+    // CAN-9877: ...and the organization's suggested Bots, for the Bots list.
+    suggestedBotsSupported: () => true,
     // ...and the schedule impact read a chat close checks first.
     archiveScheduleImpactSupported: () => true,
     // ...and a chat's workflow run, for its workflow card (CAN-9286).
@@ -486,6 +488,8 @@ function directComposite(
     // ...and its agents' Slack interest terms, for their Slack tabs
     // (CAN-9847).
     slackInterestTermsSupported: () => true,
+    // ...and file reads by root and path alone (CAN-8398 R-b).
+    rootRelativeFilesSupported: () => true,
     ...(deliveryEditTokensSupported ? { deliveryEditTokensSupported } : {}),
     subscribeConnectionStatus: (handler) => {
       handler({ status: 'active', occurredAt: NOW });
@@ -517,6 +521,7 @@ function fakeVoicePeer(events: VoiceCallPeerEvents): VoiceCallPeer {
     addRemoteCandidates: () => Promise.resolve(),
     setMicrophoneEnabled: () => undefined,
     level: () => 0,
+    outputLevel: () => 0,
     close: () => undefined,
   };
 }
@@ -1166,6 +1171,7 @@ const EVENT_SCENARIOS: EventScenarios = {
   'onboardingTips.changed': [undefined],
   'chat.message': [{ chatLocalId: 'chat-1' }],
   'chat.transientRetry': [{ chatLocalId: 'chat-1' }],
+  'chat.gatewayTurnFailed': [{ chatLocalId: 'chat-1' }],
   'workspace-context.changed': [undefined],
   'org-projects.changed': [undefined],
   'org-projects.setup-progress': [undefined],
@@ -1280,7 +1286,11 @@ async function runEverything(): Promise<Recorder> {
   for (const name of eventNames) {
     for (const filter of EVENT_SCENARIOS[name]) {
       recorder.current = name;
+      const before = recorder.observations.length;
       composite.subscribe(name, () => undefined, filter)();
+      if (name === 'chat.gatewayTurnFailed') {
+        expect(recorder.observations).toHaveLength(before);
+      }
     }
   }
   // One delegate read per method, each on its own channel (CAN-7432); a
@@ -1330,6 +1340,13 @@ async function runEverything(): Promise<Recorder> {
   await bots.archive({ botId: CUSTOM_BOT_ID });
   await bots.archiveProgress({ botId: CUSTOM_BOT_ID });
   await bots.unarchive({ botId: CUSTOM_BOT_ID });
+  // CAN-9877: the organization's suggested Bots and their cue, as the web
+  // Bots section reads them.
+  await bots.suggestedBots?.({
+    organizationId: 'org-1',
+    expectedAccountId: 'account-1',
+  });
+  bots.subscribe(() => undefined)();
   // The schedules a chat close would break, read through the composite as
   // the panel grid does before it closes a chat.
   recorder.current = 'archiveScheduleImpact';
@@ -1563,6 +1580,22 @@ describe('browser controller allowlist (golden)', () => {
     ]);
     expect(argsOf(C.cloneJobsCancel)).toEqual([['job-1']]);
     expect(argsOf(C.cloneJobsDismiss)).toEqual([['job-1']]);
+    // CAN-8398 R-b: a computer that reads `file` alone gets no host path,
+    // in a shape the host admits from a browser.
+    const reads = argsOf(C.fileReadContent);
+    expect(reads).toEqual([
+      [
+        {
+          workspaceTarget: WORKTREE,
+          file: { fileRootId: 'repo-1', relativePath: 'a.ts' },
+        },
+      ],
+    ]);
+    for (const each of reads)
+      expect(
+        Array.isArray(each) &&
+          browserInvocationAllowed(C.fileReadContent, each),
+      ).toBe(true);
   });
 
   it('sends discard, deletion and journal channels only arguments a browser is allowed (CAN-7443, CAN-7444)', async () => {

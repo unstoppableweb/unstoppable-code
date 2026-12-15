@@ -254,32 +254,44 @@ export function SidebarScrollArea({
           node instanceof Element && (windowedRow(node) || windowedBlock(node)),
       );
     // Rows mounting, unmounting or moving can still move the selected row,
-    // whose pinned copy the host places from its offset: the selected row's
-    // place, its own and its block's `top`, is checked whenever windowed rows
-    // change. Reading the styles forces no layout.
+    // whose pinned copy the host places from its offset. Read its row and
+    // block flow indexes or inline positions without forcing layout.
     let selectedPlace: string | null = null;
-    const selectedPlaceMoved = (): boolean => {
-      const selected = viewport.querySelector('[data-sidebar-selected-item]');
+    const readSelected = (): Element | null =>
+      viewport.querySelector('[data-sidebar-selected-item]');
+    const selectedPlaceMoved = (selected: Element | null): boolean => {
+      const block = selected?.closest<HTMLElement>('[data-head-index]');
+      const row = selected?.closest<HTMLElement>('[data-index]');
       const place =
         selected === null
           ? null
-          : `${selected.closest<HTMLElement>('[data-head-index]')?.style.top ?? ''}|${selected.closest<HTMLElement>('[data-index]')?.style.top ?? ''}`;
+          : `${block?.style.top || block?.dataset['headIndex'] || ''}|${row?.style.top || row?.dataset['index'] || ''}`;
       const moved = place !== selectedPlace;
       selectedPlace = place;
       return moved;
     };
-    selectedPlaceMoved();
+    selectedPlaceMoved(readSelected());
+    const movesFlowRows = (
+      record: MutationRecord,
+      selected: Element,
+    ): boolean =>
+      record.target.contains(selected) &&
+      [...record.addedNodes, ...record.removedNodes].some(
+        (node) =>
+          node instanceof HTMLElement &&
+          node.matches('[data-head-index], [data-index]') &&
+          node.style.position !== 'absolute' &&
+          !node.style.top,
+      );
     const mutationObserver =
       view && 'MutationObserver' in view
         ? new view.MutationObserver((records) => {
             // Read on every batch, so a selection change refreshes it too.
-            const placeMoved = selectedPlaceMoved();
+            const selected = readSelected();
+            const placeMoved = selectedPlaceMoved(selected);
             scheduleLayout(
               (placeMoved &&
-                records.some(
-                  (record) =>
-                    record.type === 'childList' && windowedRowsOnly(record),
-                )) ||
+                records.some((record) => record.type === 'childList')) ||
                 records.some(
                   (record) =>
                     (record.type === 'attributes' &&
@@ -288,13 +300,14 @@ export function SidebarScrollArea({
                         'data-sidebar-item-group-id',
                       ].includes(record.attributeName ?? '')) ||
                     (record.type === 'childList' &&
-                      !windowedRowsOnly(record) &&
-                      ((record.target instanceof Element &&
-                        record.target.closest(
-                          '[data-sidebar-item-group-id]',
-                        ) !== null) ||
-                        touchesStickyRail(record.addedNodes) ||
-                        touchesStickyRail(record.removedNodes))),
+                      ((selected !== null && movesFlowRows(record, selected)) ||
+                        (!windowedRowsOnly(record) &&
+                          ((record.target instanceof Element &&
+                            record.target.closest(
+                              '[data-sidebar-item-group-id]',
+                            ) !== null) ||
+                            touchesStickyRail(record.addedNodes) ||
+                            touchesStickyRail(record.removedNodes))))),
                 ),
             );
           })

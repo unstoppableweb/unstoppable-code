@@ -60,6 +60,8 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:app-advisor-file-writes': shared(),
   'electron-main:annotation-writes': shared(),
   'electron-main:approval-rules': shared(),
+  // CAN-9910: shared automation list and public links.
+  'electron-main:automation-shared': shared(),
   'electron-main:catalog-blueprints': shared(),
   'electron-main:catalog-cache': shared(),
   'electron-main:catalog-claude-mods': shared(),
@@ -88,6 +90,9 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:hook-source-reads': shared(READS),
   'electron-main:integration-credential': shared(),
   'electron-main:invocable-inventory': shared(),
+  // CAN-9905 LG-3a: forwarded Ledger calls and the host channel; nothing
+  // keyed by the id or its lease.
+  'electron-main:ledger': shared(),
   // CAN-9905 LG-2a: the Agent Ledger store calls and journals; nothing
   // keyed by the id or its lease.
   'electron-main:ledger-store': shared(),
@@ -101,15 +106,23 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:memory-import': shared(),
   'electron-main:memory-reads': shared(READS),
   'electron-main:model-harness-overrides': shared(),
+  'electron-main:observability-diagnostics': shared(),
   'electron-main:observability-reads': shared(READS),
   'electron-main:opencode': shared(),
+  // CAN-9912: the PR watcher refresh ledger; nothing keyed by the id.
+  'electron-main:pr-watch-ledger': shared(),
+  'electron-main:operation-cancel': shared(),
   'electron-main:operation-list': shared(READS),
   'electron-main:pipeline-executions': shared(),
+  // CAN-9910 S1: project discovery and share-link get/set/clear.
+  'electron-main:pipeline-projects': shared(),
   'electron-main:pipeline-reads': shared(READS),
   'electron-main:pipeline-shared': shared(),
   'electron-main:plan-reads': shared(READS),
   'electron-main:pull-request-reads': shared(READS),
   'electron-main:pull-request-writes': shared(),
+  // CAN-9199 B1: core.search.index.refresh/delete, inherently idempotent.
+  'electron-main:search-index': shared(),
   'electron-main:search-reads': shared(READS),
   'electron-main:source-repository-star': shared(),
   'electron-main:speech-models': shared(),
@@ -149,7 +162,15 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:hook-runs': events(),
   'electron-main:memory-tools': events(),
   'electron-main:ollama': events(),
+  // CAN-9912 L6 A1: catalog calls plus its events stream, reopened on reconnect.
+  'electron-main:org-project-catalog': events(),
+  // CAN-9912 L6: the external project import's provider presence query.
+  'electron-main:external-provider-presence': shared(READS),
   'electron-main:operation-reads': events(),
+  // CAN-9905 S2: the space notification policy and campaign config mirrors
+  // (streams) plus the spaces publish, refresh and set it relays (unary).
+  'electron-main:space-notifications': events(),
+  'electron-main:search-updates': events(), // CAN-9199 B2: core.search.indexChanged
 
   'electron-main:workspace-preflight': {
     lane: 'pinned',
@@ -254,6 +275,9 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   // viewer's file reads (unary), and its change notices (streams).
   'electron-main:live-share-host': shared(),
   'electron-main:live-share-watch': events(),
+  // CAN-10119: live share comments (unary) and a viewer's comment events.
+  'electron-main:live-share-comments': shared(),
+  'electron-main:live-share-comment-events': events(),
   'electron-main:live-share-transcript': {
     lane: 'owner',
     reason:

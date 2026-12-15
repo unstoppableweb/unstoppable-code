@@ -33,7 +33,7 @@ export function SharedAutomationDetailSkeleton(): JSX.Element {
   return (
     <Skeleton
       loading
-      label="Loading automation"
+      label="Loading workflow"
       testId="shared-automation-detail-loading"
     >
       <Surface variant="sunken" corner="8" padding="default" gap="group">
@@ -70,7 +70,7 @@ export function CuratedAutomationDetailSkeleton({
   return (
     <Skeleton
       loading
-      label="Loading automation"
+      label="Loading workflow"
       testId="curated-automation-detail-loading"
     >
       <div className="flex flex-col gap-6">

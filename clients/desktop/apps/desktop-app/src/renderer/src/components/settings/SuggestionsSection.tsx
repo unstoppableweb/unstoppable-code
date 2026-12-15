@@ -9,7 +9,7 @@ import { SettingsRow } from '@/components/settings/SettingsLayout';
 
 const LABEL = 'Show suggestions';
 const HELPER =
-  'Offer suggestions, such as turning a repeated task into an automation.';
+  'Offer suggestions, such as turning a repeated task into a workflow.';
 const SAVE_ERROR_MESSAGE = "Couldn't save this setting. Try again.";
 const DISMISS_ERROR_MESSAGE =
   "Couldn't save a Don't show again choice. It stays hidden until you restart.";

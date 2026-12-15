@@ -185,7 +185,9 @@ export interface StoredPreference<Value> {
 export function useStoredPreference<Value>(
   select: (preferences: PreferencesData) => Value,
   errorSource: string,
+  options?: { readonly recheckOnSaveFailure: boolean },
 ): StoredPreference<Value> {
+  const recheckOnSaveFailure = options?.recheckOnSaveFailure;
   const [value, setValue] = useState<Value | null>(null);
   const [unconfirmedLoad, setUnconfirmedLoad] =
     useState<UnconfirmedRowLoad | null>(null);
@@ -205,28 +207,34 @@ export function useStoredPreference<Value>(
   }, []);
   const current = useCallback((): Value | null => shownRef.current, []);
 
-  const load = useCallback((): Promise<void> => {
-    const started = readRef.current + 1;
-    readRef.current = started;
-    // While a save is out its reply is the newest value.
-    const isOutOfDate = (): boolean =>
-      readRef.current !== started || savesOutRef.current > 0;
-    return window.api
-      .loadPreferences()
-      .then((reply) => {
-        if (isOutOfDate()) return;
-        if (!holdsStoredPreferences(reply)) {
-          setUnconfirmedLoad(standInRowLoad(reply));
-          return;
-        }
-        storedRef.current = select(reply);
-        show(storedRef.current);
-      })
-      .catch((error: unknown) => {
-        reportClientAppError(error);
-        if (!isOutOfDate()) setUnconfirmedLoad(unconfirmedRowLoad(error));
-      });
-  }, [select, show]);
+  const load = useCallback(
+    (recoveringSave?: number): Promise<void> => {
+      const started = readRef.current + 1;
+      readRef.current = started;
+      // While a save is out its reply is the newest value.
+      const isOutOfDate = (): boolean =>
+        readRef.current !== started ||
+        (recoveringSave === undefined
+          ? savesOutRef.current > 0
+          : saveRef.current !== recoveringSave);
+      return window.api
+        .loadPreferences()
+        .then((reply) => {
+          if (isOutOfDate()) return;
+          if (!holdsStoredPreferences(reply)) {
+            setUnconfirmedLoad(standInRowLoad(reply));
+            return;
+          }
+          storedRef.current = select(reply);
+          show(storedRef.current);
+        })
+        .catch((error: unknown) => {
+          reportClientAppError(error);
+          if (!isOutOfDate()) setUnconfirmedLoad(unconfirmedRowLoad(error));
+        });
+    },
+    [select, show],
+  );
 
   useEffect(() => {
     // Settings keeps a page mounted while another is shown, and runs this
@@ -281,10 +289,19 @@ export function useStoredPreference<Value>(
       savesOutRef.current -= 1;
       if (savesOutRef.current === 0) setSaving(false);
       // A newer change made here is still shown; its own answer follows.
-      if (saveRef.current === own) show(storedRef.current);
+      if (saveRef.current !== own) return result;
+      if (recheckOnSaveFailure && !result.saved) {
+        // A lost reply can mean the host committed the change. For controls
+        // such as dictation, never restore access from the pre-write value.
+        storedRef.current = null;
+        show(null);
+        await load(own);
+      } else {
+        show(storedRef.current);
+      }
       return result;
     },
-    [select, show],
+    [load, recheckOnSaveFailure, select, show],
   );
 
   return {

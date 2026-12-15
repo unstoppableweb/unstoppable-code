@@ -44,6 +44,27 @@ export class CapabilityBundleDeliveryResolutionError extends Error {
   }
 }
 
+/**
+ * One live owner per chat: an existing lease is replaced only once it has
+ * expired outside the acceptance window, for crash recovery.
+ */
+const TAKE_OVER_EXPIRED_LEASE = Prisma.sql`
+    ON CONFLICT (chat_id) DO UPDATE
+    SET lease_id = EXCLUDED.lease_id,
+        staged_digest = EXCLUDED.staged_digest,
+        state_version = EXCLUDED.state_version,
+        expires_at = EXCLUDED.expires_at,
+        delivered_digest = NULL,
+        client_request_id = NULL,
+        source_kind = NULL,
+        source_retry_pending = NULL,
+        acceptance_unknown_at = NULL,
+        acceptance_unknown_reason = NULL,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE cloud_capability_bundle_delivery_leases.acceptance_unknown_at IS NULL
+      AND cloud_capability_bundle_delivery_leases.expires_at <= CURRENT_TIMESTAMP
+    RETURNING lease_id AS "leaseId"`;
+
 function leaseExpiry(): Date {
   return new Date(Date.now() + CAPABILITY_BUNDLE_DELIVERY_LEASE_MS);
 }
@@ -80,21 +101,43 @@ export async function claimCapabilityBundleDelivery(
         chat.pending_capability_bundle_digest,
         chat.retry_capability_bundle_digest
       ) = ${stagedDigest}
-    ON CONFLICT (chat_id) DO UPDATE
-    SET lease_id = EXCLUDED.lease_id,
-        staged_digest = EXCLUDED.staged_digest,
-        state_version = EXCLUDED.state_version,
-        expires_at = EXCLUDED.expires_at,
-        delivered_digest = NULL,
-        client_request_id = NULL,
-        source_kind = NULL,
-        source_retry_pending = NULL,
-        acceptance_unknown_at = NULL,
-        acceptance_unknown_reason = NULL,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE cloud_capability_bundle_delivery_leases.acceptance_unknown_at IS NULL
-      AND cloud_capability_bundle_delivery_leases.expires_at <= CURRENT_TIMESTAMP
-    RETURNING lease_id AS "leaseId"
+    ${TAKE_OVER_EXPIRED_LEASE}
+  `);
+  if (rows[0]?.leaseId !== leaseId) return null;
+  return { leaseId, chatExternalId, stagedDigest, stateVersion };
+}
+
+/**
+ * Claims the chat's delivery for a turn that hands Core no bundle but must
+ * run on the one it read (CAN-10104): granted only while the chat still holds
+ * `stateVersion` with nothing staged and `activeDigest` active, so no other
+ * handoff can reach Core until it is released. It never enters a handoff, so
+ * an expired one is replaced as any other.
+ */
+export async function claimCapabilityBundleFence(
+  chatExternalId: string,
+  activeDigest: string | null,
+  stateVersion: number,
+): Promise<CapabilityBundleDeliveryLease | null> {
+  const leaseId = randomUUID();
+  const stagedDigest = activeDigest ?? '';
+  const rows = await prisma.$queryRaw<Array<{ leaseId: string }>>(Prisma.sql`
+    INSERT INTO cloud_capability_bundle_delivery_leases (
+      chat_id,
+      lease_id,
+      staged_digest,
+      state_version,
+      expires_at
+    )
+    SELECT chat.id, ${leaseId}::uuid, ${stagedDigest}, ${stateVersion},
+           ${leaseExpiry()}
+    FROM cloud_chats AS chat
+    WHERE chat.external_id = ${chatExternalId}::uuid
+      AND chat.capability_bundle_state_version = ${stateVersion}
+      AND chat.pending_capability_bundle_digest IS NULL
+      AND chat.retry_capability_bundle_digest IS NULL
+      AND chat.active_capability_bundle_digest IS NOT DISTINCT FROM ${activeDigest}::text
+    ${TAKE_OVER_EXPIRED_LEASE}
   `);
   if (rows[0]?.leaseId !== leaseId) return null;
   return { leaseId, chatExternalId, stagedDigest, stateVersion };

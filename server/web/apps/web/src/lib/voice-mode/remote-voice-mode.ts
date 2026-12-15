@@ -1,9 +1,11 @@
-import type {
-  Unsubscribe,
-  VoiceCallChannelClient,
-  VoiceModeComposer,
-  VoiceModeSession,
-  VoiceModeSnapshot,
+import {
+  IDLE_VOICE_MODE_SNAPSHOT,
+  type Unsubscribe,
+  type VoiceCallChannelClient,
+  type VoiceModeComposer,
+  type VoiceModeProposal,
+  type VoiceModeSession,
+  type VoiceModeSnapshot,
 } from '@canopy/app-core';
 import type {
   VoiceCallCapabilities,
@@ -15,10 +17,15 @@ import type {
 import { VOICE_CALL_LIMITS } from '@canopy/protocol/remote-control';
 import type { VoiceChatTarget } from '@canopy/protocol/canopy-core';
 import {
+  createVoiceModeThinking,
+  type VoiceModeCues,
+} from '@canopy/ui-app/voice/voice-mode-cues';
+import {
   VoiceMicrophoneUnavailableError,
   type VoiceCallPeer,
   type VoiceCallPeerEvents,
 } from './voice-call-peer';
+import type { VoiceCallPresence } from './voice-call-presence';
 
 /**
  * Web Remote Control's voice mode (CAN-8620): the browser is the microphone
@@ -51,6 +58,15 @@ export interface RemoteVoiceModeDeps {
   newCallId(): string;
   /** Report a failure the composer explains on its own. */
   reportError(error: unknown): void;
+  /** The connecting, connected, thinking and end sounds desktop voice mode plays. */
+  readonly cues?: VoiceModeCues;
+  /**
+   * Keeps the screen on and names the call in the browser's media controls
+   * while it is live; nothing when omitted.
+   */
+  readonly presence?: VoiceCallPresence;
+  /** The time now, in epoch ms; `Date.now` when omitted. */
+  now?(): number;
   readonly timers?: {
     setTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout>;
     clearTimeout(handle: ReturnType<typeof setTimeout>): void;
@@ -63,15 +79,6 @@ export interface RemoteVoiceModeDeps {
    */
   readonly downloadRecheckMs?: number;
 }
-
-const IDLE: VoiceModeSnapshot = {
-  key: null,
-  phase: 'idle',
-  percent: null,
-  liveText: '',
-  failure: null,
-  failureKey: null,
-};
 
 /**
  * What the composer says when voice mode couldn't start or ended early.
@@ -167,6 +174,14 @@ interface Session {
   settleDownload: ((models: VoiceSpeechModels) => void) | null;
   /** The download's last event, which can arrive before the wait starts. */
   settledModels: VoiceSpeechModels | null;
+  /** It played the connecting sound, so its end plays one too. */
+  audible: boolean;
+  /** The computer reported the call live: its connected sound played. */
+  connected: boolean;
+  /** Handoffs the person agreed to that are being worked on. */
+  readonly working: Set<string>;
+  /** Handoffs answered by tap, or with an answer on its way. */
+  readonly answered: Set<string>;
 }
 
 export function createRemoteVoiceMode(
@@ -182,7 +197,7 @@ export function createRemoteVoiceMode(
   };
   const listeners = new Set<() => void>();
   const attached = new Map<string, number>();
-  let snapshot: VoiceModeSnapshot = IDLE;
+  let snapshot: VoiceModeSnapshot = { ...IDLE_VOICE_MODE_SNAPSHOT };
   let session: Session | null = null;
   /** The chat whose session last ended with a failure, while it shows. */
   let failedTarget: VoiceChatTarget | null = null;
@@ -201,6 +216,8 @@ export function createRemoteVoiceMode(
     if (detachTimer !== null) timers.clearTimeout(detachTimer);
     detachTimer = null;
   };
+
+  const thinking = deps.cues ? createVoiceModeThinking(deps.cues) : null;
 
   /**
    * Ends the session; `reason` explains an early end to its composer.
@@ -226,15 +243,22 @@ export function createRemoteVoiceMode(
       totalBytes: 0,
     });
     peer?.close();
+    deps.presence?.stop();
+    ending.working.clear();
+    ending.answered.clear();
     const failure =
       reason === null ? null : remoteVoiceModeFailureMessage(reason);
     failedTarget = failure === null ? null : ending.composer.target;
     snapshot = {
-      ...IDLE,
+      ...IDLE_VOICE_MODE_SNAPSHOT,
       failure,
       failureKey: failure === null ? null : ending.composer.key,
     };
     notify();
+    thinking?.reset();
+    // As on desktop: a session that made a sound ends with one; a start
+    // abandoned while the computer downloads ends as quietly as it began.
+    if (ending.audible) deps.cues?.ended();
   };
 
   const addRemoteCandidates = (
@@ -287,19 +311,87 @@ export function createRemoteVoiceMode(
           );
           return;
         }
-        publish({
-          phase: event.state === 'connecting' ? 'starting' : event.state,
-          ...(event.state === 'muted' ? { liveText: '' } : {}),
-        });
+        {
+          // The computer reports its state as a browser's call connects
+          // (listening, or muted) instead of greeting it, so the first
+          // state past connecting marks the call live. A reconnect keeps
+          // the time it first did.
+          const goesLive = !current.connected && event.state !== 'connecting';
+          publish({
+            phase: event.state === 'connecting' ? 'starting' : event.state,
+            ...(event.state === 'muted' ? { liveText: '' } : {}),
+            ...(goesLive && snapshot.startedAt === null
+              ? { startedAt: deps.now?.() ?? Date.now() }
+              : {}),
+          });
+          // A soft pulse while the voice agent or work it handed off runs.
+          thinking?.state(event.state);
+          if (goesLive) {
+            current.connected = true;
+            deps.cues?.connected();
+            deps.presence?.start({
+              toggleMicrophone: () => {
+                if (session === current) setMuted(snapshot.phase !== 'muted');
+              },
+              hangUp: () => {
+                if (session === current) end(null, true);
+              },
+            });
+          }
+        }
         return;
       case 'caption':
-        if (event.role !== 'user') return;
-        publish({ liveText: event.final ? '' : event.text });
+        thinking?.caption(event.role, event.final);
+        if (event.role === 'assistant') publish({ agentText: event.text });
+        // The person talking again (barge-in) clears the agent's words.
+        else if (!event.final) publish({ liveText: event.text, agentText: '' });
+        else publish({ liveText: '' });
         return;
       case 'handoff':
-        // Spoken answers settle handoffs; the composer shows none of them.
+        // Work still running keeps the thinking pulse going.
+        thinking?.handoff(event.handoffId, event.status);
+        onHandoff(current, event);
         return;
     }
+  };
+
+  /** A handoff's status: the proposal waiting for an answer, and work running. */
+  const onHandoff = (
+    current: Session,
+    event: Extract<VoiceCallEvent, { kind: 'handoff' }>,
+  ): void => {
+    const { handoffId, status } = event;
+    // A newer proposal replaces the one waiting; a status for another
+    // handoff leaves it.
+    const proposal: VoiceModeProposal | null =
+      status === 'proposed'
+        ? event.request === undefined
+          ? { handoffId, title: event.title }
+          : { handoffId, title: event.title, request: event.request }
+        : snapshot.proposal?.handoffId === handoffId
+          ? null
+          : snapshot.proposal;
+    if (status === 'sent' || status === 'working')
+      current.working.add(handoffId);
+    else current.working.delete(handoffId);
+    const handoffWorking = current.working.size > 0;
+    if (
+      proposal !== snapshot.proposal ||
+      handoffWorking !== snapshot.handoffWorking
+    )
+      publish({ proposal, handoffWorking });
+  };
+
+  /**
+   * A request the computer refused for the running call. One it no longer
+   * knows ended with a session that didn't come back, and that end never
+   * reached this one. Only an unexplained refusal is reported.
+   */
+  const refused = (current: Session, error: unknown): void => {
+    const reason = refusalReason(error);
+    if (reason === 'voice_call_not_found' && session === current)
+      end('connection_lost', false);
+    else if (reason === 'unknown') deps.reportError(error);
   };
 
   /** The download's settled event, or null once the recheck time passes. */
@@ -353,6 +445,8 @@ export function createRemoteVoiceMode(
     try {
       const capabilities = await ready(current, calls);
       publish({ phase: 'starting', percent: null });
+      current.audible = true;
+      deps.cues?.connecting();
       const peer = deps.createPeer({
         onLocalCandidate: (candidate) => {
           if (session !== current) return;
@@ -426,9 +520,17 @@ export function createRemoteVoiceMode(
       offEvents: null,
       settleDownload: null,
       settledModels: null,
+      audible: false,
+      connected: false,
+      working: new Set(),
+      answered: new Set(),
     };
     session = current;
-    snapshot = { ...IDLE, key: composer.key, phase: 'preparing' };
+    snapshot = {
+      ...IDLE_VOICE_MODE_SNAPSHOT,
+      key: composer.key,
+      phase: 'preparing',
+    };
     notify();
     void run(current);
   };
@@ -454,12 +556,51 @@ export function createRemoteVoiceMode(
       await current.calls.control(current.callId, action);
       return true;
     } catch (error) {
-      const reason = refusalReason(error);
-      // The computer no longer knows the call: it ended with a session that
-      // didn't come back, and that end never reached this one.
-      if (reason === 'voice_call_not_found' && session === current)
-        end('connection_lost', false);
-      else if (reason === 'unknown') deps.reportError(error);
+      refused(current, error);
+      return false;
+    }
+  };
+
+  const setMuted = (muted: boolean): void => {
+    const peer = session?.started === true ? session.peer : null;
+    if (!peer) return;
+    // The microphone follows at once; the computer's phase follows its
+    // answer. One that didn't take it keeps the microphone as it was, so
+    // it never goes silent behind "Listening".
+    peer.setMicrophoneEnabled(!muted);
+    void control(muted ? 'mute' : 'unmute').then((applied) => {
+      if (!applied && session?.peer === peer) peer.setMicrophoneEnabled(muted);
+    });
+  };
+
+  const answerProposal = async (send: boolean): Promise<boolean> => {
+    const current = session;
+    const proposal = snapshot.proposal;
+    if (
+      current === null ||
+      proposal === null ||
+      !current.started ||
+      current.calls === null ||
+      current.callId === null
+    )
+      return false;
+    const { handoffId } = proposal;
+    // A double tap, or a tap racing a spoken answer already sent from here.
+    if (current.answered.has(handoffId)) return true;
+    current.answered.add(handoffId);
+    // The card clears with the handoff's next status, not before.
+    try {
+      await current.calls.handoff(
+        current.callId,
+        handoffId,
+        send ? 'confirm' : 'decline',
+      );
+      return true;
+    } catch (error) {
+      current.answered.delete(handoffId);
+      // Answered by voice already, or a computer that takes no taps: the
+      // call goes on, and the card can be answered again.
+      refused(current, error);
       return false;
     }
   };
@@ -473,6 +614,13 @@ export function createRemoteVoiceMode(
       };
     },
     level: () => session?.peer?.level() ?? 0,
+    outputLevel: () => session?.peer?.outputLevel() ?? 0,
+    answerProposal,
+    dismissFailure() {
+      if (session !== null || snapshot.failure === null) return;
+      failedTarget = null;
+      publish({ failure: null, failureKey: null });
+    },
     attach(composer) {
       attached.set(composer.key, (attached.get(composer.key) ?? 0) + 1);
       if (session?.composer.key === composer.key) cancelDetach();
@@ -489,18 +637,7 @@ export function createRemoteVoiceMode(
     },
     start,
     stop: () => end(null, true),
-    setMuted(muted) {
-      const peer = session?.started === true ? session.peer : null;
-      if (!peer) return;
-      // The microphone follows at once; the computer's phase follows its
-      // answer. One that didn't take it keeps the microphone as it was, so
-      // it never goes silent behind "Listening".
-      peer.setMicrophoneEnabled(!muted);
-      void control(muted ? 'mute' : 'unmute').then((applied) => {
-        if (!applied && session?.peer === peer)
-          peer.setMicrophoneEnabled(muted);
-      });
-    },
+    setMuted,
     interrupt() {
       void control('stop-speaking');
     },

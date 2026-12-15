@@ -37,7 +37,6 @@ export interface CopilotAccountUsage {
 }
 
 export interface CopilotConnectionApi {
-  usage(): Promise<CopilotAccountUsage>;
   status(): Promise<CopilotConnectionStatus>;
   connect(): Promise<CopilotConnectionStatus>;
   cancel(): Promise<void>;

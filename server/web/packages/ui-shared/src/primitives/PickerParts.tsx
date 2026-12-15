@@ -114,7 +114,7 @@ const PICKER_TRIGGER_SHELLS: Record<PickerTriggerVariant, string> = {
   // The shared field look (`TextInput`, `Select`): the 1px `shadow-field` edge
   // on a transparent fill, the shared row corners. Default callers sit in
   // 32px rows; the composer size opts into a 40px filled field.
-  field: `gap-2 rounded-row text-s shadow-field transition-[box-shadow,background-color,transform,scale] ${DROPDOWN_TRIGGER_INTERACTION_CLASS} disabled:pointer-events-none`,
+  field: `gap-2 rounded-row text-s shadow-field transition-[box-shadow,transform,scale] ${DROPDOWN_TRIGGER_INTERACTION_CLASS} disabled:pointer-events-none`,
 };
 
 // Capsule heights, in small text. Field geometry is selected separately below.
@@ -306,7 +306,7 @@ export const PickerSearchInput = forwardRef<
             input?.focus();
           }}
         >
-          <CloseIcon size={16} />
+          <CloseIcon size="sm" />
         </Button>
       ) : null}
     </div>
@@ -428,13 +428,10 @@ export const PickerTab = forwardRef<HTMLButtonElement, PickerTabProps>(
 
 PickerTab.displayName = 'PickerTab';
 
-const NATIVE_PICKER_LIST_CLASS_NAMES = {
+/** Lists that sit in a scroller their host owns. */
+const HOSTED_PICKER_LIST_CLASS_NAMES = {
   palette: 'p-2',
   'grouped-files': 'py-1',
-  'bounded-options':
-    'grid max-h-40 grid-cols-1 content-start gap-1 overflow-y-auto',
-  'scrolling-tabs':
-    'canopy-panel-tab-list-rows min-h-0 overflow-y-auto outline-none',
 } as const;
 
 type PickerListProps = HTMLAttributes<HTMLDivElement> & {
@@ -445,10 +442,22 @@ type PickerListProps = HTMLAttributes<HTMLDivElement> & {
   edges?: 'both' | 'right';
   /** Fade the scrolled edges over this many pixels. */
   edgeFadeSize?: number;
-  /** `scrollbar` keeps rows clear of an always-visible scrollbar. */
-  gutter?: 'none' | 'scrollbar';
-  /** Lists integrated into a native viewport use the matching spacing and focus treatment. */
-  presentation?: keyof typeof NATIVE_PICKER_LIST_CLASS_NAMES;
+  /**
+   * Insets the rows 16px on both sides so a scrollbar rail never covers a
+   * row's trailing control (layout.md: a pointer-catching region never
+   * covers anything clickable). The same inset on both sides, so the rows
+   * stay centered whether or not the list scrolls.
+   */
+  clearRail?: boolean;
+  /**
+   * Spacing and focus treatment for a list outside a picker surface.
+   * `palette` and `grouped-files` sit in their host's scroller;
+   * `bounded-options` and `scrolling-tabs` scroll themselves.
+   */
+  presentation?:
+    | keyof typeof HOSTED_PICKER_LIST_CLASS_NAMES
+    | 'bounded-options'
+    | 'scrolling-tabs';
 };
 
 export const PickerList = forwardRef<HTMLDivElement, PickerListProps>(
@@ -458,20 +467,46 @@ export const PickerList = forwardRef<HTMLDivElement, PickerListProps>(
       role = 'listbox',
       edges = 'both',
       edgeFadeSize = 0,
-      gutter = 'none',
+      clearRail = false,
       presentation,
       children,
       ...props
     },
     ref,
   ): JSX.Element {
+    if (presentation === 'bounded-options') {
+      return (
+        <OverlayScrollArea
+          viewportRef={ref}
+          viewportProps={{ ...props, role }}
+          viewportClassName={`max-h-40 ${className}`}
+          contentClassName="grid grid-cols-1 content-start gap-1"
+        >
+          {children}
+        </OverlayScrollArea>
+      );
+    }
+    if (presentation === 'scrolling-tabs') {
+      return (
+        <OverlayScrollArea
+          viewportRef={ref}
+          viewportProps={{ ...props, role }}
+          viewportClassName={className}
+          // Out of the menu's 4px inset, so the thumb rides the surface edge
+          // instead of covering the rows' close buttons.
+          railClassName="-right-1"
+        >
+          <div className="canopy-panel-tab-list-rows">{children}</div>
+        </OverlayScrollArea>
+      );
+    }
     if (presentation) {
       return (
         <div
           {...props}
           ref={ref}
           role={role}
-          className={`${NATIVE_PICKER_LIST_CLASS_NAMES[presentation]} ${className}`}
+          className={`${HOSTED_PICKER_LIST_CLASS_NAMES[presentation]} ${className}`}
         >
           {children}
         </div>
@@ -491,8 +526,8 @@ export const PickerList = forwardRef<HTMLDivElement, PickerListProps>(
         viewportRef={ref}
         viewportProps={{ ...props, role }}
         viewportClassName={
-          gutter === 'scrollbar'
-            ? `overflow-x-hidden py-1 pl-1 pr-4 ${className}`
+          clearRail
+            ? `overflow-x-hidden px-4 py-1 ${className}`
             : `overflow-x-hidden ${className}`
         }
         contentClassName="px-1"

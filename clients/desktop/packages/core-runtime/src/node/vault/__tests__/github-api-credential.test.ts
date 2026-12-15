@@ -1,7 +1,7 @@
 import { createGitHubCredentialLeasePort } from '../../git/github-credential-lease';
 // CAN-4109: the daemon's pull request reads lease the stored GitHub token
-// under the `github-api` purpose, one dispatch and one read operation at a
-// time, and no other operation or purpose crosses over.
+// under the `github-api` purpose, one dispatch and one operation at a time;
+// the Git purposes and Git operations never cross over (CAN-9912).
 import { mkdtemp, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -156,6 +156,12 @@ const WRITES = [
   'core.pullRequest.create',
   'core.pullRequest.update',
   'core.pullRequest.merge',
+  // CAN-9912 (Ruling 13:12 Dec 15): every pull request write leases the same
+  // way, so the gh fallback serves these as it serves create and update.
+  'core.pullRequest.close',
+  'core.pullRequest.reopen',
+  'core.pullRequest.labels.replace',
+  'core.pullRequest.reviewers.request',
 ] as const;
 
 function writeRequest(
@@ -183,9 +189,18 @@ describe('the github-api-write credential purpose (CAN-9259)', () => {
     expect(seen).toEqual(['test-only-pat']);
   });
 
-  it('refuses github-api-write for a read or a Git operation', async () => {
+  // CAN-9912 (Ruling 13:12 Dec 15): no per-operation list for the GitHub
+  // API purposes; only the Git operations stay apart.
+  it('leases github-api-write for any GitHub operation, never a Git one', async () => {
+    for (const operation of READS) {
+      const minted = await leases.mint({
+        ...writeRequest('core.pullRequest.merge'),
+        audience: { operation, key: 'dispatch-one' },
+      });
+      expect(minted.kind).toBe('minted');
+      if (minted.kind === 'minted') minted.lease.revoke();
+    }
     for (const operation of [
-      ...READS,
       'worker.git.push',
       'worker.git.fetch',
       'worker.git.pull',
@@ -198,8 +213,16 @@ describe('the github-api-write credential purpose (CAN-9259)', () => {
       ).toEqual({ kind: 'refused', reason: 'purpose' });
   });
 
-  it('refuses a write under github-api or a Git purpose', async () => {
-    for (const purpose of ['github-api', 'git-push', 'git-fetch'] as const)
+  it('leases a write operation under github-api, never under a Git purpose', async () => {
+    for (const operation of WRITES) {
+      const minted = await leases.mint({
+        ...writeRequest(operation),
+        purpose: 'github-api',
+      });
+      expect(minted.kind).toBe('minted');
+      if (minted.kind === 'minted') minted.lease.revoke();
+    }
+    for (const purpose of ['git-push', 'git-fetch'] as const)
       for (const operation of WRITES)
         expect(
           await leases.mint({ ...writeRequest(operation), purpose }),

@@ -284,6 +284,8 @@ export interface AgentSessionOptions<
 }
 
 export interface AgentSessionSendOptions {
+  /** Effort admitted for this Codex send, independent of subsequent live settings changes. */
+  codexThinkingLevel?: ThinkingLevel;
   /** The dispatcher identified this particular send as direct interactive input. */
   userInitiatedTurn?: boolean;
   /** Explicit selection plus the canonical host-owned attachment directory. */

@@ -1,6 +1,8 @@
 import {
   CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
+  CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
+  CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION,
   CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS,
   CoreWorktreeCommandResultSchema,
   type CanopyCallerDescriptor,
@@ -25,10 +27,22 @@ import { CoreGuardedRefusedError } from '../../workspace/guarded-wire-errors';
 import { CoreWorkspaceAddressRefusedError } from '../../workspace/metadata-wire-errors';
 import {
   createW5DaemonMetadataBinding,
+  W5_READ_ONLY_SCOPE_MESSAGE,
+  W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID,
   type W5DaemonMetadataBinding,
   type W5DaemonMetadataBindingOptions,
 } from './daemon-binding';
 import type { W5WorktreeOutcome } from '../worktree-outcome';
+import {
+  createW5WorktreeSidebarGroups,
+  type W5WorktreeSidebarGroupHost,
+} from '../../sidebar-groups/w5-worktree-reconcile';
+import {
+  createSidebarGroupAssignHandler,
+  createSidebarGroupLifecycleHandlers,
+} from '../../sidebar-groups/lifecycle';
+import { createW5SidebarGroupLifecycleHost } from '../../sidebar-groups/daemon-host';
+import { w5RecordPathFor } from '../record-port/contract';
 import { W5CoworkSettingsRefusedError } from './cowork-settings';
 import {
   W5WorktreeSettingsRefusedError,
@@ -76,7 +90,30 @@ export const DAEMON_COWORK_SETTINGS_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [DAEMON_COWORK_SETTINGS_PEER_GRANT];
 
+/**
+ * The sidebar group writes a code project's group file and worktree order
+ * (CAN-9912 B-1), served with the reconcile's host, for the peer holding
+ * `core.sidebar.write`.
+ */
+export const W5_HOSTED_SIDEBAR_GROUP_OPERATIONS = [
+  'core.sidebar.group.create',
+  'core.sidebar.group.assign',
+  'core.sidebar.group.update',
+  'core.sidebar.group.ungroup',
+  'core.sidebar.group.item.move',
+  'core.sidebar.group.move',
+] as const;
+export const DAEMON_SIDEBAR_GROUP_CALLER_GRANTS: Readonly<
+  CanopyCallerDescriptor['grants']
+> = ['core.sidebar.write'];
+
 const UPDATE = 'core.worktree.update';
+const ASSIGN_GROUP = 'core.sidebar.group.assign';
+const CREATE_GROUP = 'core.sidebar.group.create';
+const UPDATE_GROUP = 'core.sidebar.group.update';
+const UNGROUP = 'core.sidebar.group.ungroup';
+const MOVE_ITEM = 'core.sidebar.group.item.move';
+const MOVE_GROUP = 'core.sidebar.group.move';
 const REORDER = 'core.worktree.reorder';
 const RETENTION = 'core.workspace.retention.update';
 const COWORK = 'core.workspace.cowork.update';
@@ -348,6 +385,8 @@ export interface W5HostedWorktreeSettingsModuleOptions extends W5DaemonMetadataB
    * requires) and released once settled.
    */
   readonly guard?: RuntimeInstructionGuard;
+  /** The sidebar group reconcile's host (CAN-9912); gates revision 3. */
+  readonly sidebarGroupHost?: W5WorktreeSidebarGroupHost;
 }
 
 type GuardedCall = <T>(
@@ -419,8 +458,58 @@ export function createW5HostedPluginsUpdate(
 export function createW5HostedWorktreeSettingsModule(
   options: W5HostedWorktreeSettingsModuleOptions,
 ): RuntimeModule {
-  const binding = createW5DaemonMetadataBinding(options);
+  const readGrouping = options.sidebarGroupHost;
+  const binding: W5DaemonMetadataBinding = createW5DaemonMetadataBinding({
+    ...options,
+    ...(readGrouping && {
+      sidebarGroups: createW5WorktreeSidebarGroups({
+        ...readGrouping,
+        root: options.host.root,
+        readItemSortMode: async (workspaceId) => {
+          const read = await binding.readManifest(workspaceId);
+          return read.authority === 'ok' &&
+            read.document.itemSortMode === 'last-updated'
+            ? 'last-updated'
+            : 'manual';
+        },
+        warn: (event) => options.warn?.(event, {}),
+      }),
+    }),
+  });
   const guarded = guardedCalls(binding, options.guard);
+  const groupHost =
+    readGrouping &&
+    createW5SidebarGroupLifecycleHost({
+      ...readGrouping,
+      readManifest: (workspaceId) => binding.readManifest(workspaceId),
+      worktreeList: binding.worktreeList,
+      listPath: (workspaceId) =>
+        w5RecordPathFor(binding.root, { kind: 'worktrees', workspaceId }),
+      store: binding.store,
+      isWritableScope: (workspaceId) =>
+        workspaceId !== W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID,
+      readOnlyScopeMessage: W5_READ_ONLY_SCOPE_MESSAGE,
+    });
+  const sidebar = groupHost && {
+    ...createSidebarGroupLifecycleHandlers(groupHost),
+    [ASSIGN_GROUP]: createSidebarGroupAssignHandler(groupHost.assign),
+  };
+  // Each write passes the daemon's guard (its fence) before deciding. The
+  // writes are offered only with the reconcile's host (manifest gating).
+  const fenced = async <T>(
+    operation: string,
+    params: unknown,
+    context: CanopyHandlerContext,
+    run: (handlers: NonNullable<typeof sidebar>) => Promise<T>,
+  ): Promise<T> => {
+    if (!sidebar) return unserved();
+    const release = await options.guard?.(operation, params, context);
+    try {
+      return await run(sidebar);
+    } finally {
+      if (release) release();
+    }
+  };
   return defineRuntimeModule({
     name: 'core.worktree.settings',
     plane: 'core',
@@ -432,6 +521,7 @@ export function createW5HostedWorktreeSettingsModule(
         [RETENTION]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[RETENTION],
         [COWORK]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[COWORK],
         [PLUGINS]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[PLUGINS],
+        ...CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
       },
       streams: {},
     },
@@ -472,11 +562,36 @@ export function createW5HostedWorktreeSettingsModule(
             handlers[COWORK](params, context),
           );
         },
+        [ASSIGN_GROUP]: (params, context) =>
+          fenced(ASSIGN_GROUP, params, context, (handlers) =>
+            handlers[ASSIGN_GROUP](params, context),
+          ),
+        [CREATE_GROUP]: (params, context) =>
+          fenced(CREATE_GROUP, params, context, (handlers) =>
+            handlers[CREATE_GROUP](params, context),
+          ),
+        [UPDATE_GROUP]: (params, context) =>
+          fenced(UPDATE_GROUP, params, context, (handlers) =>
+            handlers[UPDATE_GROUP](params, context),
+          ),
+        [UNGROUP]: (params, context) =>
+          fenced(UNGROUP, params, context, (handlers) =>
+            handlers[UNGROUP](params, context),
+          ),
+        [MOVE_ITEM]: (params, context) =>
+          fenced(MOVE_ITEM, params, context, (handlers) =>
+            handlers[MOVE_ITEM](params, context),
+          ),
+        [MOVE_GROUP]: (params, context) =>
+          fenced(MOVE_GROUP, params, context, (handlers) =>
+            handlers[MOVE_GROUP](params, context),
+          ),
       },
       streams: {},
     },
-    // Revision 2 of `core.worktree.update`: `expectedCreatedAt` and
-    // `worktreeOrder` (CAN-9912).
-    schemaRevisions: CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS,
+    // `core.worktree.update` revisions 2 and 3 (with the reconcile), CAN-9912.
+    schemaRevisions: readGrouping
+      ? CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS
+      : { [UPDATE]: CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION },
   });
 }

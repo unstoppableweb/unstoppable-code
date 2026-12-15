@@ -1,7 +1,7 @@
 'use client';
 
 import type { JSX } from 'react';
-import { Button } from '@canopy/ui-shared/components';
+import { AuthProviderButton } from '@canopy/ui-shared/components';
 import { authClient } from '@/lib/auth-client';
 import { clearPendingSignOut } from '@/lib/web-signin/sign-out';
 import {
@@ -11,8 +11,6 @@ import {
 } from '@/lib/account-api-contracts';
 import { sanitizeCallbackURL } from '@/lib/callback-url';
 import { inviteCodeFromCallback } from '@/lib/invite-code';
-import { GoogleIcon } from '@/components/google-icon';
-import { GitHubIcon } from '@/components/github-icon';
 
 interface SocialSignInButtonProps {
   /** OAuth provider to start the sign-in flow with. */
@@ -20,16 +18,6 @@ interface SocialSignInButtonProps {
   /** Internal path to return to after the OAuth round trip. */
   callbackURL: string;
 }
-
-const PROVIDER_LABEL: Record<SocialProviderId, string> = {
-  google: 'Continue with Google',
-  github: 'Continue with GitHub',
-};
-
-const PROVIDER_GLYPH: Record<SocialProviderId, JSX.Element> = {
-  google: <GoogleIcon />,
-  github: <GitHubIcon size="lg" />,
-};
 
 /**
  * Standardized social sign-in button. Starts the OAuth flow directly via Better
@@ -62,14 +50,10 @@ export function SocialSignInButton({
   };
 
   return (
-    <Button
-      variant="secondary"
-      size="lg"
+    <AuthProviderButton
+      provider={provider}
       onClick={handleClick}
-      className="w-full"
-    >
-      {PROVIDER_GLYPH[provider]}
-      {PROVIDER_LABEL[provider]}
-    </Button>
+      align="center"
+    />
   );
 }

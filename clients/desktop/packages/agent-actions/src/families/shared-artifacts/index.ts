@@ -92,7 +92,7 @@ const REFUSALS: Readonly<
   grantRequired: {
     code: 'authorization_conflict',
     message:
-      'This call holds no grant to update that artifact. It works only in a run of an automation that was set up to keep this artifact updated.',
+      'This call holds no grant to update that artifact. It works only in a run of a schedule that was set up to keep this artifact updated.',
   },
   tooLarge: {
     code: 'validation_failed',
@@ -125,7 +125,7 @@ const REFUSALS: Readonly<
   publicationDisabled: {
     code: 'surface_unavailable',
     message:
-      'Publishing shared artifacts is turned off on the server right now. Nothing is wrong with this automation; try a later run.',
+      'Publishing shared artifacts is turned off on the server right now. Nothing is wrong with this schedule; try a later run.',
   },
   takenDown: {
     code: 'invalid_target',

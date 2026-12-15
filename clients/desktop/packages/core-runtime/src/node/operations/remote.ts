@@ -117,6 +117,21 @@ export interface RemoteOperationServiceOptions {
   /** As `OperationServiceOptions.onError`. */
   readonly onError?: (error: unknown, context: string) => void;
   /**
+   * Kinds whose domain the ledger's own process runs (CAN-9909 H2 A). A
+   * cancel of one records its intent here first, with this request's
+   * `requestedBy`, over the owner lane as for every other kind; `deliver`
+   * then has that process's domain apply it. The ledger keeps the first
+   * recorded intent, so the delivering caller never replaces the requester.
+   * Kinds registered here keep this process's path and refusal.
+   */
+  readonly ledgerDomainCancel?: {
+    readonly kinds: readonly string[];
+    deliver(
+      operationId: string,
+      request: { reason: string },
+    ): Promise<{ operation: OperationRecord; outcome: OperationCancelOutcome }>;
+  };
+  /**
    * How long one call waits during a quit, in ms;
    * {@link REMOTE_OPERATION_QUIT_CALL_WITHIN_MS} by default.
    */
@@ -1036,6 +1051,30 @@ export class RemoteOperationService implements OperationServicePort {
     if (isTerminalOperationStatus(current.status))
       return { operation: current, outcome: 'already-terminal' };
     const domain = this.domains.get(current.kind);
+    const ledgerDomain = this.options.ledgerDomainCancel;
+    if (!domain && ledgerDomain?.kinds.includes(current.kind))
+      return this.serializeCancel(
+        operationId,
+        async (): Promise<{
+          operation: OperationRecord;
+          outcome: OperationCancelOutcome;
+        }> => {
+          const intent = await this.instruct(
+            'core.operationLedger.cancelIntent',
+            {
+              operationId,
+              reason: request.reason,
+              requestedBy: request.requestedBy,
+              ...(request.expectedRevision !== undefined
+                ? { expectedRevision: request.expectedRevision }
+                : {}),
+            },
+          );
+          if (intent.outcome === 'already-terminal')
+            return { operation: intent.operation, outcome: 'already-terminal' };
+          return ledgerDomain.deliver(operationId, { reason: request.reason });
+        },
+      );
     if (!domain)
       throw new OperationLedgerRefusedError(
         'invalid-state',

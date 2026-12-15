@@ -68,7 +68,9 @@ export const POST = v1Route(
 
     try {
       return Response.json(
-        await createSharedAutomation(authResult.user, body.text),
+        await createSharedAutomation(authResult.user, body.text, 'standard', {
+          keepPluginPins: true,
+        }),
         {
           status: 201,
         },

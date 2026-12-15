@@ -308,7 +308,8 @@ export type AutomationRunTrigger = 'scheduled' | 'manual' | 'catch_up';
 export type AutomationSkipReason =
   | 'if_command_exit'
   | 'idempotency'
-  | 'already_running';
+  | 'already_running'
+  | 'host_unavailable';
 /**
  * Why a run failed, when the cause is known and has a fix the app can point
  * to. Absent for any other failure, which keeps only its error message.

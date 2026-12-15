@@ -1146,7 +1146,7 @@ function isWorkflowEditDraftTarget(target) {
 }
 
 /**
- * Presses the shell's primary Save (`Create automation` on a draft) and
+ * Presses the shell's primary Save (`Create workflow` on a draft) and
  * waits until it lands: a draft swaps to its saved item in place, and a
  * saved item reports no unsaved edits. The shell stays open on the saved
  * item. A draft's `data-dirty` is always "false" (its save state is "new"),

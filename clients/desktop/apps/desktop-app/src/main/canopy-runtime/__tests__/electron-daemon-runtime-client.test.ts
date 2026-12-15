@@ -1,3 +1,5 @@
+import type { SharedAutomationDocument } from '@canopy/protocol/automations';
+import type * as SharedAutomationClient from '../../automations/canopy-server-client';
 import type * as PlatformModule from '@canopy/core-platform';
 import type * as CoreRuntimeModule from '@canopy/core-runtime';
 import type * as PipelineLaunchModule from '@canopy/desktop-shared/node/pipelines/daemon-launch';
@@ -164,6 +166,7 @@ jest.mock('../../pipelines/daemon-pipeline-route', () => ({
   createPipelineDaemonRoute: jest.fn(() => mockPipelineGateway),
 }));
 
+import { createHash } from 'node:crypto';
 import { duplexPair, type Duplex } from 'node:stream';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { createDaemonCoreOperationAdapter } from '../core-operation-adapter';
@@ -211,6 +214,10 @@ import {
 } from '../electron-daemon-connection';
 import { isDaemonRuntimeSelected } from '../daemon-runtime-env-gate';
 import {
+  createDaemonCloudAccountRoute,
+  type DaemonCloudAccountClient,
+} from '../../canopy-cloud/daemon-account-route';
+import {
   CanopyOperationError,
   DAEMON_LEASE_REQUIRED_MESSAGE,
   createCanopyDispatcher,
@@ -225,7 +232,9 @@ import { createCanopyFramedConnection } from '@canopy/core-transport';
 import {
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
   CORE_INTEGRATION_GRANTS,
+  cloudAccountEndpointAuthority,
   type CanopyCallerDescriptor,
+  type CloudAccountCustodyView,
   type CoreIntegrationCredentialClearParams,
   type CoreIntegrationCredentialResult,
   type CoreIntegrationCredentialSetParams,
@@ -3303,6 +3312,552 @@ it('routes shared workflows on Windows under the verified generation and never r
   // Real read-retry waits (400 ms + 1.5 s) run several times here.
 }, 30000);
 
+// CAN-9910: parity golden for the shared automation list and public links.
+// The direct client is never called for them; the daemon gets the same
+// filters the direct client put on the URL, under the verified generation.
+it('routes shared automation lists and public links to core-daemon, failing closed', async () => {
+  const account = { account: { id: 'account-1' }, apiKey: 'test-auto-key' };
+  const hash = 'c'.repeat(64);
+  const publicShare = { externalId: 'link', sharePath: '/a/link' };
+  const row = { id: 'a1', owner: { type: 'user', id: 'u', name: null } };
+  const direct = jest.fn().mockResolvedValue({ id: 'a1', owner: row.owner });
+  const send = jest.fn((op: string, params: unknown) => {
+    expect(JSON.stringify(params)).not.toContain(account.apiKey);
+    return Promise.resolve(
+      op.endsWith('publishToPublic')
+        ? { publicShare }
+        : op.endsWith('.list')
+          ? {
+              status: 'fresh',
+              automations: [row],
+              nextCursor: 'n',
+              etag: '"e"',
+            }
+          : op.endsWith('.get')
+            ? row
+            : null,
+    );
+  });
+  let contextEnabled = false;
+  let signedIn = true;
+  const fetched: unknown[] = [];
+  const modules = {
+    '@canopy/core-runtime/node/cloud-account/activation': {
+      CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED: true,
+    },
+    '../../lib/paths': {
+      getDataDir: jest.fn().mockReturnValue('/data'),
+      isSameDataRoot: jest.fn().mockResolvedValue(true),
+    },
+    '../../canopy-cloud/config': {
+      ...jest.requireActual<object>('../../canopy-cloud/config'),
+      getCanopyCloudBaseUrl: jest.fn().mockReturnValue('https://cloud.example'),
+    },
+    '../../lib/canopy-cloud-account-store': {
+      readCanopyCloudAccountWithStatus: jest.fn(() =>
+        Promise.resolve({
+          status: 'ok',
+          entry: signedIn ? account : { apiKey: '' },
+        }),
+      ),
+      peekCanopyCloudAccount: jest.fn().mockReturnValue(account),
+    },
+    '../../lib/resource-context': {
+      resourceContextEnabled: jest.fn(() => contextEnabled),
+      resourceContextSnapshot: jest.fn().mockResolvedValue('s'),
+      assertResourceContextSnapshot: jest.fn().mockResolvedValue(undefined),
+      assertResourceContext: jest.fn().mockResolvedValue(undefined),
+    },
+    // One personal and one organization lane page, each revalidated.
+    '../../lib/resource-inventory': {
+      createResourceLaneInventory:
+        () =>
+        async (
+          _query: unknown,
+          fetch: (
+            lane: object,
+            cursor: string | undefined,
+            etag: string | null,
+          ) => Promise<unknown>,
+        ): Promise<{ data: unknown[]; nextCursor: null }> => {
+          fetched.push(
+            await fetch({ kind: 'personal' }, undefined, null),
+            await fetch(
+              { kind: 'organization', organizationId: 'o1' },
+              'c',
+              '"e"',
+            ),
+          );
+          return { data: [row], nextCursor: null };
+        },
+    },
+    '../../canopy-cloud/client': {
+      ...jest.requireActual<object>('../../canopy-cloud/client'),
+      requestCanopyCloudJson: direct,
+      requestCanopyCloudJsonConditional: direct,
+      requestCanopyCloudNoContent: direct,
+    },
+    // Shared-agent checks belong to create/update, not these ops.
+    '../../agents/canopy-server-client': {},
+    '../../agents/agent-model-store': {},
+    '../../lib/resource-share-context': {},
+    '../../pipelines/resource-lanes': {},
+  };
+  try {
+    await jest.isolateModulesAsync(async () => {
+      for (const [path, mock] of Object.entries(modules))
+        jest.doMock(path, () => mock);
+      const platform = await import('@canopy/core-platform');
+      jest
+        .mocked(platform.hostPlatformOperatingSystem)
+        .mockReturnValue('win32');
+      const { cloudAccountCredentialDigest } =
+        await import('../../canopy-cloud/daemon-account-route');
+      jest.doMock('../electron-daemon-access', () => ({
+        getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
+          canonicalDataRoot: '/data',
+          authorityId: 'local',
+        }),
+        getElectronDaemonConnections: jest.fn().mockReturnValue({
+          get: jest.fn().mockResolvedValue({
+            signal: new AbortController().signal,
+            client: {
+              instruction: send,
+              query: jest.fn(
+                async (op: string, params: { endpointAuthority?: string }) =>
+                  op === 'core.integration.cloudAccount.custody.get'
+                    ? {
+                        credentialGeneration: 4,
+                        state: 'active',
+                        sessionExpired: false,
+                        credentialDigest: cloudAccountCredentialDigest(
+                          account.apiKey,
+                        ),
+                        endpointAuthority: params.endpointAuthority,
+                      }
+                    : send(op, params),
+              ),
+            },
+          }),
+        }),
+      }));
+      const client = await import('../../automations/canopy-server-client');
+      expect(
+        await client.listSharedAutomations({
+          limit: 5,
+          cursor: 'c0',
+          query: 'night',
+          createdBy: 'me',
+        }),
+      ).toEqual({ automations: [row], nextCursor: 'n' });
+      expect(await client.publishAutomationPublicShare('a1', hash)).toEqual(
+        publicShare,
+      );
+      await client.revokeAutomationPublicShare('a1');
+      const binding = {
+        credentialGeneration: 4,
+        _meta: { expectedCloudAccountId: 'account-1' },
+      };
+      expect(send.mock.calls.map(([op, params]) => [op, params])).toEqual([
+        [
+          'core.automation.shared.list',
+          { limit: 5, cursor: 'c0', q: 'night', createdBy: 'me', ...binding },
+        ],
+        [
+          'core.automation.shared.publishToPublic',
+          { remoteId: 'a1', expectedContentHash: hash, ...binding },
+        ],
+        ['core.automation.shared.revokePublic', { remoteId: 'a1', ...binding }],
+      ]);
+      // Organization lanes: each page revalidates on the daemon.
+      contextEnabled = true;
+      send.mockClear();
+      await client.listSharedAutomations({ limit: 5, createdBy: 'anyone' });
+      expect(send.mock.calls.map(([, params]) => params)).toEqual([
+        { limit: 5, createdBy: 'anyone', shareScope: 'private', ...binding },
+        {
+          limit: 5,
+          createdBy: 'anyone',
+          cursor: 'c',
+          shareScope: 'organization',
+          organizationId: 'o1',
+          ifNoneMatch: '"e"',
+          ...binding,
+        },
+      ]);
+      expect(fetched).toEqual([
+        {
+          status: 'fresh',
+          body: { data: [row], nextCursor: 'n' },
+          etag: '"e"',
+        },
+        {
+          status: 'fresh',
+          body: { data: [row], nextCursor: 'n' },
+          etag: '"e"',
+        },
+      ]);
+      // Main authorizes the owner read through the daemon before publishing.
+      send.mockClear();
+      await client.publishAutomationPublicShare('a1');
+      expect(direct).not.toHaveBeenCalled();
+      expect(send.mock.calls.map(([op, params]) => [op, params])).toEqual([
+        ['core.automation.shared.get', { remoteId: 'a1', ...binding }],
+        [
+          'core.automation.shared.publishToPublic',
+          { remoteId: 'a1', ...binding },
+        ],
+      ]);
+      contextEnabled = false;
+      // Signed out: the direct client's missing key, never a removed
+      // workflow (which would turn off background schedules).
+      signedIn = false;
+      await expect(
+        client.revokeAutomationPublicShare('a1'),
+      ).rejects.toMatchObject({ code: 'missing-api-key' });
+      await expect(client.listSharedAutomations({})).rejects.toMatchObject({
+        code: 'missing-api-key',
+      });
+      signedIn = true;
+      // A write the daemon may have sent is never replayed in process.
+      const { CanopyClientError: DaemonError } =
+        await import('@canopy/core-client');
+      send.mockClear();
+      send.mockRejectedValueOnce(
+        new DaemonError({
+          kind: 'unavailable',
+          message: 'Connection closed.',
+          retry: { kind: 'never' },
+        }),
+      );
+      const { trackCloudWrites } =
+        await import('../../canopy-cloud/cloud-write-tracking');
+      const lost = trackCloudWrites(() =>
+        client.publishAutomationPublicShare('a1'),
+      );
+      await expect(lost.result).rejects.toMatchObject({
+        code: 'network-error',
+      });
+      expect(lost.writeSent()).toBe(true);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(direct).not.toHaveBeenCalled();
+    });
+  } finally {
+    for (const path of [...Object.keys(modules), '../electron-daemon-access'])
+      jest.dontMock(path);
+  }
+}, 30000);
+
+describe('shared automation links on core-daemon (CAN-9910)', () => {
+  const account = { account: { id: 'account-1' }, apiKey: 'test-auto-key' };
+  const binding = {
+    credentialGeneration: 4,
+    _meta: { expectedCloudAccountId: 'account-1' },
+  };
+  const caller = { kind: 'organization', organizationId: 'o1' } as const;
+  const owner = { type: 'organization', id: 'o1', name: 'Team' };
+  const automation = {
+    version: 1,
+    name: 'Nightly',
+    description: '',
+    trigger: { kind: 'cron', expression: '0 1 * * *', timezone: 'local' },
+    action: { type: 'app_advisor_prompt', prompt: 'Review', plugins: [] },
+    hasRunCondition: false,
+  } satisfies SharedAutomationDocument;
+  const hash = 'a'.repeat(64);
+  const remote = { remoteId: 'a1', contentHash: hash };
+  const detail = {
+    id: 'a1',
+    owner,
+    automation,
+    contentHash: hash,
+    shareScope: 'organization',
+    createdBy: { id: 'account-1' },
+    updatedAt: 'today',
+  };
+  const keep = {
+    activityId: 'local',
+    automationId: 'a1',
+    keepsPublishedContent: true,
+    expectedContentHash: hash,
+    automation: { ...automation, name: 'Unpublished' },
+    committedPackageUploadId: 'local-upload',
+  } as const;
+
+  type Send = jest.Mock<Promise<unknown>, [string, unknown]>;
+  async function check(
+    run: (fixture: {
+      client: typeof SharedAutomationClient;
+      send: Send;
+      foreground: jest.Mock;
+      background: jest.Mock;
+      assertAccount: jest.Mock;
+      linked: jest.Mock;
+      commit: jest.Mock;
+      current: jest.Mock;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const direct = jest.fn().mockResolvedValue(detail);
+    const send: Send = jest.fn().mockResolvedValue(detail);
+    const foreground = jest.fn();
+    const background = jest.fn();
+    const assertAccount = jest.fn();
+    const linked = jest.fn().mockResolvedValue(remote);
+    const commit = jest.fn();
+    const current = jest.fn((): typeof account | null => account);
+    const modules = {
+      '@canopy/core-runtime/node/cloud-account/activation': {
+        CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED: true,
+      },
+      '../../lib/paths': {
+        getDataDir: jest.fn().mockReturnValue('/data'),
+        isSameDataRoot: jest.fn().mockResolvedValue(true),
+      },
+      '../../canopy-cloud/config': {
+        ...jest.requireActual<object>('../../canopy-cloud/config'),
+        getCanopyCloudBaseUrl: jest
+          .fn()
+          .mockReturnValue('https://cloud.example'),
+      },
+      '../../lib/canopy-cloud-account-store': {
+        readCanopyCloudAccountWithStatus: jest.fn(() =>
+          Promise.resolve({
+            status: 'ok',
+            entry: current(),
+          }),
+        ),
+        peekCanopyCloudAccount: current,
+      },
+      '../../lib/resource-context': {
+        resourceContextEnabled: jest.fn().mockReturnValue(true),
+        resourceContextSnapshot: jest.fn().mockResolvedValue('sidebar'),
+        assertResourceContextSnapshot: jest.fn(),
+        resourceAccountSnapshot: jest.fn().mockResolvedValue(42),
+        assertResourceAccountSnapshot: assertAccount,
+        assertResourceContext: foreground,
+        assertResourceContextForContext: background,
+      },
+      '../../lib/resource-share-context': {
+        assertResourceShareDestination: jest.fn().mockResolvedValue(caller),
+      },
+      '../../lib/resource-inventory': {
+        createResourceLaneInventory: jest.fn(),
+      },
+      '../../canopy-cloud/client': {
+        ...jest.requireActual<object>('../../canopy-cloud/client'),
+        requestCanopyCloudJson: direct,
+        requestCanopyCloudNoContent: direct,
+        assertCanopyCloudCapability: jest.fn(),
+      },
+      '../../automations/service': {
+        getAutomationsService: jest.fn().mockReturnValue({
+          getActivityRemoteMetadata: linked,
+          setActivityRemoteMetadata: commit,
+        }),
+      },
+      '../../plugins/workspace-template-authoring': {
+        withReviewedPluginPins: jest.fn().mockResolvedValue([]),
+      },
+      // Import the real IPC link check in isolation from the other handlers.
+      '../../lib/main-process-logging': { logMainProcessWarn: jest.fn() },
+      '../../lib/preferences-store': {},
+      '../../ipc/cloud-chats': {},
+      '../../ipc/register': {},
+      '../../automations/shared-automation-install': {},
+      '../../automations/owned-chat-projection': {},
+      '../../automations/chat-automation-save': {},
+      '../../automations/cloud-schedule-host': {},
+      '../../automations/cron-generator': {},
+      '../../automations/if-command-generator': {},
+      '../../services/background-execution-context': {},
+      '../../pipelines/pipeline-package-service': {},
+      '../../pipelines/automation-pipeline-install': {},
+      '../../lib/auto-archive': {},
+      '../../agents/canopy-server-client': {},
+      '../../agents/agent-model-store': {},
+      '../../pipelines/resource-lanes': {},
+    };
+    try {
+      await jest.isolateModulesAsync(async () => {
+        for (const [path, mock] of Object.entries(modules))
+          jest.doMock(path, () => mock);
+        const { cloudAccountCredentialDigest } =
+          await import('../../canopy-cloud/daemon-account-route');
+        jest.doMock('../electron-daemon-access', () => ({
+          getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
+            canonicalDataRoot: '/data',
+            authorityId: 'local',
+          }),
+          getElectronDaemonConnections: jest.fn().mockReturnValue({
+            get: jest.fn().mockResolvedValue({
+              signal: new AbortController().signal,
+              client: {
+                instruction: send,
+                query: (
+                  op: string,
+                  params: { endpointAuthority?: string },
+                ): Promise<unknown> =>
+                  op === 'core.integration.cloudAccount.custody.get'
+                    ? Promise.resolve({
+                        state: 'active',
+                        credentialGeneration: 4,
+                        sessionExpired: false,
+                        credentialDigest: cloudAccountCredentialDigest(
+                          account.apiKey,
+                        ),
+                        endpointAuthority: params.endpointAuthority,
+                      })
+                    : send(op, params),
+              },
+            }),
+          }),
+        }));
+        const client = await import('../../automations/canopy-server-client');
+        await run({
+          client,
+          send,
+          foreground,
+          background,
+          assertAccount,
+          linked,
+          commit,
+          current,
+        });
+        expect(direct).not.toHaveBeenCalled();
+      });
+    } finally {
+      for (const path of [...Object.keys(modules), '../electron-daemon-access'])
+        jest.dontMock(path);
+    }
+  }
+
+  it('uses the trusted caller context and account epoch independently of the sidebar', () =>
+    check(async ({ client, send, background, foreground, assertAccount }) => {
+      expect(await client.getSharedAutomation('a1', caller)).toEqual(detail);
+      expect(send.mock.calls).toEqual([
+        ['core.automation.shared.get', { remoteId: 'a1', ...binding }],
+      ]);
+      expect(background).toHaveBeenCalledWith({ owner }, caller);
+      expect(foreground).not.toHaveBeenCalled();
+      expect(assertAccount).toHaveBeenCalledWith(42);
+      background.mockRejectedValueOnce(new Error('context-mismatch'));
+      await expect(client.getSharedAutomation('a1', caller)).rejects.toThrow(
+        'context-mismatch',
+      );
+    }));
+
+  it('checks the saved source and destination, then posts only reviewed content', () =>
+    check(async ({ client, send, foreground }) => {
+      await client.createSharedAutomation({
+        automation,
+        savedFrom: remote,
+        shareScope: 'organization',
+        organizationId: 'o1',
+        packagedWorkflowYaml: 'local only',
+      });
+      expect(foreground).toHaveBeenCalledWith(
+        { owner },
+        { workspaceOwner: caller },
+      );
+      expect(send.mock.calls.map(([op, params]) => [op, params])).toEqual([
+        ['core.automation.shared.get', { remoteId: 'a1', ...binding }],
+        [
+          'core.automation.shared.create',
+          {
+            automationJson: JSON.stringify(automation),
+            savedFrom: remote,
+            shareScope: 'organization',
+            organizationId: 'o1',
+            ...binding,
+          },
+        ],
+      ]);
+    }));
+
+  it('keeps the linked revision, rejects stale content and commits metadata against that link', () =>
+    check(async ({ send, linked, commit }) => {
+      const { updateSharedAutomationForCaller } =
+        await import('../../ipc/automations');
+      linked.mockResolvedValueOnce({ ...remote, remoteId: 'another' });
+      await expect(
+        updateSharedAutomationForCaller(keep),
+      ).resolves.toMatchObject({
+        ok: false,
+        failure: { kind: 'unavailable', stage: 'access' },
+      });
+      expect(send).not.toHaveBeenCalled();
+      send.mockResolvedValueOnce({ ...detail, contentHash: 'b'.repeat(64) });
+      await expect(
+        updateSharedAutomationForCaller(keep),
+      ).resolves.toMatchObject({
+        ok: false,
+        failure: { kind: 'conflict', stage: 'access' },
+      });
+      expect(commit).not.toHaveBeenCalled();
+      await expect(
+        updateSharedAutomationForCaller(keep),
+      ).resolves.toMatchObject({ ok: true });
+      const get = [
+        'core.automation.shared.get',
+        { remoteId: 'a1', ...binding },
+      ];
+      expect(send.mock.calls.map(([op, params]) => [op, params])).toEqual([
+        get,
+        get,
+        [
+          'core.automation.shared.update',
+          {
+            automationJson: JSON.stringify(automation),
+            remoteId: 'a1',
+            expectedContentHash: hash,
+            ...binding,
+          },
+        ],
+      ]);
+      expect(commit).toHaveBeenCalledWith(
+        'local',
+        expect.objectContaining(remote),
+        remote,
+      );
+    }));
+
+  it('refuses signed-out and wrong-owner deletes before writing, and never replays a lost delete', () =>
+    check(async ({ client, current, foreground, send }) => {
+      const remove = (): Promise<void> =>
+        client.deleteSharedAutomation({ automationId: 'a1' });
+      current.mockReturnValueOnce(null);
+      await expect(remove()).rejects.toMatchObject({ code: 'missing-api-key' });
+      expect(send).not.toHaveBeenCalled();
+      foreground.mockRejectedValueOnce(new Error('context-mismatch'));
+      await expect(remove()).rejects.toThrow('context-mismatch');
+      send
+        .mockResolvedValueOnce(detail)
+        .mockRejectedValueOnce(new Error('disconnected'));
+      await expect(remove()).rejects.toMatchObject({ code: 'network-error' });
+      expect(send.mock.calls.map(([op]) => op)).toEqual([
+        'core.automation.shared.get',
+        'core.automation.shared.get',
+        'core.automation.shared.delete',
+      ]);
+    }));
+
+  it('discards a read when the account switches in flight, and fails closed on a daemon outage', () =>
+    check(async ({ client, current, send }) => {
+      send.mockImplementationOnce(() => {
+        current.mockReturnValueOnce(null);
+        return Promise.resolve(detail);
+      });
+      await expect(client.getSharedAutomation('a1')).rejects.toMatchObject({
+        code: 'network-error',
+      });
+      send.mockRejectedValueOnce(new Error('daemon down'));
+      await expect(client.getSharedAutomation('a1')).rejects.toMatchObject({
+        code: 'network-error',
+        failedRead: true,
+      });
+    }));
+});
+
 describe('shared workflow background reads on the daemon route (CAN-9910)', () => {
   type Entry = { account: { id: string }; apiKey: string };
   const old: Entry = { account: { id: 'account-1' }, apiKey: 'old-key' };
@@ -3760,7 +4315,9 @@ describe('provider platform support for local windows (CAN-9913 PR 7.11ay)', () 
     );
   });
 
-  it('keeps the bridge fallback on an outage', async () => {
+  // CAN-9913 L7 S5: a bridge reads through the daemon too, and an outage
+  // refuses it typed with no in-process read.
+  it('refuses a bridge typed on an outage, with no in-process read', async () => {
     const bridge = remoteBridgeCaller(
       { controllerDeviceId: 'paired', bridgeId: 7 },
       [],
@@ -3768,8 +4325,10 @@ describe('provider platform support for local windows (CAN-9913 PR 7.11ay)', () 
     get.mockRejectedValue(
       markUnreachable(new Error('dial'), 'connect_timeout'),
     );
-    await expect(read(bridge)).resolves.toBe(true);
-    expect(inProcess).toHaveBeenCalledTimes(1);
+    await expect(read(bridge)).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+    });
+    expect(inProcess).not.toHaveBeenCalled();
   });
 
   it('keeps an unselected host in process even with a latched daemon', async () => {
@@ -4106,6 +4665,188 @@ describe('CAN-10106 desktop daemon socket budget', () => {
       expect(new Set(daemon.leases).size).toBe(1);
       await connections.dispose();
       expect(daemon.live()).toBe(0);
+    });
+
+    describe('cloud-account admission through the route fence (CAN-9913 L7)', () => {
+      /*
+       * Shared-lane routes get a fenced Proxy of the shared client; the
+       * account route observed the raw one. Admission must match the client
+       * the Proxy wraps (never the session's current client), so a handle
+       * from a replaced connection stays unsettled: the retryable outage.
+       */
+      const endpointAuthority = cloudAccountEndpointAuthority({
+        baseUrl: 'https://cloud.example.test',
+        wellKnownNamespace: 'canopy',
+        apiNamespace: 'desktop-app',
+      });
+      const SAVED = '2026-11-01T00:00:00.000Z';
+      const mine = {
+        apiKey: 'csk-mine',
+        serverApiKeyId: 'key-mine',
+        createdAt: SAVED,
+        updatedAt: SAVED,
+      };
+      const other = {
+        ...mine,
+        apiKey: 'csk-other',
+        serverApiKeyId: 'key-other',
+      };
+      const view = (
+        over: Partial<CloudAccountCustodyView> = {},
+      ): CloudAccountCustodyView => ({
+        endpointAuthority,
+        state: 'inactive',
+        credentialGeneration: 0,
+        credentialDigest: null,
+        sessionExpired: false,
+        entry: null,
+        ...over,
+      });
+      const holding = (entry: typeof mine): CloudAccountCustodyView => {
+        const { apiKey, ...redacted } = entry;
+        return view({
+          state: 'active',
+          credentialGeneration: 1,
+          credentialDigest: createHash('sha256')
+            .update(apiKey, 'utf8')
+            .digest('hex'),
+          entry: redacted,
+        });
+      };
+      type Custody = () => Promise<CloudAccountCustodyView>;
+
+      /** The real connection service, its shared sessions observed by a real account route. */
+      function harness(script: {
+        custody: Custody;
+        provision?: () => Promise<unknown>;
+      }): {
+        daemon: ReturnType<typeof fakeDaemon>;
+        connections: ElectronDaemonConnectionService<never>;
+        route: ReturnType<typeof createDaemonCloudAccountRoute>;
+      } {
+        const daemon = fakeDaemon();
+        const route = createDaemonCloudAccountRoute({
+          endpointAuthority: () => endpointAuthority,
+          selected: true,
+          current: () => Promise.resolve(mine),
+        });
+        const serve = (client: FakeClient): FakeClient => {
+          const instruction = client.instruction.bind(client);
+          const query = client.query.bind(client);
+          return Object.assign(client, {
+            query: (name: string, params: unknown) =>
+              name === 'core.integration.cloudAccount.custody.get'
+                ? script.custody()
+                : query(name, params),
+            instruction: (name: string, params: Record<string, unknown>) =>
+              name === 'core.integration.cloudAccount.provision'
+                ? (script.provision?.() ??
+                  // A daemon that holds the sign-in confirms it unchanged.
+                  Promise.resolve({
+                    status: 'unchanged',
+                    custody: holding(mine),
+                  }))
+                : instruction(name, params),
+          });
+        };
+        const connections = createElectronDaemonConnectionService<never>({
+          enabled: true,
+          authorityId: AUTHORITY,
+          attach: ((...args: Parameters<typeof daemon.attach>) =>
+            daemon.attach(...args).then(serve)) as never,
+          cleanupTimeoutMs: 1_000,
+          onSession: (session) => route.observe(session),
+        });
+        return { daemon, connections, route };
+      }
+      const admitted = (client: unknown): DaemonCloudAccountClient =>
+        client as DaemonCloudAccountClient;
+
+      it('admits the MCP account route on the shared lane, then serves its op', async () => {
+        const { connections, route } = harness({
+          custody: () => Promise.resolve(holding(mine)),
+        });
+        const handle = await connections.get(
+          caller('electron-main:mcp-account'),
+          new AbortController().signal,
+        );
+        await expect(
+          route.admissionIdentity(admitted(handle.client)),
+        ).resolves.toBe('key-mine');
+        expect(route.admissionRefused(admitted(handle.client))).toBe(false);
+        expect(route.provisioned(admitted(handle.client))).toBe(true);
+        await expect(
+          (handle.client as unknown as FakeClient).query(
+            'core.runtime.read',
+            {},
+          ),
+        ).resolves.toEqual({ ok: true });
+        await connections.dispose();
+      });
+
+      it("a shared-lane daemon reconciled to another client's sign-in is a definite refusal", async () => {
+        const { connections, route } = harness({
+          custody: () => Promise.resolve(view()),
+          provision: () =>
+            Promise.resolve({ status: 'superseded', custody: holding(other) }),
+        });
+        const handle = await connections.get(
+          caller('electron-main:mcp-account'),
+          new AbortController().signal,
+        );
+        await expect(
+          route.admissionIdentity(admitted(handle.client)),
+        ).resolves.toBeUndefined();
+        expect(route.admissionRefused(admitted(handle.client))).toBe(true);
+        await connections.dispose();
+      });
+
+      it('a shared plugin call waits for reconciliation in flight', async () => {
+        let answer = (): void => undefined;
+        const gate = new Promise<void>((resolve) => (answer = resolve));
+        const { connections, route } = harness({
+          custody: () => gate.then(() => holding(mine)),
+        });
+        const handle = await connections.get(
+          caller('electron-main:plugin-shared-write'),
+          new AbortController().signal,
+        );
+        let settled = false;
+        const identity = route
+          .admissionIdentity(admitted(handle.client))
+          .finally(() => (settled = true));
+        await tick(20);
+        expect(settled).toBe(false);
+        answer();
+        await expect(identity).resolves.toBe('key-mine');
+        await connections.dispose();
+      });
+
+      it('a handle from a replaced connection is unsettled (retry), never admitted or refused', async () => {
+        const { daemon, connections, route } = harness({
+          custody: () => Promise.resolve(holding(mine)),
+        });
+        const owner = new AbortController().signal;
+        const first = await connections.get(
+          caller('electron-main:mcp-account'),
+          owner,
+        );
+        const stale = admitted(first.client);
+        await expect(route.admissionIdentity(stale)).resolves.toBe('key-mine');
+        for (const socket of Array.from(daemon.sockets)) socket.drop();
+        await tick(50);
+        const fresh = await connections.get(
+          caller('electron-main:mcp-account'),
+          owner,
+        );
+        await expect(
+          route.admissionIdentity(admitted(fresh.client)),
+        ).resolves.toBe('key-mine');
+        await expect(route.admissionIdentity(stale)).resolves.toBeUndefined();
+        expect(route.admissionRefused(stale)).toBe(false);
+        expect(route.provisioned(stale)).toBe(false);
+        await connections.dispose();
+      });
     });
 
     it('keeps window, relay and daemon-keyed callers off the shared session', async () => {

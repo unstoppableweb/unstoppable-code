@@ -31,9 +31,10 @@ import {
 
 /** No runtime flag or package-check exit can open production admission. */
 export const LINUX_MIGRATION_PRODUCTION_ENABLED = false;
+// No CAN-5762 runAsNode entry: packaging asserts the shipped executable's
+// RunAsNode fuse is off (scripts/lib/desktop-node-fuses.mjs).
 export const LINUX_MIGRATION_PRODUCTION_BLOCKERS = Object.freeze([
   'V6 genuine signed-package and authenticated update qualification',
-  'CAN-5762 Electron launcher-role/runAsNode proof',
   'V6 bidirectional admission and session/root binding',
 ]);
 

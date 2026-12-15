@@ -76,6 +76,7 @@ export interface ToolApprovalDockProps {
   onDisplayedChange?: (displayed: ToolApprovalDockDisplayed | null) => void;
   /** Card capabilities; see `ToolApprovalCardProps`. */
   ruleScopes?: boolean;
+  botAlwaysAllow?: boolean;
   denyReason?: boolean;
   denyAndStop?: boolean;
   reasonMaxLength?: number;
@@ -231,6 +232,7 @@ export const ToolApprovalDock = memo(function ToolApprovalDock({
   focusComposer,
   onDisplayedChange,
   ruleScopes,
+  botAlwaysAllow,
   denyReason,
   denyAndStop,
   reasonMaxLength,
@@ -434,6 +436,7 @@ export const ToolApprovalDock = memo(function ToolApprovalDock({
               onRespond={onRespond}
               focusHandleRef={cardHandleRef}
               ruleScopes={ruleScopes}
+              botAlwaysAllow={botAlwaysAllow}
               denyReason={denyReason}
               denyAndStop={denyAndStop}
               reasonMaxLength={reasonMaxLength}

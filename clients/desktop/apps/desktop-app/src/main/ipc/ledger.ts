@@ -23,8 +23,6 @@ import {
   type LedgerEntriesSearchParams,
   type LedgerEntriesSearchResult,
   type LedgerOrigin,
-  type LedgerRollupsListParams,
-  type LedgerRollupsListResult,
 } from '@canopy/protocol/canopy-core';
 import {
   LEDGER_FEED_AUDIENCES,
@@ -60,18 +58,12 @@ import {
   onLedgerSyncChanged,
 } from '../ledger/change-events';
 import { readLedgerGlobalAccountId } from '../ledger/core-ledger-adapter';
-import { getLedgerFeedService } from '../ledger/feed-host';
-import type {
-  LedgerFeedRollupsIncarnation,
-  LedgerFeedScopeIncarnation,
-  LedgerFeedService,
-} from '../ledger/feed-service';
-import { ledgerDatabaseMayExist } from '../ledger/lifecycle';
 import {
-  resolveArchivedLedgerContainerCreatedAt,
-  resolveLedgerContainerCreatedAt,
-} from '../ledger/scope-bindings';
-import { getLedgerStoreClient } from '../ledger/storage-client';
+  getLedgerScopeOnDaemon,
+  LEDGER_FEED_ON_DAEMON,
+} from '../ledger/daemon-ledger-lifecycle-route';
+import { ledgerDatabaseMayExist } from '../ledger/lifecycle';
+import { resolveLedgerContainerCreatedAt } from '../ledger/scope-bindings';
 import { resolveLedgerViewSource } from '../ledger/source-resolver';
 import {
   ledgerContainerForViewScope,
@@ -116,18 +108,6 @@ const EMPTY_SEARCH_RESULT: LedgerEntriesSearchResult = {
   hasMore: false,
   watermark: '0',
   actors: [],
-};
-
-/** No database means no local rollups have ever been recorded. */
-const EMPTY_ROLLUPS_RESULT: LedgerRollupsListResult = { scopes: [] };
-
-/** The Feed work view of a Ledger that has never had a database. */
-const EMPTY_FEED_WORK_PAGE: LedgerFeedWorkPage = {
-  rows: [],
-  actors: [],
-  actorHosts: {},
-  olderCount: 0,
-  truncated: false,
 };
 
 /** What the handlers need from the app; tests substitute their own. */
@@ -187,23 +167,13 @@ export const DESKTOP_LEDGER_IPC_HOST: LedgerIpcHost = {
   containerCreatedAt: resolveLedgerContainerCreatedAt,
   archivedContainerCreatedAt: async (container): Promise<string | null> =>
     (await ledgerDatabaseMayExist())
-      ? resolveArchivedLedgerContainerCreatedAt(
-          container,
-          getLedgerStoreClient(),
-        )
+      ? ((await getLedgerScopeOnDaemon({ kind: 'archived', container }))
+          ?.containerCreatedAt ?? null)
       : null,
   resolveSource: (scope, origin): Promise<LedgerViewSource> =>
     resolveLedgerViewSource(scope, origin),
-  globalScope: async (ledgerId) => {
-    const scope = await getLedgerStoreClient().getScope(ledgerId);
-    return scope === null
-      ? null
-      : {
-          container: scope.scope.container,
-          containerCreatedAt: scope.containerCreatedAt,
-          accountId: scope.accountId,
-        };
-  },
+  globalScope: (ledgerId) =>
+    getLedgerScopeOnDaemon({ kind: 'ledger', ledgerId }),
   accountId: readLedgerGlobalAccountId,
 };
 
@@ -738,164 +708,77 @@ const LedgerFeedEntryRequestSchema = z.strictObject({
   historyCursor: z.string().min(1).max(16).optional(),
 });
 
-/**
- * One page of one of this device's scopes, for the Feed. The Feed lists the
- * scopes the Ledger store holds, so it names each by the container
- * incarnation the store records rather than the live registry: an archived
- * container is gone from its registry, yet its scope stays readable. Reads
- * only; every write still resolves its container through the registry.
- */
-async function searchLedgerScopeForFeed(
-  dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
-  ipcCaller: CanopyCallerDescriptor,
-  scope: LedgerViewScope,
-  params: LedgerEntriesSearchParams,
-  incarnation: LedgerFeedScopeIncarnation,
-  host: LedgerIpcHost,
-): Promise<LedgerViewResult<LedgerEntriesSearchResult>> {
-  if (!host.isEnabled()) return { status: 'unavailable', reason: 'disabled' };
+/** A Feed read on core-daemon (LG-4); an outage is the given error. */
+async function onDaemonFeed<Value>(
+  read: () => Promise<{ readonly result: LedgerViewResult<Value> }>,
+  message: string,
+): Promise<LedgerViewResult<Value>> {
   try {
-    if (!(await host.databaseMayExist())) {
-      return { status: 'ok', value: EMPTY_SEARCH_RESULT };
-    }
-    const value = await asLocalUser(
-      {
-        kind: 'ready',
-        scope,
-        container: incarnation.container,
-        containerCreatedAt: incarnation.containerCreatedAt,
-      },
-      ipcCaller,
-      host,
-      LEDGER_GRANTS.read,
-      (caller) =>
-        dispatcher.query('core.ledger.entries.search', params, { caller }),
-    );
-    return { status: 'ok', value };
-  } catch (error) {
-    return errorResult(error);
+    return (await read()).result;
+  } catch {
+    return { status: 'error', reason: 'UNKNOWN', message };
   }
 }
 
 /**
- * One page of the global Feed. This device's scopes are read through the
- * dispatcher as the local user, one scope per call, as the Ledger panel reads
- * them; the Feed service merges them with the mirror's rows.
+ * One page of the global Feed, read on core-daemon: this device's scopes as
+ * the local user, merged with the mirror's rows.
  */
-export async function searchLedgerFeedForView(
-  feed: Pick<LedgerFeedService, 'search'>,
-  dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
+export function searchLedgerFeedForView(
   ipcCaller: CanopyCallerDescriptor,
   request: unknown,
-  host: LedgerIpcHost = DESKTOP_LEDGER_IPC_HOST,
+  host: Pick<LedgerIpcHost, 'isEnabled'> = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerFeedPage>> {
-  if (!host.isEnabled()) return { status: 'unavailable', reason: 'disabled' };
+  if (!host.isEnabled())
+    return Promise.resolve({ status: 'unavailable', reason: 'disabled' });
   const parsed = LedgerFeedRequestSchema.safeParse(request);
-  if (!parsed.success) return invalidRequest('Invalid Feed search.');
-  try {
-    return await feed.search(parsed.data, {
-      searchScope: (scope, params, incarnation) =>
-        searchLedgerScopeForFeed(
-          dispatcher,
-          ipcCaller,
-          scope,
-          params,
-          incarnation,
-          host,
-        ),
-    });
-  } catch {
-    return {
-      status: 'error',
-      reason: 'UNKNOWN',
-      message: "Couldn't load the Feed.",
-    };
-  }
-}
-
-/** One local rollup batch for the Feed, read as the person through the dispatcher. */
-async function listLedgerFeedRollupsForView(
-  dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
-  ipcCaller: CanopyCallerDescriptor,
-  params: LedgerRollupsListParams,
-  incarnation: LedgerFeedRollupsIncarnation,
-  host: LedgerIpcHost,
-): Promise<LedgerViewResult<LedgerRollupsListResult>> {
-  if (!host.isEnabled()) return { status: 'unavailable', reason: 'disabled' };
-  try {
-    if (!(await host.databaseMayExist())) {
-      return { status: 'ok', value: EMPTY_ROLLUPS_RESULT };
-    }
-    const value = await asLocalUser(
-      {
-        kind: 'ready',
-        scope: ledgerViewScopeForContainer(
-          incarnation.container,
-          incarnation.ledgerId,
-        ),
-        container: incarnation.container,
-        containerCreatedAt: incarnation.containerCreatedAt,
-      },
-      ipcCaller,
-      host,
-      LEDGER_GRANTS.read,
-      (caller) =>
-        dispatcher.query('core.ledger.rollups.list', params, { caller }),
-    );
-    return { status: 'ok', value };
-  } catch (error) {
-    return errorResult(error);
-  }
+  if (!parsed.success)
+    return Promise.resolve(invalidRequest('Invalid Feed search.'));
+  return onDaemonFeed(
+    () =>
+      LEDGER_FEED_ON_DAEMON.search({
+        request: parsed.data,
+        clientInstanceId: ipcCaller.clientInstanceId,
+      }),
+    "Couldn't load the Feed.",
+  );
 }
 
 /** This device's operations and top-level task rollups, for the Feed. */
-export async function listLedgerFeedWorkForView(
-  feed: Pick<LedgerFeedService, 'listWork'>,
-  dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
+export function listLedgerFeedWorkForView(
   ipcCaller: CanopyCallerDescriptor,
   request: unknown,
-  host: LedgerIpcHost = DESKTOP_LEDGER_IPC_HOST,
+  host: Pick<LedgerIpcHost, 'isEnabled'> = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerFeedWorkPage>> {
-  if (!host.isEnabled()) return { status: 'unavailable', reason: 'disabled' };
+  if (!host.isEnabled())
+    return Promise.resolve({ status: 'unavailable', reason: 'disabled' });
   const parsed = LedgerFeedWorkRequestSchema.safeParse(request);
-  if (!parsed.success) return invalidRequest('Invalid Feed work request.');
-  try {
-    if (!(await host.databaseMayExist())) {
-      return { status: 'ok', value: EMPTY_FEED_WORK_PAGE };
-    }
-    return await feed.listWork(parsed.data, {
-      listRollups: (params, incarnation) =>
-        listLedgerFeedRollupsForView(
-          dispatcher,
-          ipcCaller,
-          params,
-          incarnation,
-          host,
-        ),
-    });
-  } catch (error) {
-    return errorResult(error);
-  }
+  if (!parsed.success)
+    return Promise.resolve(invalidRequest('Invalid Feed work request.'));
+  return onDaemonFeed(
+    () =>
+      LEDGER_FEED_ON_DAEMON.work({
+        request: parsed.data,
+        clientInstanceId: ipcCaller.clientInstanceId,
+      }),
+    'The Feed could not be read.',
+  );
 }
 
 /** A Feed row of another device or a teammate, for the read-only detail. */
-export async function getLedgerFeedEntryForView(
-  feed: Pick<LedgerFeedService, 'getEntry'>,
+export function getLedgerFeedEntryForView(
   request: unknown,
-  host: LedgerIpcHost = DESKTOP_LEDGER_IPC_HOST,
+  host: Pick<LedgerIpcHost, 'isEnabled'> = DESKTOP_LEDGER_IPC_HOST,
 ): Promise<LedgerViewResult<LedgerViewEntry>> {
-  if (!host.isEnabled()) return { status: 'unavailable', reason: 'disabled' };
+  if (!host.isEnabled())
+    return Promise.resolve({ status: 'unavailable', reason: 'disabled' });
   const parsed = LedgerFeedEntryRequestSchema.safeParse(request);
-  if (!parsed.success) return invalidRequest('Invalid Feed entry.');
-  try {
-    return await feed.getEntry(parsed.data);
-  } catch {
-    return {
-      status: 'error',
-      reason: 'UNKNOWN',
-      message: "Couldn't load this entry.",
-    };
-  }
+  if (!parsed.success)
+    return Promise.resolve(invalidRequest('Invalid Feed entry.'));
+  return onDaemonFeed(
+    () => LEDGER_FEED_ON_DAEMON.getEntry(parsed.data),
+    "Couldn't load this entry.",
+  );
 }
 
 export interface LedgerChangeBroadcaster {
@@ -1002,35 +885,16 @@ export function registerLedgerHandlers(
   registerIpcHandler<[unknown], LedgerViewResult<LedgerFeedPage>>(
     IPC_CHANNELS.ledgerFeedSearch,
     (event: IpcMainInvokeEvent, request) =>
-      searchLedgerFeedForView(
-        getLedgerFeedService(),
-        dispatcher,
-        resolveCaller(event),
-        request,
-      ),
+      searchLedgerFeedForView(resolveCaller(event), request),
   );
   registerIpcHandler<[unknown], LedgerViewResult<LedgerViewEntry>>(
     IPC_CHANNELS.ledgerFeedGetEntry,
-    (_event: IpcMainInvokeEvent, request) =>
-      getLedgerFeedEntryForView(getLedgerFeedService(), request),
+    (_event: IpcMainInvokeEvent, request) => getLedgerFeedEntryForView(request),
   );
   registerIpcHandler<[unknown], LedgerViewResult<LedgerFeedWorkPage>>(
     IPC_CHANNELS.ledgerFeedWork,
-    async (
-      event: IpcMainInvokeEvent,
-      request,
-    ): Promise<LedgerViewResult<LedgerFeedWorkPage>> => {
-      try {
-        return await listLedgerFeedWorkForView(
-          getLedgerFeedService(),
-          dispatcher,
-          resolveCaller(event),
-          request,
-        );
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    (event: IpcMainInvokeEvent, request) =>
+      listLedgerFeedWorkForView(resolveCaller(event), request),
   );
   disposeChangeBroadcast?.();
   const broadcaster = createLedgerChangeBroadcaster((event): void =>

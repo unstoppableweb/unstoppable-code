@@ -6,10 +6,14 @@ import {
   CanopyWorkspaceScopeSchema,
 } from '../../common';
 import {
+  CanopyStreamCursorSchema,
+  CanopyStreamEndSchema,
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
   defineCanopyQuery,
   defineCanopyQueryRegistry,
+  defineCanopyStream,
+  defineCanopyStreamRegistry,
 } from '../../definitions';
 import { BotIdSchema } from '../bots/record';
 import {
@@ -35,7 +39,25 @@ export const MemoryScopeKindSchema = z.enum(['user', 'workspace', 'bot']);
 export type MemoryScopeKind = z.output<typeof MemoryScopeKindSchema>;
 
 /** Chat learning writes only user or project memory, never a Bot's. */
-const ChatLearningMemorySchema = z.enum(['user', 'workspace']);
+export const ChatLearningMemorySchema = z.enum(['user', 'workspace']);
+export type ChatLearningMemory = z.output<typeof ChatLearningMemorySchema>;
+
+export const MemoryChatsLearnParamsSchema = z.strictObject({
+  memory: ChatLearningMemorySchema,
+  workspaceId: ID.optional(),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type MemoryChatsLearnParams = z.output<
+  typeof MemoryChatsLearnParamsSchema
+>;
+
+export const MemoryChatsLearnResultSchema = z.strictObject({
+  status: z.enum(['learned', 'skipped']),
+  notes: z.number().int().nonnegative(),
+});
+export type MemoryChatsLearnResult = z.output<
+  typeof MemoryChatsLearnResultSchema
+>;
 
 /** The calling chat's place; the core resolves the project's memory policy from it. */
 const CallerScopeSchema = CanopyWorkspaceScopeSchema;
@@ -219,9 +241,9 @@ const BASE = {
   placement: 'core-only',
 } as const;
 
-// Desktop serves these over its local memory store (CAN-5993). Web core
-// additionally serves search and entry.get with revision-2 pagination (CAN-6464).
-// They stay outside the shared registries; the daemon does not serve them.
+// Desktop and core-daemon serve the memory tools over local memory (CAN-5993,
+// CAN-9910 M1b). Web core additionally serves search and entry.get with
+// revision-2 pagination (CAN-6464). They stay outside the shared registries.
 export const CORE_MEMORY_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.memory.chats.search': defineCanopyQuery({
     ...BASE,
@@ -279,16 +301,12 @@ export const CORE_MEMORY_INSTRUCTION_DEFINITIONS =
       ...BASE,
       idempotency: 'inherent',
       requiredGrants: [MEMORY_GRANTS.learn],
-      params: z.strictObject({
-        memory: ChatLearningMemorySchema,
-        workspaceId: ID.optional(),
-        _meta: CanopyRequestMetadataSchema.optional(),
-      }),
-      result: z.strictObject({
-        status: z.enum(['learned', 'skipped']),
-        notes: z.number().int().nonnegative(),
-      }),
-      error: inherentOperationErrorSchema(['core.memory.disabled']),
+      params: MemoryChatsLearnParamsSchema,
+      result: MemoryChatsLearnResultSchema,
+      error: inherentOperationErrorSchema([
+        'core.memory.disabled',
+        'core.memory.workspace.notFound',
+      ]),
     }),
     'core.memory.entry.append': defineCanopyInstruction({
       ...BASE,
@@ -302,3 +320,75 @@ export const CORE_MEMORY_INSTRUCTION_DEFINITIONS =
       ]),
     }),
   });
+
+const MemoryScopeEventsTargetSchema = z.discriminatedUnion('scope', [
+  z.strictObject({ scope: z.literal('user') }),
+  z.strictObject({ scope: z.literal('workspace'), workspaceId: ID }),
+  z.strictObject({ scope: z.literal('bot'), botId: BotIdSchema }),
+]);
+
+/**
+ * Subscribe to change notifications for one local memory scope.
+ * Emits a debounced `changed` item whenever an internal daemon write or an
+ * external filesystem edit touches the scope directory.
+ */
+export const MemoryScopeEventsParamsSchema = z.strictObject({
+  target: MemoryScopeEventsTargetSchema,
+  cursor: CanopyStreamCursorSchema.nullable().optional(),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type MemoryScopeEventsParams = z.output<
+  typeof MemoryScopeEventsParamsSchema
+>;
+
+export const MemoryScopeEventsOpenResultSchema = z.strictObject({
+  subscriptionId: ID,
+  acceptedCursor: CanopyStreamCursorSchema.nullable(),
+});
+export type MemoryScopeEventsOpenResult = z.output<
+  typeof MemoryScopeEventsOpenResultSchema
+>;
+
+export const MemoryScopeEventsItemSchema = z.strictObject({
+  kind: z.literal('changed'),
+  target: MemoryScopeEventsTargetSchema,
+});
+export type MemoryScopeEventsItem = z.output<
+  typeof MemoryScopeEventsItemSchema
+>;
+
+export const MemoryScopeEventsErrorSchema = inherentOperationErrorSchema([
+  'core.memory.disabled',
+  'core.memory.policyUnavailable',
+  'core.memory.scopeUnavailable',
+  'core.memory.workspace.notFound',
+]);
+
+export const MemoryScopeEventsEndSchema = CanopyStreamEndSchema.extend({
+  error: MemoryScopeEventsErrorSchema.nullable(),
+});
+export type MemoryScopeEventsEnd = z.output<typeof MemoryScopeEventsEndSchema>;
+
+/**
+ * Desktop-only scope change stream served by the core daemon (CAN-9910 M1b);
+ * replaces main's in-process `local-memory:watch` / `unwatch` / `changed`
+ * filesystem watcher loop on selected hosts.
+ */
+export const CORE_MEMORY_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
+  'core',
+  {
+    'core.memory.scope.events': defineCanopyStream({
+      plane: 'core',
+      domain: 'memory',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [MEMORY_GRANTS.read],
+      params: MemoryScopeEventsParamsSchema,
+      openResult: MemoryScopeEventsOpenResultSchema,
+      item: MemoryScopeEventsItemSchema,
+      end: MemoryScopeEventsEndSchema,
+      error: MemoryScopeEventsErrorSchema,
+    }),
+  },
+);

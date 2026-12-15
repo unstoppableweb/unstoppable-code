@@ -183,7 +183,8 @@ export function isAutomationRunArchiveRecord(
     value.skipReason !== undefined &&
     value.skipReason !== 'if_command_exit' &&
     value.skipReason !== 'idempotency' &&
-    value.skipReason !== 'already_running'
+    value.skipReason !== 'already_running' &&
+    value.skipReason !== 'host_unavailable'
   ) {
     return false;
   }

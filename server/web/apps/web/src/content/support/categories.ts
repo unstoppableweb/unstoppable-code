@@ -64,7 +64,7 @@ export const SUPPORT_CATEGORIES: Readonly<Record<string, SupportCategory>> = {
   workflows: {
     title: 'Workflows',
     description:
-      'Run pipelines, schedule automations, get notified with watchers, and react to events with hooks.',
+      'Run and schedule workflows, get notified with watchers, and react to events with hooks.',
   },
 };
 

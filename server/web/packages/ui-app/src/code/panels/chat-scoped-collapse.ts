@@ -3,6 +3,7 @@ import {
   isSidePanelFoldedForWidth,
   setSidePanelReopenWhenWide,
   usePanelLayoutStore,
+  type PanelGroupState,
   type WorktreePanelLayout,
 } from './panel-layout-store';
 import {
@@ -27,6 +28,13 @@ import {
  * there or a chat with tabs there is selected. That fold is not the chat's
  * choice, so it is never remembered. A side view with no tabs at all (the
  * Side Panel's surface picker) is left as it is.
+ *
+ * A New tab is a placeholder, not something the chat opened: the Side Panel
+ * seeds one for every chat. A chat that shows only New tabs there counts as
+ * having nothing there, so a new chat starts with the view folded and its
+ * New tab never opens it, unless the person opened it in that chat. Saved
+ * layouts drop New tabs, so after a restart a chat that left the view open
+ * gets it back once its New tab returns.
  */
 
 const STORAGE_KEY = 'canopy.panels.chatSideViewCollapsed.v1';
@@ -98,6 +106,41 @@ function remember(key: string, collapsed: boolean): void {
   writeMemory(current);
 }
 
+function forget(key: string): void {
+  const current = readMemory();
+  if (current.delete(key)) writeMemory(current);
+}
+
+/**
+ * Opens `groupId` for `chatTabId` the next time that chat is selected, as if
+ * the chat had left it open: a page an agent opened in its own chat while
+ * another chat was selected shows when the person comes back to it. Call it
+ * only for a chat that isn't selected; the selected chat's state is recorded
+ * as it changes. Returns null, remembering nothing, when the group is not a
+ * side view (it also holds tabs that don't follow the chat), whose open state
+ * doesn't follow the selected chat. Otherwise returns a function that puts
+ * back what the chat remembered before, for a page that never opened.
+ */
+export function rememberChatSideViewOpen(
+  layoutKey: string,
+  groupId: string,
+  chatTabId: string,
+): (() => void) | null {
+  const group =
+    usePanelLayoutStore.getState().layouts[layoutKey]?.groups[groupId];
+  if (group === undefined || !isSideViewGroup(groupId, group)) return null;
+  const key = memoryKey(layoutKey, groupId, chatTabId);
+  const previous = readMemory().get(key);
+  remember(key, false);
+  return (): void => {
+    if (previous !== undefined) {
+      remember(key, previous);
+      return;
+    }
+    forget(key);
+  };
+}
+
 /** A side view's state on a sync that keeps the same chat selected. */
 interface SameChatSideView {
   /** It holds tabs, all of them other chats'. */
@@ -105,11 +148,15 @@ interface SameChatSideView {
   /** Tabs it shows for the selected chat, now and at the previous sync. */
   readonly shown: number;
   readonly shownBefore: number;
+  /** Shown tabs other than New tabs: what the chat actually opened there. */
+  readonly content: number;
   readonly collapsed: boolean;
   /** It was folded while it held only other chats' tabs. */
   readonly foldedEmpty: boolean;
   /** The selected chat last chose to keep it closed. */
   readonly rememberedClosed: boolean;
+  /** The selected chat last chose to keep it open. */
+  readonly rememberedOpen: boolean;
   /** It is the Side Panel, folded because the window is too narrow. */
   readonly foldedForWidth: boolean;
 }
@@ -118,9 +165,10 @@ interface SameChatSideView {
  * What a side view does while the selected chat stays the same: fold when
  * the chat closes its last tab there and other chats' tabs remain; open a
  * view folded for being empty (on a switch to a chat with nothing there) once
- * the chat gets a tab there, unless the chat chose to keep it closed. A fold
- * from closing the last tab doesn't count as folded for being empty. A Side
- * Panel also folded for a narrow window opens only once the window widens.
+ * the chat opens something there (a New tab counts only when the chat chose
+ * to keep it open), unless the chat chose to keep it closed. A fold from
+ * closing the last tab doesn't count as folded for being empty. A Side Panel
+ * also folded for a narrow window opens only once the window widens.
  */
 function sameChatSideViewAction(
   view: SameChatSideView,
@@ -129,7 +177,7 @@ function sameChatSideViewAction(
     return 'fold';
   }
   if (
-    view.shown > 0 &&
+    (view.content > 0 || (view.shown > 0 && view.rememberedOpen)) &&
     view.collapsed &&
     view.foldedEmpty &&
     !view.rememberedClosed
@@ -139,20 +187,21 @@ function sameChatSideViewAction(
   return 'none';
 }
 
-/** Groups that only show the selected chat's own content. */
+/** Whether the group only shows the selected chat's own content. */
+function isSideViewGroup(groupId: string, group: PanelGroupState): boolean {
+  if (group.tabs.some((tab) => tab.kind === 'chat')) return false;
+  return (
+    groupId === SIDE_PANEL_GROUP_ID ||
+    (group.tabs.length > 0 &&
+      group.tabs.every((tab) => isChatScopedPanelKind(tab.kind)))
+  );
+}
+
+/** The side views of `layout` (see {@link isSideViewGroup}). */
 function sideViewGroupIds(layout: WorktreePanelLayout): string[] {
-  const ids: string[] = [];
-  for (const [groupId, group] of Object.entries(layout.groups)) {
-    if (group.tabs.some((tab) => tab.kind === 'chat')) continue;
-    if (
-      groupId === SIDE_PANEL_GROUP_ID ||
-      (group.tabs.length > 0 &&
-        group.tabs.every((tab) => isChatScopedPanelKind(tab.kind)))
-    ) {
-      ids.push(groupId);
-    }
-  }
-  return ids;
+  return Object.entries(layout.groups)
+    .filter(([groupId, group]) => isSideViewGroup(groupId, group))
+    .map(([groupId]) => groupId);
 }
 
 /** Keeps the side views of `layoutKey` open or closed per chat tab. */
@@ -166,11 +215,17 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
      * Restores the layout refused (a maximized group blocks collapse and
      * expand): groupId → the state the chat wants and the state the group had
      * when it was refused. Retried until it lands; dropped if the user changes
-     * the group first, since what they did then wins.
+     * the group first, since what they did then wins. A fold only for having
+     * nothing there (`foldsEmpty`, not one the chat chose) is also dropped
+     * once the chat opens something there.
      */
     let pending = new Map<
       string,
-      { readonly wanted: boolean; readonly refusedAt: boolean }
+      {
+        readonly wanted: boolean;
+        readonly refusedAt: boolean;
+        readonly foldsEmpty: boolean;
+      }
     >();
     /**
      * Side views folded while they held only other chats' tabs, whoever
@@ -191,19 +246,29 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
      * records the counts after its own changes, so none is lost.
      */
     let shownBefore = new Map<string, number>();
-    const apply = (groupId: string, wanted: boolean): boolean => {
+    /**
+     * `animate: false` for a chat switch: the selected chat's layout shows at
+     * once rather than sliding side views open and shut.
+     */
+    const apply = (
+      groupId: string,
+      wanted: boolean,
+      animate = true,
+    ): boolean => {
       const store = usePanelLayoutStore.getState();
       return wanted
-        ? store.collapseGroup(layoutKey, groupId)
-        : store.expandGroup(layoutKey, groupId, { focus: false });
+        ? store.collapseGroup(layoutKey, groupId, { animate })
+        : store.expandGroup(layoutKey, groupId, { focus: false, animate });
     };
     const applyOrQueue = (
       groupId: string,
       wanted: boolean,
       collapsed: boolean,
+      foldsEmpty = false,
+      animate = true,
     ): void => {
-      if (!apply(groupId, wanted)) {
-        pending.set(groupId, { wanted, refusedAt: collapsed });
+      if (!apply(groupId, wanted, animate)) {
+        pending.set(groupId, { wanted, refusedAt: collapsed, foldsEmpty });
       }
     };
     const sync = (): void => {
@@ -227,8 +292,13 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
       };
       // Tab counts per group, kept until the layout changes.
       let countedLayout: WorktreePanelLayout | undefined;
-      const counts = new Map<string, { shown: number; total: number }>();
-      const countsOf = (groupId: string): { shown: number; total: number } => {
+      const counts = new Map<
+        string,
+        { shown: number; content: number; total: number }
+      >();
+      const countsOf = (
+        groupId: string,
+      ): { shown: number; content: number; total: number } => {
         const latest = current();
         if (latest !== countedLayout) {
           countedLayout = latest;
@@ -238,11 +308,13 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
         if (count === undefined) {
           const group = latest?.groups[groupId];
           if (latest === undefined || group === undefined) {
-            count = { shown: 0, total: 0 };
+            count = { shown: 0, content: 0, total: 0 };
           } else {
             const isHidden = groupHiddenTabPredicate(group, latest.chatScope);
+            const shownTabs = group.tabs.filter((tab) => !isHidden(tab));
             count = {
-              shown: group.tabs.filter((tab) => !isHidden(tab)).length,
+              shown: shownTabs.length,
+              content: shownTabs.filter((tab) => tab.kind !== 'new-tab').length,
               total: group.tabs.length,
             };
           }
@@ -254,6 +326,14 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
       const holdsOnlyOthers = (groupId: string): boolean => {
         const { shown, total } = countsOf(groupId);
         return shown === 0 && total > 0;
+      };
+      /**
+       * Whether the group holds tabs but nothing the chat opened: only other
+       * chats' tabs and this chat's New tabs.
+       */
+      const holdsNoContent = (groupId: string): boolean => {
+        const { content, total } = countsOf(groupId);
+        return content === 0 && total > 0;
       };
       for (const groupId of [...foldedEmpty]) {
         // A fold the user undid, or a group that left, is no longer ours.
@@ -285,8 +365,11 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
             );
             const wasFoldedEmpty = foldedEmpty.delete(groupId);
             // Nothing to show folds; content opens what an empty fold shut,
-            // unless this chat chose to keep it closed.
-            const wanted = empty
+            // unless this chat chose to keep it closed. Only New tabs fold
+            // too, unless this chat chose to keep it open.
+            const foldsEmpty =
+              empty || (remembered === undefined && holdsNoContent(groupId));
+            const wanted = foldsEmpty
               ? true
               : (remembered ?? (wasFoldedEmpty ? false : undefined));
             if (wanted === undefined) continue;
@@ -300,7 +383,13 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
               continue;
             }
             if (wanted === collapsed) continue;
-            applyOrQueue(groupId, wanted, collapsed);
+            applyOrQueue(
+              groupId,
+              wanted,
+              collapsed,
+              foldsEmpty && remembered !== true,
+              false,
+            );
           }
         } else {
           // The same chat: retry what was refused, unless the user moved on.
@@ -309,7 +398,8 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
             if (
               collapsed === undefined ||
               collapsed === entry.wanted ||
-              collapsed !== entry.refusedAt
+              collapsed !== entry.refusedAt ||
+              (entry.foldsEmpty && countsOf(groupId).content > 0)
             ) {
               pending.delete(groupId);
               continue;
@@ -320,22 +410,26 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
             if (pending.has(groupId)) continue;
             const collapsed = collapsedOf(groupId);
             if (collapsed === undefined) continue;
-            const { shown } = countsOf(groupId);
+            const { shown, content } = countsOf(groupId);
+            const remembered = readMemory().get(
+              memoryKey(layoutKey, groupId, chat),
+            );
             const action = sameChatSideViewAction({
               holdsOnlyOthers: holdsOnlyOthers(groupId),
               shown,
               shownBefore: shownBefore.get(groupId) ?? 0,
+              content,
               collapsed,
               foldedEmpty: foldedEmpty.has(groupId),
-              rememberedClosed:
-                readMemory().get(memoryKey(layoutKey, groupId, chat)) === true,
+              rememberedClosed: remembered === true,
+              rememberedOpen: remembered === false,
               foldedForWidth:
                 groupId === SIDE_PANEL_GROUP_ID &&
                 isSidePanelFoldedForWidth(layoutKey),
             });
-            // A view showing this chat's tabs is no longer folded for being
-            // empty, whatever happens to it now.
-            if (shown > 0) foldedEmpty.delete(groupId);
+            // A view showing something this chat opened is no longer folded
+            // for being empty, whatever happens to it now.
+            if (content > 0) foldedEmpty.delete(groupId);
             if (action === 'fold') {
               closedLast.add(groupId);
               applyOrQueue(groupId, true, collapsed);
@@ -353,7 +447,8 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
         groupIds.map((groupId) => [groupId, countsOf(groupId).shown]),
       );
       const othersOnly = new Set(groupIds.filter(holdsOnlyOthers));
-      for (const groupId of othersOnly) {
+      const noContent = new Set(groupIds.filter(holdsNoContent));
+      for (const groupId of noContent) {
         if (closedLast.has(groupId)) continue;
         if (collapsedOf(groupId) === true) foldedEmpty.add(groupId);
       }
@@ -372,6 +467,16 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
         }
         const collapsed = collapsedOf(groupId);
         if (collapsed === undefined) continue;
+        // Folded with only New tabs: the chat has nothing there, which folds
+        // it anyway, so drop an older "open" rather than keep it. A "closed"
+        // the chat chose (closing its last tab there) is kept or saved
+        // (CAN-9541).
+        if (collapsed && noContent.has(groupId)) {
+          const key = memoryKey(layoutKey, groupId, chat);
+          if (closedLast.has(groupId)) remember(key, true);
+          else if (readMemory().get(key) === false) forget(key);
+          continue;
+        }
         remember(memoryKey(layoutKey, groupId, chat), collapsed);
       }
     };

@@ -110,14 +110,17 @@ export const CANOPY_HOST_EXECUTION_LIMITS = Object.freeze({
   bytes: 256 * 1024,
 });
 
-function withinLimits(environment: Readonly<Record<string, string>>): boolean {
+function withinLimits(
+  environment: Readonly<Record<string, string>>,
+  limits: { entries: number; bytes: number },
+): boolean {
   const entries = Object.entries(environment);
-  if (entries.length > CANOPY_HOST_EXECUTION_LIMITS.entries) return false;
+  if (entries.length > limits.entries) return false;
   let bytes = 0;
   for (const [key, value] of entries) {
     // `KEY=value` plus its terminator, as the child's environment block holds it.
     bytes += utf8ByteLength(key) + utf8ByteLength(value) + 2;
-    if (bytes > CANOPY_HOST_EXECUTION_LIMITS.bytes) return false;
+    if (bytes > limits.bytes) return false;
   }
   return true;
 }
@@ -137,19 +140,35 @@ const EnvironmentValueSchema = z
  * worker's own for every step; the executor layers `pipelineLaunch.env` and
  * `secretEnv` over it as it layers them over its own (CAN-5086).
  */
-export const CanopyChildEnvironmentSchema = boundedRecord(
-  z
-    .record(EnvironmentKeySchema, EnvironmentValueSchema)
-    .refine(withinLimits, 'The child environment exceeds its limits.'),
-  CANOPY_HOST_EXECUTION_LIMITS.entries,
-  'The child environment exceeds its limits.',
+function childEnvironmentSchema(limits: {
+  entries: number;
+  bytes: number;
+}): z.ZodRecord<z.ZodString, z.ZodString> {
+  const message = 'The child environment exceeds its limits.';
+  return boundedRecord(
+    z
+      .record(EnvironmentKeySchema, EnvironmentValueSchema)
+      .refine((env) => withinLimits(env, limits), message),
+    limits.entries,
+    message,
+  );
+}
+
+export const CanopyChildEnvironmentSchema = childEnvironmentSchema(
+  CANOPY_HOST_EXECUTION_LIMITS,
 );
+
+/** Pipeline base and public overrides only. Secret grants keep their original limits. */
+export const WorkerPipelineEnvironmentSchema = childEnvironmentSchema({
+  entries: 4096,
+  bytes: 1024 * 1024,
+});
 
 /** The operation whose `_execution` may carry a pipeline launch (CAN-5086). */
 export const CANOPY_PIPELINE_LAUNCH_OPERATION =
   'worker.pipeline.execution.start';
 
-/** The longest admitted pipeline snapshot, as UTF-8 JSON. */
+/** The longest portable pipeline snapshot, as UTF-8 JSON. */
 export const WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
 /** The most top-level keys a portable launch's snapshot may hold (CAN-9223). */
 export const WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_KEYS = 1_000;
@@ -225,7 +244,7 @@ export const WorkerPipelineModelCatalogSchema = z
 export const WORKER_PIPELINE_MODEL_ALIAS_RESOLUTIONS_MAX_ENTRIES = 256;
 /** The most plugin collections one run may snapshot. */
 export const WORKER_PIPELINE_PLUGIN_COLLECTION_SNAPSHOTS_MAX_ENTRIES = 64;
-/** The most inputs one launch may carry. */
+/** The most inputs one portable launch may carry. */
 export const WORKER_PIPELINE_LAUNCH_INPUTS_MAX_ENTRIES = 256;
 
 /** What each of a pipeline's model aliases names for one run (CAN-5832). */
@@ -307,30 +326,58 @@ const HostPathSchema = z
   );
 
 /** The admitted pipeline document a launch runs: JSON data within its size limit. */
-export const WorkerPipelineLaunchSnapshotSchema = z
-  .record(z.string(), z.unknown())
-  .refine(
-    (pipeline) =>
-      Object.values(pipeline).every((value) =>
-        isSnapshotValue(value, 1, new Set()),
-      ),
-    // Abort, so the size check below never serializes a cycle.
-    { message: 'Expected JSON-safe data.', abort: true },
-  )
-  .refine(
-    (pipeline) =>
-      utf8ByteLength(JSON.stringify(pipeline)) <=
-      WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_BYTES,
-    'The pipeline snapshot exceeds its limit.',
-  );
+const snapshot = z.record(z.string(), z.unknown()).refine(
+  (pipeline) =>
+    Object.values(pipeline).every((value) =>
+      isSnapshotValue(value, 1, new Set()),
+    ),
+  // Abort, so the size check below never serializes a cycle.
+  { message: 'Expected JSON-safe data.', abort: true },
+);
+
+export const WorkerPipelineLaunchSnapshotSchema = snapshot.refine(
+  (pipeline) =>
+    utf8ByteLength(JSON.stringify(pipeline)) <=
+    WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_BYTES,
+  'The pipeline snapshot exceeds its limit.',
+);
 
 /**
  * What a pipeline start runs, host-local (CAN-5086): the snapshot core
  * admitted, its resolved paths, its launch environment and the secret
  * environment its core redeemed. It never enters params, records or logs.
  */
-export const WorkerPipelineHostLaunchSchema = z.strictObject({
+const standardLaunch = z.strictObject({
   pipeline: WorkerPipelineLaunchSnapshotSchema,
+  /** A separately dispatched child must identify its parent and its remaining nesting budget together. */
+  parent: z
+    .strictObject({
+      parentExecutionId: z.string().min(1).max(256),
+      parentStepId: z.string().min(1).max(512),
+      parentAttempt: z.number().int().nonnegative().optional(),
+      parentIteration: z.number().int().positive().optional(),
+      depth: z.number().int().positive(),
+    })
+    .optional(),
+  /** Desktop's exact lookup, resolved identity and definition digest. An empty list authorizes nothing. */
+  childPipelineAuthorizations: z
+    .array(
+      z.strictObject({
+        request: z
+          .string()
+          .min(1)
+          .max(WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_BYTES),
+        identity: z.string().min(1).max(32768),
+        contentHash: z.string().regex(/^[a-f0-9]{64}$/),
+      }),
+    )
+    .max(1024)
+    .refine(
+      (entries) =>
+        utf8ByteLength(JSON.stringify(entries)) <=
+        WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_BYTES,
+    )
+    .optional(),
   cwd: HostPathSchema,
   /** The core's own built bundled actions (`getBundledActionsDir()`), so both hosts run one copy. */
   bundledActionsDir: HostPathSchema,
@@ -366,6 +413,8 @@ export const WorkerPipelineHostLaunchSchema = z.strictObject({
   curatedPipelineSource: CanopyJsonValueSchema.optional(),
   initiator: CanopyJsonValueSchema.optional(),
   agentOrigin: CanopyJsonValueSchema.optional(),
+  /** The Bots that started the run (CAN-10162), as the run records them; validated where read. */
+  botModeOrigins: CanopyJsonValueSchema.optional(),
   /** The run needs its owner (host steps, CAN-5771; model steps, CAN-5095): it pauses when the owner is gone. */
   ownerBound: z.boolean().optional(),
   /** Trusted desktop effective-route inspection, not whole-run survival admission. */
@@ -459,6 +508,61 @@ export const WorkerPipelineHostLaunchSchema = z.strictObject({
   pluginCollectionSnapshots:
     WorkerPipelinePluginCollectionSnapshotsSchema.optional(),
 });
+// Retain the old aggregate input width while allowing individual values
+// and the input count to grow independently.
+const hostInputCharacters = WORKER_PIPELINE_LAUNCH_INPUTS_MAX_ENTRIES * 65_536;
+const hostPreferences = canopyJsonValueSchemaWithin(1024 * 1024);
+
+/**
+ * Host-local starts can span transport frames (CAN-9910 P1-G6). Keep the
+ * portable runner, schedules, control secrets and other operations on their
+ * own budgets. Paths and snapshot depth still use the same rules.
+ */
+export const WorkerPipelineHostLaunchSchema = standardLaunch.extend({
+  pipeline: snapshot.refine(
+    (pipeline) => utf8ByteLength(JSON.stringify(pipeline)) <= 8 * 1024 * 1024,
+    'The pipeline snapshot exceeds its limit.',
+  ),
+  inputs: boundedRecord(
+    z
+      .record(z.string().min(1).max(1024), z.string().max(1024 * 1024))
+      .refine(
+        (values) =>
+          Object.values(values).reduce(
+            (total, value) => total + value.length,
+            0,
+          ) <= hostInputCharacters,
+        'The workflow inputs exceed their combined limit.',
+      ),
+    1024,
+  ).optional(),
+  env: WorkerPipelineEnvironmentSchema,
+  assetPaths: boundedRecord(
+    z.record(z.string().min(1).max(256), HostPathSchema),
+    256,
+  ).optional(),
+  modelConfig: hostPreferences.optional(),
+  modelAliasPreferences: hostPreferences.optional(),
+  pluginCollectionPreferences: hostPreferences.optional(),
+  modelAliasResolutions: boundedRecord(
+    z.record(
+      WorkerPipelineModelAliasResolutionsSchema.keyType,
+      WorkerPipelineModelAliasResolutionsSchema.valueType,
+    ),
+    1024,
+  ).optional(),
+  pluginCollectionSnapshots: boundedRecord(
+    z
+      .record(z.string().min(1).max(256), hostPreferences)
+      .refine(
+        (snapshots) =>
+          utf8ByteLength(JSON.stringify(snapshots)) <= 8 * 1024 * 1024,
+        'The workflow plugin collections exceed their combined limit.',
+      ),
+    256,
+  ).optional(),
+});
+
 export type WorkerPipelineHostLaunch = z.output<
   typeof WorkerPipelineHostLaunchSchema
 >;
@@ -548,10 +652,10 @@ export type WorkerPipelineOwnerValues = z.output<
   typeof WorkerPipelineOwnerValuesSchema
 >;
 
-export const CanopyHostExecutionSchema = z.strictObject({
+const standardHostExecution = z.strictObject({
   childEnvironment: CanopyChildEnvironmentSchema,
   /** Only {@link CANOPY_PIPELINE_LAUNCH_OPERATION} accepts it. */
-  pipelineLaunch: WorkerPipelineHostLaunchSchema.optional(),
+  pipelineLaunch: standardLaunch.optional(),
   /** Only {@link CANOPY_PIPELINE_OWNER_VALUES_OPERATION} accepts it. */
   pipelineOwnerValues: WorkerPipelineOwnerValuesSchema.optional(),
   /** Only {@link CANOPY_HOST_EXECUTION_MEMBER_OPERATIONS}.pipelineHostStep accepts it (CAN-5771). */
@@ -585,6 +689,29 @@ export const CanopyHostExecutionSchema = z.strictObject({
     })
     .optional(),
 });
+
+// The dispatcher also parses _execution independently of the method. Never
+// accept the larger base environment without a launch (itself start-only).
+export const CanopyHostExecutionSchema = standardHostExecution
+  .extend({
+    childEnvironment: WorkerPipelineEnvironmentSchema,
+    pipelineLaunch: WorkerPipelineHostLaunchSchema.optional(),
+  })
+  .refine(
+    ({ childEnvironment, pipelineLaunch }) =>
+      pipelineLaunch !== undefined ||
+      withinLimits(childEnvironment, CANOPY_HOST_EXECUTION_LIMITS),
+    'The child environment exceeds its limits.',
+  );
+
+/** Only the start envelope advertises the larger host-local launch. */
+export function canopyHostExecutionSchemaForOperation(
+  name: string,
+): typeof CanopyHostExecutionSchema {
+  return name === CANOPY_PIPELINE_LAUNCH_OPERATION
+    ? CanopyHostExecutionSchema
+    : standardHostExecution;
+}
 
 /**
  * The operations that accept each `_execution` member besides

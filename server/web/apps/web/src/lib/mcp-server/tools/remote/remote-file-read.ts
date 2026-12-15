@@ -214,7 +214,7 @@ async function runConnectedFileRead<Output extends Record<string, unknown>>(
           ),
         };
       }
-      return remoteControlReadFailure(target.remote, result.status);
+      return await remoteControlReadFailure(target.remote, result.status);
     }
 
     const output = boundedOutput(

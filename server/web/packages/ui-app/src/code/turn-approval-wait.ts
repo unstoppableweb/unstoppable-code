@@ -8,10 +8,9 @@ import {
 } from '@canopy/ui-shared/components';
 import { normalizeChatMessageParts } from './ChatMessageView';
 
-/** Every pending call and file of a paused turn waits. */
+/** Every pending call of a paused turn waits. */
 const PAUSED_TURN_WAIT: ToolApprovalWait = {
   isCallWaiting: () => true,
-  isFileWaiting: () => true,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {

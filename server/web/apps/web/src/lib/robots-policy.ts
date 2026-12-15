@@ -107,7 +107,9 @@ export const NOINDEX_PATH_PREFIXES: readonly string[] = [
   // already covers it.
   '/share/artifacts',
   // Shared Bot pages (CAN-9526). An "Anyone with the link" Bot is handed
-  // out, not published, and team or organization Bots are private.
+  // out, not published, and team or organization Bots are private. Both the
+  // page and its pre-CAN-10095 path, which redirects to it.
+  '/portal/bots',
   '/portal/plugins/bots',
   // JSON APIs are never a search result. Cheap belt-and-braces.
   '/api',
@@ -177,6 +179,8 @@ const AI_TRAINING_CRAWLER_USER_AGENTS: readonly string[] = [
 const AI_CRAWLER_DISALLOW: readonly string[] = [
   '/share/',
   '/portal/plugins/',
+  // Shared Bot pages (CAN-10095); the old Bot path is under `/portal/plugins/`.
+  '/portal/bots/',
   // Legacy share prefix, kept alongside the new one for the same reason it is
   // kept in NOINDEX_PATH_PREFIXES: the redirect is only honored if the crawler
   // is willing to fetch, and these crawlers must not fetch either shape.

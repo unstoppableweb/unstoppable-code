@@ -93,7 +93,7 @@ export function SharedRunList({
             <SettingsLink
               href={`/runs/${encodeURIComponent(run.id)}`}
               data-testid="profile-session-row"
-              className="flex items-start gap-3 rounded-xl bg-card p-4 shadow-sm transition-colors hover:bg-secondary/40"
+              className="flex items-start gap-3 rounded-xl bg-card p-4 shadow-sm transition-colors hover:bg-subtle"
             >
               <span className="mt-0.5 shrink-0 fg-accent">
                 <Bot size={18} aria-hidden="true" />
@@ -256,7 +256,7 @@ export function PlanList({
             <SettingsLink
               href={`/plans/${encodeURIComponent(plan.id)}`}
               data-testid="profile-plan-row"
-              className="flex items-start gap-3 rounded-xl bg-card p-4 shadow-sm transition-colors hover:bg-secondary/40"
+              className="flex items-start gap-3 rounded-xl bg-card p-4 shadow-sm transition-colors hover:bg-subtle"
             >
               <span className="mt-0.5 shrink-0 fg-accent">
                 <FileText size={18} aria-hidden="true" />
@@ -330,7 +330,7 @@ export function ApprovedPlanList({
             <SettingsLink
               href={`/plans/implemented/${encodeURIComponent(plan.id)}`}
               data-testid="profile-approved-plan-row"
-              className="flex items-start gap-3 rounded-xl bg-card p-4 shadow-sm transition-colors hover:bg-secondary/40"
+              className="flex items-start gap-3 rounded-xl bg-card p-4 shadow-sm transition-colors hover:bg-subtle"
             >
               <span className="mt-0.5 shrink-0 fg-accent">
                 <ListChecks size={18} aria-hidden="true" />

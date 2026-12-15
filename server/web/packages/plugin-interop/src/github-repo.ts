@@ -40,7 +40,10 @@ export function parseGitHubRepo(input: string): string | null {
 }
 
 const GITHUB_HOSTS = new Set(['github.com', 'www.github.com']);
-const GITHUB_SEGMENT = /^[A-Za-z0-9_.-]+$/;
+// An owner never starts with a dot or a hyphen, and no repository is named
+// `.` or `..`: those are a relative path or a command option.
+const GITHUB_OWNER = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const GITHUB_REPOSITORY = /^(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
 
 /**
  * The GitHub `owner/repo` a marketplace source names, or `undefined` when the
@@ -86,7 +89,7 @@ export function parseShareableGitHubSource(
     [owner, repo] = segments;
   }
   repo = repo.endsWith('.git') ? repo.slice(0, -'.git'.length) : repo;
-  if (!GITHUB_SEGMENT.test(owner) || !GITHUB_SEGMENT.test(repo)) {
+  if (!GITHUB_OWNER.test(owner) || !GITHUB_REPOSITORY.test(repo)) {
     return undefined;
   }
   return `${owner}/${repo}`;

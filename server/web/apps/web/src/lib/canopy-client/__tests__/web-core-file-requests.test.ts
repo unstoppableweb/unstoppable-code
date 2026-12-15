@@ -30,6 +30,10 @@ import type { CloudWorkspaceSummary } from '@/lib/cloud/cloud-service';
 import type { CloudDeliverableFile } from '@/lib/cloud-client/cloud-deliverables';
 import { buildDeliverablesFallbackEntries } from '@/lib/cloud-client/deliverables-fallback';
 import {
+  getCloudWorkspaceFilesMutationRevision,
+  refreshCloudChatFiles,
+} from '@/lib/cloud-client/cloud-workspace-files';
+import {
   buildCloudShellState,
   cloudChatLocalId,
   cloudWorkspaceLocalId,
@@ -1408,6 +1412,36 @@ describe("a repository worktree's files over the web core (CAN-6093 A2)", () => 
     await client.query('file.roots', REPO_TARGET);
     await client.query('file.roots', COWORK_TARGET);
     client.refreshChatFiles(cloudChatLocalId(REPO_CHAT));
+    expect([...new Set(stale)].sort()).toEqual(
+      [
+        cloudSandboxFileRootId(REPO_TARGET.worktreeId, REPO_CHAT),
+        WORKSPACE_ROOT,
+        WEB_ROOT,
+      ].sort(),
+    );
+  });
+
+  it("marks the workspace's roots stale on a running turn's files signal", async () => {
+    // Mid-turn, the coalesced refresh goes through the client (CAN-9502).
+    const stale: string[] = [];
+    const owner = await online();
+    const client = createCloudCanopyClient({
+      shellState: SHELL,
+      webCore: () => owner,
+      onFileSystemChange: (rootId) => stale.push(rootId),
+    });
+    await client.query('file.roots', REPO_TARGET);
+    const revision = getCloudWorkspaceFilesMutationRevision(
+      REPO_TARGET.projectId,
+    );
+    refreshCloudChatFiles(
+      SHELL.chatSummaries,
+      cloudChatLocalId(REPO_CHAT),
+      client,
+    );
+    expect(getCloudWorkspaceFilesMutationRevision(REPO_TARGET.projectId)).toBe(
+      revision + 1,
+    );
     expect([...new Set(stale)].sort()).toEqual(
       [
         cloudSandboxFileRootId(REPO_TARGET.worktreeId, REPO_CHAT),

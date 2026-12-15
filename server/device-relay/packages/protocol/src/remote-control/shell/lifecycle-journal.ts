@@ -152,6 +152,8 @@ export const journalSchema = z.object({
       error: z.string().optional(),
       /** Taken by {@link resumableDestructiveStep} while it was step-free. */
       resumable: z.literal(true).optional(),
+      /** The teardown scripts' execution id (CAN-4737). */
+      executionId: z.string().optional(),
     }),
   ),
   outcome: z.unknown().optional(),

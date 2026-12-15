@@ -18,6 +18,20 @@ import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { prisma } from '@/lib/prisma';
 import { runSerializableWrite } from '@/lib/prisma-serializable';
 import { clearCloudGatewayKeyRows } from './cloud-key-clear';
+import {
+  AI_GATEWAYS_INCLUDE,
+  aiGatewayEntry,
+  aiGatewayListRevision,
+  assertOwnerGatewayRules,
+  legacyDefaultWrite,
+  legacyMirrorColumns,
+  ownerGatewaySwitches,
+  ownerGateways,
+  saveOwnerGatewayRows,
+  type OwnerGatewayColumns,
+} from './gateways';
+import { invalidateModelPolicyForUser } from '@/lib/model-policy/model-policy-cache';
+import type { AiGatewayEntry } from '@canopy/protocol/model-gateway';
 import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
 import type { Prisma } from '../../../generated/client';
 
@@ -102,7 +116,7 @@ export async function resolvePersonalGatewayScope(
       externalId: true,
       deletedAt: true,
       users: { where: { userId, role: 'OWNER' }, select: { userId: true } },
-      config: true,
+      config: { include: { aiGateways: AI_GATEWAYS_INCLUDE } },
     },
   });
   if (
@@ -116,9 +130,32 @@ export async function resolvePersonalGatewayScope(
 }
 
 export interface PersonalAiGatewayRead {
+  /** The default gateway, as older clients edit it. */
   gateway: PersonalAiGatewayConfig | null;
   useInCloudChats: boolean;
   gatewayKind: AiGatewayKind | null;
+  /** Every Personal gateway, the default first (CAN-10011). */
+  gateways: AiGatewayEntry[];
+  /** The list revision `account.settings.ai-gateways.*` compares. */
+  gatewaysRevision: string;
+}
+
+/** The Personal read's fields, from its config row and gateways. */
+export function personalAiGatewayRead(
+  organizationId: string,
+  config: (PersonalGatewayColumns & OwnerGatewayColumns) | null,
+): PersonalAiGatewayRead {
+  const gateways = ownerGateways('personal', config);
+  return {
+    gateway: personalGatewayConfig(organizationId, config),
+    useInCloudChats: personalGatewayUseInCloudChats(config),
+    gatewayKind: personalGatewayKind(config),
+    gateways: gateways.map(aiGatewayEntry),
+    gatewaysRevision: aiGatewayListRevision(
+      gateways,
+      ownerGatewaySwitches('personal', config),
+    ),
+  };
 }
 
 /** Reads never create either a Personal organization or a config row. */
@@ -127,11 +164,57 @@ export async function readPersonalAiGateway(user: {
 }): Promise<PersonalAiGatewayRead> {
   await requireGatewaySettings(user.id);
   const scope = await resolvePersonalGatewayScope(user.id);
-  return {
-    gateway: personalGatewayConfig(scope.externalId, scope.config),
-    useInCloudChats: personalGatewayUseInCloudChats(scope.config),
-    gatewayKind: personalGatewayKind(scope.config),
-  };
+  return personalAiGatewayRead(scope.externalId, scope.config);
+}
+
+/**
+ * Lock the caller's Personal organization for a gateway write, in lifecycle
+ * order (user, organization) to match promotion, and check its owner. A
+ * Personal promoted or replaced since the page loaded is refused, never
+ * written.
+ */
+export async function lockPersonalGatewayOwner(
+  tx: Prisma.TransactionClient,
+  userId: number,
+  expectedOrganizationId: string,
+): Promise<{ id: number; externalId: string }> {
+  await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
+  const actor = await tx.user.findUnique({
+    where: { id: userId },
+    select: { status: true, isAnonymous: true, isServiceAccount: true },
+  });
+  if (
+    !actor ||
+    actor.status !== 'ACTIVE' ||
+    actor.isAnonymous ||
+    actor.isServiceAccount
+  )
+    throw new TeamServiceError(403, 'AI gateway setup is unavailable.');
+  const scope = await tx.organization.findUnique({
+    where: { personalOwnerUserId: userId },
+    select: { id: true, externalId: true, deletedAt: true },
+  });
+  if (
+    !scope ||
+    scope.deletedAt !== null ||
+    scope.externalId !== expectedOrganizationId
+  ) {
+    throw new TeamServiceError(
+      409,
+      'Your Personal organization changed. Reload AI gateway settings.',
+      { code: 'stale_scope' },
+    );
+  }
+  await tx.$queryRaw`SELECT id FROM organizations WHERE id = ${scope.id} FOR UPDATE`;
+  const owner = await tx.organizationUser.findUnique({
+    where: {
+      organizationId_userId: { organizationId: scope.id, userId },
+    },
+    select: { role: true },
+  });
+  if (owner?.role !== 'OWNER')
+    throw new TeamServiceError(403, 'You cannot update this AI gateway.');
+  return { id: scope.id, externalId: scope.externalId };
 }
 
 /** Locks in lifecycle order (user, organization), matching promotion. */
@@ -143,45 +226,15 @@ export async function updatePersonalAiGateway(
   const input = personalAiGatewayUpdateSchema.safeParse(raw);
   if (!input.success)
     throw new TeamServiceError(400, 'AI gateway update is invalid.');
-  return runSerializableWrite(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
-    const actor = await tx.user.findUnique({
-      where: { id: user.id },
-      select: { status: true, isAnonymous: true, isServiceAccount: true },
-    });
-    if (
-      !actor ||
-      actor.status !== 'ACTIVE' ||
-      actor.isAnonymous ||
-      actor.isServiceAccount
-    )
-      throw new TeamServiceError(403, 'AI gateway setup is unavailable.');
-    const scope = await tx.organization.findUnique({
-      where: { personalOwnerUserId: user.id },
-      select: { id: true, externalId: true, deletedAt: true },
-    });
-    if (
-      !scope ||
-      scope.deletedAt !== null ||
-      scope.externalId !== input.data.expectedOrganizationId
-    ) {
-      throw new TeamServiceError(
-        409,
-        'Your Personal organization changed. Reload AI gateway settings.',
-        { code: 'stale_scope' },
-      );
-    }
-    await tx.$queryRaw`SELECT id FROM organizations WHERE id = ${scope.id} FOR UPDATE`;
-    const owner = await tx.organizationUser.findUnique({
-      where: {
-        organizationId_userId: { organizationId: scope.id, userId: user.id },
-      },
-      select: { role: true },
-    });
-    if (owner?.role !== 'OWNER')
-      throw new TeamServiceError(403, 'You cannot update this AI gateway.');
+  const result = await runSerializableWrite(async (tx) => {
+    const scope = await lockPersonalGatewayOwner(
+      tx,
+      user.id,
+      input.data.expectedOrganizationId,
+    );
     const stored = await tx.organizationConfig.findUnique({
       where: { organizationId: scope.id },
+      include: { aiGateways: AI_GATEWAYS_INCLUDE },
     });
     const current = personalGatewayConfig(scope.externalId, stored);
     if ((current?.revision ?? 'absent') !== input.data.expectedRevision) {
@@ -226,33 +279,60 @@ export async function updatePersonalAiGateway(
         (patch.useInCloudChats ?? stored?.useModelGatewayInCloudChats ?? true),
     };
     validateGatewayState(next);
-    // JSON conversion is structural: no assertion of unvalidated provider data.
+    // This write edits the default gateway only (CAN-10011); clearing its URL
+    // removes it and the next switched-on gateway becomes the default.
+    const gateways = legacyDefaultWrite(
+      ownerGateways('personal', stored, { strict: true }),
+      {
+        baseUrl: next.modelGatewayBaseUrl,
+        displayName: next.modelGatewayDisplayName,
+        kind: next.modelGatewayKind,
+        models: next.modelGatewayModels,
+        enabled: next.enforceMemberModelGateway,
+      },
+    );
+    assertOwnerGatewayRules('personal', gateways, false);
+    // A clear that leaves other gateways keeps the owner-level switches: an
+    // older client clears them only because it knows of one gateway.
+    const ownerLevel =
+      next.modelGatewayBaseUrl === null && gateways.length > 0 && stored
+        ? {
+            modelGatewayEnforced: stored.modelGatewayEnforced,
+            modelGatewayPromptCachePassthrough:
+              stored.modelGatewayPromptCachePassthrough,
+            useModelGatewayInCloudChats: stored.useModelGatewayInCloudChats,
+          }
+        : {};
     const data = {
       ...next,
-      modelGatewayModels: next.modelGatewayModels.map((model) => ({
-        ...model,
-      })),
+      ...ownerLevel,
+      ...legacyMirrorColumns('personal', gateways, false),
     } satisfies Prisma.OrganizationConfigUpdateInput;
+    validateGatewayState(data);
     await requireGatewaySettings(user.id);
-    const saved = await tx.organizationConfig.upsert({
+    await tx.organizationConfig.upsert({
       where: { organizationId: scope.id },
       create: { organizationId: scope.id, ...data },
       update: data,
     });
-    // Removing the gateway also removes its cloud chats key, in this write.
-    if (
-      next.modelGatewayBaseUrl === null &&
-      (stored?.modelGatewayBaseUrl ?? null) !== null
-    )
-      await clearCloudGatewayKeyRows(tx, scope.id);
-    const gateway = personalGatewayConfig(scope.externalId, saved);
-    if (!gateway) throw new Error('Gateway configuration was not saved');
-    return {
-      gateway,
-      useInCloudChats: personalGatewayUseInCloudChats(saved),
-      gatewayKind: personalGatewayKind(saved),
-    };
+    const removed = await saveOwnerGatewayRows(
+      tx,
+      scope.id,
+      stored?.aiGateways ?? [],
+      gateways,
+    );
+    // A removed gateway also loses its cloud chats keys, in this write.
+    await clearCloudGatewayKeyRows(tx, scope.id, removed);
+    const saved = await tx.organizationConfig.findUniqueOrThrow({
+      where: { organizationId: scope.id },
+      include: { aiGateways: AI_GATEWAYS_INCLUDE },
+    });
+    const read = personalAiGatewayRead(scope.externalId, saved);
+    if (!read.gateway) throw new Error('Gateway configuration was not saved');
+    return { ...read, gateway: read.gateway };
   });
+  invalidateModelPolicyForUser(user.id);
+  return result;
 }
 
 /**

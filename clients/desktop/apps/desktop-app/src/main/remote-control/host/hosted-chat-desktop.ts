@@ -149,6 +149,7 @@ function dispatch(
   const executionOptions: ChatCommandExecutionOptions = {
     ...options,
     remoteInput: true,
+    legacyCodexEffort: true,
     ...(canCommit === undefined
       ? {}
       : {

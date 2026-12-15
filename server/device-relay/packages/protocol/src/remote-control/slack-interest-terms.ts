@@ -73,13 +73,16 @@ export type SlackInterestListedTerm = z.output<
 
 /**
  * Reply of `slack-interest:list-terms`. `off`: Slack isn't enabled on the
- * computer (its flag or the person's listening setting), so no tab shows.
- * `unreadable`: the block list can't be read, so nothing is shared and
- * nothing can be removed. `terms`: the agent's terms, none when it has none
+ * computer (its flag or the person's listening setting). With `offered`,
+ * Slack's flag is on there and only listening is off, so the tab shows how
+ * to connect; without it no tab shows (and a controller that predates
+ * `offered` drops it, so it hides the tab as before). `unreadable`: the
+ * block list can't be read, so nothing is shared and nothing can be
+ * removed. `terms`: the agent's terms, none when it has none
  * yet or no source is connected.
  */
 export const SlackInterestTermsListReplySchema = z.discriminatedUnion('state', [
-  z.object({ state: z.literal('off') }),
+  z.object({ state: z.literal('off'), offered: z.boolean().optional() }),
   z.object({ state: z.literal('unreadable') }),
   z.object({
     state: z.literal('terms'),

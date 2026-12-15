@@ -157,6 +157,100 @@ test.describe('chat live turn (pilot)', () => {
   });
 });
 
+test('switches a Persistent Codex chat to Claude with the destination effort', async () => {
+  const userDataDir = mkdtempSync(
+    path.join(os.tmpdir(), 'canopy-chat-switch-'),
+  );
+  const chatId = 'switch-chat';
+  const claude = { model: 'sonnet', thinkingLevel: 'medium' };
+  writeFileSync(
+    path.join(userDataDir, 'preferences.json'),
+    JSON.stringify({
+      version: 1,
+      preferences: {
+        onboardingCompleted: ['v1'],
+        defaultChatInterfaceMode: 'canopy',
+        defaultWorktreeModelByProvider: {
+          claude,
+          codex: { model: 'gpt-6.3-astra', thinkingLevel: 'high' },
+        },
+      },
+    }),
+  );
+  seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+  seedWorktreeChat({
+    userDataDir,
+    workspaceId: WORKSPACE_ID,
+    worktreeId: WORKTREE_ID,
+    providerType: 'codex',
+    tabs: [
+      {
+        id: chatId,
+        title: 'Model change',
+        model: 'gpt-6.3-astra',
+        executionHarness: 'codex',
+        thinkingLevel: 'persistent',
+        modelConfig: {
+          thinkingLevel: 'persistent',
+          speed: 'fast',
+          fastMode: true,
+        },
+        messages: [
+          {
+            id: 'question',
+            role: 'user',
+            timestamp: 1,
+            blocks: [{ type: 'text', text: 'Check the release branch.' }],
+          },
+          {
+            id: 'reply',
+            role: 'assistant',
+            timestamp: 2,
+            blocks: [{ type: 'text', text: 'Checks passed.' }],
+          },
+        ],
+      },
+    ],
+  });
+  const { electronApp } = await launchCanopy({ userDataDir });
+  try {
+    const window = await electronApp.firstWindow();
+    const app = new CanopyAppDriver(window);
+    await app.waitForShell({ timeout: 30000 });
+    await app.openMainPage();
+    await app.selectWorktree(WORKTREE_BRANCH);
+    const read = () =>
+      window.evaluate(
+        async ({ scope, id }) => {
+          const state = await window.api.chat.getState(scope);
+          return state.tabsFile.tabs.find((tab) => tab.id === id);
+        },
+        {
+          scope: { projectId: WORKSPACE_ID, worktreeId: WORKTREE_ID },
+          id: chatId,
+        },
+      );
+    expect((await read()).modelConfig.thinkingLevel).toBe('persistent');
+    const picker = window.getByTestId('chat-model-picker');
+    await picker.click();
+    await selectModelOption(window, 'sonnet');
+    await window.getByTestId('switch-chat-provider-confirm').click();
+    // The host can finish the switch even when the renderer fails to apply it.
+    await expect(
+      window.getByTestId('switch-chat-provider-dialog'),
+    ).toBeHidden();
+    await expect(picker).toContainText('Sonnet');
+    await expect.poll(read).toMatchObject({
+      providerType: 'claude',
+      thinkingLevel: 'medium',
+      modelConfig: { thinkingLevel: 'medium', speed: 'standard' },
+      retainedCodexSpeed: 'fast',
+    });
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
 test('restores a resolved Sonnet chat as native Sonnet with subscription billing', async () => {
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-sonnet-alias-'),

@@ -174,6 +174,40 @@ export function createContinuedTabTitle(
   return label.startsWith(prefix) ? label : `${prefix}${label}`;
 }
 
+/** Persistent belongs to the selected Codex model. Replace both effort
+ * fields before resolving a different destination, without editing the source. */
+export function resetPersistentForModelChange(
+  source: ChatTab,
+  model: ChatModel | undefined,
+  provider: AgentProviderType,
+  fallback?: ThinkingLevel,
+):
+  | Pick<ChatTab, 'thinkingLevel' | 'modelConfig' | 'codexFastModeEnabled'>
+  | undefined {
+  if (
+    (source.modelConfig?.thinkingLevel ?? source.thinkingLevel) !==
+      'persistent' ||
+    (model === source.model && provider === 'codex')
+  )
+    return undefined;
+  const modelConfig = resolveProviderModelConfig(
+    provider,
+    {
+      modelConfig: {
+        ...source.modelConfig,
+        thinkingLevel:
+          fallback && fallback !== 'persistent' ? fallback : 'high',
+      },
+    },
+    undefined,
+  );
+  return {
+    modelConfig,
+    thinkingLevel: modelConfig.thinkingLevel,
+    codexFastModeEnabled: modelConfig.fastMode,
+  };
+}
+
 export function createBranchTabTitle(source: ChatTab): string {
   const generatedDescription =
     source.customTitle?.trim() || source.description?.trim();
@@ -549,6 +583,9 @@ export function toQueuedDispatchOptions(
       : {}),
     ...(options.initiationSource
       ? { initiationSource: options.initiationSource }
+      : {}),
+    ...(options.routedBotModeOrigins
+      ? { routedBotModeOrigins: options.routedBotModeOrigins }
       : {}),
     ...(options.automationName
       ? { automationName: options.automationName }

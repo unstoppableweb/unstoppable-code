@@ -12,6 +12,10 @@ import type {
 } from '../../port/environment-port';
 import type { AgentActionCall } from '../../surface/family';
 import { createWriteHolds } from '../holds';
+import {
+  createReferenceProjectWriteHost,
+  runProjectWriteConformance,
+} from '../projects';
 
 type Host = null;
 
@@ -97,4 +101,8 @@ describe('conformance write holds', () => {
       'callerDepth',
     ]);
   });
+});
+
+describe('reference project write host', () => {
+  runProjectWriteConformance({ describe, it }, createReferenceProjectWriteHost);
 });

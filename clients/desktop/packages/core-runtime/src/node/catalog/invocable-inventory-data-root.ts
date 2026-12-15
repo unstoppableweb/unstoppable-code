@@ -1793,6 +1793,13 @@ export function createDataRootInvocableInventoryRuntime(
 ): {
   readonly module: RuntimeModule;
   readonly drain: () => Promise<void>;
+  /** The installed-item policy this inventory reads, for the catalog snapshot (CAN-9911 T05). */
+  readonly readDisabledPolicy: (
+    extraDisabledPluginRefs?: readonly {
+      readonly marketplaceId: string;
+      readonly pluginName: string;
+    }[],
+  ) => Promise<InvocableInventoryDisabledPolicy>;
 } {
   const env = options.environment ?? process.env;
   const os = options.os;
@@ -2305,22 +2312,25 @@ export function createDataRootInvocableInventoryRuntime(
     return { insertText: `${invocationKey} `, invocationKey };
   }
 
-  return createCoreInvocableInventoryRuntime({
+  const readDisabledPolicy = (
+    extra?: readonly { marketplaceId: string; pluginName: string }[],
+  ): Promise<DaemonDisabledPolicy> => {
+    const roots = resolveInheritedRoots(
+      env,
+      os,
+      options.brandId,
+      options.resolveCodexHome,
+    );
+    return readDaemonDisabledPolicy(
+      options.dataRoot,
+      roots.claudeConfigDir,
+      extra,
+    );
+  };
+  const runtime = createCoreInvocableInventoryRuntime({
     store,
     buildCache,
-    readDisabledPolicy: (extra) => {
-      const roots = resolveInheritedRoots(
-        env,
-        os,
-        options.brandId,
-        options.resolveCodexHome,
-      );
-      return readDaemonDisabledPolicy(
-        options.dataRoot,
-        roots.claudeConfigDir,
-        extra,
-      );
-    },
+    readDisabledPolicy,
     checkInheritedFingerprint: async () => {
       const inherited = await discoverInherited();
       return inherited.fingerprint;
@@ -2329,6 +2339,7 @@ export function createDataRootInvocableInventoryRuntime(
     now: options.now,
     logWarn: options.logWarn,
   });
+  return { ...runtime, readDisabledPolicy };
 }
 
 export function createDataRootInvocableInventoryModule(

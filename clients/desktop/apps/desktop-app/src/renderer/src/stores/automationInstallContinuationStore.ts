@@ -82,7 +82,7 @@ export async function resumeAutomationInstall(
       });
       if (!response.ok || response.snapshot.entity !== 'automation')
         throw new Error(
-          'The shared automation could not be refreshed. Try again before installing.',
+          'The shared workflow could not be refreshed. Try again before installing.',
         );
       detail = {
         id: response.snapshot.externalId,
@@ -119,7 +119,7 @@ export async function resumeAutomationInstall(
           error:
             error instanceof Error
               ? error.message
-              : 'The shared automation could not be refreshed. Try again.',
+              : 'The shared workflow could not be refreshed. Try again.',
         },
       });
   }

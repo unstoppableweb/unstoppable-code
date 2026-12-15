@@ -1,111 +1,38 @@
-import { randomUUID } from 'node:crypto';
 import { isOrgTeamsLapsed } from '@canopy/desktop-shared/lib/org-billing-state-parsing';
-import type { LedgerContainer } from '@canopy/protocol/canopy-core';
+import type { LedgerWorkspaceOwner } from '@canopy/core-runtime/node/ledger/sync-policy';
+import type {
+  LedgerContainer,
+  LedgerSyncControl,
+  LedgerSyncFacts,
+} from '@canopy/protocol/canopy-core';
 import { LEDGER_GLOBAL_CAPABILITY } from '@canopy/protocol/canopy-server';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import {
-  LedgerWriterSessionSchema,
-  type LedgerWriterSession,
-} from '@canopy/protocol/ledger-sync';
 import {
   assertCanopyCloudCapability,
   resolveCanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
-import { getFeatureFlagService } from '../feature-flags';
 import { isE2eBuild } from '../lib/e2e-gate';
 import {
   readCanopyCloudAccountWithStatus,
   subscribeCanopyCloudAccountChanges,
-  type CanopyCloudAccountEntry,
 } from '../lib/canopy-cloud-account-store';
 import { readInstallationGeneration } from '../lib/installation-generation';
+import { getInstallId } from '../lib/install-identity';
 import {
   readWorkspaceOwnership,
   type WorkspaceOwnershipRead,
 } from '../lib/workspace-persistence';
-import { getObservabilityService } from '../observability';
-import type { AppDiagnosticRecord } from '../observability/service';
-import { getInstallId } from '../lib/install-identity';
-import {
-  getTelemetrySyncService,
-  type TelemetrySummariesSharing,
-} from '../services/telemetry-sync-service';
-import { notifyLedgerSyncChanged, onLedgerEntryChanged } from './change-events';
-import {
-  createLedgerGuestRebindJournal,
-  createLedgerGuestRebinder,
-  type LedgerGuestRebinder,
-} from '@canopy/core-runtime/node/ledger/guest-rebind-intents';
-import {
-  ledgerJournal,
-  statLedgerDatabase,
-} from '@canopy/core-runtime/node/ledger/host-ports';
-import type { LedgerSyncStatusSource } from './service';
-import { getLedgerStoreClient } from './storage-client';
-import { LedgerStorageHostError } from './storage-host';
-import { createLedgerMirrorClient } from './sync-client';
-import {
-  ledgerSyncPolicyKey,
-  type LedgerSyncAccount,
-  type LedgerWorkspaceOwner,
-} from '@canopy/core-runtime/node/ledger/sync-policy';
-import {
-  LedgerSyncService,
-  type LedgerSyncDiagnostic,
-  type LedgerSyncTiming,
-} from '@canopy/core-runtime/node/ledger/sync-service';
+import { getTelemetrySyncService } from '../services/telemetry-sync-service';
+import { controlLedgerSyncOnDaemon } from './daemon-ledger-lifecycle-route';
 
 /*
- * The desktop's Ledger sync (phase 13): the sync service over the storage
- * worker and the mirror, fed by the signed-in account, effective `summaries`
- * sharing (the telemetry service's resolution, LD02), workspace ownership and
- * this launch's writer session (E06). It runs while `canopy-ledger-enabled`
- * is on, and only ever reads the Ledger database once it exists.
+ * The desktop's Ledger sync (phase 13) runs on core-daemon since CAN-9905
+ * LG-3b2 (Ruling 16:18 UK Dec 14), over the daemon's own cloud custody
+ * (Ruling 12:00 R4). Main follows `canopy-ledger-enabled` and sends the
+ * facts only it holds (Q7): this device's portal id and installation
+ * generation, effective `summaries` sharing and the organizations whose
+ * billing lapsed, again whenever they may have changed. It answers the
+ * daemon's workspace-ownership and capability read-backs.
  */
-
-/** The same diagnostic reason at most this often, so a stuck state is one line. */
-const DIAGNOSTIC_REPEAT_MS = 10 * 60_000;
-
-/**
- * Quick timing for the E2E build's Ledger specs, which ask for it. Every
- * other build, and every other spec, keeps the production timing.
- */
-function ledgerSyncTiming(): Partial<LedgerSyncTiming> {
-  return isE2eBuild() && process.env.CANOPY_E2E_LEDGER_SYNC_FAST === '1'
-    ? {
-        startupDelayMs: 500,
-        localChangeDelayMs: 200,
-        policyChangeDelayMs: 100,
-        retryInitialMs: 200,
-        retryMaxMs: 1_000,
-      }
-    : {};
-}
-
-/** The signed-in account as sync reads it; null when there is none to sync to. */
-export function toLedgerSyncAccount(
-  entry: CanopyCloudAccountEntry | null,
-  sharing: TelemetrySummariesSharing,
-): LedgerSyncAccount | null {
-  const id = entry?.account?.id.trim() ?? '';
-  if (entry === null || id.length === 0 || entry.apiKey.trim().length === 0) {
-    return null;
-  }
-  const organizationIds = new Set(
-    (entry.organizations ?? []).map((organization) => organization.id),
-  );
-  return {
-    id,
-    organizationIds,
-    lapsedOrganizationIds: new Set(
-      Array.from(organizationIds).filter((organizationId) =>
-        isOrgTeamsLapsed(entry.orgBillingStates, organizationId),
-      ),
-    ),
-    summaries: sharing.visibility,
-    summariesProhibited: sharing.prohibited,
-  };
-}
 
 /**
  * Only authoritative ownership can distinguish an organization from Personal.
@@ -123,15 +50,6 @@ export function toLedgerWorkspaceOwner(
         organizationId: owner.organizationId,
         projectId: owner.projectId,
       };
-}
-
-async function readLedgerSyncAccount(): Promise<LedgerSyncAccount | null> {
-  const result = await readCanopyCloudAccountWithStatus();
-  if (result.status !== 'ok') return null;
-  return toLedgerSyncAccount(
-    result.entry,
-    getTelemetrySyncService().getSummariesSharing(),
-  );
 }
 
 export async function readLedgerWorkspaceOwner(
@@ -155,7 +73,7 @@ export async function readLedgerWorkspaceOwner(
  * Whether the mirror advertises `ledger-global-v1`: what the account stored,
  * or the mirror's own answer, which `live` always asks for. Fails closed.
  */
-async function ledgerMirrorSupportsGlobalScopes(options: {
+export async function ledgerMirrorSupportsGlobalScopes(options: {
   readonly live: boolean;
 }): Promise<boolean> {
   try {
@@ -175,92 +93,30 @@ async function ledgerMirrorSupportsGlobalScopes(options: {
   }
 }
 
-let launchNonce: string | undefined;
-let launchSession: Promise<LedgerWriterSession | null> | undefined;
-
-async function buildWriterSession(): Promise<LedgerWriterSession | null> {
-  try {
-    const deviceId = await getInstallId();
-    launchNonce ??= randomUUID();
-    const parsed = LedgerWriterSessionSchema.safeParse({
-      deviceId,
-      installationGeneration: await readInstallationGeneration(deviceId),
-      nonce: launchNonce,
-    });
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * This launch's writer session (E06): the portal device, the installation's
- * generation and a nonce minted for the launch. Read once; a failed read is
- * tried again next time.
- */
-function readLedgerWriterSession(): Promise<LedgerWriterSession | null> {
-  launchSession ??= buildWriterSession().then(
-    (session): LedgerWriterSession | null => {
-      if (session === null) launchSession = undefined;
-      return session;
-    },
-  );
-  return launchSession;
-}
-
-let databaseFound = false;
-
-/** Whether the Ledger database exists. Sync and the Feed never create it. */
-export async function ledgerDatabaseExists(): Promise<boolean> {
-  if (databaseFound) return true;
-  try {
-    databaseFound = (await statLedgerDatabase()).isFile();
-  } catch {
-    return false;
-  }
-  return databaseFound;
-}
-
-function isLedgerFlagEnabled(): boolean {
-  try {
-    return getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key,
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Records sync diagnostics as global `ledger_sync_failed` app diagnostics: a
- * code and a reason code or count, never ledger, entry or container IDs, or
- * entry text. The same reason is recorded at most every 10 minutes.
- */
-export function createLedgerSyncDiagnosticRecorder(
-  record: (event: AppDiagnosticRecord) => void,
-  now: () => number = Date.now,
-): (diagnostic: LedgerSyncDiagnostic) => void {
-  const recordedAt = new Map<string, number>();
-  return (diagnostic): void => {
-    const reason = `${diagnostic.code}: ${diagnostic.detail}`;
-    const at = now();
-    const last = recordedAt.get(reason);
-    if (last !== undefined && at - last < DIAGNOSTIC_REPEAT_MS) return;
-    recordedAt.set(reason, at);
-    record({
-      version: 1,
-      timestamp: new Date(at).toISOString(),
-      kind: 'ledger_sync_failed',
-      reason,
-    });
+async function readLedgerSyncFacts(): Promise<LedgerSyncFacts> {
+  const deviceId = await getInstallId().catch((): null => null);
+  const installationGeneration =
+    deviceId === null
+      ? null
+      : await readInstallationGeneration(deviceId).catch((): null => null);
+  const sharing = getTelemetrySyncService().getSummariesSharing();
+  const account = await readCanopyCloudAccountWithStatus().catch(() => null);
+  const entry = account?.status === 'ok' ? account.entry : null;
+  return {
+    deviceId,
+    installationGeneration,
+    summaries: sharing.visibility,
+    summariesProhibited: sharing.prohibited,
+    lapsedOrganizationIds: (entry?.organizations ?? [])
+      .map((organization) => organization.id)
+      .filter((id) => isOrgTeamsLapsed(entry?.orgBillingStates, id)),
+    fastTiming: isE2eBuild() && process.env.CANOPY_E2E_LEDGER_SYNC_FAST === '1',
   };
 }
 
-const recordLedgerSyncDiagnostic = createLedgerSyncDiagnosticRecorder(
-  (event): void => {
-    getObservabilityService().recordAppDiagnostic(event);
-  },
-);
+function send(control: LedgerSyncControl): Promise<void> {
+  return controlLedgerSyncOnDaemon(control).catch((): void => undefined);
+}
 
 let reprobeEnforcedSettings: () => void = (): void => undefined;
 
@@ -272,164 +128,64 @@ export function setLedgerSyncProhibitionHandler(handler: () => void): void {
   reprobeEnforcedSettings = handler;
 }
 
-let service: LedgerSyncService | undefined;
-
-/** The app's Ledger sync service. Creating it reads and sends nothing. */
-export function getLedgerSyncService(): LedgerSyncService {
-  service ??= new LedgerSyncService({
-    store: getLedgerStoreClient,
-    mirror: createLedgerMirrorClient(),
-    isEnabled: isLedgerFlagEnabled,
-    databaseExists: ledgerDatabaseExists,
-    readAccount: readLedgerSyncAccount,
-    readSession: readLedgerWriterSession,
-    readWorkspaceOwner: readLedgerWorkspaceOwner,
-    supportsGlobalScopes: ledgerMirrorSupportsGlobalScopes,
-    onScopeSyncChanged: (container, ledgerId): void => {
-      notifyLedgerSyncChanged({ kind: 'scope', container, ledgerId });
-    },
-    onProhibited: (): void => {
-      reprobeEnforcedSettings();
-    },
-    recordDiagnostic: recordLedgerSyncDiagnostic,
-    timing: ledgerSyncTiming(),
-  });
-  return service;
+/** The daemon's sync reported a summaries refusal (`core.ledger.changes`). */
+export function noteLedgerSyncProhibited(): void {
+  reprobeEnforcedSettings();
 }
 
-/** What a scope's revisions show beyond the store's facts, for the core service. */
-export const desktopLedgerSyncStatus: LedgerSyncStatusSource = {
-  hold: (scope) => getLedgerSyncService().holdFor(scope.accountId),
-  audienceChangePending: (scope) =>
-    getLedgerSyncService().isAudienceChangePending({
-      ledgerId: scope.ledgerId,
-      accountId: scope.accountId,
-      container: scope.container,
-    }),
-};
-
-let policyKey: string | undefined;
-
-/**
- * After the account, its organizations or summary sharing may have changed:
- * when what may sync, or where, did change, every scope is looked at again
- * and every view re-reads its sync states.
- */
-async function checkLedgerSyncPolicy(): Promise<void> {
-  const key = ledgerSyncPolicyKey(
-    await readLedgerSyncAccount().catch((): null => null),
-  );
-  if (key === policyKey) return;
-  policyKey = key;
-  getLedgerSyncService().requestSync('policy');
-  notifyLedgerSyncChanged({ kind: 'all' });
-}
-
-let unsubscribers: Array<() => void> = [];
 let enabled = false;
+let unsubscribers: Array<() => void> = [];
 
-function subscribeTriggers(): void {
-  if (unsubscribers.length > 0) return;
-  unsubscribers = [
-    onLedgerEntryChanged((): void => {
-      getLedgerSyncService().requestSync('local_change');
-    }),
-    subscribeCanopyCloudAccountChanges((): void => {
-      void checkLedgerSyncPolicy();
-    }),
-    getTelemetrySyncService().subscribeSummariesSharing((): void => {
-      void checkLedgerSyncPolicy();
-    }),
-  ];
+async function sendFacts(): Promise<void> {
+  if (enabled)
+    await send({ action: 'facts', facts: await readLedgerSyncFacts() });
 }
 
 /**
- * Follows `canopy-ledger-enabled`: sync starts with a scheduled check when it
- * turns on, and stops, cancelling what is in flight, when it turns off.
+ * Follows `canopy-ledger-enabled`: the daemon's sync starts when it turns on,
+ * with main's facts, and stops when it turns off.
  */
 export function setLedgerSyncEnabled(next: boolean): void {
   if (next === enabled) return;
   enabled = next;
-  if (next) {
-    subscribeTriggers();
-    getLedgerSyncService().start();
-    notifyLedgerSyncChanged({ kind: 'all' });
-    void getLedgerGuestRebinder().replay();
+  if (!next) {
+    void send({ action: 'enable', enabled: false });
     return;
   }
-  void service?.stop();
+  if (unsubscribers.length === 0) {
+    unsubscribers = [
+      subscribeCanopyCloudAccountChanges((): void => void sendFacts()),
+      getTelemetrySyncService().subscribeSummariesSharing(
+        (): void => void sendFacts(),
+      ),
+    ];
+  }
+  void readLedgerSyncFacts().then((facts) =>
+    send({ action: 'enable', enabled: true, facts }),
+  );
 }
 
-/**
- * Something other than an entry command added to a scope's outbox, such as an
- * archive or a restore: sync sends it soon, while sync is on.
- */
+/** Something outside an entry command changed a scope's outbox: sync soon. */
 export function requestLedgerSync(): void {
-  if (enabled) getLedgerSyncService().requestSync('local_change');
+  if (enabled) void send({ action: 'request' });
 }
 
-/** Stops sync before the Ledger's storage shuts down. Never rejects. */
+/** Stops the daemon's sync before main's Ledger session closes. Never rejects. */
 export async function stopLedgerSync(): Promise<void> {
   enabled = false;
   for (const unsubscribe of unsubscribers) unsubscribe();
   unsubscribers = [];
-  await service?.stop().catch((): undefined => undefined);
-}
-
-/**
- * Sends a retiring scope's outbox before its purge, waiting a bounded time
- * (LD10). Never rejects.
- */
-export async function drainLedgerScopeBeforePurge(
-  ledgerId: string,
-): Promise<void> {
-  await getLedgerSyncService().drainScope(ledgerId);
-}
-
-let guestRebinder: LedgerGuestRebinder | undefined;
-
-function getLedgerGuestRebinder(): LedgerGuestRebinder {
-  guestRebinder ??= createLedgerGuestRebinder({
-    journal: createLedgerGuestRebindJournal(
-      ledgerJournal('guestRebindIntents'),
-      {
-        onJournalFailure: (detail): void => {
-          recordLedgerSyncDiagnostic({ code: 'rebind_failed', detail });
-        },
-      },
-    ),
-    databaseExists: ledgerDatabaseExists,
-    rebind: async ({ fromAccountId, toAccountId }): Promise<void> => {
-      await getLedgerSyncService().rebindMergedGuest(
-        fromAccountId,
-        toAccountId,
-      );
-      notifyLedgerSyncChanged({ kind: 'accounts_rebound' });
-    },
-    onRebindError: (error): void => {
-      recordLedgerSyncDiagnostic({
-        code: 'rebind_failed',
-        detail:
-          error instanceof LedgerStorageHostError ? error.reason : 'UNEXPECTED',
-      });
-    },
-    onJournalFailure: (detail): void => {
-      recordLedgerSyncDiagnostic({ code: 'rebind_failed', detail });
-    },
-  });
-  return guestRebinder;
+  await send({ action: 'stop' });
 }
 
 /**
  * The server merged a guest account into the account signed in now: the
- * guest's scopes move to it and resume syncing (LD02). Call only after the
- * server confirmed the merge. Resolves once the rebind is recorded durably,
- * before it is applied, so a quit or an unavailable storage worker leaves it
- * for the next time sync starts. Never rejects.
+ * guest's scopes move to it and resume syncing (LD02). Resolves once the
+ * daemon recorded the rebind durably. Never rejects.
  */
 export function rebindLedgerGuestScopes(
   fromAccountId: string,
   toAccountId: string,
 ): Promise<void> {
-  return getLedgerGuestRebinder().record(fromAccountId, toAccountId);
+  return send({ action: 'rebindGuest', fromAccountId, toAccountId });
 }

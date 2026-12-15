@@ -31,6 +31,16 @@
  * `forwarded`, while other workspaces still install.
  * The Prisma adapter is outside jest's reach (the generated
  * client is mocked); the memory store's lock stands in for its row lock.
+ *
+ * The Linear app install (CAN-10228) keeps the same contract for the
+ * "Unstoppable" Linear app: an admin's install is saved only for the
+ * workspace the app token itself names (another is refused `org_mismatch`
+ * and revoked), its code is bound to the attempt by PKCE, the state is spent
+ * once by the account that started it, every refusal after the exchange
+ * revokes the token, and the token getter refreshes once across processes.
+ * Its agent session ack (CAN-10231) posts one fixed thought per session with
+ * the app token, keyed by an activity id derived from the session, and sends
+ * nothing for another app, action or workspace or without an install.
  */
 
 import { inspect } from 'node:util';
@@ -55,6 +65,29 @@ import {
   type SlackBotInstallStore,
 } from '@/lib/slack/bot-installs';
 import { getSlackBotToken, peekSlackBotToken } from '@/lib/slack/bot-token';
+import { createHash } from 'node:crypto';
+import {
+  getLinearAppToken,
+  LinearAppTokenRefreshError,
+} from '@/lib/linear-app/app-token';
+import {
+  completeLinearInstall,
+  continueToLinearInstall,
+  type LinearInstallAttempt,
+  type LinearInstallAttemptStore,
+} from '@/lib/linear-app/install-flow';
+import {
+  decryptLinearToken,
+  disableLinearInstall,
+  saveLinearAppInstall,
+  type LinearAppInstallRow,
+  type LinearAppInstallStore,
+} from '@/lib/linear-app/installs';
+import type { LinearFetch } from '@/lib/linear-app/oauth';
+import {
+  acknowledgeLinearAgentSession,
+  LINEAR_SESSION_ACK_THOUGHT,
+} from '@/lib/linear-app/session-ack';
 
 const logs: { level: string; message: string; meta: unknown }[] = [];
 
@@ -1248,5 +1281,614 @@ describe('forwarded workspaces (CAN-7905)', () => {
     await expect(install(store)).resolves.toBe('installed');
     expect(store.rows.has(`${TEAM_A}/${APP}`)).toBe(true);
     expect(refusals()).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The Linear app install (CAN-10228): the same stored-install contract for
+// the "Unstoppable" Linear app, plus the install state it owns. Linear's
+// token, revoke and GraphQL endpoints are one fake that binds each code to
+// the PKCE challenge of the authorize URL it was consented on; the memory
+// store's lock stands in for the row lock, and two store objects over one
+// map stand in for two processes.
+// ---------------------------------------------------------------------------
+
+const LINEAR_CONFIG = {
+  clientId: 'c0ffee0000000000000000000000000a',
+  clientSecret: 'linear-client-secret-sentinel',
+};
+const LINEAR_ORG_A = '11111111-1111-4111-8111-111111111111';
+const LINEAR_ORG_B = '22222222-2222-4222-8222-222222222222';
+const LINEAR_APP_USER = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const LINEAR_REDIRECT = 'https://app.test/api/v1/linear/install/callback';
+const LINEAR_DAY_MS = 86_400_000;
+
+type LinearAttemptRow = LinearInstallAttempt & {
+  stateHash: string;
+  expiresAt: Date;
+  consumed: boolean;
+};
+
+function linearAttemptStore(): LinearInstallAttemptStore & {
+  rows: LinearAttemptRow[];
+} {
+  const rows: LinearAttemptRow[] = [];
+  return {
+    rows,
+    countPending: async (userId, now) =>
+      rows.filter(
+        (r) => r.userId === userId && !r.consumed && r.expiresAt > now,
+      ).length,
+    create: async (attempt) => {
+      rows.push({ ...attempt, consumed: false });
+    },
+    consume: async (stateHash, now) => {
+      const row = rows.find(
+        (r) => r.stateHash === stateHash && !r.consumed && r.expiresAt > now,
+      );
+      if (row === undefined) return null;
+      row.consumed = true;
+      const { userId, organizationId, redirectUri } = row;
+      return { userId, organizationId, redirectUri };
+    },
+  };
+}
+
+type LinearRow = LinearAppInstallRow & { disabledReason: string | null };
+
+/** One "database": rows plus a per-row lock every writer takes. */
+function linearDb(): {
+  rows: Map<string, LinearRow>;
+  store: () => LinearAppInstallStore;
+} {
+  const rows = new Map<string, LinearRow>();
+  const tails = new Map<string, Promise<void>>();
+  const lock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const previous = tails.get(key) ?? Promise.resolve();
+    let release = (): void => {};
+    tails.set(
+      key,
+      previous.then(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      ),
+    );
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+  const keyOf = (org: string, client: string): string => `${org}/${client}`;
+  const clear = (row: LinearRow, reason: string, at: Date): void => {
+    Object.assign(row, {
+      accessTokenEnc: null,
+      refreshTokenEnc: null,
+      keyVersion: null,
+      tokenExpiresAt: null,
+      disabledAt: at,
+      disabledReason: reason,
+    });
+  };
+  const store = (): LinearAppInstallStore => ({
+    read: async (org, client) => {
+      const row = rows.get(keyOf(org, client));
+      return row === undefined ? null : { ...row };
+    },
+    upsert: (record) =>
+      lock(keyOf(record.organizationId, record.clientId), async () => {
+        rows.set(keyOf(record.organizationId, record.clientId), {
+          appUserId: record.appUserId,
+          ...record.tokens,
+          scopes: [...record.scopes],
+          disabledAt: null,
+          disabledReason: null,
+        });
+      }),
+    disable: (org, client, reason, at) =>
+      lock(keyOf(org, client), async () => {
+        const row = rows.get(keyOf(org, client));
+        if (row !== undefined && row.disabledAt === null)
+          clear(row, reason, at);
+      }),
+    withRefreshLock: (org, client, fn) =>
+      lock(keyOf(org, client), async () => {
+        const live = rows.get(keyOf(org, client));
+        return fn({
+          row: live === undefined ? null : { ...live },
+          saveRefreshed: async (tokens) => {
+            if (live !== undefined && live.disabledAt === null)
+              Object.assign(live, tokens);
+          },
+          disable: async (reason, at) => {
+            if (live !== undefined && live.disabledAt === null)
+              clear(live, reason, at);
+          },
+        });
+      }),
+  });
+  return { rows, store };
+}
+
+function fakeLinear(
+  options: {
+    readonly orgOfToken?: string;
+    readonly app?: boolean;
+    readonly scope?: string;
+    readonly refresh?: 'ok' | 'invalid_grant' | 'unavailable';
+    readonly refreshGate?: Promise<void>;
+    /** `lost`: the first activity lands but its answer never arrives. */
+    readonly activity?: 'ok' | 'lost';
+  } = {},
+): {
+  fetch: LinearFetch;
+  consent: (authorizeUrl: string, code: string) => URLSearchParams;
+  revoked: string[];
+  tokenCalls: URLSearchParams[];
+  activitySends: { readonly bearer: string; readonly input: unknown }[];
+  activities: Map<string, unknown>;
+} {
+  let issued = 0;
+  const challenges = new Map<string, string>();
+  const revoked: string[] = [];
+  const tokenCalls: URLSearchParams[] = [];
+  const activitySends: { bearer: string; input: unknown }[] = [];
+  // Linear keeps activities by id, so a repeated id adds nothing.
+  const activities = new Map<string, unknown>();
+  let loseNext = options.activity === 'lost';
+  const fetchImpl: LinearFetch = async (url, init) => {
+    const form =
+      typeof init.body === 'string' && !init.body.startsWith('{')
+        ? new URLSearchParams(init.body)
+        : new URLSearchParams();
+    if (url === 'https://api.linear.app/oauth/token') {
+      tokenCalls.push(form);
+      if (form.get('grant_type') === 'authorization_code') {
+        const challenge = createHash('sha256')
+          .update(form.get('code_verifier') ?? '')
+          .digest('base64url');
+        if (
+          challenges.get(form.get('code') ?? '') !== challenge ||
+          form.get('redirect_uri') !== LINEAR_REDIRECT
+        )
+          return Response.json({ error: 'invalid_grant' }, { status: 400 });
+      } else {
+        await options.refreshGate;
+        if (options.refresh === 'invalid_grant')
+          return Response.json({ error: 'invalid_grant' }, { status: 400 });
+        if (options.refresh === 'unavailable')
+          return Response.json({}, { status: 503 });
+      }
+      issued += 1;
+      issuedSecrets.push(`lin-at-${issued}`, `lin-rt-${issued}`);
+      return Response.json({
+        access_token: `lin-at-${issued}`,
+        refresh_token: `lin-rt-${issued}`,
+        expires_in: 86_399,
+        scope: options.scope ?? 'read write app:assignable app:mentionable',
+      });
+    }
+    if (url === 'https://api.linear.app/oauth/revoke') {
+      revoked.push(form.get('token') ?? '');
+      return new Response(null, { status: 200 });
+    }
+    if (
+      url === 'https://api.linear.app/graphql' &&
+      typeof init.body === 'string' &&
+      init.body.includes('agentActivity(id')
+    ) {
+      const id: unknown = Reflect.get(
+        Reflect.get(JSON.parse(init.body), 'variables'),
+        'id',
+      );
+      const found: unknown = typeof id === 'string' ? activities.get(id) : null;
+      return found === undefined || found === null
+        ? Response.json({ errors: [{ message: 'not found' }] })
+        : Response.json({
+            data: {
+              agentActivity: {
+                id,
+                agentSession: {
+                  id: Reflect.get(Object(found), 'agentSessionId'),
+                },
+              },
+            },
+          });
+    }
+    if (
+      url === 'https://api.linear.app/graphql' &&
+      typeof init.body === 'string' &&
+      init.body.includes('agentActivityCreate')
+    ) {
+      const input: unknown = Reflect.get(
+        Reflect.get(JSON.parse(init.body), 'variables'),
+        'input',
+      );
+      const id: unknown = Reflect.get(Object(input), 'id');
+      activitySends.push({
+        bearer: new Headers(init.headers).get('authorization') ?? '',
+        input,
+      });
+      if (typeof id !== 'string' || activities.has(id))
+        return Response.json({ errors: [{ message: 'conflict' }] });
+      activities.set(id, input);
+      if (loseNext) {
+        loseNext = false;
+        throw new Error('connection reset');
+      }
+      return Response.json({
+        data: { agentActivityCreate: { success: true } },
+      });
+    }
+    if (url === 'https://api.linear.app/graphql')
+      return Response.json({
+        data: {
+          viewer: {
+            id: LINEAR_APP_USER,
+            app: options.app ?? true,
+            admin: false,
+            organization: { id: options.orgOfToken ?? LINEAR_ORG_A },
+          },
+        },
+      });
+    return new Response(null, { status: 404 });
+  };
+  const consent = (authorizeUrl: string, code: string): URLSearchParams => {
+    const url = new URL(authorizeUrl);
+    challenges.set(code, url.searchParams.get('code_challenge') ?? '');
+    return new URLSearchParams({
+      code,
+      state: url.searchParams.get('state') ?? '',
+    });
+  };
+  return {
+    fetch: fetchImpl,
+    consent,
+    revoked,
+    tokenCalls,
+    activitySends,
+    activities,
+  };
+}
+
+function linearSetup(
+  options: Parameters<typeof fakeLinear>[0] = {},
+  gate = true,
+) {
+  const attempts = linearAttemptStore();
+  const db = linearDb();
+  const installs = db.store();
+  const linear = fakeLinear(options);
+  const start = async (userId = 7): Promise<string> => {
+    const step = await continueToLinearInstall(
+      { userId, organizationId: LINEAR_ORG_A, viewerAdmin: true },
+      {
+        attempts,
+        installs,
+        config: () => LINEAR_CONFIG,
+        redirectUri: () => LINEAR_REDIRECT,
+      },
+    );
+    if (step.kind !== 'install') throw new Error(step.kind);
+    return step.authorizeUrl;
+  };
+  const complete = (params: URLSearchParams, sessionUserId = 7) =>
+    completeLinearInstall(
+      { params, sessionUserId },
+      {
+        attempts,
+        installs,
+        config: () => LINEAR_CONFIG,
+        fetch: linear.fetch,
+        gateEnabled: async () => gate,
+      },
+    );
+  const row = (): LinearRow | undefined =>
+    db.rows.get(`${LINEAR_ORG_A}/${LINEAR_CONFIG.clientId}`);
+  return { attempts, db, installs, linear, start, complete, row };
+}
+
+describe('Linear app install (CAN-10228)', () => {
+  it('refuses a personal grant instead of storing shared app credentials', async () => {
+    const s = linearSetup({ app: false });
+    await expect(
+      s.complete(s.linear.consent(await s.start(), 'personal-code')),
+    ).resolves.toBe('failed');
+    expect(s.db.rows.size).toBe(0);
+    expect(s.linear.revoked).toEqual(['lin-at-1']);
+  });
+
+  beforeEach(() => {
+    issuedSecrets.push(LINEAR_CONFIG.clientSecret);
+  });
+
+  it('asks Linear for an app install with PKCE, and only an admin', async () => {
+    const s = linearSetup();
+    const url = new URL(await s.start());
+    expect(`${url.origin}${url.pathname}`).toBe(
+      'https://linear.app/oauth/authorize',
+    );
+    expect(url.searchParams.get('actor')).toBe('app');
+    expect(url.searchParams.get('scope')).toBe(
+      'read,write,app:assignable,app:mentionable',
+    );
+    expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(s.attempts.rows[0]?.stateHash).not.toBe(
+      url.searchParams.get('state'),
+    );
+    await expect(
+      continueToLinearInstall(
+        { userId: 8, organizationId: LINEAR_ORG_A, viewerAdmin: false },
+        {
+          attempts: s.attempts,
+          installs: s.installs,
+          config: () => LINEAR_CONFIG,
+          redirectUri: () => LINEAR_REDIRECT,
+        },
+      ),
+    ).resolves.toEqual({ kind: 'ask_admin' });
+  });
+
+  it('saves tokens as ciphertext bound to the token own workspace, once', async () => {
+    const s = linearSetup();
+    const params = s.linear.consent(await s.start(), 'code-1');
+    await expect(s.complete(params)).resolves.toBe('installed');
+    const row = s.row();
+    if (
+      row === undefined ||
+      row.accessTokenEnc === null ||
+      row.keyVersion === null
+    )
+      throw new Error('expected an install');
+    expect(row.accessTokenEnc).not.toContain('lin-at-1');
+    const read = (org: string, kind: 'access' | 'refresh'): string =>
+      decryptLinearToken(
+        org,
+        LINEAR_CONFIG.clientId,
+        kind,
+        row.accessTokenEnc ?? '',
+        row.keyVersion ?? '',
+      );
+    expect(read(LINEAR_ORG_A, 'access')).toBe('lin-at-1');
+    expect(() => read(LINEAR_ORG_B, 'access')).toThrow();
+    expect(() => read(LINEAR_ORG_A, 'refresh')).toThrow();
+    expect(s.linear.revoked).toEqual([]);
+    await expect(s.complete(params)).resolves.toBe('expired');
+  });
+
+  it('refuses another workspace picked on Linear, revoking unless it already has the app', async () => {
+    const s = linearSetup({ orgOfToken: LINEAR_ORG_B });
+    await expect(
+      s.complete(s.linear.consent(await s.start(), 'code-1')),
+    ).resolves.toBe('org_mismatch');
+    expect(s.db.rows.size).toBe(0);
+    expect(s.linear.revoked).toEqual(['lin-at-1']);
+
+    // A workspace that already has the app keeps it: no revoke there.
+    await saveLinearAppInstall(
+      s.installs,
+      {
+        organizationId: LINEAR_ORG_B,
+        clientId: LINEAR_CONFIG.clientId,
+        appUserId: LINEAR_APP_USER,
+        accessToken: 'lin-at-b',
+        refreshToken: 'lin-rt-b',
+        expiresInSeconds: 86_399,
+        scopes: ['read', 'write'],
+      },
+      new Date(),
+    );
+    await expect(
+      s.complete(s.linear.consent(await s.start(), 'code-2')),
+    ).resolves.toBe('org_mismatch');
+    expect(s.linear.revoked).toEqual(['lin-at-1']);
+    expect(
+      s.db.rows.get(`${LINEAR_ORG_B}/${LINEAR_CONFIG.clientId}`)?.disabledAt,
+    ).toBeNull();
+  });
+
+  it('refuses another account, a swapped code, the flag off and a narrow grant', async () => {
+    const s = linearSetup();
+    const first = s.linear.consent(await s.start(), 'code-A');
+    await expect(s.complete(first, 8)).resolves.toBe('wrong_account');
+    expect(s.linear.tokenCalls).toHaveLength(0);
+    const other = s.linear.consent(await s.start(), 'code-B');
+    const swapped = new URLSearchParams({
+      code: 'code-A',
+      state: other.get('state') ?? '',
+    });
+    await expect(s.complete(swapped)).resolves.toBe('failed');
+
+    const off = linearSetup({}, false);
+    await expect(
+      off.complete(off.linear.consent(await off.start(), 'code-1')),
+    ).resolves.toBe('unavailable');
+    expect(off.linear.revoked).toEqual(['lin-at-1']);
+
+    const narrow = linearSetup({ scope: 'read' });
+    await expect(
+      narrow.complete(narrow.linear.consent(await narrow.start(), 'code-1')),
+    ).resolves.toBe('failed');
+    expect(narrow.linear.revoked).toEqual(['lin-at-1']);
+    expect(s.db.rows.size + off.db.rows.size + narrow.db.rows.size).toBe(0);
+  });
+
+  it('refreshes once across two processes and rotates the pair', async () => {
+    let open = (): void => {};
+    const refreshGate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const s = linearSetup({ refreshGate });
+    await s.complete(s.linear.consent(await s.start(), 'code-1'));
+    const options = {
+      config: () => LINEAR_CONFIG,
+      fetch: s.linear.fetch,
+      now: () => new Date(Date.now() + LINEAR_DAY_MS - 60_000),
+    };
+    const asked = [
+      getLinearAppToken(LINEAR_ORG_A, { ...options, store: s.installs }),
+      getLinearAppToken(LINEAR_ORG_A, { ...options, store: s.installs }),
+      getLinearAppToken(LINEAR_ORG_A, { ...options, store: s.db.store() }),
+    ];
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    open();
+    const tokens = await Promise.all(asked);
+    expect(tokens.map((token) => token?.accessToken)).toEqual([
+      'lin-at-2',
+      'lin-at-2',
+      'lin-at-2',
+    ]);
+    const refreshes = s.linear.tokenCalls.filter(
+      (form) => form.get('grant_type') === 'refresh_token',
+    );
+    expect(refreshes.map((form) => form.get('refresh_token'))).toEqual([
+      'lin-rt-1',
+    ]);
+  });
+
+  it('disables on a refused refresh token, keeps the pair on other failures', async () => {
+    const dead = linearSetup({ refresh: 'invalid_grant' });
+    await dead.complete(dead.linear.consent(await dead.start(), 'code-1'));
+    const soon = (): Date => new Date(Date.now() + LINEAR_DAY_MS - 60_000);
+    await expect(
+      getLinearAppToken(LINEAR_ORG_A, {
+        store: dead.installs,
+        config: () => LINEAR_CONFIG,
+        fetch: dead.linear.fetch,
+        now: soon,
+      }),
+    ).resolves.toBeNull();
+    expect(dead.row()?.disabledReason).toBe('refresh_token_invalid');
+    expect(dead.row()?.accessTokenEnc).toBeNull();
+
+    const flaky = linearSetup({ refresh: 'unavailable' });
+    await flaky.complete(flaky.linear.consent(await flaky.start(), 'code-1'));
+    const flakyOptions = {
+      store: flaky.installs,
+      config: () => LINEAR_CONFIG,
+      fetch: flaky.linear.fetch,
+    };
+    await expect(
+      getLinearAppToken(LINEAR_ORG_A, { ...flakyOptions, now: soon }),
+    ).resolves.toMatchObject({ accessToken: 'lin-at-1' });
+    await expect(
+      getLinearAppToken(LINEAR_ORG_A, {
+        ...flakyOptions,
+        now: () => new Date(Date.now() + 2 * LINEAR_DAY_MS),
+      }),
+    ).rejects.toBeInstanceOf(LinearAppTokenRefreshError);
+    expect(flaky.row()?.disabledAt).toBeNull();
+  });
+
+  it('a revoke stops every read and a reinstall re-enables', async () => {
+    const s = linearSetup();
+    await s.complete(s.linear.consent(await s.start(), 'code-1'));
+    const target = {
+      organizationId: LINEAR_ORG_A,
+      clientId: LINEAR_CONFIG.clientId,
+    };
+    await disableLinearInstall(s.installs, {
+      ...target,
+      reason: 'app_revoked',
+    });
+    await disableLinearInstall(s.installs, {
+      ...target,
+      reason: 'refresh_token_invalid',
+    });
+    expect(s.row()?.disabledReason).toBe('app_revoked');
+    await expect(
+      getLinearAppToken(LINEAR_ORG_A, {
+        store: s.installs,
+        config: () => LINEAR_CONFIG,
+      }),
+    ).resolves.toBeNull();
+    await s.complete(s.linear.consent(await s.start(), 'code-2'));
+    expect(s.row()?.disabledAt).toBeNull();
+  });
+});
+
+describe('Linear agent session ack (CAN-10231)', () => {
+  const sessionEvent = (overrides: Record<string, unknown> = {}) => ({
+    type: 'AgentSessionEvent',
+    action: 'created',
+    organizationId: LINEAR_ORG_A,
+    appUserId: LINEAR_APP_USER,
+    oauthClientId: LINEAR_CONFIG.clientId,
+    promptContext: 'issue text the ack never reads',
+    agentSession: { id: '33333333-3333-4333-8333-333333333333' },
+    ...overrides,
+  });
+
+  it('posts one fixed thought per session with the app token, across repeats and a lost answer', async () => {
+    const s = linearSetup({ activity: 'lost' });
+    await s.complete(s.linear.consent(await s.start(), 'code-1'));
+    const options = {
+      store: s.installs,
+      config: () => LINEAR_CONFIG,
+      fetch: s.linear.fetch,
+    };
+    const outcomes = [
+      // The first answer is lost: resent with the same activity id.
+      await acknowledgeLinearAgentSession(sessionEvent(), options),
+      // Linear's retry, then a second process seeing the same event.
+      await acknowledgeLinearAgentSession(sessionEvent(), options),
+      await acknowledgeLinearAgentSession(sessionEvent(), {
+        ...options,
+        store: s.db.store(),
+      }),
+    ];
+    expect(outcomes).toEqual(['acked', 'acked', 'acked']);
+    expect(s.linear.activities.size).toBe(1);
+    expect([...s.linear.activities.values()]).toEqual([
+      {
+        id: expect.stringMatching(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+        ),
+        agentSessionId: '33333333-3333-4333-8333-333333333333',
+        content: { type: 'thought', body: LINEAR_SESSION_ACK_THOUGHT },
+      },
+    ]);
+    expect(new Set(s.linear.activitySends.map((send) => send.bearer))).toEqual(
+      new Set(['Bearer lin-at-1']),
+    );
+    expect(JSON.stringify(logs)).not.toContain('issue text');
+    expect(JSON.stringify(logs)).not.toContain('lin-at-1');
+  });
+
+  it('sends nothing for another action, app or workspace, or without an install', async () => {
+    const s = linearSetup();
+    await s.complete(s.linear.consent(await s.start(), 'code-1'));
+    const options = {
+      store: s.installs,
+      config: () => LINEAR_CONFIG,
+      fetch: s.linear.fetch,
+    };
+    for (const event of [
+      sessionEvent({ action: 'prompted' }),
+      sessionEvent({ oauthClientId: 'c0ffee0000000000000000000000000b' }),
+      sessionEvent({ appUserId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }),
+      sessionEvent({ agentSession: {} }),
+    ])
+      await expect(acknowledgeLinearAgentSession(event, options)).resolves.toBe(
+        'ignored',
+      );
+    await expect(
+      acknowledgeLinearAgentSession(
+        sessionEvent({ organizationId: LINEAR_ORG_B }),
+        options,
+      ),
+    ).resolves.toBe('not_installed');
+    await disableLinearInstall(s.installs, {
+      organizationId: LINEAR_ORG_A,
+      clientId: LINEAR_CONFIG.clientId,
+      reason: 'app_revoked',
+    });
+    await expect(
+      acknowledgeLinearAgentSession(sessionEvent(), options),
+    ).resolves.toBe('not_installed');
+    expect(s.linear.activitySends).toEqual([]);
   });
 });

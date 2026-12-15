@@ -46,6 +46,12 @@ export type ProviderChoiceActionKey =
 /** The notice button when the chat has a current source. */
 export const SWITCH_PROVIDER_LABEL = 'Switch provider';
 
+/**
+ * A failure notice's way out to another provider when its own retry may still
+ * work, so it sits beside Try again (CAN-9268).
+ */
+export const CHOOSE_ANOTHER_PROVIDER_LABEL = 'Choose another provider';
+
 /** The notice button when the chat has none, and every locked-model entry. */
 export const CHOOSE_PROVIDER_LABEL = 'Choose provider';
 
@@ -296,6 +302,13 @@ export const USAGE_LIMIT_RESUME_COPY = {
   /** Usage for the interrupted account can't be read, so nothing waits. */
   unreadable: (providerName: string): string =>
     `Couldn't check ${providerName}'s usage, so this chat won't resume by itself. Switch provider to keep going.`,
+  /**
+   * A Bot or Orchestrator chat's scheduled resume was refused when it tried
+   * to send (CAN-9878): the chat changed or did not take it. Fixed copy;
+   * never the refusal's own text.
+   */
+  refused:
+    "This chat didn't take its scheduled resume, so it won't resume by itself. Send a message to keep going.",
   /** The check stopped after its seven-day limit. */
   expired: (providerName: string): string =>
     `${providerName} was still limited after 7 days, so this chat didn't resume. Resume when ${providerName} is back, or switch provider.`,

@@ -10,6 +10,16 @@ export function resolveManagedDelegationMode(
   return mode ?? 'off';
 }
 
+/**
+ * Every delegate's Bot mode declaration (CAN-10162 C4): a delegate runs in
+ * its root chat's turn and inherits that session's declaration, and
+ * {@link managedDelegationEnabled} admits only a session serving a real chat
+ * tab (never the pipeline editor or App Advisor), so it is always a chat
+ * turn. Delegation's approval sessions, tool runtimes and watcher rows use
+ * this, never a value of their own.
+ */
+export const DELEGATE_CHAT_TURN = true;
+
 /** User opt-in is available only on supported desktop worktree surfaces. */
 export function managedDelegationEnabled(
   options: AgentSessionOptions,

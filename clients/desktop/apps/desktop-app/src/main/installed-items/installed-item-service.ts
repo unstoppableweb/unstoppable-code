@@ -1,5 +1,4 @@
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
-import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { withOptionalCodex } from '../codex/codex-executable-availability';
 import {
   hasTrackedCodexLoadError,
@@ -20,10 +19,7 @@ import {
   type InstalledItemTarget,
   type InstalledItemUninstallTarget,
 } from '@canopy/protocol/installed-items';
-import {
-  AccountMcpConnectionError,
-  normalizeMcpServerFile,
-} from '@canopy/execution-engine/types/mcp-servers';
+import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import { isBuiltInPluginMarketplaceId } from '@canopy/protocol/plugins';
 import { claudeMarketplaceNames } from '../plugins/inherited-cursor-plugins';
 import { resolvePluginInfoPath } from '../plugins/plugin-resolver';
@@ -87,12 +83,13 @@ import {
 } from '../collections/collection-store';
 import { accountMcpConnectionsAvailable } from '../mcp/account-catalog';
 import {
-  listAccountMcpConnections,
   updateAccountMcpConnection,
   accountMcpConnectionsEditable,
 } from '../canopy-cloud/mcp-connections';
-import { removeAccountMcpConnectionOnMain } from '../mcp/account-mcp-main-route';
-import { CanopyCloudClientError } from '../canopy-cloud/client';
+import {
+  listInstalledAccountMcpConnections,
+  removeAccountMcpConnectionOnMain,
+} from '../mcp/account-mcp-main-route';
 let canonicalMarketplaces: Awaited<ReturnType<typeof catalog>>['marketplaces'] =
   [];
 let deviceServerIds: string[] = [];
@@ -119,33 +116,6 @@ async function readDeviceIndex(): Promise<{ servers: Array<{ id: string }> }> {
       .parse(JSON.parse(await readFile(getMcpServersIndexFilePath(), 'utf8')));
   } catch (error) {
     if (isMissingFileError(error)) return { servers: [] };
-    throw error;
-  }
-}
-
-/**
- * Signed out, with no cloud configured, or on a server without account
- * connections, the account has none. Any other failure still fails the
- * snapshot, since the account's Disabled connections can't be known.
- */
-async function accountConnections(): Promise<
-  Awaited<ReturnType<typeof listAccountMcpConnections>>
-> {
-  try {
-    return await listAccountMcpConnections();
-  } catch (error) {
-    if (
-      error instanceof AccountMcpConnectionError &&
-      error.code === 'account-changed'
-    )
-      throw classifyError(error, 'external.state_changed');
-    if (
-      error instanceof CanopyCloudClientError &&
-      (error.code === 'missing-api-key' ||
-        error.code === 'cloud-not-configured' ||
-        error.code === 'unsupported-capability')
-    )
-      return [];
     throw error;
   }
 }
@@ -368,7 +338,7 @@ async function records(
   }
   if (accountMcpConnectionsAvailable()) {
     const editable = await accountMcpConnectionsEditable();
-    for (const connection of await accountConnections()) {
+    for (const connection of await listInstalledAccountMcpConnections()) {
       const ref = { kind: 'account-mcp', connectionId: connection.id } as const;
       result.set(installedItemKey(ref), {
         ref,

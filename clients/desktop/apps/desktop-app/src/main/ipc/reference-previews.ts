@@ -15,21 +15,23 @@ import {
   readLinearIssueForIpc,
   readLinearTeamKeysForIpc,
 } from '../canopy-runtime/linear-integration-dispatch';
-import { createGitHubReferencePreviewReader } from '../lib/github-reference-preview';
+import { readPullRequestsOnDaemon } from '../lib/daemon-pull-request-route';
 import { sharedLinearReferencePreviewReader } from '../lib/linear-reference-preview';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 
 /**
- * Read-only previews for transcript references; credentials stay in main.
- * The Linear team keys and issue reads project core.integration (CAN-4178).
+ * Read-only previews for transcript references. The Linear team keys and
+ * issue reads project core.integration (CAN-4178); the Linear scope stays in
+ * main with its token (CAN-9055). The GitHub previews are the daemon's
+ * `core.pullRequest.referencePreview.*` (CAN-9912), on main's pull request
+ * read session, with no in-process reader: a daemon outage answers as no
+ * scope or a failed read, and an origin read rejects as before.
  */
 export function registerReferencePreviewHandlers(runtime: {
   dispatcher: CoreIntegrationDispatcher;
   resolveCaller: DesktopIpcCallerResolver;
 }): void {
-  const github = createGitHubReferencePreviewReader();
-
   // Direct (CAN-4095): no core.integration operation reads the scope alone.
   registerIpcHandler<[], LinearPreviewScope>(
     IPC_CHANNELS.referencePreviewLinearScope,
@@ -66,7 +68,10 @@ export function registerReferencePreviewHandlers(runtime: {
 
   registerIpcHandler<[], GitHubPreviewScope>(
     IPC_CHANNELS.referencePreviewGitHubScope,
-    () => github.readScope(),
+    () =>
+      readPullRequestsOnDaemon((session) =>
+        session.query('core.pullRequest.referencePreview.scope', {}),
+      ).catch((): GitHubPreviewScope => ({ scope: null })),
   );
 
   registerIpcHandler<[unknown], GitHubOriginRepository>(
@@ -75,14 +80,17 @@ export function registerReferencePreviewHandlers(runtime: {
       if (!isGitHubReferenceOrigin(origin)) {
         throw new Error('Invalid GitHub reference origin.');
       }
-      return github.readOrigin(
-        origin.kind === 'worktree'
-          ? {
-              kind: 'worktree',
-              projectId: origin.projectId,
-              worktreeId: origin.worktreeId,
-            }
-          : { kind: 'cowork' },
+      return readPullRequestsOnDaemon((session) =>
+        session.query('core.pullRequest.referencePreview.origin', {
+          origin:
+            origin.kind === 'worktree'
+              ? {
+                  kind: 'worktree',
+                  projectId: origin.projectId,
+                  worktreeId: origin.worktreeId,
+                }
+              : { kind: 'cowork' },
+        }),
       );
     },
   );
@@ -93,20 +101,23 @@ export function registerReferencePreviewHandlers(runtime: {
       if (!isGitHubPreviewTarget(target)) {
         throw new Error('Invalid GitHub preview request.');
       }
-      return github.read(
-        target.kind === 'item'
-          ? {
-              kind: 'item',
-              owner: target.owner,
-              repository: target.repository,
-              number: target.number,
-            }
-          : {
-              kind: 'repository',
-              owner: target.owner,
-              repository: target.repository,
-            },
-      );
+      return readPullRequestsOnDaemon((session) =>
+        session.query('core.pullRequest.referencePreview.read', {
+          target:
+            target.kind === 'item'
+              ? {
+                  kind: 'item',
+                  owner: target.owner,
+                  repository: target.repository,
+                  number: target.number,
+                }
+              : {
+                  kind: 'repository',
+                  owner: target.owner,
+                  repository: target.repository,
+                },
+        }),
+      ).catch((): GitHubPreviewResult => ({ status: 'failed' }));
     },
   );
 }

@@ -58,5 +58,4 @@ export {
   type NotificationsDeviceSlotProps,
   type NotificationsDeviceSlots,
 } from './notifications-device-slots';
-export { ProfileRoutingBacktestSection } from './profile-routing-backtest-section';
 export { CopyTextButton } from './CopyTextButton';

@@ -9,7 +9,10 @@ import {
   type AgentAuditEntry,
   type UsageMetricEvent,
 } from '@canopy/desktop-shared/types';
-import { normalizeAuditEntry } from '@canopy/core-runtime/observability';
+import {
+  contentFreeSessionDiagnostic,
+  normalizeAuditEntry,
+} from '@canopy/core-runtime/observability';
 import { ALL_MODELS, resolveModelAlias } from '@canopy/desktop-shared/types';
 import {
   CHAT_TURN_FAILURE_CATEGORIES,
@@ -202,70 +205,6 @@ export function projectWorkflowUsageEvent(
   return projected;
 }
 
-/**
- * Session diagnostic fields that may stay on a workflow session's record:
- * ids and closed enums. Every number and boolean also stays. Anything else,
- * such as an error message, stderr tail, resource name or path, is dropped.
- */
-const KEPT_SESSION_DIAGNOSTIC_STRINGS: ReadonlySet<string> = new Set([
-  'version',
-  'timestamp',
-  'kind',
-  'sessionKey',
-  'projectId',
-  'worktreeId',
-  'chatId',
-  'providerType',
-  'turnUserMessageId',
-  'eventTurnUserMessageId',
-  'emptyCompletionTurnUserMessageId',
-  'sessionInstanceId',
-  'delegationId',
-  'endpoint',
-  'claudeAiCredits402Outcome',
-  'claudeProcessUntrackedReason',
-  'mainErrorKind',
-  'reason',
-  'resourceKind',
-  'queueGateSource',
-  'queueGateOwnerId',
-  'waitOperationId',
-  'waitOutcome',
-  'queueDrainGuard',
-  'queueDrainWakeEvent',
-  'sendFailureReason',
-  'recoveryStatus',
-  'recoveryStrategy',
-  'outcome',
-  'source',
-  'chatEventDropGate',
-  'inputAttemptId',
-  'inputGeneration',
-  'inputOrigin',
-  'inputDeliveryOutcome',
-  'inputErrorClass',
-  'turnStateInvariant',
-  'chatCommandType',
-  'chatCommandId',
-  'chatCommandOutcome',
-  'chatStorageKind',
-  'chatStorageAuthority',
-  'chatStorageJournalTailReason',
-  'chatStorageMaintenanceReason',
-  'chatStorageGapStaleComponent',
-  'authResumeStatus',
-  'authResumeTrigger',
-  'decision',
-  'scope',
-  'targetKind',
-  'approvalDecisionSource',
-  'worktreeStatsMode',
-  'worktreeStatsOutcome',
-  'archiveIoStage',
-  'archiveIoChildCleanup',
-  'archiveIoOutcome',
-]);
-
 /** Remembers workflow sessions so later records that carry only a session id classify too. */
 export class WorkflowSessionDiagnostics {
   private readonly sessionKeys = new Set<string>();
@@ -300,21 +239,6 @@ export class WorkflowSessionDiagnostics {
       ? contentFreeSessionDiagnostic(record)
       : record;
   }
-}
-
-/** Keeps only numbers, booleans, null and allowlisted id and enum strings. */
-export function contentFreeSessionDiagnostic<T extends object>(record: T): T {
-  const projected = { ...record };
-  for (const key of Object.keys(projected)) {
-    const value: unknown = Reflect.get(projected, key);
-    const kept =
-      value === null ||
-      typeof value === 'number' ||
-      typeof value === 'boolean' ||
-      (typeof value === 'string' && KEPT_SESSION_DIAGNOSTIC_STRINGS.has(key));
-    if (!kept) Reflect.deleteProperty(projected, key);
-  }
-  return projected;
 }
 
 /** Workflow identity read from a persisted row's stored fields, before any full parse. */
@@ -403,18 +327,4 @@ export function contentFreeAuditLine(line: string, parsed: unknown): string {
 /** The same for a retained snapshot row. */
 export function contentFreeSnapshotRow(row: unknown): unknown {
   return isWorkflowRow(row) ? contentFreeWorkflowRow(row) : row;
-}
-
-/** The same for a retained session diagnostic record. */
-export function contentFreeSessionDiagnosticLine(
-  line: string,
-  parsed: Record<string, unknown>,
-): string {
-  const scope = parsed.waitScope;
-  const workflow =
-    parsed.projectId === PIPELINE_EDITOR_PROJECT_ID ||
-    (typeof scope === 'object' &&
-      scope !== null &&
-      Reflect.get(scope, 'projectId') === PIPELINE_EDITOR_PROJECT_ID);
-  return workflow ? JSON.stringify(contentFreeSessionDiagnostic(parsed)) : line;
 }

@@ -5,39 +5,69 @@
  * the copy's new id.
  *
  * `validateSharedBotDocument` checks the shape, including the references a
- * routine may not make; shared Bots carry chat routines only (workflow
- * routines are CAN-9550). This adds the desktop scheduler's own next-run
+ * chat routine may not make. This adds the desktop scheduler's own next-run
  * check, so a schedule with no future run (such as `0 9 31 2 *`) is refused
- * with the message the desktop shows. The server's create and update, the
- * desktop import and update, and the share builder all call this one
- * function.
+ * with the message the desktop shows, and judges each workflow routine with
+ * `checkSharedBotWorkflowRoutine` (CAN-9550), its one place. The server's
+ * create and update, the desktop import and the share builder all call this
+ * one function.
+ *
+ * A refusal names the routine by its 1-based position, never by its name or
+ * any other text the document carries.
  */
 import {
   validateSharedBotDocument,
-  type SharedBotValidationResult,
+  type SharedBotDocument,
+  type SharedBotRoutine,
 } from '@canopy/protocol/bots';
 import { cronScheduleError } from './cron-schedule';
+import { checkSharedBotWorkflowRoutine } from './shared-bot-workflow-routine';
+
+export type SharedBotInstallCheck =
+  | { ok: true; document: SharedBotDocument }
+  | {
+      ok: false;
+      error: string;
+      /**
+       * For a refused routine: its reason without the position, for a view
+       * that already names the routine.
+       */
+      routineProblem?: string;
+    };
 
 /**
  * The only install gate for a shared Bot document: validates its shape, then
- * checks that every routine's schedule has a future run. Returns the rebuilt
- * document, or the first reason it can't be installed. It returns a promise
- * so a later check may be asynchronous (CAN-9550) without changing callers.
+ * checks that every routine's schedule has a future run and that every
+ * workflow routine passes its gate. Returns the rebuilt document, or the
+ * first reason it can't be installed.
  */
-export function checkSharedBotDocumentInstallable(
+export async function checkSharedBotDocumentInstallable(
   raw: unknown,
-): Promise<SharedBotValidationResult> {
-  return Promise.resolve(sharedBotInstallProblem(raw));
-}
-
-function sharedBotInstallProblem(raw: unknown): SharedBotValidationResult {
+): Promise<SharedBotInstallCheck> {
   const validated = validateSharedBotDocument(raw);
   if (!validated.ok) return validated;
-  for (const routine of validated.document.routines) {
-    const problem = cronScheduleError(routine.schedule.expression);
-    if (problem !== null) {
-      return { ok: false, error: `Routine "${routine.name}": ${problem}` };
-    }
+  for (const [index, routine] of validated.document.routines.entries()) {
+    const problem = await routineProblem(routine);
+    if (problem !== null)
+      return {
+        ok: false,
+        error: `Routine ${String(index + 1)}: ${problem}`,
+        routineProblem: problem,
+      };
   }
   return validated;
+}
+
+async function routineProblem(
+  routine: SharedBotRoutine,
+): Promise<string | null> {
+  const schedule = cronScheduleError(routine.schedule.expression);
+  if (schedule !== null || routine.action.kind === 'chat') return schedule;
+  const { rawPipeline, pipelineContentHash } = routine.action.pipeline;
+  const checked = await checkSharedBotWorkflowRoutine({
+    rawPipeline,
+    pipelineContentHash,
+    inputNames: routine.action.inputNames,
+  });
+  return checked.ok ? null : checked.error;
 }

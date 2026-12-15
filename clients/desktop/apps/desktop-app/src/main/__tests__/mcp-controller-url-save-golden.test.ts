@@ -70,6 +70,8 @@ jest.mock('../canopy-cloud/mcp-connections', () => ({
   listAccountMcpConnections: jest.fn(),
   removeAccountMcpConnection: jest.fn(),
   subscribeMcpScopeAccounts: (): void => undefined,
+  accountMcpConnectionsGeneration: jest.fn((): number => 0),
+  acceptDaemonAccountMcpList: jest.fn(),
 }));
 jest.mock('../mcp/account-catalog', () => ({
   accountMcpConnectionsAvailable: (): boolean => false,
@@ -201,8 +203,13 @@ import * as electronDaemonAccess from '../canopy-runtime/electron-daemon-access'
 import * as electronDaemonHealth from '../canopy-runtime/electron-daemon-health';
 import * as daemonRuntimeClient from '../canopy-runtime/electron-daemon-runtime-client';
 import * as mcpConnections from '../canopy-cloud/mcp-connections';
+import type * as AccountCatalog from '../mcp/account-catalog';
 import { accountMcpConnectionsChanged } from '../canopy-cloud/mcp-connections';
-import { removeAccountMcpConnectionOnMain } from '../mcp/account-mcp-main-route';
+import {
+  listInstalledAccountMcpConnections,
+  removeAccountMcpConnectionOnMain,
+} from '../mcp/account-mcp-main-route';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import { createBackgroundCapabilityResolver } from '../services/background-capability-context';
 import {
   DAEMON_MCP_ACCOUNT_CALL_DEADLINE_MS,
@@ -2441,7 +2448,7 @@ describe('CAN-3166 S12 MCP account ops on the daemon route', () => {
   describe("main's MCP account callers on the route (CAN-9911 S12-G)", () => {
     const LIST = 'core.catalog.mcpAccount.list';
     const REMOVE = 'core.catalog.mcpAccount.remove';
-    // The daemon's list rows carry no routeId or enabledTools.
+    // A connection's summary fields; main's readers ask for full rows.
     const SUMMARY = {
       id: 'conn-1',
       serverKey: 'sk',
@@ -2504,10 +2511,16 @@ describe('CAN-3166 S12 MCP account ops on the daemon route', () => {
           Promise<unknown>,
           [string, unknown, { readonly signal?: AbortSignal }?]
         >()
-        .mockResolvedValue({ connections: [SUMMARY] });
+        .mockResolvedValue({
+          connections: [{ ...SUMMARY, routeId: 'r1', enabledTools: null }],
+        });
       session({ query });
       await expect(authorizeAccountServer()).resolves.toEqual({ allow: true });
-      expectDaemonCall(query, LIST, {
+      // Full rows from the daemon's list cache (CAN-9911 S2).
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(query.mock.calls[0]?.[0]).toBe(LIST);
+      expect(query.mock.calls[0]?.[1]).toMatchObject({
+        full: true,
         _meta: { expectedCloudAccountId: 'account-1' },
       });
       expect(inProcessList()).not.toHaveBeenCalled();
@@ -2604,6 +2617,204 @@ describe('CAN-3166 S12 MCP account ops on the daemon route', () => {
       ).rejects.toBe(changed);
       expect(instruction).not.toHaveBeenCalled();
       expect(inProcessRemove()).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("main's account list readers on the daemon list cache (CAN-9911 S2)", () => {
+    const LIST = 'core.catalog.mcpAccount.list';
+    const FULL_ROW = {
+      id: 'conn-1',
+      serverKey: 'sk',
+      configId: 'cfg',
+      displayName: 'C1',
+      status: 'CONNECTED',
+      routeId: 'r1',
+      enabledTools: ['search'],
+      kind: 'CURATED',
+    } as const;
+    const ANSWER = {
+      connections: [FULL_ROW],
+      scopeAccounts: { accountId: 'account-1', claims: [] },
+      fetchedAt: 1_000,
+    };
+    const actualCatalog = (): typeof AccountCatalog =>
+      jest.requireActual<typeof AccountCatalog>('../mcp/account-catalog');
+    const generation = (): jest.Mock<number, []> =>
+      jest.requireMock<{
+        accountMcpConnectionsGeneration: jest.Mock<number, []>;
+      }>('../canopy-cloud/mcp-connections').accountMcpConnectionsGeneration;
+    const accepted = (): jest.Mock =>
+      jest.requireMock<{ acceptDaemonAccountMcpList: jest.Mock }>(
+        '../canopy-cloud/mcp-connections',
+      ).acceptDaemonAccountMcpList;
+    const inProcessList = (): jest.MockedFunction<
+      typeof mcpConnections.listAccountMcpConnections
+    > => jest.mocked(mcpConnections.listAccountMcpConnections);
+    const latch = (): void => {
+      jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => true,
+          noteFallback,
+          setConsumerEnabled,
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >);
+    };
+    const connectionFailed = (): CanopyClientError =>
+      new CanopyClientError({
+        kind: 'invalid_argument',
+        code: 'core.catalog.mcpAccount.connectionFailed',
+        message: 'MCP connection request failed.',
+        retry: { kind: 'never' },
+      });
+    const daemonList = (
+      answer: unknown = ANSWER,
+    ): jest.Mock<
+      Promise<unknown>,
+      [string, unknown, { readonly signal?: AbortSignal }?]
+    > => {
+      filesContext();
+      const query = jest
+        .fn<
+          Promise<unknown>,
+          [string, unknown, { readonly signal?: AbortSignal }?]
+        >()
+        .mockImplementation(() =>
+          answer instanceof Error
+            ? Promise.reject(answer)
+            : Promise.resolve(answer),
+        );
+      session({ query });
+      return query;
+    };
+
+    beforeEach(() => {
+      inProcessList().mockReset();
+      generation().mockReset().mockReturnValue(7);
+      accepted().mockReset().mockResolvedValue(undefined);
+    });
+
+    it('loadAccountMcpRefConnections takes full rows from the daemon and hands them to main', async () => {
+      const query = daemonList();
+      await expect(
+        actualCatalog().loadAccountMcpRefConnections(),
+      ).resolves.toEqual([FULL_ROW]);
+      expectDaemonCall(query, LIST, {
+        full: true,
+        fresh: true,
+        _meta: { expectedCloudAccountId: 'account-1' },
+      });
+      expect(accepted()).toHaveBeenCalledWith(ANSWER, 7, 'account-1');
+      expect(inProcessList()).not.toHaveBeenCalled();
+      // Main's cache did not change since: the daemon's cache answers.
+      query.mockClear();
+      await actualCatalog().loadAccountMcpRefConnections();
+      expect(query.mock.calls[0]?.[1]).not.toHaveProperty('fresh');
+      // A change main made drops the daemon's cache on the next read.
+      generation().mockReturnValue(8);
+      query.mockClear();
+      await actualCatalog().loadAccountMcpRefConnections();
+      expect(query.mock.calls[0]?.[1]).toHaveProperty('fresh', true);
+    });
+
+    it.each(['latched', 'connection failed', 'summary-only'] as const)(
+      'loadAccountMcpRefConnections answers null when the daemon list is %s',
+      async (scenario) => {
+        const query = daemonList(
+          scenario === 'connection failed'
+            ? connectionFailed()
+            : scenario === 'summary-only'
+              ? { connections: [{ ...FULL_ROW, routeId: undefined }] }
+              : ANSWER,
+        );
+        if (scenario === 'latched') latch();
+        await expect(
+          actualCatalog().loadAccountMcpRefConnections(),
+        ).resolves.toBeNull();
+        expect(query).toHaveBeenCalledTimes(scenario === 'latched' ? 0 : 1);
+        expect(inProcessList()).not.toHaveBeenCalled();
+      },
+    );
+
+    it('loadAccountMcpRefConnections refuses rows read across an account switch', async () => {
+      const peek = jest.mocked(
+        jest.requireMock<{ peekCanopyCloudAccountId: jest.Mock }>(
+          '../lib/canopy-cloud-account-store',
+        ).peekCanopyCloudAccountId,
+      );
+      daemonList().mockImplementation(() => {
+        peek.mockReturnValue('account-2');
+        return Promise.resolve(ANSWER);
+      });
+      try {
+        await expect(
+          actualCatalog().loadAccountMcpRefConnections(),
+        ).resolves.toBeNull();
+        expect(accepted()).not.toHaveBeenCalled();
+      } finally {
+        peek.mockReturnValue('account-1');
+      }
+    });
+
+    const index = { version: 1, servers: [] } as unknown as Parameters<
+      typeof AccountCatalog.withAccountMcpInventory
+    >[0];
+
+    it('withAccountMcpInventory merges the daemon rows', async () => {
+      daemonList();
+      await expect(
+        actualCatalog().withAccountMcpInventory(index),
+      ).resolves.toMatchObject({
+        accountConnectionsAvailable: true,
+        servers: [expect.objectContaining({ accountConnectionId: 'conn-1' })],
+      });
+      expect(inProcessList()).not.toHaveBeenCalled();
+    });
+
+    it('withAccountMcpInventory keeps the index unchanged on a daemon outage', async () => {
+      daemonList();
+      latch();
+      await expect(
+        actualCatalog().withAccountMcpInventory(index),
+      ).resolves.toBe(index);
+      expect(inProcessList()).not.toHaveBeenCalled();
+    });
+
+    it('withAccountMcpInventory marks a failed daemon cloud read unavailable', async () => {
+      daemonList(connectionFailed());
+      await expect(
+        actualCatalog().withAccountMcpInventory(index),
+      ).resolves.toEqual({
+        ...index,
+        accountConnectionsAvailable: false,
+        accountConnectionsUnavailableReason: 'unavailable',
+      });
+      expect(inProcessList()).not.toHaveBeenCalled();
+    });
+
+    it.each(['latched', 'connection failed'] as const)(
+      'installed items fail their account rows as unavailable when the daemon list is %s',
+      async (scenario) => {
+        const query = daemonList(connectionFailed());
+        if (scenario === 'latched') latch();
+        const failure = await listInstalledAccountMcpConnections().then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        expect(readErrorClassification(failure)?.code).toBe(
+          'external.service_unavailable',
+        );
+        expect(query).toHaveBeenCalledTimes(scenario === 'latched' ? 0 : 1);
+        expect(inProcessList()).not.toHaveBeenCalled();
+      },
+    );
+
+    it('installed items list full daemon rows', async () => {
+      daemonList();
+      await expect(listInstalledAccountMcpConnections()).resolves.toEqual([
+        FULL_ROW,
+      ]);
     });
   });
 

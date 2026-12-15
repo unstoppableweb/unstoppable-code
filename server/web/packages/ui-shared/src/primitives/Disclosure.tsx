@@ -497,7 +497,7 @@ const DISCLOSURE_TOGGLE_CLASS: Readonly<
     'focus-ring pointer-coarse:min-h-11 pointer-coarse:min-w-11 flex rounded-sm fg-tertiary hover:fg-primary',
   row: 'group focus-ring flex items-center justify-between gap-3 rounded-sm text-left text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11',
   'usage-section':
-    "group peer focus-ring flex flex-1 items-center rounded-sm text-left text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 after:absolute after:inset-0 after:content-['']",
+    "group focus-ring flex flex-1 items-center rounded-sm text-left text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 after:absolute after:inset-0 after:content-['']",
   'usage-account':
     "group focus-ring flex flex-col gap-1.5 rounded-sm text-left text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 after:absolute after:inset-0 after:rounded-md after:content-['']",
   'reverted-turn':

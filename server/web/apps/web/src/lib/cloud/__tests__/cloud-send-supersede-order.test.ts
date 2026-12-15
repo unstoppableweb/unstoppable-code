@@ -182,21 +182,29 @@ jest.mock('@/lib/cloud/cloud-latency', () => ({
 }));
 const mockResolveDelivery = jest.fn();
 const mockMarkDeliveryUnknown = jest.fn();
+const mockClaimFence = jest.fn();
+/** Claims whose row is still held; a release removes only its own claim. */
+const mockHeldClaims = new Set<string>();
 jest.mock('@/lib/cloud/capability-bundle-delivery-lease', () => ({
   ...jest.requireActual('@/lib/cloud/capability-bundle-delivery-lease'),
   claimCapabilityBundleDelivery: async () => ({ leaseId: 'lease-1' }),
+  claimCapabilityBundleFence: (...args: unknown[]) => mockClaimFence(...args),
   beginCapabilityBundleDeliveryHandoff: async () => true,
-  releaseCapabilityBundleDelivery: async () => undefined,
+  releaseCapabilityBundleDelivery: async (lease: { leaseId: string }) => {
+    mockEvents.push(`release:${lease.leaseId}`);
+    mockHeldClaims.delete(lease.leaseId);
+  },
   resolveCapabilityBundleDelivery: (...args: unknown[]) =>
     mockResolveDelivery(...args),
   markCapabilityBundleDeliveryAcceptanceUnknown: (...args: unknown[]) =>
     mockMarkDeliveryUnknown(...args),
 }));
+let mockStoredBundle: unknown = {
+  bundle: { version: 1, skills: [], fileTrees: [] },
+};
 jest.mock('@/lib/capabilities/capability-bundle-service', () => ({
   ...jest.requireActual('@/lib/capabilities/capability-bundle-service'),
-  getCapabilityBundleByDigest: async () => ({
-    bundle: { version: 1, skills: [], fileTrees: [] },
-  }),
+  getCapabilityBundleByDigest: async () => mockStoredBundle,
 }));
 jest.mock('@/lib/cloud/cloud-work-owner', () => ({
   assertCloudWorkOwner: async () => undefined,
@@ -233,8 +241,16 @@ import {
 } from '@/lib/cloud/cloud-chat-command-fence';
 import type { CloudChatActor } from '@/lib/cloud/cloud-chat-actor';
 import type { CloudChatAccess } from '@/lib/cloud/cloud-chat-access';
-import { postTurn, type OwnedChat } from '@/lib/cloud/cloud-service';
-import { withChatSendFence } from '@/lib/cloud/cloud-chat-send-fence';
+import {
+  CloudCapabilityDeliveryBusyError,
+  postTurn,
+  type OwnedChat,
+} from '@/lib/cloud/cloud-service';
+import {
+  ChatSendArchivedError,
+  ChatSendHeldError,
+  withChatSendFence,
+} from '@/lib/cloud/cloud-chat-send-fence';
 import {
   HistoryReadBudget,
   HistoryReadExhaustedError,
@@ -279,6 +295,9 @@ beforeEach(() => {
   mockResolveDelivery.mockReset();
   mockResolveDelivery.mockResolvedValue({ activeDigest: null });
   mockMarkDeliveryUnknown.mockReset();
+  mockClaimFence.mockReset();
+  mockHeldClaims.clear();
+  mockStoredBundle = { bundle: { version: 1, skills: [], fileTrees: [] } };
   mockFenceRow = undefined;
   mockHistory.clear();
   mockPagesRead.length = 0;
@@ -407,6 +426,150 @@ describe('the order a superseded send relies on (CAN-6856)', () => {
       expect(mockMarkDeliveryUnknown).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("a scheduled run's post runs on the bundle it reconciled (CAN-10104)", () => {
+  const ready = {
+    ...CHAT,
+    activeCapabilityBundleDigest: 'digest-run',
+    pendingCapabilityBundleDigest: null,
+    retryCapabilityBundleDigest: null,
+    capabilityBundleStateVersion: 3,
+    resolveModelLibraryAccess: async () => 'unlocked',
+  } as unknown as OwnedChat;
+  const post = (chat: OwnedChat) =>
+    postTurn(
+      chat,
+      { text: 'Hello', clientRequestId: COMMAND },
+      {
+        holdCapabilityState: true,
+        postMessage: async () => {
+          mockEvents.push('post');
+          return accepted('session-1') as never;
+        },
+      },
+    );
+
+  it('holds a fence at the state it read through the post when it hands no bundle', async () => {
+    mockClaimFence.mockImplementation(async () => {
+      mockEvents.push('fence');
+      return { leaseId: 'fence-1' };
+    });
+    await post(ready).catch(() => undefined);
+    expect(mockClaimFence).toHaveBeenCalledWith(CHAT.chatId, 'digest-run', 3);
+    expect(mockEvents).toEqual(['fence', 'check', 'post', 'release:fence-1']);
+  });
+
+  it('posts nothing once another handoff holds the chat or it moved', async () => {
+    mockClaimFence.mockResolvedValue(null);
+    await expect(post(ready)).rejects.toBeInstanceOf(
+      CloudCapabilityDeliveryBusyError,
+    );
+    expect(mockEvents).not.toContain('post');
+  });
+
+  // The chat's one fence row, as the lease table holds it: a claim is refused
+  // while another is held, and a release frees only the claim it names.
+  const fenceRow = (): void => {
+    let claims = 0;
+    mockClaimFence.mockImplementation(async () => {
+      if (mockHeldClaims.size > 0) return null;
+      claims += 1;
+      const leaseId = `fence-${claims}`;
+      mockHeldClaims.add(leaseId);
+      mockEvents.push(`fence:${leaseId}`);
+      return { leaseId };
+    });
+  };
+  const refusedThenPosted = (refusal: unknown) => {
+    let calls = 0;
+    return (chat: OwnedChat) =>
+      postTurn(
+        chat,
+        { text: 'Hello', clientRequestId: COMMAND },
+        {
+          holdCapabilityState: true,
+          postMessage: async () => {
+            calls += 1;
+            mockEvents.push(`post:${calls}`);
+            if (calls === 1) throw refusal;
+            return accepted('session-1') as never;
+          },
+        },
+      );
+  };
+
+  it.each([
+    [
+      'an ended session',
+      new CoreApiError(409, 'ended', 'AGENT_SESSION_ALREADY_TERMINAL'),
+    ],
+    ['a reused key', new CoreApiError(409, 'key', 'IDEMPOTENCY_KEY_CONFLICT')],
+    [
+      'a reused key (legacy code)',
+      new CoreApiError(409, 'key', 'IDEMPOTENCY_CONFLICT'),
+    ],
+    [
+      "Core's command fence",
+      new CoreApiError(409, 'fenced', 'CONVERSATION_COMMAND_FENCED'),
+    ],
+    ['a superseded send', new ChatSendSupersededError(COMMAND)],
+    ['a send being superseded', new ChatSendSupersedePendingError(COMMAND)],
+    ['an archived chat', new ChatSendArchivedError()],
+    ['a chat being archived', new ChatSendHeldError()],
+  ])(
+    'gives its fence back when Core refused it for %s, so the re-post is fenced again',
+    async (_name, refusal) => {
+      fenceRow();
+      const post = refusedThenPosted(refusal);
+      // The send fence answers Core's fenced refusal as its own.
+      await expect(post(ready)).rejects.toBeInstanceOf(Error);
+      expect(mockEvents).toContain('release:fence-1');
+      expect(mockHeldClaims.size).toBe(0);
+
+      await post(ready);
+      expect(mockEvents).toContain('fence:fence-2');
+      expect(mockEvents.at(-1)).toBe('release:fence-2');
+      expect(mockHeldClaims.size).toBe(0);
+    },
+  );
+
+  it.each([
+    [
+      'a timeout',
+      new CoreApiError(504, 'agentic-core message handoff timed out'),
+    ],
+    ['a server error', new CoreApiError(502, 'bad gateway')],
+    ['a transport failure', new Error('socket hang up')],
+    ['another conflict', new CoreApiError(409, 'conflict', 'SOMETHING_ELSE')],
+  ])(
+    'keeps its fence when Core may still take a post after %s',
+    async (_name, failure) => {
+      fenceRow();
+      const post = refusedThenPosted(failure);
+      await expect(post(ready)).rejects.toBe(failure);
+      expect(mockEvents).not.toContain('release:fence-1');
+      expect([...mockHeldClaims]).toEqual(['fence-1']);
+      await expect(post(ready)).rejects.toBeInstanceOf(
+        CloudCapabilityDeliveryBusyError,
+      );
+      expect(mockEvents).not.toContain('post:2');
+    },
+  );
+
+  it('refuses a staged bundle it cannot load instead of posting without one', async () => {
+    mockStoredBundle = null;
+    const staged = {
+      ...ready,
+      pendingCapabilityBundleDigest: 'digest-staged',
+      syncedCapabilityBundleDigest: 'digest-staged',
+    } as unknown as OwnedChat;
+    await expect(post(staged)).rejects.toBeInstanceOf(
+      CloudCapabilityDeliveryBusyError,
+    );
+    expect(mockEvents).toEqual(['release:lease-1']);
+    expect(mockClaimFence).not.toHaveBeenCalled();
+  });
 });
 
 describe('settling a half-fenced send (CAN-6880)', () => {

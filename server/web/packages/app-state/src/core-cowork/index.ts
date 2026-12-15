@@ -30,6 +30,7 @@ export {
 } from './sidebar-rows';
 export {
   CATALOG_CHANGE_UNKNOWN,
+  CatalogDefaultsChangedError,
   cloudChatModels,
   cloudChatPickerModels,
   createCloudChatCatalog,
@@ -116,6 +117,7 @@ export {
   isRebuildAdmissionRefusal,
   isUnknownKeyedWriteOutcome,
   KEYED_WRITE_OUTCOME_SHAPES,
+  NOT_ADMITTED_MARKS,
   NOT_APPLIED_MARKS,
   type KeyedWriteHistory,
   type KeyedWriteOutcomeShape,

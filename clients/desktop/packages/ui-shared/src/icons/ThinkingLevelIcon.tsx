@@ -21,6 +21,7 @@ const THINKING_LEVEL_ICONS: Readonly<Record<ThinkingLevel, JSX.Element>> = {
   xhigh: <ThinkingIcon size="sm" className="shrink-0 fg-warning" active />,
   max: <ThinkingIcon size="sm" className="shrink-0 fg-destructive" active />,
   ultra: <ThinkingIcon size="sm" className="shrink-0 fg-purple" active />,
+  persistent: <ThinkingIcon size="sm" className="shrink-0 fg-special" active />,
 };
 
 /** The model or provider default, with no level chosen. */

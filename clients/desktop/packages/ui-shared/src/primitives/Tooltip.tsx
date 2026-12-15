@@ -125,11 +125,11 @@ export interface TooltipShortcutRow {
 }
 
 export interface TooltipProps {
-  /** Tooltip content; the title when `description` is set. */
+  /** Tooltip content; the medium-weight title when `description` is set. */
   label: ReactNode;
   /**
    * A muted line under the label that says what the control does or why it
-   * is held. The label becomes the title, both lines center at 11px, and
+   * is held. The label becomes a medium-weight title, both lines center, and
    * the tip narrows to 224px. A node, so a caller can mask one user-authored
    * value in it (an automation's prompt) for session replay while the title
    * stays recorded. Not combined with `shortcut`, which keeps its one-line
@@ -892,8 +892,10 @@ export function Tooltip({
                 </span>
               ) : described ? (
                 <span className="flex flex-col items-center text-center">
-                  <span className="text-2xs leading-tight">{label}</span>
-                  <span className="mt-0.5 text-2xs leading-snug fg-secondary">
+                  <span className="text-2xs font-medium leading-tight">
+                    {label}
+                  </span>
+                  <span className="mt-0.5 text-3xs leading-snug fg-secondary">
                     {description}
                   </span>
                 </span>

@@ -94,7 +94,13 @@ export function isCodexSpeedRouteFacts(
       'modelSource',
       'harness',
       'routeProfile',
+      'persistentUnavailable',
     ])
+  )
+    return false;
+  if (
+    value.persistentUnavailable !== undefined &&
+    value.persistentUnavailable !== true
   )
     return false;
   if (value.modelSelection !== 'explicit' && value.modelSelection !== 'auto')

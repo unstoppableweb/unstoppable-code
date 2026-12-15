@@ -104,7 +104,11 @@ import { ChatStateV2Backend } from '../../services/chat-state-v2-backend';
 import { ChatStorageV2 } from '../chat-storage-v2';
 import { readChatTranscript } from '../chat-tabs-reader';
 import { readArchiveSnapshot } from '../standalone-history';
-import { registerStandaloneChatHandlers } from '../../ipc/standalone-chat';
+import {
+  exportProject,
+  importProject,
+  registerStandaloneChatHandlers,
+} from '../../ipc/standalone-chat';
 import {
   coworkMigrationMapTestExports,
   writeCoworkMigrationMap,
@@ -174,9 +178,19 @@ import {
   runWithSidebarGroupCommitOptions,
 } from '../../canopy-runtime/core-sidebar-group-adapter';
 import { INTERFACE_RELAY_ALLOWLIST } from '../../canopy-runtime/renderer-relay/interface-allowlist.generated';
+import {
+  isAdminMethod,
+  relayAllows,
+} from '../../canopy-runtime/renderer-relay/surface-allowlist';
 import * as BridgeWindow from '../../remote-control/host/bridge-window';
 import { SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE } from '../../services/chat-dispatch-authorization';
 import * as SidebarItemGroupsService from '../../services/sidebar-item-groups-service';
+import * as WorkspacePersistence from '../workspace-persistence';
+import {
+  createDaemonWorktreeSettingsRoute,
+  registerDaemonWorktreeSettingsRoute,
+  type DaemonWorktreeSettingsClient,
+} from '../daemon-worktree-settings-route';
 import { createDesktopPipelineHostActions } from '../../pipelines/host-actions';
 import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
 
@@ -1160,22 +1174,6 @@ test('the home migration moves the advisor registry byte for byte', async () => 
 });
 
 describe('bundle export and import', () => {
-  function handler(channel: string): (request: object) => Promise<unknown> {
-    const call = jest
-      .mocked(registerIpcHandler)
-      .mock.calls.find(([registered]) => registered === channel);
-    const registered = call?.[1];
-    if (typeof registered !== 'function')
-      throw new Error(`No handler for ${channel}`);
-    return (request) =>
-      Promise.resolve(
-        Reflect.apply(registered, undefined, [undefined, request]),
-      );
-  }
-  beforeAll(() => {
-    registerStandaloneChatHandlers();
-  });
-
   test('whole-project transfer keeps chat history but not account-bound verification links', async () => {
     const ws = workspace('cowork');
     const chatId = 'chat-one';
@@ -1252,7 +1250,7 @@ describe('bundle export and import', () => {
     const destination = join(dataRoot, '..', 'transfers');
     await mkdir(destination, { recursive: true });
     const { exportedPath } = z.object({ exportedPath: z.string() }).parse(
-      await handler(IPC_CHANNELS.standaloneChatExportProject)({
+      await exportProject(undefined, {
         projectId: ws.id,
         destinationPath: destination,
       }),
@@ -1296,11 +1294,10 @@ describe('bundle export and import', () => {
         )?.tab.messages,
       ];
     }
-    const importProject = handler(IPC_CHANNELS.standaloneChatImportProject);
     async function checkImported(sourcePath: string): Promise<void> {
       const { project } = z
         .object({ project: z.object({ id: z.string() }) })
-        .parse(await importProject({ sourcePath }));
+        .parse(await importProject(undefined, { sourcePath }));
       for (const messages of await transcripts(project.id)) {
         expect(messages?.map((message) => message.blocks)).toEqual(
           expectedBlocks,
@@ -1377,10 +1374,9 @@ describe('bundle export and import', () => {
         await mkdir(join(bundle, 'chat-storage-v2'));
       }
 
-      const importProject = handler(IPC_CHANNELS.standaloneChatImportProject);
-      await expect(importProject({ sourcePath: bundle })).rejects.toThrow(
-        /Invalid standalone archive snapshot: .*z-invalid/,
-      );
+      await expect(
+        importProject(undefined, { sourcePath: bundle }),
+      ).rejects.toThrow(/Invalid standalone archive snapshot: .*z-invalid/);
       expect((await readdir(workspaces)).sort()).toEqual(before);
       if (existingIndex) {
         expect(await readFile(join(workspaces, 'index.json'))).toEqual(
@@ -1401,7 +1397,7 @@ describe('bundle export and import', () => {
     );
     const destination = join(dataRoot, '..', 'exports');
     await mkdir(destination, { recursive: true });
-    const exported = await handler(IPC_CHANNELS.standaloneChatExportProject)({
+    const exported = await exportProject(undefined, {
       projectId: ws.id,
       destinationPath: destination,
     });
@@ -1414,10 +1410,9 @@ describe('bundle export and import', () => {
     );
     expect(await raw(ws)).toBe(registry);
 
-    const importProject = handler(IPC_CHANNELS.standaloneChatImportProject);
     const { project } = z
       .object({ project: z.object({ id: z.string() }) })
-      .parse(await importProject({ sourcePath: bundle }));
+      .parse(await importProject(undefined, { sourcePath: bundle }));
     expect(project.id).not.toBe(ws.id);
     const importedRoot = join(dataRoot, 'workspaces', project.id);
     expect(
@@ -1426,14 +1421,14 @@ describe('bundle export and import', () => {
     await expect(listWorkEntryIds(project.id)).resolves.toEqual(['a']);
     const before = (await readdir(join(dataRoot, 'workspaces'))).sort();
     await writeFile(join(bundle, 'work-entries.json'), '{"version":2}', 'utf8');
-    expect(await rejection(importProject({ sourcePath: bundle }))).toBe(
-      'Invalid work-entry registry',
-    );
+    expect(
+      await rejection(importProject(undefined, { sourcePath: bundle })),
+    ).toBe('Invalid work-entry registry');
     await rm(join(bundle, 'work-entries.json'));
     await symlink(registryPath(ws), join(bundle, 'work-entries.json'));
-    expect(await rejection(importProject({ sourcePath: bundle }))).toBe(
-      'Imported project bundles cannot contain symlinks',
-    );
+    expect(
+      await rejection(importProject(undefined, { sourcePath: bundle })),
+    ).toBe('Imported project bundles cannot contain symlinks');
     expect((await readdir(join(dataRoot, 'workspaces'))).sort()).toEqual(
       before,
     );
@@ -3211,11 +3206,19 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
     test('no window, peer or remote device reaches a group write', async () => {
       const ws = await project('cowork');
       const operationScope = { workspaceId: ws.id };
-      for (const mode of Object.values(INTERFACE_RELAY_ALLOWLIST))
-        for (const names of Object.values(mode))
-          expect(
-            names.filter((name) => name.startsWith('core.sidebar.')),
-          ).toEqual([]);
+      // The generated set names them for main's daemon peer (CAN-9912 B-1);
+      // no renderer relay surface may call them.
+      const sidebarNames = Object.values(INTERFACE_RELAY_ALLOWLIST).flatMap(
+        (kinds) =>
+          Object.values(kinds)
+            .flat()
+            .filter((name) => name.startsWith('core.sidebar.')),
+      );
+      for (const name of sidebarNames) {
+        expect(isAdminMethod(name)).toBe(true);
+        for (const surface of ['main', 'app-advisor'] as const)
+          expect(relayAllows(surface, 'instruction', name)).toBe(false);
+      }
       const host = [
         track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'create')),
         track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'update')),
@@ -3746,6 +3749,211 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
           { scope, itemId: 'a', groupId: 'grp-gone' },
         ],
       ]);
+    });
+
+    test('B-3 publishes the sidebar change after a daemon reorder or assignment', async () => {
+      const { afterSave } =
+        await import('../../canopy-runtime/electron-daemon-worktree-settings-access');
+      const published: string[] = [];
+      const stop = SidebarItemGroups.onSidebarItemGroupsChanged((id) =>
+        published.push(id),
+      );
+      try {
+        await afterSave({
+          operation: 'core.worktree.reorder',
+          workspaceId: 'ordered',
+        });
+        await afterSave({
+          operation: 'core.sidebar.group.assign',
+          workspaceId: 'assigned',
+        });
+        expect(published).toEqual(['ordered', 'assigned']);
+      } finally {
+        stop();
+      }
+    });
+
+    test('B-3 G-A6 and B-1 G1/G3: a local window sends a code project write to core-daemon once and runs nothing in process; Cowork, the Default Bot and a paired remote window stay in process', async () => {
+      const instruction = jest.fn<
+        Promise<unknown>,
+        [string, Record<string, unknown>, unknown]
+      >((name) =>
+        Promise.resolve(
+          name === 'core.sidebar.group.assign'
+            ? {
+                group: {
+                  id: 'grp-first',
+                  name: 'Review',
+                  color: 'neutral',
+                  collapsed: true,
+                  memberIds: ['b', 'a'],
+                },
+                created: false,
+              }
+            : name === 'core.sidebar.group.create'
+              ? {
+                  group: {
+                    id: 'grp-golden',
+                    name: 'Group 1',
+                    color: 'neutral',
+                    collapsed: false,
+                    labelHidden: true,
+                    memberIds: ['a'],
+                  },
+                }
+              : {},
+        ),
+      );
+      let advertised = true;
+      const afterSave = jest.fn(() => Promise.resolve());
+      const unregister = registerDaemonWorktreeSettingsRoute(
+        createDaemonWorktreeSettingsRoute({
+          platform: 'win32',
+          session: () =>
+            Promise.resolve({
+              instruction,
+              signal: new AbortController().signal,
+              manifest: {
+                has: (kind: string, name: string): boolean =>
+                  advertised &&
+                  kind === 'operations' &&
+                  name.startsWith('core.sidebar.'),
+                schemaRevisions: new Map(),
+              },
+            } as unknown as DaemonWorktreeSettingsClient),
+          unreachableReason: () => null,
+          readWorktreeRevision: () => Promise.resolve(null),
+          afterSave,
+        }),
+      );
+      const readConfig = WorkspacePersistence.readWorkspaceConfigDetailed;
+      track(
+        jest
+          .spyOn(WorkspacePersistence, 'readWorkspaceConfigDetailed')
+          .mockImplementation((id) =>
+            id === 'golden-code'
+              ? Promise.resolve({
+                  authority: 'ok',
+                  config: { type: 'single-repo' },
+                } as never)
+              : readConfig(id),
+          ),
+      );
+      const host = (
+        ['create', 'update', 'ungroup', 'moveItem', 'moveGroup'] as const
+      ).map((name) => track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, name)));
+      try {
+        const code = { workspaceLocalId: 'golden-code' };
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+            scope: code,
+            itemId: 'a',
+          }),
+        ).resolves.toMatchObject({ id: 'grp-golden', memberIds: ['a'] });
+        const groupId = 'grp-golden';
+        await send(IPC_CHANNELS.sidebarItemGroupsUpdate, {
+          scope: code,
+          groupId,
+          name: 'Review',
+        });
+        await send(IPC_CHANNELS.sidebarItemGroupsUngroup, {
+          scope: code,
+          groupId,
+        });
+        await send(IPC_CHANNELS.sidebarItemGroupsMoveItem, {
+          scope: code,
+          itemId: 'a',
+          groupId,
+          after: 'b',
+        });
+        await send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
+          scope: code,
+          groupId,
+          before: 'b',
+        });
+        const { assignToNamedGroup } =
+          await import('../../pipelines/host-group-assignment');
+        await expect(
+          assignToNamedGroup(code, 'a', 'Review', 'create-project-entry'),
+        ).resolves.toMatchObject({
+          group_id: 'grp-first',
+          grouped: 'true',
+          group_created: 'false',
+        });
+        const scope = { workspaceId: 'golden-code' };
+        expect(
+          instruction.mock.calls.map(([name, params]) => [name, params]),
+        ).toEqual([
+          ['core.sidebar.group.create', { scope, itemId: 'a' }],
+          ['core.sidebar.group.update', { scope, groupId, name: 'Review' }],
+          ['core.sidebar.group.ungroup', { scope, groupId }],
+          [
+            'core.sidebar.group.item.move',
+            { scope, itemId: 'a', groupId, after: 'b' },
+          ],
+          ['core.sidebar.group.move', { scope, groupId, before: 'b' }],
+          ['core.sidebar.group.assign', { scope, itemId: 'a', name: 'Review' }],
+        ]);
+        expect(afterSave).toHaveBeenCalledTimes(6);
+        for (const spy of host) expect(spy).not.toHaveBeenCalled();
+
+        instruction.mockRejectedValueOnce(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'core.sidebar.itemNotGroupable',
+            message: 'Sidebar item cannot be grouped',
+            retry: { kind: 'never' },
+          }),
+        );
+        await expect(
+          assignToNamedGroup(code, 'a', 'Review', 'create-project-entry'),
+        ).resolves.toMatchObject({
+          grouped: 'false',
+          not_grouped_reason: 'item_not_groupable',
+        });
+        advertised = false;
+        instruction.mockClear();
+        await expect(
+          send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+            scope: code,
+            itemId: 'a',
+          }),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+        await expect(
+          SidebarItemGroupsService.sidebarItemGroupsService.assignItemToNamedGroup(
+            { scope: code, itemId: 'a', name: 'Review' },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+        expect(host[0]).not.toHaveBeenCalled();
+        expect(instruction).not.toHaveBeenCalled();
+        advertised = true;
+
+        // G3: Cowork and the Default Bot stay in process, as before.
+        instruction.mockClear();
+        for (const kind of ['cowork', 'app-advisor'] as const) {
+          const ws = await project(kind);
+          await send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+            scope: scopeOf(ws),
+            itemId: 'c',
+          });
+        }
+        expect(host[0]).toHaveBeenCalledTimes(2);
+        // A paired remote window's write keeps its pairing check in process
+        // (CAN-8398), even for a code project.
+        track(
+          jest
+            .spyOn(BridgeWindow, 'remoteBridgeCommitGuard')
+            .mockReturnValue(() => true),
+        );
+        await send(IPC_CHANNELS.sidebarItemGroupsCreate, {
+          scope: code,
+          itemId: 'a',
+        }).catch(() => undefined);
+        expect(host[0]).toHaveBeenCalledTimes(3);
+        expect(instruction).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+      }
     });
   });
 });
@@ -5538,11 +5746,6 @@ describe('the Work Entry repository on injected ports (restored)', () => {
   });
 });
 
-// CAN-9199 S37, Rulings 13:50/13:55 (Dec 12): standalone-chat:read-archive and
-// standalone-chat:read-summary are the Remote Control tunnel (CAN-8398) and
-// stay on today's in-process path. S37 serves core.chat.history.archive.get
-// on the daemon side only; these channels never open a daemon connection,
-// even with the daemon agent host route selected.
 describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)', () => {
   const platform = jest.requireMock<{
     hostPlatformOperatingSystem: jest.Mock;
@@ -5619,10 +5822,6 @@ describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)
       const archive = await handler(IPC_CHANNELS.standaloneChatReadArchive)(
         request,
       );
-      const summary = await handler(IPC_CHANNELS.standaloneChatReadSummary)(
-        request,
-      );
-
       const localTab: unknown = expect.objectContaining({
         id: chatId,
         title: 'Local archive',
@@ -5644,7 +5843,6 @@ describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)
         summary: 'Local summary',
         legacySummaryOnly: false,
       });
-      expect(summary).toEqual({ summary: 'Local summary' });
       expect(connections).not.toHaveBeenCalled();
       expect(filesContext).not.toHaveBeenCalled();
     },

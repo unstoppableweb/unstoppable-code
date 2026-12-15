@@ -212,7 +212,7 @@ export const useAutomationsStore = create<AutomationsStore>((set, get) => ({
               const message =
                 error instanceof Error
                   ? error.message
-                  : 'Failed to load automations.';
+                  : 'Failed to load workflows.';
               set({ loading: false, error: message });
             }
           })();
@@ -333,7 +333,7 @@ async function runMutation(
     return result;
   } catch (error: unknown) {
     const message =
-      error instanceof Error ? error.message : 'Failed to update automations.';
+      error instanceof Error ? error.message : 'Failed to update workflows.';
     const coworkFolderMissing = readCoworkFolderMissing(error);
     const result: AutomationMutationResponse = {
       ok: false,

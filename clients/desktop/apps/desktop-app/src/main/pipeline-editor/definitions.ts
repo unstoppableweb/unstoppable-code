@@ -44,17 +44,17 @@ const AUTOMATION_SCHEDULE_HELP =
   'schedule is { kind: "cron", expression: "<five cron fields>", timezone: "local" } for recurrence or { kind: "one_time", runAt: "<ISO timestamp>", timezone: "local" } for a single future run.';
 
 const AUTOMATION_ACTION_HELP =
-  'To run a workflow, action is { type: "worktree_pipeline", pipelineId, pipelineSource, inputs? }, with pipelineId and its source ("user", "bundled" or "curated") from ListPipelines. A shared workflow cannot be scheduled with this tool; ask the user to schedule it from the Workflows → Library tab. A workflow that declares scope: global uses target: { kind: "global" } and no workspaceId. Otherwise set workspaceId to the project id, which the user or an existing automation from ListAutomations supplies, and optionally target: { kind: "new_worktree" | "project" | "task", taskId }. Chat prompt actions (worktree_prompt, standalone_prompt, app_advisor_prompt) are also accepted. Agents cannot set ifCommand.';
+  'To run a workflow, action is { type: "worktree_pipeline", pipelineId, pipelineSource, inputs? }, with pipelineId and its source ("user", "bundled" or "curated") from ListPipelines. A shared workflow cannot be scheduled with this tool; ask the user to schedule it from the Workflows → Library tab. A workflow that declares scope: global uses target: { kind: "global" } and no workspaceId. Otherwise set workspaceId to the project id, which the user or an existing schedule from ListAutomations supplies, and optionally target: { kind: "new_worktree" | "project" | "task", taskId }. Chat prompt actions (worktree_prompt, standalone_prompt, app_advisor_prompt) are also accepted. Agents cannot set ifCommand.';
 
 export const AUTOMATION_LIST_DESCRIPTION =
-  'List the automations (scheduled and triggered activities) in the selected owner, with their schedules, actions and, unless includeRuns is false, recent runs.';
+  'List the schedules (scheduled and triggered activities) in the selected owner, with their schedules, actions and, unless includeRuns is false, recent runs.';
 
 export const AUTOMATION_GET_DESCRIPTION =
-  'Read one automation by id from ListAutomations, including its schedule, action and recent runs.';
+  'Read one schedule by id from ListAutomations, including its schedule, action and recent runs.';
 
-export const AUTOMATION_CREATE_DESCRIPTION = `Create an automation that runs on a schedule. Use it when the user asks to schedule a workflow or create an automation; do not write schedule YAML into a pipeline. input needs name, schedule and action; enabled defaults to true. ${AUTOMATION_SCHEDULE_HELP} ${AUTOMATION_ACTION_HELP} The result names the saved automation, which the user can view and edit on the Workflows → Library tab.`;
+export const AUTOMATION_CREATE_DESCRIPTION = `Create a schedule that runs a workflow or prompt. Use it when the user asks to schedule a workflow or create a schedule; do not write schedule YAML into a pipeline. input needs name, schedule and action; enabled defaults to true. ${AUTOMATION_SCHEDULE_HELP} ${AUTOMATION_ACTION_HELP} The result names the saved schedule, which the user can view and edit on the Workflows → Library tab.`;
 
-export const AUTOMATION_UPDATE_DESCRIPTION = `Change an existing automation by id. patch takes any of name, schedule, action and enabled; set enabled to false to pause it. Read it with GetAutomation first. ${AUTOMATION_SCHEDULE_HELP}`;
+export const AUTOMATION_UPDATE_DESCRIPTION = `Change an existing schedule by id. patch takes any of name, schedule, action and enabled; set enabled to false to pause it. Read it with GetAutomation first. ${AUTOMATION_SCHEDULE_HELP}`;
 
 const openLocatorSchema = z
   .object({
@@ -285,7 +285,7 @@ const automationScheduleJsonSchema: JsonValue = {
 const automationActionJsonSchema: JsonValue = {
   type: 'object',
   description:
-    'What the automation runs, with a type such as "worktree_pipeline" to run a workflow.',
+    'What the schedule runs, with a type such as "worktree_pipeline" to run a workflow.',
 };
 
 export const automationListJsonSchema: JsonValue = {
@@ -303,7 +303,7 @@ export const automationGetJsonSchema: JsonValue = {
   type: 'object',
   required: ['id'],
   properties: {
-    id: { type: 'string', description: 'Automation id from ListAutomations.' },
+    id: { type: 'string', description: 'Schedule id from ListAutomations.' },
   },
   additionalProperties: false,
 };
@@ -316,7 +316,7 @@ export const automationCreateJsonSchema: JsonValue = {
       type: 'object',
       required: ['name', 'schedule', 'action'],
       properties: {
-        name: { type: 'string', description: 'Automation name.' },
+        name: { type: 'string', description: 'Schedule name.' },
         schedule: automationScheduleJsonSchema,
         action: automationActionJsonSchema,
         enabled: {
@@ -334,7 +334,7 @@ export const automationUpdateJsonSchema: JsonValue = {
   type: 'object',
   required: ['id', 'patch'],
   properties: {
-    id: { type: 'string', description: 'Automation id from ListAutomations.' },
+    id: { type: 'string', description: 'Schedule id from ListAutomations.' },
     patch: {
       type: 'object',
       properties: {

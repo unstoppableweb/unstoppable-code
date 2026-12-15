@@ -7,6 +7,7 @@ import {
   normalizeThinkingForUi,
   providerFallbackThinkingLevels,
   type ThinkingLevel,
+  type StandardThinkingLevel,
   type ThinkingUiLevel,
 } from '@canopy/protocol/thinking';
 
@@ -38,7 +39,8 @@ export function getChatThinkingCycle(
   providerType: ChatThinkingProviderHint,
 ): readonly ThinkingUiLevel[] {
   return providerFallbackThinkingLevels(providerType).filter(
-    (level): level is ThinkingUiLevel => level !== 'low',
+    (level): level is ThinkingUiLevel =>
+      level !== 'low' && level !== 'persistent',
   );
 }
 
@@ -61,6 +63,7 @@ export function thinkingLevelLabel(
   level: ThinkingLevel | undefined,
   includeLow: boolean,
 ): string {
+  if (level === 'persistent') return 'Persistent';
   return level === undefined
     ? 'Default'
     : level === 'low' && includeLow
@@ -83,12 +86,12 @@ export function offersThinkingLevelChoice(
 export function thinkingControlLevels(
   supportedLevels: readonly ThinkingLevel[],
   includeLow: boolean,
-): readonly ThinkingLevel[] {
-  return includeLow
-    ? supportedLevels
-    : supportedLevels.filter(
-        (level): level is ThinkingUiLevel => level !== 'low',
-      );
+): readonly StandardThinkingLevel[] {
+  // Persistent requires its own deliberate action, never End or a cycle.
+  return supportedLevels.filter(
+    (level): level is StandardThinkingLevel =>
+      level !== 'persistent' && (includeLow || level !== 'low'),
+  );
 }
 
 export function advanceThinkingControlLevel(
@@ -97,8 +100,8 @@ export function advanceThinkingControlLevel(
   includeLow: boolean,
 ): ThinkingLevel {
   if (!includeLow) return advanceThinkingLevel(value, supportedLevels);
-  const index = supportedLevels.indexOf(value);
-  if (supportedLevels.length === 0) return 'off';
-  if (index < 0) return supportedLevels[0] ?? 'off';
-  return supportedLevels[(index + 1) % supportedLevels.length] ?? 'off';
+  const cycle = thinkingControlLevels(supportedLevels, true);
+  if (cycle.length === 0) return 'off';
+  const index = value === 'persistent' ? -1 : cycle.indexOf(value);
+  return cycle[(index + 1) % cycle.length] ?? 'off';
 }

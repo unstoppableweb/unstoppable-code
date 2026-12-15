@@ -38,6 +38,7 @@ import { readPreferencesFile } from '../lib/preferences-store';
 import { readWorkspaceConfig } from '../lib/workspace-persistence';
 import {
   remoteBridgeCommitGuard,
+  remoteBridgeHasLegacyEffort,
   remoteBridgeHoldOwner,
   resolveRemoteBridgeSender,
 } from '../remote-control/host/bridge-window';
@@ -318,6 +319,9 @@ export function createDesktopVoiceAgentHost(): CoreVoiceConversationHost {
           ? {
               executionOptions: {
                 remoteController: true,
+                ...(remoteBridgeHasLegacyEffort(pairing.bridge)
+                  ? { legacyCodexEffort: true as const }
+                  : {}),
                 remoteInput: true,
                 ...(remoteSenderLabel ? { remoteSenderLabel } : {}),
                 ...(remoteHoldOwner ? { remoteHoldOwner } : {}),

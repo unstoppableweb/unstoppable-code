@@ -21,7 +21,8 @@ import {
  *   connection's held messages produce nothing until it resumes, so the
  *   send side never overshoots by more than one message per sender;
  * - presence: at most one pending online or offline notice per device of
- *   the account, coalesced while the connection is not draining.
+ *   the account, and per live-share viewer of a host (CAN-10166), coalesced
+ *   while the connection is not draining.
  */
 export interface DeviceRelayLimits {
   /** Largest message accepted, frame header included. */
@@ -32,6 +33,11 @@ export interface DeviceRelayLimits {
   maxBufferedChunks: number;
   /** Devices one account may have connected at once. */
   maxDevicesPerAccount: number;
+  /**
+   * Live-share viewer sockets one host device may serve at once (CAN-10166);
+   * 0 while live share is off, so it costs nothing then.
+   */
+  maxLiveShareViewersPerHost: number;
   /** Queued bytes at which a socket's senders are paused. */
   socketHighWaterBytes: number;
   /** Queued bytes, all sockets together, at which every sender is paused. */
@@ -59,6 +65,19 @@ export const DEFAULT_MAX_FRAGMENTS = 16;
 export const DEFAULT_MAX_BUFFERED_CHUNKS = 256;
 
 export const DEFAULT_MAX_DEVICES_PER_ACCOUNT = 32;
+
+/**
+ * Live-share viewer sockets per host device while live share is on: ten
+ * viewers per shared entry (CAN-10118, D13), a few entries, a desktop each.
+ */
+export const DEFAULT_MAX_LIVE_SHARE_VIEWERS_PER_HOST = 32;
+
+/**
+ * Viewer sockets one grant may hold on a host: a person's few desktops. A
+ * viewer chooses the device id its token names, so without this one grant
+ * could take every place on the host.
+ */
+export const MAX_LIVE_SHARE_SOCKETS_PER_GRANT = 4;
 
 /** A presence notice (`peer.online` with full device info) and its entry. */
 // JSON can escape every UTF-16 code unit as six bytes. The bounded name and
@@ -102,14 +121,18 @@ export function receiveBytesPerConnection(
     | 'maxFragments'
     | 'maxBufferedChunks'
     | 'maxDevicesPerAccount'
+    | 'maxLiveShareViewersPerHost'
   >,
 ): number {
   return (
     limits.maxFrameBytes +
     limits.maxFragments * PER_MESSAGE_OVERHEAD_BYTES +
     limits.maxBufferedChunks * PER_MESSAGE_OVERHEAD_BYTES +
-    // Coalesced presence: one notice per device, online and offline.
-    2 * limits.maxDevicesPerAccount * PRESENCE_NOTICE_BYTES +
+    // Coalesced presence: one notice per device and live-share viewer,
+    // online and offline.
+    2 *
+      (limits.maxDevicesPerAccount + limits.maxLiveShareViewersPerHost) *
+      PRESENCE_NOTICE_BYTES +
     SOCKET_READ_CHUNK_BYTES +
     MAX_HELD_MESSAGES * PER_MESSAGE_OVERHEAD_BYTES +
     PER_CONNECTION_FIXED_BYTES
@@ -118,6 +141,7 @@ export function receiveBytesPerConnection(
 
 export function deriveDeviceRelayLimits(
   memoryBudgetBytes: number,
+  maxLiveShareViewersPerHost = 0,
 ): DeviceRelayLimits {
   const maxQueuedBytes = Math.floor(memoryBudgetBytes / 4);
   const shape = {
@@ -125,6 +149,7 @@ export function deriveDeviceRelayLimits(
     maxFragments: DEFAULT_MAX_FRAGMENTS,
     maxBufferedChunks: DEFAULT_MAX_BUFFERED_CHUNKS,
     maxDevicesPerAccount: DEFAULT_MAX_DEVICES_PER_ACCOUNT,
+    maxLiveShareViewersPerHost,
   };
   return {
     ...shape,
@@ -175,7 +200,10 @@ export function resolveDeviceRelayLimits(
   reservedBytes = 0,
 ): DeviceRelayLimits {
   const limits = {
-    ...deriveDeviceRelayLimits(memoryBudgetBytes - reservedBytes),
+    ...deriveDeviceRelayLimits(
+      memoryBudgetBytes - reservedBytes,
+      overrides.maxLiveShareViewersPerHost,
+    ),
     ...overrides,
   };
   const worstCase = worstCaseMemoryBytes(limits, reservedBytes);

@@ -156,7 +156,7 @@ const nodeRealPaths: ChatScopeRealPaths = {
 const NO_FOLLOW_FLAG: number =
   'O_NOFOLLOW' in fsConstants ? fsConstants.O_NOFOLLOW : 0;
 
-function readNodeW5FileSync(filePath: string): W5FileRead {
+export function readNodeW5FileSync(filePath: string): W5FileRead {
   let fd: number | undefined;
   try {
     const linkStats = lstatSync(filePath);

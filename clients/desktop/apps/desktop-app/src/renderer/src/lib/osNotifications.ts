@@ -96,10 +96,13 @@ export interface OsNotificationPayload {
 /**
  * The text a toast category renders as. `ToastCategory` values double as
  * display strings, but the `Pipeline` member (kept as an identifier because it
- * keys the `pipeline` preference) reads as the workflow item noun (CAN-4651).
+ * keys the `pipeline` preference) and the `Automation` member read as the
+ * workflow item noun (CAN-4651, CAN-10203).
  */
 export function toastCategoryLabel(category: ToastCategory): string {
-  return category === 'Pipeline' ? WORKFLOW_ITEM_LABEL : category;
+  return category === 'Pipeline' || category === 'Automation'
+    ? WORKFLOW_ITEM_LABEL
+    : category;
 }
 
 /** Categories whose completions can arm the notification offer. */

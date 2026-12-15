@@ -12,6 +12,7 @@ import { useMemo, useSyncExternalStore } from 'react';
 import type { CodexSpeed } from '@canopy/execution-engine/lib/codex-speed';
 import {
   deriveCodexSpeedOptions,
+  supportsCodexPersistentEffort,
   describeCodexSpeedAvailability,
   isCodexSpeedCatalogRouteProfile,
   type CodexSpeedAvailability,
@@ -363,6 +364,7 @@ export function codexSpeedConnectionStates(
 }
 
 export interface CodexSpeedControl {
+  persistentAvailable: boolean;
   states: CodexSpeedChoiceStates;
   status: CodexSpeedCapabilities['status'];
   refreshing: boolean;
@@ -388,9 +390,11 @@ export interface CodexSpeedControl {
 export function useCodexSpeedControl({
   enabled,
   route,
+  chatRoute,
 }: {
   enabled: boolean;
   route: CodexSpeedRouteRequest;
+  chatRoute?: CodexSpeedRouteFacts | null;
 }): CodexSpeedControl {
   const {
     model = null,
@@ -434,22 +438,32 @@ export function useCodexSpeedControl({
       harnessRevision,
     ],
   );
-  const states = useMemo(() => {
+  const { states, persistentAvailable } = useMemo(() => {
     const facts = resolveCodexSpeedRouteFacts(input);
-    return codexSpeedChoiceStates({
-      route: facts,
-      status,
-      options: deriveCodexSpeedOptions({
-        catalog,
+    const now = Date.now();
+    return {
+      persistentAvailable:
+        chatRoute != null &&
+        facts.routeProfile === 'codex-native' &&
+        facts.modelSelection === 'explicit' &&
+        input.model === chatRoute.runtimeModel &&
+        supportsCodexPersistentEffort(catalog, chatRoute, now),
+      states: codexSpeedChoiceStates({
         route: facts,
-        now: Date.now(),
+        status,
+        options: deriveCodexSpeedOptions({
+          catalog,
+          route: facts,
+          now,
+        }),
       }),
-    });
-  }, [catalog, status, input]);
+    };
+  }, [catalog, status, input, chatRoute]);
 
   return useMemo<CodexSpeedControl>(
     () => ({
       states,
+      persistentAvailable,
       status,
       refreshing,
       canRefresh:
@@ -463,6 +477,6 @@ export function useCodexSpeedControl({
       blockedReason: (speed) => codexSpeedBlockedReason(speed, states, status),
       downgrade: (speed) => codexSpeedDowngrade(speed, states, status),
     }),
-    [states, status, refreshing, error, refresh],
+    [states, persistentAvailable, status, refreshing, error, refresh],
   );
 }

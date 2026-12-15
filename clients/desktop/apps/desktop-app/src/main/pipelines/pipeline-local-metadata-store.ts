@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { unionStoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import { isDeepStrictEqual } from 'node:util';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -7,6 +8,7 @@ import {
   createPipelineLocalMetadataStore,
   type PipelineLocalMetadataCodec,
   type PipelineLocalMetadataWriteOutcome,
+  type StoredPipelineWriteOptions,
 } from '@canopy/core-runtime/node/pipeline/store';
 import { writeFileAtomicallySync } from '@canopy/execution-engine/node/lib/atomic-file';
 import type {
@@ -15,10 +17,7 @@ import type {
 } from '@canopy/desktop-shared/lib/chat-automation-conversion';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { serializePipelinePreferenceLocator } from '@canopy/execution-engine/pipelines/plugin-collections';
-import {
-  withStoredPipelineDefinitionLock,
-  type StoredPipelineWriteOptions,
-} from '@canopy/execution-engine/pipelines/store';
+import { withStoredPipelineDefinitionLock } from '@canopy/execution-engine/pipelines/store';
 import {
   inspectStoredPipelineDocument,
   readStoredPipelineIndexStatus,
@@ -203,7 +202,16 @@ function normalizeEntry(value: unknown): PipelineLocalMetadata {
   if (isRecord(value.agentAuthor)) {
     const chat = normalizeChatAddress(value.agentAuthor.chat);
     const recordedAt = nonEmptyString(value.agentAuthor.recordedAt);
-    if (chat && recordedAt) entry.agentAuthor = { chat, recordedAt };
+    // CAN-10162: kept as stored; garbled reads as the floor marker.
+    const botModeOrigins = unionStoredBotModeOrigins(
+      value.agentAuthor.botModeOrigins,
+    );
+    if (chat && recordedAt)
+      entry.agentAuthor = {
+        chat,
+        recordedAt,
+        ...(botModeOrigins === undefined ? {} : { botModeOrigins }),
+      };
   }
   const provenance = normalizeWorkflowProvenanceLog(value.workflowProvenance);
   if (provenance !== undefined) entry.workflowProvenance = provenance;

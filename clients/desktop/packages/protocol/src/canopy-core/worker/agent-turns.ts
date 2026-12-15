@@ -4,7 +4,7 @@ import {
   AGENT_DELEGATION_INPUT_LIMITS,
   AGENT_DELEGATION_LINEAGE_DEPTH_LIMIT,
 } from '../../delegation/limits';
-import { THINKING_LEVELS } from '../../thinking';
+import { CHAT_THINKING_LEVELS, THINKING_LEVELS } from '../../thinking';
 import { CanopyQueryRequestMetadataSchema } from '../common';
 import {
   CanopyStreamCursorSchema,
@@ -181,7 +181,7 @@ export const WorkerAgentTurnLaunchSchema = z.strictObject({
   model: z.strictObject({
     /** The model the person chose; params' `model` is the one the turn runs. */
     selectedModelId: z.string().min(1).max(256).nullable(),
-    thinkingLevel: z.enum(THINKING_LEVELS).nullable(),
+    thinkingLevel: z.enum(CHAT_THINKING_LEVELS).nullable(),
     speed: z.enum(CODEX_SPEEDS).nullable(),
     contextWindow: z
       .union([z.enum(WORKER_AGENT_CONTEXT_WINDOW_PRESETS), positive])

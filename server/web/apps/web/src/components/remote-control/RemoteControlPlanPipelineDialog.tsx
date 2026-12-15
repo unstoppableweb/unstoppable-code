@@ -33,6 +33,7 @@ import {
  * projected onto every row.
  */
 import { LoadingSpinner } from '@canopy/ui-shared/primitives/LoadingSpinner';
+import { Tooltip } from '@canopy/ui-shared/primitives/Tooltip';
 import { useDeferredValue, useMemo, useRef, useState, type JSX } from 'react';
 import { DialogModal } from '@canopy/ui-shared';
 import {
@@ -568,9 +569,19 @@ export function RemoteControlPlanPipelineDialog({
                               {pipeline.name}
                             </span>
                             {pipeline.description && (
-                              <span className="mt-0.5 block truncate text-xs fg-secondary">
-                                {pipeline.description}
-                              </span>
+                              // Same as the desktop picker: the full
+                              // description, only while the line clips it.
+                              <Tooltip
+                                whenClipped
+                                label={pipeline.description}
+                                replayBlock
+                                className="mt-0.5 w-full"
+                                allowShrink
+                              >
+                                <span className="block min-w-0 truncate text-xs fg-secondary">
+                                  {pipeline.description}
+                                </span>
+                              </Tooltip>
                             )}
                           </>
                         }

@@ -18,6 +18,8 @@ const LEDGER_REASON_LABELS: Readonly<Record<string, string>> = {
   // Cloud memory sync consolidating a scope no device consolidated (CAN-5187).
   memory_consolidation: 'Memory consolidation',
   cloud_chat_usage: 'Cloud chat usage',
+  // A phrase spoken in a paid cloud voice (`core.voice.speech.synthesize`).
+  speech_synthesis: 'Voice',
   cloud_sandbox_usage: 'Cloud workspace compute',
   credit_top_up: 'Credit purchase',
   trial_grant: 'Trial credits',

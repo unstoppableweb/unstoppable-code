@@ -321,6 +321,9 @@ export function pumpWebCoreSubscriptions(input: {
       };
       const first = storedItem(row.firstItem);
       while (!signal.aborted) {
+        // Ended after the try, so a failed end write reaches pump's error log
+        // instead of the source-pause handling below.
+        let ending: Extract<WebCoreStreamFrame, { kind: 'end' }> | null = null;
         try {
           for await (const frame of source.frames({
             session: input.session,
@@ -338,7 +341,8 @@ export function pumpWebCoreSubscriptions(input: {
               // was sent; a push stream dropped first resumes and sends them.
               if (frame.outcome === 'completed') await untilBelow(1);
               if (signal.aborted) return;
-              return end(frame.outcome, frame.error);
+              ending = frame;
+              break;
             }
             if (frame.kind === 'claim') {
               // Room first, so what the source claims is current when sent.
@@ -354,6 +358,9 @@ export function pumpWebCoreSubscriptions(input: {
         } catch (error) {
           // A typed refusal ends the stream; anything else may be transient.
           if (signal.aborted) return;
+          // The source's own cleanup failed after its end frame arrived: that
+          // frame's outcome stands.
+          if (ending !== null) return end(ending.outcome, ending.error);
           if (error instanceof WebCoreError) return end('error', error.payload);
           log.warn('web core stream paused', {
             method: row.method,
@@ -361,6 +368,7 @@ export function pumpWebCoreSubscriptions(input: {
             error,
           });
         }
+        if (ending !== null) return end(ending.outcome, ending.error);
         // The source paused (its upstream closed or is unavailable): resume
         // after the last item sent, backing off while nothing arrives.
         await pause(delayMs, signal);

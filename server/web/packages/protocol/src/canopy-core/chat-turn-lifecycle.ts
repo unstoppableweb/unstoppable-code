@@ -129,39 +129,6 @@ export const SpawnedBySchema = z.strictObject({
   peerMessage: z.literal(true).optional(),
 });
 
-export const TurnBindingSchema = z.strictObject({
-  turnId: identifierSchema,
-  origin: TurnOriginSchema,
-  binding: z.enum(['pending', 'bound', 'unbound']),
-  submissionIds: z.array(identifierSchema),
-  userMessageIds: z.array(identifierSchema),
-  providerUserMessageUuids: z.array(identifierSchema),
-  providerOriginKind: z.string().optional(),
-  resultIndex: z.number().int().nonnegative().optional(),
-  spawnedBy: SpawnedBySchema.optional(),
-});
-
-export const ProducerBaseSchema = z.strictObject({
-  version: z.literal(1),
-  provider: z.enum([
-    'claude',
-    'codex',
-    'cursor',
-    'copilot',
-    'antigravity',
-    'opencode',
-  ]),
-  projectId: identifierSchema,
-  worktreeId: identifierSchema,
-  chatId: identifierSchema,
-  processEpoch: identifierSchema.optional(),
-  sequence: z.number().int().positive(),
-  eventId: identifierSchema,
-  observedAtMs: timestampSchema,
-  providerSessionId: identifierSchema.optional(),
-  sourceFrameUuid: identifierSchema.optional(),
-});
-
 export const TurnStartedSchema = z.strictObject({
   version: z.literal(1),
   provider: z.enum([

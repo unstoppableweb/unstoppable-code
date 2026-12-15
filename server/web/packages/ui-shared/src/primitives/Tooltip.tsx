@@ -3,6 +3,7 @@
 import {
   Children,
   cloneElement,
+  Fragment,
   isValidElement,
   useCallback,
   useEffect,
@@ -26,6 +27,7 @@ import {
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { Button, buttonClassName } from './Button';
 import { Kbd } from './Kbd';
+import { OverlayScrollArea } from './OverlayScrollArea';
 import { useTooltipEscape } from './tooltip-escape';
 import { useTooltipHandoff } from './tooltip-handoff';
 
@@ -78,6 +80,50 @@ export type TooltipLink = TooltipHrefLink | TooltipActionLink;
  */
 export type TooltipPlacement = 'top' | 'left' | 'right';
 
+/** Elements checked for clipping before a `whenClipped` tip opens. */
+const CLIPPED_TEXT_SCAN_LIMIT = 64;
+
+/**
+ * Whether the trigger or anything in it hides overflowing content: its
+ * content is larger than its box and its overflow is not visible. With a
+ * selector, only the matching elements inside the trigger count.
+ */
+function isTriggerTextClipped(
+  trigger: HTMLElement | null,
+  selector: string | undefined,
+): boolean {
+  if (!trigger) return false;
+  const elements = (
+    selector === undefined
+      ? [trigger, ...Array.from(trigger.querySelectorAll('*'))]
+      : Array.from(trigger.querySelectorAll(selector))
+  ).slice(0, CLIPPED_TEXT_SCAN_LIMIT);
+  // Every Element has these sizes, so no constructor check: one would reject
+  // nodes adopted into a popped-out panel's window, which keep their
+  // opener's prototypes.
+  // Any overflow counts: the browser draws an ellipsis for a single pixel.
+  // Both sizes are rounded the same way, so a fit doesn't read as overflow.
+  // Only an axis whose overflow is hidden clips.
+  return elements.some((element) => {
+    const overflowsX = element.scrollWidth > element.clientWidth;
+    const overflowsY = element.scrollHeight > element.clientHeight;
+    if (!overflowsX && !overflowsY) return false;
+    const view = element.ownerDocument.defaultView ?? window;
+    const style = view.getComputedStyle(element);
+    return (
+      (overflowsX && style.overflowX !== 'visible') ||
+      (overflowsY && style.overflowY !== 'visible')
+    );
+  });
+}
+
+/** One more action and its keys, as a row under the tooltip's label. */
+export interface TooltipShortcutRow {
+  readonly label: string;
+  /** A display string such as `⌘↵`; pass `formatShortcut(id)`. */
+  readonly shortcut: string;
+}
+
 export interface TooltipProps {
   /** Tooltip content; the medium-weight title when `description` is set. */
   label: ReactNode;
@@ -98,6 +144,12 @@ export interface TooltipProps {
    * match the platform. Sized to the tooltip's own line.
    */
   shortcut?: string;
+  /**
+   * More actions the control's keys perform, one row each under the
+   * label's row, with their caps in the same column as `shortcut`'s.
+   * Only drawn with `shortcut`.
+   */
+  moreShortcuts?: readonly TooltipShortcutRow[];
   /**
    * How soon a hover opens the tooltip. `'long'` waits half a second, for
    * controls that already show their value (the composer's selectors), so
@@ -157,6 +209,16 @@ export interface TooltipProps {
   showOnTouch?: boolean;
   /** Open when the trigger itself is activated, including a tap or key press. */
   showOnPress?: boolean;
+  /**
+   * Open only while text inside the trigger is cut off (`truncate`,
+   * `truncate-fade`, `line-clamp-*`), for a tip that restores the full value
+   * of a clipped label. When the whole label fits, the tip would only repeat
+   * it, so it stays closed, and an open tip closes once the text fits. A
+   * selector limits the check to the matching elements inside the trigger,
+   * for a tip that restores one part of it (a row's description, not its
+   * title).
+   */
+  whenClipped?: boolean | string;
   /** The trigger element. */
   children: ReactNode;
 }
@@ -237,6 +299,7 @@ export function Tooltip({
   description,
   link,
   shortcut,
+  moreShortcuts,
   delay = 'none',
   placement = 'top',
   tone = 'default',
@@ -250,6 +313,7 @@ export function Tooltip({
   replayBlock = false,
   showOnTouch = false,
   showOnPress = false,
+  whenClipped = false,
   children,
 }: TooltipProps): JSX.Element {
   const defaultContent = contentClassName === undefined;
@@ -258,6 +322,9 @@ export function Tooltip({
   const tooltipId = useId();
   const wrapperRef = useRef<HTMLSpanElement | null>(null);
   const tooltipRef = useRef<HTMLSpanElement | null>(null);
+  // The scroll region inside the surface: it carries the height cap, the
+  // inset and the arrow and page keys.
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   // Escape closed the tip: it stays closed until the pointer leaves or focus
@@ -280,11 +347,15 @@ export function Tooltip({
     top: number;
     left: number;
   } | null>(null);
+  // A scrolling (unclamped) tip above or below its trigger is capped to the
+  // larger of those two spaces, so it never has to cover the trigger.
+  const [scrollMaxHeight, setScrollMaxHeight] = useState<number | null>(null);
 
   const updatePosition = useCallback((): void => {
     const wrapper = wrapperRef.current;
     const tooltip = tooltipRef.current;
-    if (!wrapper || !tooltip) {
+    const viewport = viewportRef.current;
+    if (!wrapper || !tooltip || !viewport) {
       return;
     }
 
@@ -292,7 +363,7 @@ export function Tooltip({
     const view = wrapper.ownerDocument.defaultView ?? window;
     const tooltipWidth = tooltip.offsetWidth;
     const tooltipHeight = tooltip.offsetHeight;
-    setScrollable(!clamp && tooltip.scrollHeight > tooltip.clientHeight);
+    setScrollable(!clamp && viewport.scrollHeight > viewport.clientHeight);
     const maxTop = Math.max(
       VIEWPORT_PADDING,
       view.innerHeight - tooltipHeight - VIEWPORT_PADDING,
@@ -326,10 +397,29 @@ export function Tooltip({
     } else {
       const preferredTop = rect.top - TOOLTIP_GAP - tooltipHeight;
       const fallbackTop = rect.bottom + TOOLTIP_GAP;
-      top =
-        preferredTop >= VIEWPORT_PADDING
-          ? preferredTop
-          : Math.min(fallbackTop, maxTop);
+      const spaceAbove = rect.top - TOOLTIP_GAP - VIEWPORT_PADDING;
+      const spaceBelow =
+        view.innerHeight - rect.bottom - TOOLTIP_GAP - VIEWPORT_PADDING;
+      if (!clamp) {
+        // Depends only on the trigger and viewport, so it settles in one pass.
+        const cap = Math.max(
+          0,
+          Math.min(view.innerHeight * 0.6, Math.max(spaceAbove, spaceBelow)),
+        );
+        setScrollMaxHeight((previous) => (previous === cap ? previous : cap));
+      }
+      if (preferredTop >= VIEWPORT_PADDING) {
+        top = preferredTop;
+      } else if (clamp || tooltipHeight <= spaceBelow) {
+        top = Math.min(fallbackTop, maxTop);
+      } else {
+        // Too tall for either side until the cap applies: take the roomier
+        // side, never the trigger itself.
+        top =
+          spaceAbove > spaceBelow
+            ? Math.max(VIEWPORT_PADDING, preferredTop)
+            : fallbackTop;
+      }
       const centeredLeft = rect.left + rect.width / 2 - tooltipWidth / 2;
       left = Math.min(Math.max(VIEWPORT_PADDING, centeredLeft), maxLeft);
     }
@@ -361,6 +451,15 @@ export function Tooltip({
       hideTimerRef.current = null;
     }
   }, []);
+
+  const clipSelector =
+    typeof whenClipped === 'string' && whenClipped !== ''
+      ? whenClipped
+      : undefined;
+  const isClipped = useCallback(
+    (): boolean => isTriggerTextClipped(wrapperRef.current, clipSelector),
+    [clipSelector],
+  );
 
   const hideTooltip = useCallback((): void => {
     clearOpenTimer();
@@ -401,6 +500,7 @@ export function Tooltip({
       handoff.setLeaving(false);
       if (openTimerRef.current !== null) return;
       const mount = (): void => {
+        if (whenClipped !== false && !isClipped()) return;
         setPortalBody(wrapperRef.current?.ownerDocument.body ?? null);
         setTooltipMounted(true);
       };
@@ -415,7 +515,7 @@ export function Tooltip({
         mount();
       }, delayMs);
     },
-    [clearHideTimer, handoff, suppressed],
+    [clearHideTimer, handoff, isClipped, suppressed, whenClipped],
   );
 
   const showTooltip = useCallback(
@@ -492,9 +592,9 @@ export function Tooltip({
   );
 
   function handleScrollKey(event: KeyboardEvent<HTMLSpanElement>): void {
-    const surface = tooltipRef.current;
+    const viewport = viewportRef.current;
     if (
-      !surface ||
+      !viewport ||
       event.defaultPrevented ||
       event.altKey ||
       event.ctrlKey ||
@@ -504,20 +604,25 @@ export function Tooltip({
     const offsets: Readonly<Record<string, number>> = {
       ArrowDown: 24,
       ArrowUp: -24,
-      PageDown: surface.clientHeight,
-      PageUp: -surface.clientHeight,
+      PageDown: viewport.clientHeight,
+      PageUp: -viewport.clientHeight,
     };
     const offset = offsets[event.key];
     if (typeof offset !== 'number') return;
     event.preventDefault();
     event.stopPropagation();
-    surface.scrollTop += offset;
+    viewport.scrollTop += offset;
   }
 
-  // `label`/`link` are deliberate dependencies: a mounted tooltip can swap
-  // content in place (e.g. a toggle button whose action label flips on click
-  // while the pointer stays put), which changes the tooltip's size and
-  // invalidates the centered position.
+  // `label`/`link`/shortcuts are deliberate dependencies: a mounted tooltip
+  // can swap content in place (e.g. a toggle button whose action label flips
+  // on click while the pointer stays put, or a send that gains a second key
+  // row), which changes the tooltip's size and invalidates the centered
+  // position. The rows are compared by value: callers build them inline.
+  const moreShortcutsKey =
+    moreShortcuts
+      ?.map((row) => `${row.label}\u0000${row.shortcut}`)
+      .join('\u0001') ?? '';
   useLayoutEffect((): void => {
     if (!tooltipMounted) {
       setPosition(null);
@@ -525,7 +630,17 @@ export function Tooltip({
     }
 
     updatePosition();
-  }, [tooltipMounted, updatePosition, label, description, link, clamp]);
+  }, [
+    tooltipMounted,
+    updatePosition,
+    label,
+    description,
+    link,
+    shortcut,
+    moreShortcutsKey,
+    clamp,
+    scrollMaxHeight,
+  ]);
 
   // Inline reposition effect (mirrors the desktop
   // `useWindowPositionInvalidation` hook and ui-shared's existing
@@ -566,6 +681,35 @@ export function Tooltip({
       }
     };
   }, [tooltipMounted, updatePosition]);
+
+  // A clipped label can come to fit while its tip is open (the window
+  // widens, the text changes); the tip would then repeat it, so it closes.
+  useEffect((): (() => void) | void => {
+    const wrapper = wrapperRef.current;
+    if (!tooltipMounted || whenClipped === false || !wrapper) return;
+    const view = wrapper.ownerDocument.defaultView ?? window;
+    const recheck = (): void => {
+      if (!isClipped()) hideTooltip();
+    };
+    const resize =
+      typeof view.ResizeObserver === 'function'
+        ? new view.ResizeObserver(recheck)
+        : null;
+    resize?.observe(wrapper);
+    const mutation =
+      typeof view.MutationObserver === 'function'
+        ? new view.MutationObserver(recheck)
+        : null;
+    mutation?.observe(wrapper, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+    return (): void => {
+      resize?.disconnect();
+      mutation?.disconnect();
+    };
+  }, [hideTooltip, isClipped, tooltipMounted, whenClipped]);
 
   useEffect((): (() => void) => {
     return (): void => {
@@ -668,16 +812,7 @@ export function Tooltip({
             // row or button that hosts the trigger.
             onClick={interactive ? stopPropagation : undefined}
             onContextMenu={interactive ? stopPropagation : undefined}
-            // With a shortcut the key cap sits in the corner: its top, bottom
-            // and right insets are all the 4px vertical padding. A title and
-            // description pair takes the roomier 10px by 6px inset.
-            className={`fixed z-tooltip flex flex-col gap-1 ${contentClassName ?? 'w-max whitespace-normal wrap-anywhere'} rounded-md text-xs font-normal shadow-tooltip ${
-              shortcut
-                ? 'py-1 pl-2 pr-1'
-                : described
-                  ? 'px-2.5 py-1.5'
-                  : 'px-2 py-1'
-            } ${
+            className={`fixed z-tooltip ${contentClassName ?? 'w-max whitespace-normal wrap-anywhere'} rounded-md text-xs font-normal shadow-tooltip ${
               tone === 'inverse'
                 ? 'bg-tooltip-inverse fg-tooltip-inverse'
                 : 'bg-quaternary fg-primary'
@@ -685,13 +820,8 @@ export function Tooltip({
               replayBlock ? ` ${REPLAY_BLOCK_CLASS}` : ''
             }`}
             style={{
-              ...(!clamp
-                ? {
-                    maxHeight: '60vh',
-                    overflowY: 'auto',
-                    overscrollBehaviorY: 'contain',
-                  }
-                : {}),
+              // Scrolled text stays inside the rounded corners.
+              ...(!clamp ? { overflow: 'hidden' } : {}),
               ...(defaultContent
                 ? {
                     maxWidth: `min(${described ? '14rem' : '22rem'}, calc(100vw - ${2 * VIEWPORT_PADDING}px))`,
@@ -702,52 +832,99 @@ export function Tooltip({
                 : { visibility: 'hidden', top: 0, left: 0 }),
             }}
           >
-            {shortcut ? (
-              <span className="inline-flex items-center gap-2">
-                <span className={labelClassName}>{label}</span>
-                {/* One cap per key, nested in the tooltip: its 4px inset
+            {/* The inset sits in the scroller, so it scrolls with the text
+                and the thumb rides the surface edge. With a shortcut the key
+                cap sits in the corner: its top, bottom and right insets are
+                all the 4px vertical padding. A title and description pair
+                takes the roomier 10px by 6px inset. */}
+            <OverlayScrollArea
+              viewportRef={viewportRef}
+              viewportClassName={`overscroll-y-contain ${
+                shortcut
+                  ? 'py-1 pl-2 pr-1'
+                  : described
+                    ? 'px-2.5 py-1.5'
+                    : 'px-2 py-1'
+              }`}
+              viewportProps={
+                clamp
+                  ? {}
+                  : {
+                      style: {
+                        maxHeight:
+                          scrollMaxHeight === null || placement !== 'top'
+                            ? '60vh'
+                            : scrollMaxHeight,
+                      },
+                    }
+              }
+              contentClassName="flex flex-col gap-1"
+              // Clear of the surface's 8px corners.
+              thumbEndInset={8}
+            >
+              {shortcut && moreShortcuts && moreShortcuts.length > 0 ? (
+                // Several actions: labels in one column, caps in the next, so
+                // every cap keeps the corner inset of a single shortcut.
+                <span className="grid grid-cols-[1fr_auto] items-center gap-x-2 gap-y-1">
+                  {[{ label, shortcut }, ...moreShortcuts].map((row) => (
+                    <Fragment key={row.shortcut}>
+                      <span className={labelClassName}>{row.label}</span>
+                      <Kbd
+                        shortcut={row.shortcut}
+                        nest="tooltip"
+                        className="justify-self-end"
+                        data-testid="tooltip-shortcut"
+                      />
+                    </Fragment>
+                  ))}
+                </span>
+              ) : shortcut ? (
+                <span className="inline-flex items-center gap-2">
+                  <span className={labelClassName}>{label}</span>
+                  {/* One cap per key, nested in the tooltip: its 4px inset
                     from the top, bottom and end matches the vertical
                     padding, and its corner is the tooltip's less that. */}
-                <Kbd
-                  shortcut={shortcut}
-                  nest="tooltip"
-                  data-testid="tooltip-shortcut"
-                />
-              </span>
-            ) : described ? (
-              <span className="flex flex-col items-center text-center">
-                <span className="text-2xs font-medium leading-tight">
-                  {label}
+                  <Kbd
+                    shortcut={shortcut}
+                    nest="tooltip"
+                    data-testid="tooltip-shortcut"
+                  />
                 </span>
-                <span className="mt-0.5 text-3xs leading-snug fg-secondary">
-                  {description}
+              ) : described ? (
+                <span className="flex flex-col items-center text-center">
+                  <span className="text-2xs font-medium leading-tight">
+                    {label}
+                  </span>
+                  <span className="mt-0.5 text-3xs leading-snug fg-secondary">
+                    {description}
+                  </span>
                 </span>
-              </span>
-            ) : (
-              <span className={labelClassName}>{label}</span>
-            )}
-            {link &&
-              ('href' in link ? (
-                <a
-                  href={link.href}
-                  {...(link.external === false
-                    ? {}
-                    : { target: '_blank', rel: 'noopener noreferrer' })}
-                  data-testid={link.testId}
-                  className={buttonClassName({ variant: 'link' })}
-                >
-                  {link.text ?? 'Learn more'}
-                </a>
               ) : (
-                <Button
-                  variant="link"
-                  onClick={link.onClick}
-                  data-testid={link.testId}
-                  className="self-start"
-                >
-                  {link.text}
-                </Button>
-              ))}
+                <span className={labelClassName}>{label}</span>
+              )}
+              {link &&
+                ('href' in link ? (
+                  <a
+                    href={link.href}
+                    {...(link.external === false
+                      ? {}
+                      : { target: '_blank', rel: 'noopener noreferrer' })}
+                    data-testid={link.testId}
+                    className={buttonClassName({ variant: 'link' })}
+                  >
+                    {link.text ?? 'Learn more'}
+                  </a>
+                ) : (
+                  <Button
+                    variant="link"
+                    onClick={link.onClick}
+                    data-testid={link.testId}
+                    className="self-start"
+                  >
+                    {link.text}
+                  </Button>
+                ))}
+            </OverlayScrollArea>
           </span>,
           portalBody,
         )}

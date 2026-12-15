@@ -37,13 +37,27 @@ export function signDeviceRelayToken(
 ): string {
   claims = DeviceRelayTokenClaimsSchema.parse(claims);
   // Fixed key order, matching the web app's minting side.
-  const canonicalClaims: DeviceRelayTokenClaims = {
-    v: claims.v,
-    userId: claims.userId,
-    deviceId: claims.deviceId,
-    expiresAt: claims.expiresAt,
-    ...(claims.kind === undefined ? {} : { kind: claims.kind }),
-  };
+  const canonicalClaims: DeviceRelayTokenClaims =
+    claims.v === 2
+      ? {
+          v: claims.v,
+          userId: claims.userId,
+          deviceId: claims.deviceId,
+          expiresAt: claims.expiresAt,
+          kind: claims.kind,
+          liveShare: {
+            grantId: claims.liveShare.grantId,
+            hostUserId: claims.liveShare.hostUserId,
+            hostDeviceId: claims.liveShare.hostDeviceId,
+          },
+        }
+      : {
+          v: claims.v,
+          userId: claims.userId,
+          deviceId: claims.deviceId,
+          expiresAt: claims.expiresAt,
+          ...(claims.kind === undefined ? {} : { kind: claims.kind }),
+        };
   const payloadSegment = Buffer.from(
     JSON.stringify(canonicalClaims),
     'utf8',

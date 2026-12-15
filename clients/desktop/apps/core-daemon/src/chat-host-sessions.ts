@@ -35,7 +35,7 @@ import {
 } from './chat-host-reads';
 import {
   createDaemonChatResetHandler,
-  type DaemonChatResetCheckouts,
+  type DaemonChatResetCheckoutsSeam,
 } from './chat-host-reset';
 
 /**
@@ -129,8 +129,8 @@ export interface DaemonChatSessionModuleOptions {
   readonly transientRetry?: DaemonChatTransientRetries;
   /** The chat repository a reset reads and commits through. */
   readonly getRepository?: () => ChatStateV2Repository | undefined;
-  /** The worktree checkouts a reset restores; none composes in this build. */
-  readonly resetCheckouts?: DaemonChatResetCheckouts;
+  /** The worktree checkouts a reset restores (CAN-9909 D5c-R). */
+  readonly resetCheckouts?: DaemonChatResetCheckoutsSeam;
   readonly now?: () => number;
   readonly onError?: (error: unknown, context: string) => void;
   /**

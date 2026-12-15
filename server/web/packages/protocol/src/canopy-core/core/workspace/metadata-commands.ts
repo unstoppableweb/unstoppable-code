@@ -145,6 +145,40 @@ export type CoreWorkspaceReorderParams = z.output<
   typeof CoreWorkspaceReorderParamsSchema
 >;
 
+/**
+ * Schema revision 2 (CAN-9912): the sidebar save's whole order. The named
+ * workspaces take each other's slots in the order given; a workspace not named,
+ * or not in the index, keeps its place. Sent only to a core that advertises
+ * the revision; the web core serves only the move.
+ */
+export const CORE_WORKSPACE_REORDER_ORDER_REVISION = 2;
+
+export const CoreWorkspaceReorderOrderParamsSchema = z.strictObject({
+  /** The workspaces in their new relative order. */
+  workspaceOrder: z.array(slug).min(1).max(CORE_WORKSPACE_REORDER_MAX_VISIBLE),
+  /** The workspaces collection revision (`workspaces`). */
+  expectedRevision: revision.optional(),
+});
+export type CoreWorkspaceReorderOrderParams = z.output<
+  typeof CoreWorkspaceReorderOrderParamsSchema
+>;
+
+/** A move (revision 1), or a whole order (revision 2). */
+export const CoreWorkspaceReorderRequestSchema = z.union([
+  CoreWorkspaceReorderParamsSchema,
+  CoreWorkspaceReorderOrderParamsSchema,
+]);
+export type CoreWorkspaceReorderRequest = z.output<
+  typeof CoreWorkspaceReorderRequestSchema
+>;
+
+/** The revisions a host serving these commands advertises on its manifest. */
+export const CORE_WORKSPACE_METADATA_SCHEMA_REVISIONS: Readonly<
+  Record<string, number>
+> = {
+  'core.workspace.reorder': CORE_WORKSPACE_REORDER_ORDER_REVISION,
+};
+
 /** A17(a): the move is acknowledged; read the order with `core.workspace.list`. */
 export const CoreWorkspaceReorderResultSchema = z.strictObject({
   acknowledged: z.literal(true),
@@ -455,7 +489,7 @@ export const CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS =
       placement: 'core-only',
       idempotency: 'keyed',
       requiredGrants: [CORE_WORKSPACE_METADATA_GRANTS.write],
-      params: CoreWorkspaceReorderParamsSchema,
+      params: CoreWorkspaceReorderRequestSchema,
       result: CoreWorkspaceReorderResultSchema,
       error: metadataError(codes['core.workspace.reorder']),
     }),

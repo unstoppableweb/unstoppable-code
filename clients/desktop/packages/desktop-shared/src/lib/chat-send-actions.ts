@@ -278,6 +278,11 @@ export type AgentSendRefusalCode =
  * pre-bound to the input ID the send will use. Never a public schema.
  */
 export type InlineChatWatcherReservationInput = TrustedChatWatcherRecipient & {
+  /**
+   * The arming runtime's declaration (CAN-10162 C4): rows carry a Bot mode
+   * stamp only for a declared chat turn or a Bot's chat. Never stored.
+   */
+  chatTurn: boolean;
   createdByToolUseId?: string;
   /** The resolved send target; entries become completion watches on it. */
   target: CanonicalChatAddress;

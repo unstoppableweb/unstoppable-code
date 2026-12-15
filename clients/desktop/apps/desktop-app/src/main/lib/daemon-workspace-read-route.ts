@@ -10,6 +10,7 @@ import type {
   CanopyQueryResult,
   CoreWorkspaceDriftSummaryGetParams,
   CoreWorkspaceDriftSummaryGetResult,
+  CoworkFolderStatus,
 } from '@canopy/protocol/canopy-core';
 import {
   daemonUnreachableReason,
@@ -381,4 +382,25 @@ export async function readWorkspaceDriftSummaryInDaemon(
     if (next) next();
     else driftReads -= 1;
   }
+}
+
+/**
+ * A Cowork project's folder status (CAN-9912 L6), served by the daemon only
+ * (Mike 12:14Z): no in-process read on any host. A daemon outage, or a daemon
+ * that does not serve it (no W5 events), refuses as `unavailable` (retry
+ * `same_request`); any other refusal, `not_found` included, is the answer.
+ */
+export function readCoworkFolderCheckInDaemon(
+  params: { readonly workspaceId: string },
+  caller: CanopyCallerDescriptor | undefined,
+): Promise<CoworkFolderStatus> {
+  return onDaemon(caller, (session) => {
+    if (
+      !session.manifest.has('operations', 'core.workspace.cowork.folder.check')
+    )
+      throw daemonWorktreeReadUnavailable();
+    return session.query('core.workspace.cowork.folder.check', {
+      workspaceId: params.workspaceId,
+    });
+  });
 }

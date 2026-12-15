@@ -38,7 +38,7 @@ function text(value: unknown): string | null {
  * The desktop's `normalizeWorkspaceType`: a manifest without a known type is
  * a single-repo workspace when it records `repoPath`, else multi-repo.
  */
-function workspaceType(
+export function recordedWorkspaceType(
   document: Record<string, unknown>,
 ): 'single-repo' | 'multi-repo' | 'cowork' {
   const { type } = document;
@@ -52,7 +52,7 @@ function recordedLocation(
   document: Record<string, unknown>,
   repoId: string | undefined,
 ): string | null {
-  const type = workspaceType(document);
+  const type = recordedWorkspaceType(document);
   const own = repoId === undefined || repoId === WORKSPACE_ROOT_REPO_ID;
   if (own)
     return type === 'single-repo'
@@ -115,7 +115,8 @@ export function createDaemonPullRequestHost(
 function recordedLocations(document: Record<string, unknown>): string[] {
   const own = recordedLocation(document, undefined);
   const members: unknown[] =
-    workspaceType(document) === 'multi-repo' && Array.isArray(document.repos)
+    recordedWorkspaceType(document) === 'multi-repo' &&
+    Array.isArray(document.repos)
       ? document.repos
       : [];
   return [

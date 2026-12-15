@@ -57,6 +57,16 @@ export function openCodeNativeOperations(
     }));
   }
   if (name === 'read' || name === 'write' || name === 'edit') {
+    // A change naming two different targets is refused, so policy never
+    // judges a path other than the one OpenCode writes. A read keeps
+    // prompting on it (`openCodeRawPaths`).
+    if (
+      name !== 'read' &&
+      input.path !== undefined &&
+      input.filePath !== undefined &&
+      input.path !== input.filePath
+    )
+      return undefined;
     const target = input.path ?? input.filePath;
     if (!nativePath(target)) return undefined;
     const file_path = resolve(cwd, target);

@@ -359,7 +359,7 @@ function defaultModelPatch(
 function defaultThinkingPatch(
   stored: PreferencesData,
   shown: { readonly provider: DefaultProvider; readonly model: string },
-  thinkingLevel: ThinkingLevel,
+  thinkingLevel: ProviderModelSelection['thinkingLevel'],
 ): Partial<PreferencesData> | null {
   const current = defaultSelection(stored);
   if (
@@ -963,7 +963,7 @@ export function ChatTab(): JSX.Element {
                       supportedLevels={thinkingLevels}
                       includeLow={exposeSolLow || antigravityDefault}
                       onChange={(next: ThinkingLevel | undefined): void => {
-                        if (next === undefined) return;
+                        if (next === undefined || next === 'persistent') return;
                         const shown = { provider, model: selection.model };
                         save((stored) =>
                           defaultThinkingPatch(stored, shown, next),
@@ -1103,7 +1103,8 @@ export function ChatTab(): JSX.Element {
                         supportedLevels={botThinkingLevels}
                         includeLow={botExposesSolLow}
                         onChange={(next: ThinkingLevel | undefined): void => {
-                          if (next === undefined) return;
+                          if (next === undefined || next === 'persistent')
+                            return;
                           const configuredModel =
                             defaultBotRow?.configuredModel ??
                             botSelection.model;

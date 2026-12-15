@@ -47,9 +47,14 @@ export class CopilotToolAuthorization {
           !event.data.mcpToolName &&
           !event.data.mcpServerName &&
           !event.data.mcpConfigServerName &&
+          // A fetch may send a message (a Slack URL), so it always needs
+          // the hook's decision (CAN-10173 R12).
           ((operations !== undefined &&
             operations.length > 0 &&
-            operations.every((operation) => !operation.mutates)) ||
+            operations.every(
+              (operation) =>
+                !operation.mutates && operation.tool !== 'WebFetch',
+            )) ||
             (/^(read|list)_/.test(toolName) &&
               isCopilotShellControl(toolName, args))),
         observed: false,

@@ -3,7 +3,7 @@
 // admitted cloud run through its state machine (`cloud-run-supervision.ts`).
 //
 // A worker claims due supervisions with `FOR UPDATE SKIP LOCKED` leases, as
-// the digest, memory and routing backtest workers claim their rows
+// the digest and memory workers claim their rows
 // (`cloud-run-supervision-store.ts`). For each claimed run it observes the
 // run, its sandbox, its process and its runner, decides one action, runs it
 // through a port, applies the outcome and saves the record under its claim,

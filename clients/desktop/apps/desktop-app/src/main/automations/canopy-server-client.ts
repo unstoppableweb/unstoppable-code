@@ -1,3 +1,4 @@
+import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED as daemonSharing } from '@canopy/core-runtime/node/cloud-account/activation';
 import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
 import { assertResourceShareDestination } from '../lib/resource-share-context';
 import { assertShareScopeTarget } from '../lib/share-scope-target';
@@ -72,6 +73,34 @@ const listLanes = createResourceLaneInventory<SharedAutomationSummary>();
 export async function listSharedAutomations(
   request: ListSharedAutomationsIpcRequest,
 ): Promise<ListSharedAutomationsResponse> {
+  if (daemonSharing) {
+    // CAN-9910: core-daemon sends each page; main keeps each lane's page
+    // and ETag, so the daemon only revalidates.
+    const { sharedAutomationDaemon } = await import('./daemon-shared-route');
+    const filters = {
+      limit: request.limit,
+      cursor: request.cursor || undefined,
+      q: request.query || undefined,
+      createdBy: request.createdBy,
+    };
+    if (!resourceContextEnabled()) return sharedAutomationDaemon.list(filters);
+    const result = await listLanes(request, (lane, cursor, etag) =>
+      sharedAutomationDaemon.listConditional(
+        {
+          ...filters,
+          cursor,
+          shareScope: lane.kind === 'personal' ? 'private' : 'organization',
+          organizationId:
+            lane.kind === 'organization' ? lane.organizationId : undefined,
+        },
+        etag,
+      ),
+    );
+    return {
+      automations: result.data,
+      ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
+    };
+  }
   if (resourceContextEnabled()) {
     const result = await listLanes(request, async (lane, cursor, etag) => {
       const query = new URLSearchParams();
@@ -117,6 +146,19 @@ export async function listSharedAutomations(
   );
 }
 
+async function readSharedAutomation(
+  automationId: string,
+  snapshot?: string,
+): Promise<SharedAutomationDetail> {
+  if (daemonSharing)
+    return (
+      await import('./daemon-shared-route')
+    ).sharedAutomationDaemon.getDetail(automationId, snapshot);
+  return requestCanopyCloudJson<SharedAutomationDetail>(
+    `${API_PREFIX}/automations/${encodeURIComponent(automationId)}`,
+  );
+}
+
 /**
  * Fetch a shared automation and authorize its owner. A trusted caller
  * context (an agent's project owner) replaces the selected sidebar context.
@@ -130,9 +172,7 @@ export async function getSharedAutomation(
     const account = resourceContextEnabled()
       ? await resourceAccountSnapshot()
       : undefined;
-    const detail = await requestCanopyCloudJson<SharedAutomationDetail>(
-      `${API_PREFIX}/automations/${encodeURIComponent(automationId)}`,
-    );
+    const detail = await readSharedAutomation(automationId);
     await assertResourceContextForContext(
       { owner: detail.owner },
       callerContext,
@@ -143,9 +183,7 @@ export async function getSharedAutomation(
   const snapshot = resourceContextEnabled()
     ? await resourceContextSnapshot()
     : undefined;
-  const detail = await requestCanopyCloudJson<SharedAutomationDetail>(
-    `${API_PREFIX}/automations/${encodeURIComponent(automationId)}`,
-  );
+  const detail = await readSharedAutomation(automationId, snapshot);
   await assertResourceContext({ owner: detail.owner });
   if (snapshot !== undefined) await assertResourceContextSnapshot(snapshot);
   return detail;
@@ -227,10 +265,19 @@ async function pipelinePluginPinsField(
   }
 }
 
+// Pin the foreground policy checks to the account and selection that will
+// authorize the write, including the time spent looking up reviewed pins.
+async function shareWriteSnapshot(): Promise<string | undefined> {
+  return daemonSharing && resourceContextEnabled()
+    ? resourceContextSnapshot()
+    : undefined;
+}
+
 export async function createSharedAutomation(
   request: Omit<CreateSharedAutomationIpcRequest, 'activityId'>,
 ): Promise<SharedAutomationDetail> {
-  assertShareScopeTarget(request, 'an automation');
+  assertShareScopeTarget(request, 'a workflow');
+  const snapshot = await shareWriteSnapshot();
   await validateAutomationAgent(request.automation);
   if (resourceContextEnabled()) {
     const destination = await assertResourceShareDestination(request);
@@ -247,36 +294,44 @@ export async function createSharedAutomation(
       }
     }
   }
+  const automation = await withReviewedAutomationPins(request.automation);
+  const fields = {
+    ...(await pipelinePluginPinsField(
+      request.automation,
+      request.packagedWorkflowYaml,
+    )),
+    ...(request.shareScope ? { shareScope: request.shareScope } : {}),
+    ...(request.shareScope === 'team' && request.teamId
+      ? { teamId: request.teamId }
+      : {}),
+    ...(request.shareScope === 'organization' && request.organizationId
+      ? { organizationId: request.organizationId }
+      : {}),
+    ...(request.savedFrom ? { savedFrom: request.savedFrom } : {}),
+    ...(request.committedPackageUploadId
+      ? { committedPackageUploadId: request.committedPackageUploadId }
+      : {}),
+  };
+  if (daemonSharing)
+    return (
+      await import('./daemon-shared-route')
+    ).sharedAutomationDaemon.create(
+      {
+        automationJson: JSON.stringify(automation),
+        ...fields,
+      },
+      snapshot,
+    );
   return requestCanopyCloudJson<SharedAutomationDetail>(
     `${API_PREFIX}/automations`,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        automation: await withReviewedAutomationPins(request.automation),
-        ...(await pipelinePluginPinsField(
-          request.automation,
-          request.packagedWorkflowYaml,
-        )),
-        ...(request.shareScope ? { shareScope: request.shareScope } : {}),
-        ...(request.shareScope === 'team' && request.teamId
-          ? { teamId: request.teamId }
-          : {}),
-        ...(request.shareScope === 'organization' && request.organizationId
-          ? { organizationId: request.organizationId }
-          : {}),
-        ...(request.savedFrom ? { savedFrom: request.savedFrom } : {}),
-        ...(request.committedPackageUploadId
-          ? { committedPackageUploadId: request.committedPackageUploadId }
-          : {}),
-      }),
-    },
+    { method: 'POST', body: JSON.stringify({ automation, ...fields }) },
   );
 }
 
 export async function updateSharedAutomation(
   request: Omit<UpdateSharedAutomationIpcRequest, 'activityId'>,
 ): Promise<SharedAutomationDetail> {
-  assertShareScopeTarget(request, 'an automation');
+  assertShareScopeTarget(request, 'a workflow');
   const keepsPublishedContent = request.keepsPublishedContent === true;
   const { expectedContentHash } = request;
   if (
@@ -285,10 +340,11 @@ export async function updateSharedAutomation(
   ) {
     throw new ShareOperationError(
       'unavailable',
-      'Reload the shared automation before changing its audience.',
+      'Reload the shared workflow before changing its audience.',
       'access',
     );
   }
+  const snapshot = await shareWriteSnapshot();
   if (!keepsPublishedContent) await validateAutomationAgent(request.automation);
 
   const contextEnabled = resourceContextEnabled();
@@ -303,14 +359,14 @@ export async function updateSharedAutomation(
     if (source?.id !== request.automationId || !source.automation) {
       throw new ShareOperationError(
         'unavailable',
-        'The shared automation could not be loaded.',
+        'The shared workflow could not be loaded.',
         'access',
       );
     }
     if (source.contentHash !== expectedContentHash) {
       throw new ShareOperationError(
         'conflict',
-        'The shared automation changed. Review it and try again.',
+        'The shared workflow changed. Review it and try again.',
         'access',
       );
     }
@@ -333,36 +389,49 @@ export async function updateSharedAutomation(
       );
     }
   }
+  const fields = {
+    ...pinsField,
+    ...(expectedContentHash ? { expectedContentHash } : {}),
+    ...(request.shareScope ? { shareScope: request.shareScope } : {}),
+    ...(request.shareScope === 'team' && request.teamId
+      ? { teamId: request.teamId }
+      : {}),
+    ...(request.shareScope === 'organization' && request.organizationId
+      ? { organizationId: request.organizationId }
+      : {}),
+    ...(!keepsPublishedContent && request.committedPackageUploadId
+      ? { committedPackageUploadId: request.committedPackageUploadId }
+      : {}),
+    ...(request.revokePublicShare
+      ? { revokePublicShare: request.revokePublicShare }
+      : {}),
+  };
+  if (daemonSharing)
+    return (
+      await import('./daemon-shared-route')
+    ).sharedAutomationDaemon.update(
+      {
+        remoteId: request.automationId,
+        automationJson: JSON.stringify(automation),
+        ...fields,
+      },
+      snapshot,
+    );
   return requestCanopyCloudJson<SharedAutomationDetail>(
     `${API_PREFIX}/automations/${encodeURIComponent(request.automationId)}`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({
-        automation,
-        ...pinsField,
-        ...(expectedContentHash ? { expectedContentHash } : {}),
-        ...(request.shareScope ? { shareScope: request.shareScope } : {}),
-        ...(request.shareScope === 'team' && request.teamId
-          ? { teamId: request.teamId }
-          : {}),
-        ...(request.shareScope === 'organization' && request.organizationId
-          ? { organizationId: request.organizationId }
-          : {}),
-        ...(!keepsPublishedContent && request.committedPackageUploadId
-          ? { committedPackageUploadId: request.committedPackageUploadId }
-          : {}),
-        ...(request.revokePublicShare
-          ? { revokePublicShare: request.revokePublicShare }
-          : {}),
-      }),
-    },
+    { method: 'PUT', body: JSON.stringify({ automation, ...fields }) },
   );
 }
 
 export async function deleteSharedAutomation(
   request: DeleteSharedAutomationIpcRequest,
 ): Promise<void> {
+  const snapshot = await shareWriteSnapshot();
   if (resourceContextEnabled()) await getSharedAutomation(request.automationId);
+  if (daemonSharing)
+    return (
+      await import('./daemon-shared-route')
+    ).sharedAutomationDaemon.delete(request.automationId, snapshot);
   await requestCanopyCloudNoContent(
     `${API_PREFIX}/automations/${encodeURIComponent(request.automationId)}`,
     { method: 'DELETE' },
@@ -379,7 +448,12 @@ export async function publishAutomationPublicShare(
   ) {
     throw new Error('Invalid reviewed content hash');
   }
+  // Check the owner in main before issuing the public link write.
   if (resourceContextEnabled()) await getSharedAutomation(automationId);
+  if (daemonSharing)
+    return (
+      await import('./daemon-shared-route')
+    ).sharedAutomationDaemon.publish(automationId, expectedContentHash);
   const response = await requestCanopyCloudJson<{
     publicShare: SharedAutomationPublicShareInfo;
   }>(
@@ -398,6 +472,10 @@ export async function revokeAutomationPublicShare(
   automationId: string,
 ): Promise<void> {
   if (resourceContextEnabled()) await getSharedAutomation(automationId);
+  if (daemonSharing)
+    return (
+      await import('./daemon-shared-route')
+    ).sharedAutomationDaemon.revoke(automationId);
   await requestCanopyCloudNoContent(
     `${API_PREFIX}/automations/${encodeURIComponent(automationId)}/public-share`,
     { method: 'DELETE' },

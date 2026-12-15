@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { readDisplayAccount } from '@/lib/mountReads';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { AiCreditsScopeRequest } from '@canopy/desktop-shared/types';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
@@ -33,18 +34,17 @@ function useModelRoutingCapability(): boolean | null {
   const [supported, setSupported] = useState<boolean | null>(null);
 
   useEffect(() => {
-    let mounted = true;
     const loadAccount = window.api?.loadCanopyCloudAccount;
     if (typeof loadAccount !== 'function') {
       setSupported(false);
-      return (): void => {
-        mounted = false;
-      };
+      return;
     }
+    let revision = 0;
     const refresh = (): void => {
-      void loadAccount()
+      const current = ++revision;
+      void readDisplayAccount(current === 1 ? 'mount' : 'refresh')
         .then((account) => {
-          if (!mounted) return;
+          if (current !== revision) return;
           setSupported(
             account?.capabilities.includes(MODEL_ROUTING_CAPABILITY) === true,
           );
@@ -53,13 +53,14 @@ function useModelRoutingCapability(): boolean | null {
           // A failed read is not evidence the server lacks the capability, but
           // Auto must fail closed: routing that cannot reach the resolver would
           // fall back on every turn while charging nothing and explaining less.
-          if (mounted) setSupported((previous) => previous ?? false);
+          if (current === revision)
+            setSupported((previous) => previous ?? false);
         });
     };
     refresh();
     window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, refresh);
     return (): void => {
-      mounted = false;
+      revision++;
       window.removeEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, refresh);
     };
   }, []);

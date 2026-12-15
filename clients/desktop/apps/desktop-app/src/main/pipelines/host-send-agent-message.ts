@@ -95,7 +95,6 @@ import {
 import type { PipelineNativeGrant } from './pipeline-local-metadata-store';
 import type { ExistingTabDispatchOptions } from '../agent-messaging/turn-override';
 import type { PipelineSenderSource } from '../agent-messaging/sender-context';
-import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
 import { ADVISOR_ACCESS_DISABLED_MESSAGE } from '../lib/app-advisor-project-agent-access';
 import {
   logMainProcessError,
@@ -474,8 +473,7 @@ function senderSource(
     ...(trusted.agentOrigin !== undefined
       ? { agentOrigin: trusted.agentOrigin }
       : {}),
-    // CAN-10162 C2a carries the run's stored set (`bot_mode_origins`) here.
-    botModeOrigins: NO_BOT_MODE_ORIGINS,
+    botModeOrigins: trusted.botModeOrigins,
   };
 }
 
@@ -1438,7 +1436,7 @@ async function resolveSend(
             ? caller.initiator.automationName
             : undefined) ||
           caller.pipelineName ||
-          'An automation',
+          'A workflow',
         ...(target.kind === 'project' && target.taskId !== undefined
           ? { scope: { projectId: target.id, worktreeId: target.taskId } }
           : {}),

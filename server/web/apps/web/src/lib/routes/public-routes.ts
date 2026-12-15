@@ -5,6 +5,7 @@ import {
   MARKETPLACE_PUBLIC_SHARE_PREFIXES,
   LEGACY_BLUEPRINT_SHARE_PATH_PREFIX,
   LEGACY_PORTAL_AUTOMATION_DETAIL_PATH_PREFIX,
+  LEGACY_PORTAL_BOT_SHARE_PATH_PREFIX,
   LEGACY_PUBLIC_AGENT_SHARE_PATH_PREFIX,
   LEGACY_PUBLIC_AUTOMATION_SHARE_PATH_PREFIX,
   LEGACY_PUBLIC_COLLECTION_SHARE_PATH_PREFIX,
@@ -38,11 +39,13 @@ const MARKETPLACE_LIST_PATHS = new Set([
   ...MARKETPLACE_TABS.map((tab) => marketplaceListPath(tab)),
   LEGACY_PORTAL_AUTOMATION_DETAIL_PATH_PREFIX,
 ]);
-// The legacy workflow detail prefix stays anonymous so an old link is never
-// bounced to `/login` before `next.config.ts` redirects it (CAN-7533).
+// The legacy workflow and Bot detail prefixes stay anonymous so an old link is
+// never bounced to `/login` before `next.config.ts` redirects it (CAN-7533,
+// CAN-10095).
 const MARKETPLACE_SHARE_PREFIXES = [
   ...Object.values(MARKETPLACE_PUBLIC_SHARE_PREFIXES),
   LEGACY_PORTAL_AUTOMATION_DETAIL_PATH_PREFIX,
+  LEGACY_PORTAL_BOT_SHARE_PATH_PREFIX,
 ].map((prefix) => `${prefix}/`);
 
 /**

@@ -1,14 +1,13 @@
-import type {
-  McpAccountConnectParams,
-  McpAccountConnectResult,
-} from '@canopy/protocol/canopy-core';
 import {
-  parseMcpExtraHeaders,
-  type AccountMcpConnection,
-} from '@canopy/protocol/mcp-servers';
+  planMcpAccountCopySlots,
+  type McpAccountConnectParams,
+  type McpAccountConnectResult,
+  type McpAccountCopyDeviceServerParams,
+  type McpAccountCopyDeviceServerResult,
+} from '@canopy/protocol/canopy-core';
+import type { AccountMcpConnection } from '@canopy/protocol/mcp-servers';
 import {
   AccountMcpConnectionError,
-  type McpServerData,
   type StartAccountMcpConnectionRequest,
   type StartAccountMcpConnectionResponse,
 } from '@canopy/execution-engine/types/mcp-servers';
@@ -17,15 +16,16 @@ import type {
   SecretsLeaveApproval,
   SecretsLeaveRequest,
 } from './confirm-secrets-leave';
-import { mcpServerStoredSecretSlots } from './server-secret-view';
 
 /**
  * `core.integration.mcpAccount.connect` on the desktop core (CAN-6176 PR 4a,
  * D15 to D17): starts or reconnects an MCP account connection on Canopy Cloud
  * through the existing cloud start. With `fromDeviceServer`, the server this
- * desktop already has is copied: main resolves the slots the person agreed to
- * copy from the server's own stored secrets, and sends them only to that
- * server's own URL origin. The renderer names slots; it never holds values.
+ * desktop already has is copied on the daemon (CAN-10237): main sends which
+ * server, configuration and slots the person agreed to copy, and the daemon
+ * reads their values from its own MCP server store, sends them only to that
+ * server's own URL, and starts the connection with its own Cloud account. No
+ * secret value reaches main or the renderer; the renderer names slots.
  *
  * What leaves this computer, and only on this call: the URL, display name and
  * config id; and for a copy, the consented headers and bearer token, to the
@@ -38,13 +38,29 @@ import { mcpServerStoredSecretSlots } from './server-secret-view';
  * (`confirmSecretsLeave`). The renderer's consent screen comes first, but
  * only this answer lets a secret go, so a renderer can't consent for them,
  * and only to the account the dialog named: the start refuses to send under
- * any other.
+ * any other. A copy has no in-process path (q-69): while the daemon is down
+ * it refuses with the service's outage, and nothing is sent.
  */
 
 export interface CopyToCloudDeps {
   readonly accountEnabled: () => boolean;
-  /** The device server as stored, values included; null when it is gone. */
-  readonly readServer: (serverId: string) => Promise<McpServerData | null>;
+  /**
+   * The daemon's copy (`core.catalog.mcpAccount.copyDeviceServer`), bound to
+   * `expectedCloudAccountId`; it refuses while the daemon is down.
+   */
+  readonly copyOnDaemon: (
+    params: Omit<McpAccountCopyDeviceServerParams, '_meta'>,
+    expectedCloudAccountId: string,
+  ) => Promise<McpAccountCopyDeviceServerResult>;
+  /** The signed-in Canopy account a copy without secrets is bound to. */
+  readonly signedInAccountId: () => Promise<string | null>;
+  /** Opens a copy's OAuth sign-in in the browser for `accountId`. */
+  readonly openSignIn: (
+    answer: { authorizationUrl: string; signInPath?: string },
+    accountId: string,
+  ) => Promise<void>;
+  /** Drops main's cached account connections after a copy started one. */
+  readonly connectionsChanged: () => void;
   readonly start: (
     request: StartAccountMcpConnectionRequest,
   ) => Promise<StartAccountMcpConnectionResponse>;
@@ -107,98 +123,6 @@ function origin(url: string | undefined): string | null {
   }
 }
 
-/** Whether two URLs are the same once parsed; null when either isn't one. */
-function sameUrl(
-  left: string | undefined,
-  right: string | undefined,
-): boolean | null {
-  if (left === undefined || right === undefined) return null;
-  try {
-    return new URL(left).href === new URL(right).href;
-  } catch {
-    return null;
-  }
-}
-
-/** The consented slots' values, as the cloud start takes them. */
-async function resolveCopy(
-  deps: CopyToCloudDeps,
-  params: McpAccountConnectParams,
-): Promise<{ headers?: Record<string, string>; bearerToken?: string }> {
-  const copy = params.fromDeviceServer;
-  if (copy === undefined) return {};
-  // The secrets are the connection's own config's, never another's.
-  if (copy.configId !== params.configId)
-    throw refused(
-      'invalid_argument',
-      CODES.secretSlotRefused,
-      'Copy secrets only from the configuration being connected.',
-    );
-  const server = await deps.readServer(copy.serverId);
-  const config = server?.configs.find((item) => item.id === copy.configId);
-  if (server === null || config === undefined)
-    throw refused(
-      'failed_precondition',
-      CODES.secretSlotRefused,
-      'This server or its configuration is no longer on this computer.',
-    );
-  const { definition } = server;
-  // D15: a secret goes only to the URL it was saved for, path included.
-  if (
-    definition.type !== 'http' ||
-    sameUrl(definition.url, params.customUrl) !== true
-  )
-    throw refused(
-      'failed_precondition',
-      CODES.secretSlotRefused,
-      'This server no longer connects where its saved secrets were saved for. Check its URL.',
-    );
-  const stored = new Map(
-    mcpServerStoredSecretSlots(server).map((slot) => [slot.slot, slot.value]),
-  );
-  const headers: Record<string, string> = {};
-  let bearerToken: string | undefined;
-  // The configuration's header wins over the definition's of the same name,
-  // as the server's own requests send it, whatever order the slots came in.
-  const ordered = [...new Set(copy.secretSlots)].sort(
-    (left, right) =>
-      Number(left.startsWith('config/')) - Number(right.startsWith('config/')),
-  );
-  for (const slot of ordered) {
-    const value = stored.get(slot);
-    const configSlot = `config/${copy.configId}/`;
-    const header = slot.startsWith('definition/headers/')
-      ? slot.slice('definition/headers/'.length)
-      : slot.startsWith(`${configSlot}extraHeaders/`)
-        ? slot.slice(`${configSlot}extraHeaders/`.length)
-        : null;
-    if (
-      value === undefined ||
-      (header === null && slot !== `${configSlot}authToken`)
-    )
-      throw refused(
-        'failed_precondition',
-        CODES.secretSlotRefused,
-        'A saved secret changed or was removed. Reload and choose again.',
-      );
-    if (header === null) bearerToken = value;
-    else {
-      for (const name of Object.keys(headers))
-        if (name.toLowerCase() === header.toLowerCase()) delete headers[name];
-      headers[header] = value;
-    }
-  }
-  if (Object.keys(headers).length === 0)
-    return bearerToken === undefined ? {} : { bearerToken };
-  if (parseMcpExtraHeaders(headers) === null)
-    throw refused(
-      'invalid_argument',
-      CODES.invalidHeaders,
-      "This server's saved headers can't be copied to your cloud account.",
-    );
-  return { headers, ...(bearerToken === undefined ? {} : { bearerToken }) };
-}
-
 const STATES = {
   PENDING: 'pending',
   CONNECTED: 'connected',
@@ -206,7 +130,12 @@ const STATES = {
   DISCONNECTED: 'disconnected',
 } as const;
 
-function summary(connection: AccountMcpConnection): McpAccountConnectResult {
+function summary(
+  connection: Pick<
+    AccountMcpConnection,
+    'id' | 'serverKey' | 'status' | 'hasExtraHeaders'
+  >,
+): McpAccountConnectResult {
   return {
     connection: {
       connectionId: connection.id,
@@ -342,17 +271,12 @@ async function serverDestination(
 }
 
 /** The secrets a connect would send, and their names as the dialog shows them. */
-async function outgoing(
-  deps: CopyToCloudDeps,
-  params: McpAccountConnectParams,
-): Promise<{
+function outgoing(params: McpAccountConnectParams): {
   headers: Record<string, string> | undefined;
   bearerToken: string | undefined;
   secretNames: string[];
-}> {
-  const copied = await resolveCopy(deps, params);
-  const headers = copied.headers ?? params.headers;
-  const bearerToken = copied.bearerToken ?? params.bearerToken;
+} {
+  const { headers, bearerToken } = params;
   return {
     headers,
     bearerToken,
@@ -373,6 +297,188 @@ const sameNames = (
   left.length === right.length &&
   [...left].sort().every((name, index) => name === [...right].sort()[index]);
 
+/** A copy's typed daemon refusals under this operation's own codes. */
+const COPY_CODES: Readonly<
+  Record<
+    string,
+    {
+      readonly kind: 'invalid_argument' | 'failed_precondition' | 'conflict';
+      readonly code: (typeof CODES)[keyof typeof CODES];
+    }
+  >
+> = {
+  'core.catalog.mcpAccount.secretSlotRefused': {
+    kind: 'failed_precondition',
+    code: CODES.secretSlotRefused,
+  },
+  'core.catalog.mcpAccount.invalidHeaders': {
+    kind: 'invalid_argument',
+    code: CODES.invalidHeaders,
+  },
+  'core.catalog.mcpAccount.oauthClientRequired': {
+    kind: 'failed_precondition',
+    code: CODES.oauthClientRequired,
+  },
+  'core.catalog.mcpAccount.connectRefused': {
+    kind: 'failed_precondition',
+    code: CODES.connectRefused,
+  },
+  'core.catalog.mcpAccount.busy': { kind: 'conflict', code: CODES.busy },
+  'core.catalog.mcpAccount.accountMismatch': {
+    kind: 'conflict',
+    code: CODES.accountChanged,
+  },
+};
+
+/**
+ * A copy that may have reached the cloud: its fixed "may have completed" copy
+ * is kept, so the person refreshes instead of copying again.
+ */
+const UNCERTAIN_COPY_CODES: ReadonlySet<string> = new Set([
+  'core.catalog.mcpAccount.outcomeUnknown',
+  'core.catalog.mcpAccount.daemonUnavailable',
+]);
+
+function unreachable(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message: "Your cloud account couldn't be reached. Try again.",
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * The daemon's refusal as this operation's: a copy's typed refusals keep
+ * their meaning and fixed copy under this operation's codes, an uncertain
+ * outcome keeps its kind and fixed copy, and the outage passes as is
+ * (code-free and classified). Any other refusal is worded as main's own start
+ * answered it, since the renderer shows the message and the daemon's own
+ * wording is not written for people. Never a secret.
+ */
+function copyFailure(error: unknown): CanopyOperationError {
+  if (!(error instanceof CanopyOperationError)) return unreachable();
+  const { kind, code, message } = error.payload;
+  if (code === undefined) return kind === 'unavailable' ? error : unreachable();
+  if (code === 'core.catalog.mcpAccount.connectionLimitReached')
+    return new CanopyOperationError({
+      kind: 'resource_exhausted',
+      code: CODES.connectionLimitReached,
+      message,
+      retry: { kind: 'after_refresh', resource: 'core.integration.mcpAccount' },
+    });
+  if (UNCERTAIN_COPY_CODES.has(code))
+    return new CanopyOperationError({
+      kind: 'unavailable',
+      message,
+      retry: { kind: 'never' },
+    });
+  const mapped = COPY_CODES[code];
+  return mapped === undefined
+    ? unreachable()
+    : refused(mapped.kind, mapped.code, message);
+}
+
+/**
+ * Copies a device server on the daemon (CAN-10237). Main asks the person
+ * itself with the secret names the slots send, toward the URL the person saw;
+ * the daemon then refuses, before sending anything, a server that no longer
+ * connects there or no longer holds a named slot.
+ */
+async function copyDeviceServer(
+  deps: CopyToCloudDeps,
+  params: McpAccountConnectParams,
+  copy: NonNullable<McpAccountConnectParams['fromDeviceServer']>,
+): Promise<McpAccountConnectResult> {
+  // The secrets are the connection's own config's, never another's.
+  if (copy.configId !== params.configId)
+    throw refused(
+      'invalid_argument',
+      CODES.secretSlotRefused,
+      'Copy secrets only from the configuration being connected.',
+    );
+  const customUrl = params.customUrl ?? '';
+  const plan = planMcpAccountCopySlots(copy.configId, copy.secretSlots);
+  if (plan === null)
+    throw refused(
+      'failed_precondition',
+      CODES.secretSlotRefused,
+      'A saved secret changed or was removed. Reload and choose again.',
+    );
+  let accountId = params.expectedAccountId ?? (await deps.signedInAccountId());
+  if (plan.secretNames.length > 0) {
+    const destinationOrigin = origin(customUrl);
+    if (destinationOrigin === null)
+      throw refused(
+        'invalid_argument',
+        CODES.invalidUrl,
+        'Nothing was sent: this server’s destination couldn’t be confirmed.',
+      );
+    const approved = await deps
+      .confirmSecretsLeave({
+        serverName: params.displayName ?? customUrl,
+        secretNames: [...plan.secretNames],
+        destinationOrigin,
+      })
+      .catch(() => null);
+    if (approved === null)
+      throw new CanopyOperationError({
+        kind: 'cancelled',
+        code: CODES.consentDeclined,
+        message: 'Nothing was sent: you didn’t confirm sending these secrets.',
+        retry: { kind: 'never' },
+      });
+    if (
+      params.expectedAccountId !== undefined &&
+      params.expectedAccountId !== approved.accountId
+    )
+      throw refused(
+        'conflict',
+        CODES.accountChanged,
+        'Nothing was sent: the cloud account changed. Try again.',
+      );
+    if (
+      approved.destinationOrigin !== destinationOrigin ||
+      approved.tokenEndpointOrigin !== undefined ||
+      !sameNames(approved.secretNames, plan.secretNames)
+    )
+      throw refused(
+        'conflict',
+        CODES.secretSlotRefused,
+        'Nothing was sent: this server changed while you were asked. Try again.',
+      );
+    // Secrets go only to the account the person agreed to in the dialog.
+    accountId = approved.accountId;
+  }
+  if (!accountId) throw unreachable();
+  let answer: McpAccountCopyDeviceServerResult;
+  try {
+    answer = await deps.copyOnDaemon(
+      {
+        serverId: copy.serverId,
+        configId: copy.configId,
+        secretSlots: [...copy.secretSlots],
+        customUrl,
+        ...(params.displayName === undefined
+          ? {}
+          : { displayName: params.displayName }),
+      },
+      accountId,
+    );
+  } catch (error) {
+    throw copyFailure(error);
+  }
+  deps.connectionsChanged();
+  if ('connection' in answer) return summary(answer.connection);
+  // D16: an OAuth server signs in on the cloud's own page, through an auth
+  // link for the account the copy ran under. No token is copied.
+  // A browser that can't be opened answers as main's own start did: a fixed
+  // failure, never the raw error.
+  await deps.openSignIn(answer, accountId).catch(() => {
+    throw unreachable();
+  });
+  return { authorizationUrl: answer.authorizationUrl };
+}
+
 export async function connectMcpAccount(
   deps: CopyToCloudDeps,
   params: McpAccountConnectParams,
@@ -383,7 +489,9 @@ export async function connectMcpAccount(
       CODES.accountDisabled,
       'Cloud MCP connections are unavailable on this computer.',
     );
-  let { headers, bearerToken, secretNames } = await outgoing(deps, params);
+  if (params.fromDeviceServer !== undefined)
+    return copyDeviceServer(deps, params, params.fromDeviceServer);
+  let { headers, bearerToken, secretNames } = outgoing(params);
   let expectedAccountId = params.expectedAccountId;
   let endpointUrl = params.endpointUrl;
   let tokenEndpoint: string | undefined;
@@ -428,7 +536,7 @@ export async function connectMcpAccount(
       );
     // Read what leaves again: a server edited while the person was asked
     // sends nothing unless it still goes where, and holds what, they saw.
-    ({ headers, bearerToken, secretNames } = await outgoing(deps, params));
+    ({ headers, bearerToken, secretNames } = outgoing(params));
     const after = await secretDestination(deps, params);
     if (
       approved.destinationOrigin !== destinationOrigin ||

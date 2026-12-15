@@ -54,7 +54,7 @@ import {
 } from '@canopy/protocol/remote-control/shell/input-delivery';
 import type { AiGatewayToolSchemaProfile } from '@canopy/protocol/ai-gateway-models';
 import { codexProviderHostPort } from '@canopy/core-runtime/node/agent/providers/codex';
-import { isThinkingLevel } from '@canopy/protocol/thinking';
+import { isChatThinkingLevel } from '@canopy/protocol/thinking';
 import {
   type AgentModelConfig,
   type ApprovalCheck,
@@ -321,7 +321,7 @@ interface StartTurnOptions {
   aiCreditsRouted?: boolean;
   /** Route-scoped capability snapshot retained across live catalog refreshes. */
   supportedThinkingLevels?: readonly ThinkingLevel[];
-  thinkingLevel: ThinkingLevel | 'persistent';
+  thinkingLevel: ThinkingLevel;
   persistentAdmission?: CodexPersistentAdmission;
   modelConfig?: AgentModelConfig;
   planMode: boolean;
@@ -4433,7 +4433,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   getAppliedThinkingLevel(turnId: string): ThinkingLevel | undefined {
     const effort = this.appliedTurn(turnId)?.startParams?.effort;
     if (effort === 'none') return 'off';
-    return isThinkingLevel(effort) ? effort : undefined;
+    return isChatThinkingLevel(effort) ? effort : undefined;
   }
 
   getAppliedAiCreditsRouted(turnId: string): boolean | undefined {

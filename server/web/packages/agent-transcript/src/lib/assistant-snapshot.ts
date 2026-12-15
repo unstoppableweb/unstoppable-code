@@ -1,4 +1,5 @@
 import type { PersistedChatBlock, PersistedChatMessage } from '../types';
+import { redactToolCallInput } from './tool-call-input-redaction';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -35,14 +36,14 @@ export function readAssistantSnapshot(
         type: 'tool_use',
         toolUseId: block.toolUseId,
         toolName: block.toolName,
-        input: block.input,
+        input: redactToolCallInput(block.input),
         ...(isRecord(block.display) &&
         typeof block.display.toolName === 'string' &&
         typeof block.display.input === 'string'
           ? {
               display: {
                 toolName: block.display.toolName,
-                input: block.display.input,
+                input: redactToolCallInput(block.display.input),
               },
             }
           : {}),

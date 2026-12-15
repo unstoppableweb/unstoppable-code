@@ -494,7 +494,7 @@ export async function authorizeSharedConnectionCall(
     writeRefusal: (tool) =>
       claim.run !== 'scheduled' || readOnly.has(tool) || writes.has(tool)
         ? null
-        : `${tool} changes something in ${input.connection.name}, and this scheduled run wasn't allowed to. Add it to the automation's allowed write actions to let it.`,
+        : `${tool} changes something in ${input.connection.name}, and this scheduled run wasn't allowed to. Add it to the workflow's allowed write actions to let it.`,
     tools: effectiveSharedConnectionTools(ownTools, limit),
     toolRefusalMessage: (tool) => {
       const name = tool ?? 'This tool';

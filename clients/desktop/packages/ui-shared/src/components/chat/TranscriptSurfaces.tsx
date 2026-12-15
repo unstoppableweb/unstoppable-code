@@ -16,7 +16,7 @@ export function StickyPromptSurface(
   return (
     <div
       {...props}
-      className="group/sticky sticky top-0 z-20 has-[[data-turn-header]]:pb-1 before:absolute before:inset-x-0 before:-top-2 before:h-2 before:bg-base"
+      className="sticky top-0 z-20 has-[[data-turn-header]]:pb-1 before:absolute before:inset-x-0 before:-top-2 before:h-2 before:bg-base"
     />
   );
 }
@@ -26,11 +26,17 @@ export function StickyPromptSurface(
  * a soft edge rather than a hard line. Shows only while the head is stuck
  * (`data-stuck`): at rest nothing passes under it.
  */
-export function StickyPromptFade(): JSX.Element {
+export function StickyPromptFade({
+  stuck,
+}: {
+  readonly stuck?: boolean;
+}): JSX.Element {
   return (
     <div
       aria-hidden
-      className="pointer-events-none absolute inset-x-0 top-full hidden h-3 bg-gradient-to-b from-base to-transparent group-data-[stuck]/sticky:block"
+      data-sticky-fade=""
+      data-stuck={stuck ? '' : undefined}
+      className="pointer-events-none absolute inset-x-0 top-full hidden h-3 bg-gradient-to-b from-base to-transparent data-[stuck]:block"
     />
   );
 }

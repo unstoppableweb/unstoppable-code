@@ -304,6 +304,7 @@ export function writeFileAtomicallySync(
       admitted.writer,
       admitted.module,
       admittedOwnership(admitted),
+      hostOperatingSystem(),
     );
   }
   const tempPath = temporarySiblingPath(targetPath);
@@ -368,6 +369,7 @@ export async function writeFileAtomically(
       admitted.writer,
       admitted.module,
       admittedOwnership(admitted),
+      hostOperatingSystem(),
     );
     return installFile(targetPath, data, options);
   }
@@ -376,6 +378,7 @@ export async function writeFileAtomically(
     storage.namespace,
     storage.writer,
     STORAGE_OWNERSHIP,
+    hostOperatingSystem(),
   );
   return admitStorageWrite(storage, async () => {
     // Non-W5 CLI sinks still keep permanent root presence; canonical W5 sinks

@@ -19,7 +19,11 @@ import {
   ToolApprovalDock,
   type ToolApprovalDockDisplayed,
 } from '@canopy/ui-shared/components';
-import { canApprovalTakeFocus } from '@canopy/ui-shared/lib/approval-focus-policy';
+import {
+  canApprovalTakeFocus,
+  trackKeystrokes,
+  typedRecently,
+} from '@canopy/ui-shared/lib/approval-focus-policy';
 import {
   cloudInteractionStore,
   type CloudChatInteractionState,
@@ -135,7 +139,13 @@ function CloudApprovalDock({
       ).join(''),
       composing: false,
       modalOpen: doc.querySelector('[aria-modal="true"]') !== null,
+      typedRecently: typedRecently(doc),
     });
+  }, []);
+  // Times keystrokes from mount, so a card that shows right after a send
+  // knows the person is already typing their follow-up.
+  useEffect(() => {
+    trackKeystrokes(hostRef.current?.ownerDocument ?? document);
   }, []);
   const focusComposer = useCallback((): void => {
     composerNear(hostRef.current)?.focus();

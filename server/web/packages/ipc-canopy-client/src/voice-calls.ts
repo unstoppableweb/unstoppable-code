@@ -46,6 +46,9 @@ export function createChannelVoiceCallClient(
     async control(callId, action): Promise<void> {
       await signal({ op: 'control', callId, action });
     },
+    async handoff(callId, handoffId, action): Promise<void> {
+      await signal({ op: 'handoff', callId, handoffId, action });
+    },
     async hangup(callId): Promise<void> {
       await signal({ op: 'hangup', callId });
     },

@@ -3,6 +3,7 @@
 import type { JSX, RefObject } from 'react';
 import type { SharedArtifactsClient } from '@canopy/app-core';
 import type { SharedArtifact } from '@canopy/protocol/canopy-core';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type {
   SharedArtifactKind,
   SharedArtifactSource,
@@ -66,6 +67,12 @@ export interface SharedArtifactShareDialogProps {
    * or null for Personal work.
    */
   readonly publicLinkOrganizationId?: string | null;
+  /**
+   * The context that owns the work the share started from, when the host
+   * knows it; the selected navigation context otherwise. The audiences follow
+   * it, as the public link's owner does.
+   */
+  readonly workContext?: WorkspaceContext;
   /** The window the request came from; pop-outs open the dialog there. */
   readonly ownerDocument?: Document;
   /** The Share button the panel anchors to. */
@@ -99,6 +106,9 @@ export function SharedArtifactShareDialog(
       onClose={props.onClose}
       notice={props.notice ?? null}
       publicLinkOrganizationId={props.publicLinkOrganizationId ?? null}
+      {...(props.workContext === undefined
+        ? {}
+        : { workContext: props.workContext })}
       {...(props.anchorRef === undefined ? {} : { anchorRef: props.anchorRef })}
       {...(props.ownerDocument === undefined
         ? {}

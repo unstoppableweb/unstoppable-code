@@ -560,12 +560,12 @@ export function PipelineTriggers({
       ) : null}
 
       {schedules ? null : (
-        <Section id="automations" title="Automations">
+        <Section id="automations" title="Schedules">
           {automations.length === 0 ? (
             <EmptyRow testId="pipeline-trigger-automations-empty">
               {manual
-                ? 'No automations run this workflow.'
-                : 'Automations only run workflows with a Manual trigger.'}
+                ? 'No schedules run this workflow.'
+                : 'Schedules only run workflows with a Manual trigger.'}
             </EmptyRow>
           ) : (
             <Surface variant="outline">

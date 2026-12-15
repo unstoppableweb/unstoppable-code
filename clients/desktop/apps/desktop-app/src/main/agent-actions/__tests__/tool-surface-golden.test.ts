@@ -59,6 +59,15 @@ import {
   searchCanopyToolMemory,
 } from '@canopy/execution-engine/node/canopy-tools/session-operations';
 import { MEMORY_GRANTS } from '@canopy/protocol/canopy-core';
+import { scoreAgentActionCatalogEntry } from '@canopy/agent-actions';
+import { APP_ADVISOR_ACTION_CATALOG } from '@canopy/desktop-shared/lib/app-advisor-actions';
+import { APP_ADVISOR_WATCHER_CATALOG } from '@canopy/desktop-shared/lib/app-advisor-watchers';
+import { SUPPORTED_HOOK_TRIGGERS } from '@canopy/desktop-shared/hooks';
+import {
+  SETUP_WATCHERS_DESCRIPTION,
+  searchActionsJsonSchema,
+  setupWatchersSchema,
+} from '../../app-advisor/definitions';
 
 const AGENT_ACTION_TOOL_KEYS: readonly CanopyInjectedToolKey[] = [
   'search_actions',
@@ -141,6 +150,7 @@ describe('agent action tool surface golden', () => {
       projectId: 'project-1',
       worktreeId: 'wt-1',
       chatId: 'chat-1',
+      chatTurn: false,
       cwd: '/mock/worktree',
       sdkSessionId: 'sdk-1',
       authToken: 'secret-token',
@@ -294,6 +304,82 @@ function parseOutcome(
         ),
       };
 }
+
+// Copy edits to Orchestrator tool text must leave the values an agent sends
+// unchanged: every payload the text tells an agent to send is accepted
+// (CAN-10203).
+describe('Orchestrator tool text advertises accepted wire values', () => {
+  function setupAccepted(payload: unknown): boolean {
+    return setupWatchersSchema.safeParse(payload).success;
+  }
+
+  it('accepts every exact setup shape the watcher catalog gives', () => {
+    const shapes = APP_ADVISOR_WATCHER_CATALOG.flatMap((entry) => {
+      const match = /exact setup shape: (\{.*?\}\]\})/.exec(
+        entry.usageGuidance,
+      );
+      return match ? [{ trigger: entry.trigger, shape: match[1] }] : [];
+    });
+    expect(shapes.map(({ trigger }) => trigger)).toContain('automation_run');
+    for (const { trigger, shape } of shapes) {
+      const payload: unknown = JSON.parse(shape);
+      expect({ trigger, accepted: setupAccepted(payload) }).toEqual({
+        trigger,
+        accepted: true,
+      });
+    }
+  });
+
+  it('accepts every SetupWatchers target shape its description gives', () => {
+    const shapes = [
+      ...SETUP_WATCHERS_DESCRIPTION.matchAll(
+        /for (\w+) use \{kind: "([^"]+)",([^}]*)\}/g,
+      ),
+    ];
+    expect(shapes.map((match) => match[1])).toContain('automation_run');
+    for (const [, trigger, kind, fields] of shapes) {
+      const target: Record<string, string> = { kind };
+      for (const field of fields.split(',')) {
+        if (field.endsWith('?')) continue;
+        target[field] =
+          field === 'triggerName' ? SUPPORTED_HOOK_TRIGGERS[0] : 'id-1';
+      }
+      expect({
+        trigger,
+        accepted: setupAccepted({ watchers: [{ trigger, target }] }),
+      }).toEqual({ trigger, accepted: true });
+    }
+  });
+
+  it('finds actions for every SearchActions category its description names', () => {
+    const properties = isRecord(searchActionsJsonSchema)
+      ? searchActionsJsonSchema.properties
+      : undefined;
+    const category =
+      isRecord(properties) && isRecord(properties.category)
+        ? properties.category.description
+        : undefined;
+    const text = typeof category === 'string' ? category : '';
+    const listed = /such as (.*?)\. Common/.exec(text)?.[1] ?? '';
+    const aliases = /aliases such as (.*?) are accepted/.exec(text)?.[1] ?? '';
+    const names = [
+      ...listed.replace(/\([^)]*\)/g, '').split(/,\s*(?:or\s+)?/),
+      ...aliases.split(/,\s*|\s+and\s+/),
+    ]
+      .map((name) => name.trim())
+      .filter(Boolean);
+    expect(names).toEqual(expect.arrayContaining(['watchers', 'watcher']));
+    for (const name of names) {
+      expect({
+        category: name,
+        found: APP_ADVISOR_ACTION_CATALOG.some(
+          (entry) =>
+            scoreAgentActionCatalogEntry(entry, { category: name }) > 0,
+        ),
+      }).toEqual({ category: name, found: true });
+    }
+  });
+});
 
 describe('daemon-resident Canopy tool executor (CAN-9911 A8)', () => {
   it.each(Object.keys(EXECUTOR_SCHEMA_FIXTURES))(

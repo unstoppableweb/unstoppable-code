@@ -42,7 +42,7 @@ import {
   openChannelOrchestratorSession,
 } from '@/lib/messaging-channels/core/orchestrator-session';
 import { dispatchActionToolNames } from '@/lib/messaging-channels/core/turn-reading';
-import { MESSAGING_FIRST_PARTY_CLIENTS } from '@/lib/messaging-channels/first-party-clients';
+import { CHANNEL_LINK_FIRST_PARTY_CLIENTS } from '@/lib/messaging-channels/first-party-clients';
 import {
   publishChannelDispatchJob,
   publishChannelReplyJob,
@@ -189,7 +189,7 @@ export async function resolveTelegramSender(
     externalUserId: row.senderId,
   });
   return resolveLinkTarget(link, {
-    firstPartyClientId: MESSAGING_FIRST_PARTY_CLIENTS.telegram.clientId,
+    firstPartyClientId: CHANNEL_LINK_FIRST_PARTY_CLIENTS.telegram.clientId,
     deps: { isGateOnFor: signedInChannelGate, readPresence },
   });
 }

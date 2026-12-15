@@ -483,7 +483,7 @@ async function authorizeCollection(
         completed?.receipt.projectId ??
         (pending.success ? pending.data.projectId : null);
       if (projectId !== null)
-        return authorizeManagedWriteProject(context, projectId);
+        return await authorizeManagedWriteProject(context, projectId);
     }
     const target = await resolveCloudTaskChat(context, input, {
       mode: 'write',

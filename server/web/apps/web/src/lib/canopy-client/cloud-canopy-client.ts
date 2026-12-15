@@ -507,6 +507,8 @@ export interface CloudCanopyClient extends CanopyClient {
   ): Promise<QueryMap[K]['result']>;
   /** Mark the chat's workspace's sandbox file roots stale, as a finished turn does. */
   refreshChatFiles(chatId: string): void;
+  /** Mark a workspace's sandbox file roots stale; false once disposed. */
+  refreshWorkspaceFiles(workspaceLocalId: string): boolean;
   /**
    * Forget a replaced Core session's open turn. `keepTurnTiming` keeps the
    * latency timing of the turn being sent: the send that found its chat on a
@@ -1118,7 +1120,9 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       this.refreshWorkspaceFiles(workspaceLocalId);
   }
 
-  private refreshWorkspaceFiles(workspaceLocalId: string): void {
+  refreshWorkspaceFiles(workspaceLocalId: string): boolean {
+    // A coalesced mid-turn refresh can land after a sign-out disposed this.
+    if (this.disposed) return false;
     for (const [rootId, binding] of this.fileRootBindings) {
       const classification = classifyCloudFileRootId(rootId);
       if (
@@ -1129,6 +1133,7 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       this.invalidateSandboxIndexes(classification.worktreeLocalId);
       this.options.onFileSystemChange?.(rootId);
     }
+    return true;
   }
 
   private invalidateSandboxIndexes(worktreeId: string): void {
@@ -2693,6 +2698,7 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     'appAdvisor.changed': () => (): void => {},
     'worktree.activityChanged': () => (): void => {},
     'chat.transientRetry': () => (): void => {},
+    'chat.gatewayTurnFailed': () => (): void => {},
     // A cloud chat has no Add project clones (CAN-7433).
     'cloneJobs.changed': () => (): void => {},
     // Nor installed items of its own (CAN-7442).

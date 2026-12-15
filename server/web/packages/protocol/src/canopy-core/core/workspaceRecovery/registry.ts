@@ -18,6 +18,10 @@ export const CoreW5MaintenanceDecisionSchema = z.discriminatedUnion('kind', [
     kind: z.literal('abandon-commit'),
     commitId: z.number().int().positive(),
   }),
+  z.strictObject({
+    kind: z.literal('settle-reservation'),
+    reservationId: z.string().min(1).max(512),
+  }),
 ]);
 export const CoreW5MaintenanceRequestSchema = z.discriminatedUnion('mode', [
   z
@@ -85,7 +89,13 @@ export const CoreW5DiagnosisSchema = z.strictObject({
 });
 export const CoreW5MaintenanceDecisionResultSchema = z.strictObject({
   decision: CoreW5MaintenanceDecisionSchema,
-  status: z.enum(['resolved', 'abandoned', 'applied', 'recovery-required']),
+  status: z.enum([
+    'resolved',
+    'abandoned',
+    'applied',
+    'recovery-required',
+    'create-abandoned',
+  ]),
 });
 export const CoreW5MaintenanceResultSchema = z.discriminatedUnion('mode', [
   z.strictObject({
@@ -140,7 +150,7 @@ export const CORE_W5_RECOVERY_INSTRUCTIONS = defineCanopyInstructionRegistry(
     'core.workspaceRecovery.execute': defineCanopyInstruction({
       plane: 'core',
       domain: 'workspaceRecovery',
-      version: 1,
+      version: 2,
       placement: 'core-only',
       idempotency: 'none',
       requiredGrants: ['core.workspaceRecovery.maintain'],

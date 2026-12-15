@@ -19,7 +19,10 @@ export interface ChipProps {
   selected?: boolean;
   /** Test id for the action button. */
   actionTestId?: string;
-  /** Adds a trailing remove button. */
+  /**
+   * Adds a trailing remove button. A selected chip draws none: pressing it
+   * again clears it.
+   */
   onRemove?: () => void;
   /**
    * Accessible name for the remove button. Defaults to `Remove <label>` when
@@ -103,18 +106,19 @@ export function Chip({
   'data-testid': testId,
   removeTestId,
 }: ChipProps): JSX.Element {
-  const interactive = onClick !== undefined || onRemove !== undefined;
+  const remove = selected === true ? undefined : onRemove;
+  const interactive = onClick !== undefined || remove !== undefined;
   const Icon = selected === true ? CheckIcon : icon;
   // The padding sits on the action button when there is one, so the whole
   // chip up to the remove button is its hit area.
   const startPadding = Icon ? 'pl-1.5' : 'pl-2';
-  const endPadding = onRemove ? 'pr-1' : 'pr-2';
+  const endPadding = remove ? 'pr-1' : 'pr-2';
   const rootClass = [
     ROOT_CLASS,
     selected === true ? SELECTED_FILL_CLASS : FILL_CLASS,
     onClick ? '' : startPadding,
-    onClick || onRemove ? '' : endPadding,
-    onRemove ? 'pr-0.5' : '',
+    onClick || remove ? '' : endPadding,
+    remove ? 'pr-0.5' : '',
     onClick && !disabled
       ? selected === true
         ? SELECTED_INTERACTIVE_CLASS
@@ -128,7 +132,7 @@ export function Chip({
   const iconNode = Icon ? (
     <Icon
       key="icon"
-      size={14}
+      size="sm"
       // Selected, the check takes the chip's accent ink.
       className={selected === true ? 'shrink-0' : 'shrink-0 fg-secondary'}
       aria-hidden
@@ -172,7 +176,7 @@ export function Chip({
       ) : (
         [iconNode, text]
       )}
-      {onRemove ? (
+      {remove ? (
         <button
           type="button"
           aria-label={name}
@@ -181,10 +185,10 @@ export function Chip({
             forcedState === 'remove-hover' ? 'hover' : undefined
           }
           className={REMOVE_CLASS}
-          onClick={onRemove}
+          onClick={remove}
           disabled={disabled}
         >
-          <CloseIcon size={12} aria-hidden />
+          <CloseIcon size="sm" aria-hidden />
         </button>
       ) : null}
     </span>

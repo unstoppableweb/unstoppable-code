@@ -20,10 +20,6 @@ import {
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import type { CoreTerminalSettingsHandlers } from '@canopy/core-runtime/node/terminal';
 import {
-  isDaemonRoutableCaller,
-  isDaemonRoutableWindowCaller,
-} from './daemon-routable-caller';
-import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
   isElectronW5HandoffPending,
@@ -39,9 +35,9 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
  * Electron main's `core.terminal.settings.get` and `.update` on the daemon
  * (CAN-9905). Where the daemon holds preferences (macOS, Linux, and Windows),
  * Electron main's desktop dispatcher sends terminal-settings calls on main's
- * own peer session. Decide preference ownership and held changes before
- * checking connectivity. Eligible window IPC calls refuse a pre-send outage
- * (CAN-9913), while renderer relays keep their local fallback. Once a call
+ * own peer session for every caller main admits. Decide preference ownership
+ * and held changes before checking connectivity. A pre-send outage refuses
+ * every caller typed, with nothing in process (CAN-9913 L7 S5). Once a call
  * is sent, its failure is the answer.
  */
 
@@ -125,7 +121,6 @@ export function createDaemonTerminalSettingsRoute(
 
   async function acquire(
     operation: typeof GET | typeof UPDATE,
-    caller: CanopyCallerDescriptor,
   ): Promise<DaemonTerminalSettingsClient | null> {
     if (!selected || options.eligible?.() === false) return null;
     let client: DaemonTerminalSettingsClient | undefined;
@@ -138,12 +133,10 @@ export function createDaemonTerminalSettingsRoute(
         options.onFallback?.(reason);
       }
     }
-    if (!client) {
-      if (!isDaemonRoutableWindowCaller(caller)) return null;
+    if (!client)
       throw canopyUnavailableError(undefined, {
         kind: operation === GET ? 'same_request' : 'same_idempotency_key',
       });
-    }
     // Require UPDATE (proven-peer only) for both operations so an attached
     // desktop without peer proof never splits daemon reads against in-process
     // PreferenceOutboxPort writes.
@@ -156,9 +149,11 @@ export function createDaemonTerminalSettingsRoute(
   }
 
   return {
+    // Window and relay callers (Ruling 15:41 Q3) take this route as their own.
+    // DEBT(CAN-9913 R1): interim main-forward on proven-peer session; remove when caller binds its own daemon identity
+    // (Remote Control bridge, agent action, wire and main callers).
     async get(params, context, inProcess) {
-      if (!isDaemonRoutableCaller(context.caller)) return inProcess();
-      const client = await acquire(GET, context.caller);
+      const client = await acquire(GET);
       if (!client) return inProcess();
       const metadata =
         params._meta ??
@@ -189,8 +184,8 @@ export function createDaemonTerminalSettingsRoute(
     },
 
     async update(params, context, inProcess) {
-      if (!isDaemonRoutableCaller(context.caller)) return inProcess();
-      const client = await acquire(UPDATE, context.caller);
+      // DEBT(CAN-9913 R1): interim main-forward on proven-peer session; remove when caller binds its own daemon identity
+      const client = await acquire(UPDATE);
       if (!client) return inProcess();
       try {
         return await client.instruction(UPDATE, params, {

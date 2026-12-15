@@ -90,12 +90,22 @@ export function shouldOfferAutopilotIntro(input: AutopilotIntroInput): boolean {
   if (!input.enabled || !input.customBot || input.seenAt !== null) return false;
   if (input.override !== null) return false;
   if (input.effective.mode !== 'decides-small-things') return false;
-  if (input.org !== null) {
-    if (!input.org.known) return false;
-    const max = input.org.maxMode;
-    if (max !== null && isBotModeAbove('autopilot', max)) return false;
-  }
+  if (!mayOfferAutopilot(input.org)) return false;
   return instructionsGrantAutonomy(input.instructions);
+}
+
+/**
+ * Whether a card may offer Autopilot in the workspace context: Personal
+ * (`null`), or an organization whose policy was read and whose maximum is
+ * not below Autopilot. The one check the release card and the approval
+ * streak card (CAN-10160) offer by.
+ */
+export function mayOfferAutopilot(org: AutopilotIntroInput['org']): boolean {
+  if (org === null) return true;
+  return (
+    org.known &&
+    (org.maxMode === null || !isBotModeAbove('autopilot', org.maxMode))
+  );
 }
 
 /**

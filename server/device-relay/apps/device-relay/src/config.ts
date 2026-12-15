@@ -20,6 +20,11 @@ export interface DeviceRelayConfig {
   maxConnectionAgeMs: number | undefined;
   /** The revoked-token pull (CAN-7468); undefined when not configured. */
   revocations: { url: string; secret: string } | undefined;
+  /**
+   * The live-share kill switch (CAN-10166), `DEVICE_RELAY_LIVE_SHARE_ENABLED`:
+   * off unless exactly `true`. Needs the revocation pull.
+   */
+  liveShareEnabled: boolean;
 }
 
 export class DeviceRelayConfigError extends Error {
@@ -129,6 +134,26 @@ function parseRevocations(
   return { url, secret };
 }
 
+function parseLiveShareEnabled(
+  value: string | undefined,
+  revocations: DeviceRelayConfig['revocations'],
+): boolean {
+  const trimmed = value?.trim() ?? '';
+  if (trimmed === '' || trimmed === 'false') return false;
+  if (trimmed !== 'true') {
+    throw new DeviceRelayConfigError(
+      'DEVICE_RELAY_LIVE_SHARE_ENABLED must be true or false.',
+    );
+  }
+  // A revoked grant closes its sockets only through the pull.
+  if (revocations === undefined) {
+    throw new DeviceRelayConfigError(
+      'DEVICE_RELAY_LIVE_SHARE_ENABLED needs DEVICE_RELAY_REVOCATIONS_URL and DEVICE_RELAY_REVOCATIONS_SECRET.',
+    );
+  }
+  return true;
+}
+
 export function parseDeviceRelayEnvironment(
   environment: NodeJS.ProcessEnv,
 ): DeviceRelayConfig {
@@ -140,6 +165,7 @@ export function parseDeviceRelayEnvironment(
       `DEVICE_RELAY_TOKEN_SECRET must be at least ${MIN_DEVICE_RELAY_TOKEN_SECRET_LENGTH} characters.`,
     );
   }
+  const revocations = parseRevocations(environment);
   return {
     port: parsePort(environment.PORT),
     tokenSecret,
@@ -149,6 +175,10 @@ export function parseDeviceRelayEnvironment(
     maxConnectionAgeMs: parseMaxConnectionAge(
       environment.DEVICE_RELAY_MAX_CONNECTION_AGE_SEC,
     ),
-    revocations: parseRevocations(environment),
+    revocations,
+    liveShareEnabled: parseLiveShareEnabled(
+      environment.DEVICE_RELAY_LIVE_SHARE_ENABLED,
+      revocations,
+    ),
   };
 }

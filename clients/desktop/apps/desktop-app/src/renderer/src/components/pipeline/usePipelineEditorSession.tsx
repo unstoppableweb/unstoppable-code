@@ -91,7 +91,7 @@ import {
 } from './pipeline-save-command';
 
 export const SHARED_PIPELINE_SAVE_IMPACT_MESSAGE =
-  'People using this workflow in their automations will need to approve your changes before they run again.';
+  'People using this workflow in their schedules will need to approve your changes before they run again.';
 
 const SAVE_FAILED_MESSAGE = 'The workflow could not be saved.';
 const DISCARD_FAILED_MESSAGE = "Couldn't reload the saved workflow. Try again.";

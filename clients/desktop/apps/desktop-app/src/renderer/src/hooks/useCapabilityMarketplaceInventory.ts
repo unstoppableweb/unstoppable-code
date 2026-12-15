@@ -421,9 +421,7 @@ export function useCapabilityMarketplaceInventory(
           for (const row of response.automations) rows.set(row.id, row);
           cursor = response.nextCursor ?? undefined;
           if (cursor && seenCursors.has(cursor))
-            throw new Error(
-              'Couldn’t load more shared automations. Try again.',
-            );
+            throw new Error('Couldn’t load more shared workflows. Try again.');
           if (cursor) seenCursors.add(cursor);
         } while (cursor);
         setOwnedRead({

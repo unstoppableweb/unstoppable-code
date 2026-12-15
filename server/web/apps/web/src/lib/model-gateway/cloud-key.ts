@@ -10,14 +10,19 @@ import type { Prisma } from '../../../generated/client';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { CLEARED_CLOUD_GATEWAY_KEY_FIELDS } from './cloud-key-clear';
 import { discoverPublicGateway } from './discovery';
-import { parseAiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import { requireGatewaySettings } from './service';
 import { validateGatewayState } from './validation';
+import {
+  DEFAULT_AI_GATEWAY_INCLUDE,
+  gatewayActive,
+  ownerGateways,
+  type OwnerGateway,
+} from './gateways';
 
 /**
  * Members' own AI gateway keys for cloud chats (CAN-5809). One key per
- * (user, organization), valid only for the gateway URL it was validated
- * against. The key never leaves this module except through
+ * (user, organization, gateway), valid only for the gateway URL it was
+ * validated against. Cloud chats use only the default gateway (CAN-10011). The key never leaves this module except through
  * `resolveCloudGatewayKey`, for server-side use.
  */
 export type CloudGatewayKeyStatus = 'none' | 'saved' | 'rejected' | 'stale_url';
@@ -42,13 +47,47 @@ export type CloudGatewayKeyResolution =
         | 'decrypt_failed';
     };
 
-function keyAad(userId: number, organizationId: number): string {
-  return ['cloud-ai-gateway-key', String(userId), String(organizationId)].join(
-    AAD_FIELD_SEPARATOR,
-  );
+/**
+ * Rows saved since CAN-10011 mark their key version with this suffix and bind
+ * the gateway into the AAD. Older rows keep the AAD they were sealed with and
+ * are never re-encrypted; code that predates the suffix can't parse it and so
+ * fails closed on newer rows.
+ */
+const GATEWAY_BOUND_VERSION_SUFFIX = ':g';
+
+function keyAad(
+  userId: number,
+  organizationId: number,
+  gatewayId: string | null,
+): string {
+  return [
+    'cloud-ai-gateway-key',
+    String(userId),
+    String(organizationId),
+    ...(gatewayId === null ? [] : [gatewayId]),
+  ].join(AAD_FIELD_SEPARATOR);
 }
 
-/** Membership in a live organization, with its gateway config and the caller's key. */
+/** A stored key version: the master key's, and whether the AAD binds the gateway. */
+function storedKeyVersion(keyVersion: string): {
+  masterKeyVersion: string;
+  gatewayBound: boolean;
+} {
+  return keyVersion.endsWith(GATEWAY_BOUND_VERSION_SUFFIX)
+    ? {
+        masterKeyVersion: keyVersion.slice(
+          0,
+          -GATEWAY_BOUND_VERSION_SUFFIX.length,
+        ),
+        gatewayBound: true,
+      }
+    : { masterKeyVersion: keyVersion, gatewayBound: false };
+}
+
+/**
+ * Membership in a live organization, with its default gateway and the
+ * caller's key for it. Cloud chats use only the default gateway (CAN-10011).
+ */
 async function findMembership(
   userId: number,
   organizationId: string,
@@ -63,15 +102,20 @@ async function findMembership(
     select: {
       organizationId: true,
       createdAt: true,
-      cloudAiGatewayKey: true,
+      cloudAiGatewayKeys: true,
       organization: {
         select: {
+          personalOwnerUserId: true,
           config: {
             select: {
+              externalId: true,
               enforceMemberModelGateway: true,
+              modelGatewayDisplayName: true,
               modelGatewayBaseUrl: true,
               modelGatewayKind: true,
               modelGatewayModels: true,
+              modelGatewayEnforced: true,
+              aiGateways: DEFAULT_AI_GATEWAY_INCLUDE,
             },
           },
         },
@@ -79,28 +123,44 @@ async function findMembership(
     },
   });
   if (!membership) return null;
+  const ownerKind =
+    membership.organization.personalOwnerUserId === null
+      ? 'organization'
+      : 'personal';
   const config = membership.organization.config;
-  let baseUrl: string | null = null;
-  let enabled = false;
+  let gateway: OwnerGateway | null = null;
   try {
-    const state = validateGatewayState({
+    // Invalid stored config is treated as no gateway.
+    validateGatewayState({
       enforceMemberModelGateway: config?.enforceMemberModelGateway ?? false,
       modelGatewayBaseUrl: config?.modelGatewayBaseUrl ?? null,
       modelGatewayModels: config?.modelGatewayModels ?? [],
     });
-    baseUrl = state.baseUrl;
-    enabled = config?.enforceMemberModelGateway === true;
+    gateway = ownerGateways(ownerKind, config)[0] ?? null;
   } catch {
-    // Invalid stored config is treated as no gateway.
+    gateway = null;
   }
+  const gatewayId = gateway?.gatewayId ?? null;
   return {
     organizationId: membership.organizationId,
     joinedAt: membership.createdAt,
-    key: membership.cloudAiGatewayKey,
-    baseUrl,
+    gatewayId,
+    key:
+      gatewayId === null
+        ? null
+        : (membership.cloudAiGatewayKeys.find(
+            (key) => key.gatewayId === gatewayId,
+          ) ?? null),
+    baseUrl: gateway?.baseUrl ?? null,
     // The probe reads Bob's model list at a custom Bob URL.
-    kind: baseUrl ? parseAiGatewayKind(config?.modelGatewayKind) : null,
-    enabled,
+    kind: gateway?.kind ?? null,
+    enabled:
+      gateway !== null &&
+      gatewayActive(
+        ownerKind,
+        gateway,
+        config?.enforceMemberModelGateway === true,
+      ),
   };
 }
 
@@ -118,8 +178,10 @@ const rowRevision = (key: { id: number; revision: number } | null) =>
 /** Everything a save depends on: membership identity, key row identity and revision. */
 const saveSnapshot = (membership: {
   joinedAt: Date;
+  gatewayId: string | null;
   key: { id: number; revision: number } | null;
-}) => `${membership.joinedAt.getTime()}|${rowRevision(membership.key)}`;
+}) =>
+  `${membership.joinedAt.getTime()}|${membership.gatewayId}|${rowRevision(membership.key)}`;
 
 function keyStatus(
   membership: NonNullable<Awaited<ReturnType<typeof findMembership>>>,
@@ -144,14 +206,23 @@ export async function saveCloudGatewayKey(
   apiKey: string,
   /** The gateway the key was entered for: never probe another one with it. */
   expectedBaseUrl?: string,
+  /**
+   * The gateway in the owner's list it was entered for (CAN-10012): two can
+   * share a URL, so the URL alone can't tell the default from another.
+   */
+  expectedGatewayId?: string,
 ): Promise<CloudGatewayKeyStatus> {
   const membership = await requireMember(user.id, organizationId);
   const snapshot = saveSnapshot(membership);
-  if (!membership.enabled || !membership.baseUrl)
+  const { gatewayId } = membership;
+  if (!membership.enabled || !membership.baseUrl || gatewayId === null)
     throw new TeamServiceError(409, 'This AI gateway is not turned on.', {
       code: 'gateway_off',
     });
-  if (expectedBaseUrl !== undefined && expectedBaseUrl !== membership.baseUrl)
+  if (
+    (expectedBaseUrl !== undefined && expectedBaseUrl !== membership.baseUrl) ||
+    (expectedGatewayId !== undefined && expectedGatewayId !== gatewayId)
+  )
     throw new TeamServiceError(409, 'This AI gateway changed. Try again.', {
       code: 'gateway_changed',
     });
@@ -171,11 +242,11 @@ export async function saveCloudGatewayKey(
   await requireGatewaySettings(user.id, isCloudAiGatewayEnabled);
   const { envelope, keyVersion } = encryptSecret(
     apiKey,
-    keyAad(user.id, membership.organizationId),
+    keyAad(user.id, membership.organizationId, gatewayId),
   );
   const data = {
     apiKeyEnc: envelope,
-    keyVersion,
+    keyVersion: `${keyVersion}${GATEWAY_BOUND_VERSION_SUFFIX}`,
     baseUrl: probe.baseUrl,
     lastRejectedAt: null,
   };
@@ -187,7 +258,11 @@ export async function saveCloudGatewayKey(
     await tx.$queryRaw`SELECT id FROM cloud_ai_gateway_keys WHERE organization_id = ${membership.organizationId} AND user_id = ${user.id} FOR UPDATE`;
     const current = await findMembership(user.id, organizationId, tx);
     if (!current) throw new TeamServiceError(404, 'Organization not found');
-    if (!current.enabled || current.baseUrl !== probe.baseUrl)
+    if (
+      !current.enabled ||
+      current.gatewayId !== gatewayId ||
+      current.baseUrl !== probe.baseUrl
+    )
       throw new TeamServiceError(409, 'This AI gateway changed. Try again.', {
         code: 'gateway_changed',
       });
@@ -198,14 +273,16 @@ export async function saveCloudGatewayKey(
       });
     await tx.cloudAiGatewayKey.upsert({
       where: {
-        organizationId_userId: {
+        organizationId_userId_gatewayId: {
           organizationId: membership.organizationId,
           userId: user.id,
+          gatewayId,
         },
       },
       create: {
         organizationId: membership.organizationId,
         userId: user.id,
+        gatewayId,
         ...data,
       },
       update: { ...data, revision: { increment: 1 } },
@@ -219,21 +296,38 @@ export async function removeCloudGatewayKey(
   organizationId: string,
 ): Promise<CloudGatewayKeyStatus> {
   const membership = await requireMember(user.id, organizationId);
+  const { gatewayId } = membership;
   // Clear (or create cleared) rather than delete: the revision must advance even
   // with no key yet, so a save that started before this removal can never store it.
   const cleared = CLEARED_CLOUD_GATEWAY_KEY_FIELDS;
   await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT user_id FROM organization_users WHERE organization_id = ${membership.organizationId} AND user_id = ${user.id} FOR NO KEY UPDATE`;
+    // Removing means every key this member saved for the organization, so a
+    // key for a gateway that was the default before can't come back if it
+    // becomes the default again.
+    await tx.cloudAiGatewayKey.updateMany({
+      where: {
+        organizationId: membership.organizationId,
+        userId: user.id,
+        apiKeyEnc: { not: null },
+        ...(gatewayId === null ? {} : { gatewayId: { not: gatewayId } }),
+      },
+      data: { ...cleared, revision: { increment: 1 } },
+    });
+    // With no gateway there is no default key row to advance.
+    if (gatewayId === null) return;
     await tx.cloudAiGatewayKey.upsert({
       where: {
-        organizationId_userId: {
+        organizationId_userId_gatewayId: {
           organizationId: membership.organizationId,
           userId: user.id,
+          gatewayId,
         },
       },
       create: {
         organizationId: membership.organizationId,
         userId: user.id,
+        gatewayId,
         ...cleared,
         revision: 1,
       },
@@ -270,13 +364,18 @@ export async function resolveCloudGatewayKey(input: {
     return { ok: false, reason: 'no_key' };
   if (key.baseUrl !== membership.baseUrl)
     return { ok: false, reason: 'stale_url' };
+  const { masterKeyVersion, gatewayBound } = storedKeyVersion(key.keyVersion);
   try {
     return {
       ok: true,
       apiKey: decryptSecret(
         key.apiKeyEnc,
-        key.keyVersion,
-        keyAad(input.userId, membership.organizationId),
+        masterKeyVersion,
+        keyAad(
+          input.userId,
+          membership.organizationId,
+          gatewayBound ? key.gatewayId : null,
+        ),
       ),
       baseUrl: membership.baseUrl,
       keyRevision: `${key.id}:${key.revision}`,

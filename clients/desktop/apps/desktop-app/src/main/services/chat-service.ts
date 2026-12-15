@@ -1,3 +1,11 @@
+import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
+import { readCodexSpeedCatalog } from '../model-routing/codex-account-models';
+import { predictCodexSpeedRouteFacts } from '@canopy/core-runtime/node/agent/providers/codex';
+import { resolveChatMessagingRoute } from '../canopy-runtime/daemon-chat-messaging-route';
+import {
+  persistentPromptProof,
+  refreshPersistentPromptEvidence,
+} from '../model-routing/codex-persistent-prompt';
 import { chatTabMessageCount } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import type { ReusableChatFacts } from '../project-discovery/runtime-state';
 import { TaskChatSettingsUnservedError } from '@canopy/core-runtime/node/chat/host/turn-edges/discovery-errors';
@@ -63,6 +71,7 @@ import {
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
+import { isBotModesEnabled } from '../bots/bot-modes-rollout';
 import { type AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
 import {
@@ -77,6 +86,7 @@ import {
   getModelDisplayName,
   getModelSource,
   getProviderForModel,
+  resolveModelAlias,
   hasHydratedGatewayCatalog,
   hasHydratedModelRegistry,
   isChatAttachmentPromptKind,
@@ -687,6 +697,7 @@ export async function dispatchLocalWorktreeChatMessage(
       async () => {
         assertChatPairingAuthorized(canCommit);
         const { getChatQueueService } = await import('./chat-queue-service');
+        persistentPromptProof(prepared)?.();
         if (canCommit) immediateSendPairingGuards.set(prepared, canCommit);
         try {
           // A queued row keeps the sender's pairing check (CAN-7877).
@@ -754,6 +765,28 @@ export async function resumeStoppedWorktreeChatTurn(
     queue.onTurnTerminal(target, 'error', request.userMessageId);
     throw error;
   }
+}
+
+/**
+ * Bot modes (CAN-10162 C4): a worktree turn a Bot started, on a harness with
+ * no per-call check, runs only when every such Bot is on Autopilot. Both send
+ * funnels call it before the turn is durable. A Bot chat's own turn is
+ * checked where App Advisor dispatches it; with the switch off nothing is
+ * read.
+ */
+async function assertWorktreeTurnHarnessAllowed(
+  request: ChatSendMessageRequest,
+  harness: () => Promise<string>,
+): Promise<void> {
+  if (isBotProjectId(request.projectId) || !isBotModesEnabled()) return;
+  const { botModeHarnessRefusal } =
+    await import('../app-advisor/bot-mode-gate');
+  // Both send funnels run a chat tab's own turn: declared so (C4). The gate
+  // runs `harness` only for a turn its Bots decide.
+  const refusal = await botModeHarnessRefusal(request, harness, {
+    chatTurn: true,
+  });
+  if (refusal !== null) throw new Error(refusal);
 }
 
 async function dispatchLocalWorktreeChatMessageNow(
@@ -830,6 +863,21 @@ async function dispatchLocalWorktreeChatMessageNow(
   // CAN-6986: a turn the background service can't admit is refused before
   // its prompt is saved, so the composer can take the draft back.
   await assertBackgroundServiceReachable();
+  // The queue funnel's harness check (CAN-10162 C4), from the stored tab.
+  await assertWorktreeTurnHarnessAllowed(request, async () => {
+    if (request.executionHarness) return request.executionHarness;
+    // A chat this send creates has no tab yet (undefined). A read that
+    // fails rejects, and the gate decides the turn as an unknown harness.
+    const { tab } = await getChatStateService().getChatTabAndRuntime(request);
+    const model = request.model ?? tab?.model;
+    return (
+      tab?.executionHarness ??
+      (model ? getExecutionHarnessForModel(model) : undefined) ??
+      request.providerType ??
+      tab?.providerType ??
+      'claude'
+    );
+  });
   if (
     !hiddenContinuation &&
     !shouldEmitUserPrompt &&
@@ -863,6 +911,7 @@ async function dispatchLocalWorktreeChatMessageNow(
     options.canCommit ?? options.queueDispatch?.authorization?.canDispatch;
   assertChatPairingAuthorized(canCommit);
   await getChatStateService().ensureChatForTrustedSend(request, canCommit);
+  persistentPromptProof(request)?.(request);
   // A guarded send writes its prompt only with `:accepted` (one transaction),
   // so a revoked send leaves nothing and `:accepted` never lacks its prompt.
   let stagedUserPrompt: Record<string, unknown> | undefined;
@@ -939,6 +988,7 @@ async function dispatchLocalWorktreeChatMessageNow(
           chatId: request.chatId,
           mutationId: `${request.chatId}:${request.userMessageId}:user-prompt`,
           data: userPromptEvent,
+          beforePublish: persistentPromptProof(request),
           ...(request.providerType
             ? { providerType: request.providerType }
             : {}),
@@ -1394,6 +1444,15 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
     }
   }
   request = await withReadmittedQueuedSendApproval(request);
+  const verifyQueued = persistentPromptProof(
+    request,
+    queueOptions.callerRequest,
+  );
+  if (verifyQueued && fromQueue) {
+    await refreshPersistentPromptEvidence();
+    assertChatPairingAuthorized(canCommit);
+  }
+  verifyQueued?.(request);
   // Every send pins its Agent before it is queued. One that still names a bare
   // Agent on the default model was switched to it while queued; running it
   // would re-read Settings, so it is refused before the turn starts.
@@ -2189,7 +2248,8 @@ type TrustedWorktreeChatSendRequest = WorktreeChatSendRequest & {
 function normalizeRemoteControlChatModelConfig(
   request: WorktreeChatSendRequest,
 ): AgentModelConfig | undefined {
-  const normalized = normalizeAgentModelConfig(request.modelConfig) ?? {};
+  const normalized =
+    normalizeAgentModelConfig(request.modelConfig, 'chat') ?? {};
   if (
     normalized.fastMode === undefined &&
     typeof request.codexFastModeEnabled === 'boolean'
@@ -4001,6 +4061,11 @@ async function sendWorktreeChatMessageNow(
     request = sanitized;
   }
   const modelConfig = normalizeRemoteControlChatModelConfig(request);
+  const modelConfigForTab =
+    'turnOverride' in request &&
+    request.turnOverride?.modelConfig?.thinkingLevel === 'persistent'
+      ? undefined
+      : modelConfig;
   const inheritedExecutionHarness =
     existingTab?.executionHarness ??
     (existingTab?.model
@@ -4028,6 +4093,16 @@ async function sendWorktreeChatMessageNow(
       `Requested execution harness "${echoedExecutionHarness}" conflicts with the host-owned "${executionHarness}" harness.`,
     );
   }
+  await assertWorktreeTurnHarnessAllowed(
+    { ...request, chatId, userMessageId },
+    () =>
+      Promise.resolve(
+        executionHarness ??
+          requestedProviderType ??
+          existingProviderType ??
+          'claude',
+      ),
+  );
   const switchesHarness =
     requestedExecutionHarness !== undefined &&
     existingExecutionHarness !== undefined &&
@@ -4099,7 +4174,9 @@ async function sendWorktreeChatMessageNow(
         ...(request.thinkingLevel == null
           ? {}
           : { thinkingLevel: request.thinkingLevel }),
-        ...(modelConfig == null ? {} : { modelConfig }),
+        ...(modelConfigForTab == null
+          ? {}
+          : { modelConfig: modelConfigForTab }),
         // A model always persists with the provider that owns it. Writing
         // `model` alone left the tab's previous `providerType` in place, and
         // that pair is not harmless: this turn derives its provider from the
@@ -4146,7 +4223,9 @@ async function sendWorktreeChatMessageNow(
         ...(request.thinkingLevel == null
           ? {}
           : { thinkingLevel: request.thinkingLevel }),
-        ...(modelConfig == null ? {} : { modelConfig }),
+        ...(modelConfigForTab == null
+          ? {}
+          : { modelConfig: modelConfigForTab }),
         // Same rule as the existing-tab branch: a model persists with the
         // provider that owns it. A fresh tab has no prior provider to
         // contradict, so this is uniformity rather than a fix — but stating
@@ -4175,7 +4254,7 @@ async function sendWorktreeChatMessageNow(
     selectedTab.executionContext = options.executionContext;
   if (clearStaleTabModel || switchesProvider) {
     if (request.model == null) delete selectedTab.model;
-    if (modelConfig == null) delete selectedTab.modelConfig;
+    if (modelConfigForTab == null) delete selectedTab.modelConfig;
     if (request.thinkingLevel == null) delete selectedTab.thinkingLevel;
   }
   if (switchesProvider) {
@@ -4318,6 +4397,8 @@ async function sendWorktreeChatMessageNow(
       return { ok: true, chatId };
     }
   }
+  const verifyPrompt = persistentPromptProof(queuedRequest);
+  verifyPrompt?.(queuedRequest);
   await turnDispatchTiming.measure('prompt_commit', async () => {
     await getChatStateService().replaceCompatibilityTabs(
       { projectId: request.projectId, worktreeId: request.worktreeId },
@@ -4326,10 +4407,11 @@ async function sendWorktreeChatMessageNow(
         tabs: compatibilityTabs,
         activeTabId,
       },
-      canCommit
+      canCommit || verifyPrompt
         ? {
             beforePublish: (): void => {
               assertChatPairingAuthorized(canCommit);
+              verifyPrompt?.();
             },
           }
         : undefined,
@@ -4340,6 +4422,7 @@ async function sendWorktreeChatMessageNow(
         worktreeId: request.worktreeId,
         chatId,
         data: portalUserPromptData,
+        beforePublish: verifyPrompt,
         ...(request.providerType ? { providerType: request.providerType } : {}),
         turnUserMessageId: userMessageId,
       });
@@ -4863,7 +4946,45 @@ export async function cancelWorktreeChatTurn(
   return { ok: true, outcome: 'stop_requested' };
 }
 
+async function readCodexPersistentModels(): Promise<ReadonlySet<string>> {
+  const catalog = await readCodexSpeedCatalog();
+  return new Set(
+    catalog.models
+      .filter((row) => row.reasoningEfforts?.includes('persistent'))
+      .map((row) => row.model),
+  );
+}
+
+/** Predict from the canonical chat tab, not a destination-wide billing route. */
+export async function predictChatPersistentRoute(
+  target: { projectId: string; worktreeId: string; chatId: string },
+  tab: PersistedChatTab,
+  persistentModels?: ReadonlySet<string>,
+): Promise<CodexSpeedRouteFacts | undefined> {
+  if (
+    tab.providerType !== 'codex' ||
+    !tab.model ||
+    tab.modelSelectionMode === 'auto' ||
+    resolveChatMessagingRoute()() === 'daemon'
+  )
+    return undefined;
+  const model = resolveModelAlias(tab.model);
+  const models = persistentModels ?? (await readCodexPersistentModels());
+  if (!models.has(model)) return undefined;
+
+  return predictCodexSpeedRouteFacts({
+    ownerScope: { kind: 'work', ...target },
+    workspaceId: target.projectId,
+    model,
+    modelSelection: 'explicit',
+    executionHarness: tab.executionHarness,
+    aiCreditsRouting: tab.aiCreditsRouting,
+    subscriptionBillingOverride: tab.subscriptionBillingOverride,
+  });
+}
+
 export async function listWorktreeChatSummaries(input: {
+  includePersistent?: boolean;
   workspaceId: string;
   worktreeId: string;
 }): Promise<RemoteControlChatSummaryEntity[]> {
@@ -4882,6 +5003,12 @@ export async function listWorktreeChatSummaries(input: {
     input.workspaceId,
   );
   const scheduledMessageContext = await getScheduledMessageSummaryContext();
+  const codexPersistentModels =
+    input.includePersistent &&
+    resolveChatMessagingRoute()() !== 'daemon' &&
+    chatTabs.some((tab) => tab.providerType === 'codex')
+      ? await readCodexPersistentModels()
+      : undefined;
   return mapWithConcurrency(chatTabs, 4, async (tab, index) => {
     const owner = await resolveAiCreditsScopeOwner({
       kind: 'work',
@@ -4911,6 +5038,17 @@ export async function listWorktreeChatSummaries(input: {
         opencode: true,
         owner,
         projectId: input.workspaceId,
+        persistentRoute:
+          codexPersistentModels &&
+          (await predictChatPersistentRoute(
+            {
+              projectId: input.workspaceId,
+              worktreeId: input.worktreeId,
+              chatId: tab.id,
+            },
+            tab,
+            codexPersistentModels,
+          )),
         agentDefaultModel,
       }),
       lastMessageRole: await readChatLastMessageRole(

@@ -80,6 +80,8 @@ export interface CapabilityDetailLayoutProps {
   readonly facts?: CapabilityDetailFacts;
   /** Under the facts: a row-level note that belongs to no single row. */
   readonly factsFooter?: ReactNode;
+  /** The entity's accounts (an MCP server's), a section before Works with. */
+  readonly accounts?: ReactNode;
   readonly worksWith?: ReactNode;
   /** The entity's one contents table (Tools, Skills, Jobs, Members…). */
   readonly contents?: ReactNode;
@@ -137,6 +139,7 @@ export function CapabilityDetailLayout({
   descriptionReplay,
   facts,
   factsFooter,
+  accounts,
   worksWith,
   contents,
   settings,
@@ -241,6 +244,7 @@ export function CapabilityDetailLayout({
           </Stack>
         </section>
       )}
+      {accounts}
       {worksWith}
       {contents}
       {settings}

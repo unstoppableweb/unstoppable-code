@@ -79,23 +79,6 @@ export interface CleanRunStep {
 }
 
 /**
- * The steps a running turn's line may count: the ones already done. A call
- * still waiting for its result, and the thought the run ends on, are what
- * the turn is doing now, which its status line says. Empty until a call has
- * finished, so the line never reads "Thought" and then changes its words.
- */
-export function settledCleanRunSteps(
-  steps: readonly CleanRunStep[],
-): CleanRunStep[] {
-  const settled = steps.filter(
-    (step, index) =>
-      step.pending !== true &&
-      !(step.kind === 'thinking' && index === steps.length - 1),
-  );
-  return settled.some((step) => step.kind !== 'thinking') ? settled : [];
-}
-
-/**
  * A finished run's line: what it did, counted, kinds in the order they
  * first appear ("Ran 4 commands, read 2 files"), and how many steps failed,
  * were blocked or were interrupted, each step counted once. Thinking only shows when the run did nothing else

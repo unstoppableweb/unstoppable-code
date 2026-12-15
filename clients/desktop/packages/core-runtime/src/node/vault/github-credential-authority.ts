@@ -65,6 +65,7 @@ export type GitHubCredentialMutation =
 export interface GitHubCredentialAuthority extends GitHubCredentialSource {
   set(input: GitHubCredentialWrite): Promise<GitHubCredentialMutation>;
   clear(): Promise<GitHubCredentialMutation>;
+  /** `unchanged` for a copy fenced to this generation; else writes like `set`. */
   importIfAbsent(
     input: GitHubCredentialWrite,
   ): Promise<GitHubCredentialMutation>;
@@ -276,8 +277,32 @@ export function createGitHubCredentialAuthority(
       const repository = await options.repository();
       const rows = await entries(repository);
       if (rows.length > 1) return blocked('unconfirmed');
-      if (createOnly && rows.length) return { kind: 'unchanged' };
       const entry = rows[0];
+      if (createOnly) {
+        // Read even with no row: an unreadable fence refuses before any write.
+        let fence: GitHubCredentialFence | null;
+        try {
+          fence = await options.fences.read();
+        } catch (error) {
+          return blocked(
+            'unavailable',
+            error instanceof GitHubCredentialFenceReadError
+              ? error.reason
+              : 'read_failed',
+          );
+        }
+        // Only a copy fenced to this generation counts as present: a stale one
+        // (a missed write-through) is what resolve would delete, so replace it.
+        if (
+          entry &&
+          fence &&
+          sameIdentity(fence.source, identity) &&
+          samePin(fence.pin, { ref: entry.ref, revision: entry.revision }) &&
+          fence.legacyGeneration === generation &&
+          !locallyUnconfirmed.has(entry.ref.entryId)
+        )
+          return { kind: 'unchanged' };
+      }
       if (repository.status().protection.state !== 'available')
         await options.probeKeyIfDue();
       const result = await (

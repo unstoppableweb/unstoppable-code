@@ -215,14 +215,6 @@ export interface PipelineWorkflowPageInfo {
    * digest of its content and the package it runs with (`null` for none).
    */
   scheduleApproval?: PipelineScheduleApprovalFacts;
-  /**
-   * CAN-8019: an agent made the last change to the user pipeline and its runs
-   * keep no agent grant, so a schedule's artifact updates are refused until a
-   * person makes it theirs. What that one-step takeover (an **Approve for
-   * schedules** request) names for the saved content. Absent when its
-   * package can't be verified.
-   */
-  agentWritten?: PipelineSavedContentFacts;
 }
 
 /** The saved content a person's approval or takeover names (CAN-5782). */

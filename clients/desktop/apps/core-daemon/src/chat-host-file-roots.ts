@@ -70,6 +70,26 @@ export function daemonChatFileRoots(
   };
 }
 
+/**
+ * A chat turn's working directory for the agent host (CAN-9909 G0-3a): the
+ * scope's listed root, as launch gate 4 binds it, never its attachments
+ * root; null otherwise. The host checks it is a real directory.
+ */
+export function daemonChatTurnCwd(
+  roots: DaemonChatFileRoots,
+): (
+  scope: { readonly workspaceId: string; readonly worktreeId: string },
+  cwdRootId: string,
+) => Promise<string | null> {
+  return async ({ workspaceId, worktreeId }, cwdRootId) => {
+    const scope = { projectId: workspaceId, worktreeId };
+    const path = await roots.resolveFileRoot(scope, cwdRootId);
+    if (!path || path === (await roots.resolveAttachmentsRoot?.(scope)))
+      return null;
+    return path;
+  };
+}
+
 export interface DaemonChatFileRef {
   readonly fileRootId: string;
   readonly relativePath: string;

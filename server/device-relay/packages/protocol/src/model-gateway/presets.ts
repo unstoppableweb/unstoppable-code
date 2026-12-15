@@ -9,9 +9,10 @@ export type AiGatewayPresetId =
 
 /**
  * The presets a saved gateway can name explicitly, because their URL is
- * editable and so can't be recognized from the URL alone.
+ * editable or user-supplied and so can't be recognized from the URL alone.
+ * A client that doesn't know a kind reads it as none, so the URL decides.
  */
-export const AI_GATEWAY_KINDS = ['ibm-bob'] as const;
+export const AI_GATEWAY_KINDS = ['ibm-bob', 'litellm'] as const;
 export type AiGatewayKind = (typeof AI_GATEWAY_KINDS)[number];
 
 /** Narrow an untrusted stored or wire value to a known kind. */
@@ -33,8 +34,9 @@ export interface AiGatewayPreset {
   readonly baseUrl: string | null;
   /**
    * Set when setup shows `baseUrl` prefilled but editable, for a self-hosted
-   * or custom deployment. The saved gateway then records this kind, so it
-   * keeps the preset's discovery and adapter at any URL.
+   * or custom deployment, or when the user supplies the URL. The saved
+   * gateway then records this kind, so it keeps the preset's name, discovery
+   * and adapter at any URL.
    */
   readonly kind?: AiGatewayKind;
   readonly urlPlaceholder?: string;
@@ -146,6 +148,8 @@ export const AI_GATEWAY_PRESETS: readonly AiGatewayPreset[] = [
     id: 'litellm',
     name: 'LiteLLM',
     baseUrl: null,
+    // Self-hosted at any URL, so only the kind can keep its name and icon.
+    kind: 'litellm',
     urlPlaceholder: 'https://litellm.example.com',
     keyUrl: 'https://docs.litellm.ai/docs/proxy/virtual_keys',
     hosts: [],

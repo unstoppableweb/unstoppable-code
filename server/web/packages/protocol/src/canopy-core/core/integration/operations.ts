@@ -380,6 +380,9 @@ export const CoreIntegrationCredentialValidateParamsSchema =
       organizationId: OpaqueIdSchema,
       baseUrl: z.string().max(2048),
       secret: GatewaySecretSchema,
+      gatewayId: OpaqueIdSchema.optional().describe(
+        "The gateway in the owner's list; omitted means the default. Two gateways can share a URL.",
+      ),
     }),
   ]);
 

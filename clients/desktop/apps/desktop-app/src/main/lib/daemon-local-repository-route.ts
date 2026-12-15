@@ -34,9 +34,8 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 
 /**
  * Electron main's daemon route for the add-repository local reads (CAN-9912):
- * `repo:default-clone-dir`, `repo:list-default-repos`,
- * `repo:probe-clone-destination` and `canopy-json:read` send
- * `core.workspace.localRepository.*`; the workspace pre-flight reads
+ * `repo:default-clone-dir`, `repo:list-default-repos` and
+ * `repo:probe-clone-destination` send `core.workspace.localRepository.*`; the workspace pre-flight reads
  * `workspace:check-add-from-folder` and `start-page:resolve` send
  * `core.workspace.import.check` and `core.workspace.startPage.resolve`; and
  * the folder checks of `repo:browse` and `repo:add-local` send
@@ -71,6 +70,7 @@ interface RepositoryOperations {
     // CAN-9912: settings and reference repository status, on the same session.
     | 'core.workspace.settings.get'
     | 'core.workspace.baselineFileIndex.get'
+    | 'core.workspace.coworkFileIndex.get'
     | keyof typeof CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS
     | keyof typeof CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS;
 }
@@ -325,7 +325,11 @@ export function probeCloneDestinationInDaemon(params: {
   );
 }
 
-/** `canopy-json:read`: a checkout's validated canopy.json, or null. */
+/**
+ * A checkout's validated canopy.json, or null. Its channel,
+ * `canopy-json:read`, was retired in Remote Control protocol 34 (CAN-8398);
+ * no main path calls this now.
+ */
 export async function readRepositoryConfigInDaemon(
   repoPath: string,
 ): Promise<CanopyJsonValue> {

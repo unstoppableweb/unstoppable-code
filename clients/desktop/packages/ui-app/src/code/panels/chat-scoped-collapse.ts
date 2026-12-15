@@ -246,19 +246,28 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
      * records the counts after its own changes, so none is lost.
      */
     let shownBefore = new Map<string, number>();
-    const apply = (groupId: string, wanted: boolean): boolean => {
+    /**
+     * `animate: false` for a chat switch: the selected chat's layout shows at
+     * once rather than sliding side views open and shut.
+     */
+    const apply = (
+      groupId: string,
+      wanted: boolean,
+      animate = true,
+    ): boolean => {
       const store = usePanelLayoutStore.getState();
       return wanted
-        ? store.collapseGroup(layoutKey, groupId)
-        : store.expandGroup(layoutKey, groupId, { focus: false });
+        ? store.collapseGroup(layoutKey, groupId, { animate })
+        : store.expandGroup(layoutKey, groupId, { focus: false, animate });
     };
     const applyOrQueue = (
       groupId: string,
       wanted: boolean,
       collapsed: boolean,
       foldsEmpty = false,
+      animate = true,
     ): void => {
-      if (!apply(groupId, wanted)) {
+      if (!apply(groupId, wanted, animate)) {
         pending.set(groupId, { wanted, refusedAt: collapsed, foldsEmpty });
       }
     };
@@ -379,6 +388,7 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
               wanted,
               collapsed,
               foldsEmpty && remembered !== true,
+              false,
             );
           }
         } else {

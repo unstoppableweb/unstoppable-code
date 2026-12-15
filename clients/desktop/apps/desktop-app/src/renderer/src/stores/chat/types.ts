@@ -289,6 +289,11 @@ export interface SendMessageDispatchOptions {
   contextProjectId?: string;
   appAdvisorContext?: ChatSendMessageRequest['appAdvisorContext'];
   initiationSource?: ChatSendMessageRequest['initiationSource'];
+  /**
+   * CAN-10162 C1c: the Bots a send made for a Bot's tool call carries, as
+   * main put them on that call. Copied into queued copies.
+   */
+  routedBotModeOrigins?: ChatSendMessageRequest['routedBotModeOrigins'];
   automationName?: string;
   /** Trusted capability overlay attached by the main-issued automation command. */
   packageOverlay?: ChatSendMessageRequest['packageOverlay'];

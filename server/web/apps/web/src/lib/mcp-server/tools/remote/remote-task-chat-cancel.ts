@@ -417,7 +417,7 @@ async function run(
               ),
             };
       }
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -439,7 +439,7 @@ async function run(
               ),
             };
       }
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -467,7 +467,7 @@ async function run(
               ),
             };
       }
-      return releasePending(context, operationKey, claimToken, error);
+      return await releasePending(context, operationKey, claimToken, error);
     }
     const step = await connectedChatWriteStep(context, resolved.target.remote, {
       operation: OPERATION,
@@ -481,7 +481,7 @@ async function run(
       retryFailedAttempts: true,
     });
     if (step.kind === 'pending') {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -521,14 +521,14 @@ async function run(
     }
     const outcome = commandOutcome(step.response);
     if (outcome === null) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
         connectedChatWriteUnknownError(context, OPERATION, operationKey),
       );
     }
-    return complete(
+    return await complete(
       input,
       context,
       resolved.target,

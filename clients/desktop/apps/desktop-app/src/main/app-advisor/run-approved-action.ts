@@ -27,6 +27,7 @@ import {
   botApprovalContextKey,
   botCallFingerprint,
   botModeAllowsGrant,
+  readCarriedBotMode,
   type BotChat,
   type BotModeGateDeps,
   type BotModeGrant,
@@ -102,13 +103,17 @@ function blocked(mode: keyof typeof BOT_MODE_LABELS): string {
   return `This Bot is on ${BOT_MODE_LABELS[mode]}, which doesn't allow this action now. Nothing ran; the approval stays unused.`;
 }
 
-function storedToolKey(toolKey: string): AppAdvisorToolKey | null {
+/** The stored call's tool, or null for an unknown tool or RunApprovedAction itself. */
+export function storedToolKey(toolKey: string): AppAdvisorToolKey | null {
   const key = APP_ADVISOR_TOOL_KEYS.find((candidate) => candidate === toolKey);
   return key === undefined || key === 'run_approved_action' ? null : key;
 }
 
-/** The stored call's class now, and whether the action-runs ledger replays it. */
-function classifyStoredCall(
+/**
+ * The stored call's class now, and whether the action-runs ledger replays
+ * it. The "Waiting for you" row reads the same class (CAN-10159 U6).
+ */
+export function classifyStoredCall(
   key: AppAdvisorToolKey,
   call: unknown,
 ): { actionClass: BotActionClassification; replayable: boolean } | null {
@@ -200,7 +205,9 @@ export async function runApprovedAction(
   try {
     botId = await deps.resolveActingBot(chat.projectId);
     const context = await deps.readContext();
-    mode = (await deps.readMode(botId, context)).mode;
+    // The lowest mode of this Bot and the Bots that started its turn
+    // (CAN-10162), so a starter lowered since the approval keeps it unused.
+    mode = (await readCarriedBotMode(chat, botId, context, deps)).mode;
     contextKey = botApprovalContextKey(
       botId,
       chat,

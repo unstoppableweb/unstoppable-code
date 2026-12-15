@@ -2,6 +2,11 @@ import type {
   ArchiveScheduleImpact,
   ArchiveScheduleTarget,
 } from '@canopy/protocol/automations';
+import {
+  authorBotModeOrigins,
+  unionStoredBotModeOrigins,
+  type StoredBotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
 import { SHARED_ARTIFACT_PUBLISH_REQUEST_SUPERSEDED } from '@canopy/protocol/shared-artifacts';
 import { workflowWebhookDefinitionRevision } from '@canopy/core-runtime/node/pipeline/workflow-webhooks';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
@@ -55,6 +60,7 @@ import {
   assertCoworkWorkspaceRootPresent,
 } from '../lib/cowork-folder-guard';
 import { isDeepStrictEqual } from 'node:util';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS,
   artifactRepublishGrantLabel,
@@ -131,12 +137,11 @@ import {
   type BotWakeCheckRoutine,
   type BotWakeCheckWriteOutcome,
 } from '@canopy/core-runtime/node/bots/wake-check';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { BRAND } from '@canopy/brand/current';
 import {
-  AUTOMATION_RUN_HISTORY_MAX_PAGE_SIZE,
   getExecutionHarnessForModel,
   getModelSource,
   isInheritingAgentModel,
@@ -359,14 +364,23 @@ import {
   isContextOwnedInstall,
   publicInstallOwner,
 } from './activity-owner';
-import { AutomationRunArchiveWriter } from '@canopy/core-runtime/node/automation/run-archive-writer';
-import { listAutomationRunsInDaemon } from '../lib/daemon-automation-run-route';
 import {
-  getDataDir,
-  getAutomationsFilePath,
-  getAutomationRunArchiveFilePath,
-  getChatProjectsFilePath,
-} from '../lib/paths';
+  AutomationStateCommitSchema,
+  StoredAutomationRunSchema,
+  type AutomationStateCommit,
+  type AutomationEdit,
+} from '@canopy/protocol/canopy-core';
+import {
+  AutomationStoreNotSent,
+  automationArchive,
+  readAutomationState,
+  commitAutomationState,
+  serveAutomationDuePasses,
+  type AutomationDuePassResult,
+} from '../lib/daemon-automation-store-route';
+import { listAutomationRunsInDaemon } from '../lib/daemon-automation-run-route';
+import { migrateAutomationRunArchive } from './run-archive-migration';
+import { getDataDir, getChatProjectsFilePath } from '../lib/paths';
 import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   logMainProcessError,
@@ -571,10 +585,7 @@ import {
   isRealisticStartupPerformanceEnabled,
   recordRealisticStartupPerformanceEvent,
 } from '../lib/realistic-startup-performance';
-import {
-  getActiveSessionInfos,
-  subscribeChatSessionActivity,
-} from '@canopy/core-runtime/node/agent/session';
+import { getActiveSessionInfos } from '@canopy/core-runtime/node/agent/session';
 import {
   removeAutomationCapabilityPackageInstall,
   resolveInstalledAutomationPackageOverlay,
@@ -643,21 +654,21 @@ const ARTIFACT_REPUBLISH_SUPERSEDED = {
 
 /** Only the editor and agents may set or clear the republish binding. */
 export const ARTIFACT_REPUBLISH_BINDER_ONLY =
-  'Keeping an artifact updated can only be set up in the automation editor or by an agent.';
+  'Keeping an artifact updated can only be set up in the workflow editor or by an agent.';
 
 /** How long after startup, and between sweeps, pending revocations retry. */
 const GRANT_REVOCATION_RETRY_MS = 60_000;
 /** A session prompt's chat is gone (also CAN-10128's daemon presence check). */
 const SESSION_CHAT_UNAVAILABLE_MESSAGE =
-  'That chat is no longer available. Edit this automation and pick another destination.';
+  'That chat is no longer available. Edit this workflow and pick another destination.';
 const SESSION_CHAT_ARCHIVED_MESSAGE =
-  'That chat is archived and cannot receive automation messages. Edit this automation and pick another destination.';
+  'That chat is archived and cannot receive workflow messages. Edit this workflow and pick another destination.';
 
 const SHARED_PIPELINE_REVIEW_MESSAGE =
   'This workflow was updated, so take a look before it runs again.';
 
 export const UNCONVERTED_CHAT_AUTOMATION_MESSAGE =
-  'This automation has to move to a workflow before it can run. Restart the app to move it, then run it again.';
+  'This schedule has to move to a workflow before it can run. Restart the app to move it, then run it again.';
 
 /** A busy chat's usage check looks again on the lock's cadence (CAN-8505). */
 const BUSY_USAGE_RESUME_RETRY_MS = 5 * 60_000;
@@ -794,7 +805,7 @@ function pipelineExecutionPreferences(
     modelAliasPreferences &&
     !isPipelineModelAliasPreferences(modelAliasPreferences)
   ) {
-    throw new Error('Automation model alias preferences are invalid.');
+    throw new Error('Workflow model alias preferences are invalid.');
   }
   return {
     ...(action.pluginCollectionPreferences
@@ -844,7 +855,53 @@ export interface AutomationsServiceSurfaces {
   onChange?: (snapshot: AutomationsListResponse) => void;
 }
 
-const TICK_INTERVAL_MS = 30_000;
+// A connection can end after the daemon replaced the file. In that case
+// rolling back a workflow or revoking a grant could break a saved schedule.
+export class UnconfirmedAutomationCommit extends CanopyOperationError {}
+
+/**
+ * A refusal or failure that never reached the daemon's writer, or that the
+ * writer answered before its rename (`core.automation.unreadable`).
+ */
+function isDefinitelyNotSaved(error: unknown): boolean {
+  return (
+    error instanceof AutomationStoreNotSent ||
+    (error instanceof CanopyOperationError &&
+      error.payload.code === 'core.automation.unreadable') ||
+    (error instanceof CanopyOperationError &&
+      [
+        'conflict',
+        'invalid_argument',
+        'permission_denied',
+        'capability_unavailable',
+      ].includes(error.payload.kind))
+  );
+}
+
+/**
+ * Saves through the daemon's writer. A save whose outcome is unknown is not
+ * read back (CAN-9910 A1): it is unconfirmed, and the cache reloads.
+ */
+async function commitOrUnconfirmed(
+  input: AutomationStateCommit,
+  edit?: AutomationEdit,
+): Promise<{ revision: string; updatedAt: string }> {
+  try {
+    return await commitAutomationState(input, edit);
+  } catch (error) {
+    if (isDefinitelyNotSaved(error)) throw error;
+    throw new UnconfirmedAutomationCommit(
+      {
+        kind: 'unavailable',
+        message:
+          'Could not confirm the workflow change. Reload before editing again.',
+        retry: { kind: 'never' },
+      },
+      error,
+    );
+  }
+}
+
 const RECENT_RUN_LIMIT = 100;
 /** BOTS-27: the longest reason main stores for a schedule it turned off. */
 const MAX_DISABLED_REASON_LENGTH = 500;
@@ -1213,9 +1270,7 @@ function projectRootPipelineCwd(
       (repo) => repo.id === repoId,
     )?.repoPath;
     if (!repoPath)
-      throw new Error(
-        'Choose an existing repository in the automation editor.',
-      );
+      throw new Error('Choose an existing repository in the workflow editor.');
     return { cwd: repoPath };
   }
   return workspace.sourceRepoPath
@@ -1247,6 +1302,11 @@ function isTransientFileError(error: unknown): boolean {
 interface AutomationRunIdentity {
   initiator: PipelineExecutionInitiator;
   agentOrigin?: PipelineAgentChatAddress;
+  /**
+   * The Bots that started the run (CAN-10162 R4): the schedule author's
+   * set, plus a Bot's Run now caller for that run only.
+   */
+  botModeOrigins?: StoredBotModeOrigins;
   /**
    * An agent wrote the schedule, so it runs only as `dispatch` (CAN-5782),
    * even when a person's later save makes its run theirs (CAN-7228).
@@ -1305,10 +1365,16 @@ function automationRunIdentity(
   ifCommandOutput?: string,
   /** A scheduled run, whose chats stay behind the current tab (CAN-4551). */
   background = false,
+  /** A Bot's Run now: its set joins this run's only (CAN-10162 R4). */
+  runNowBotModeOrigins?: StoredBotModeOrigins,
 ): AutomationRunIdentity {
   // CAN-7228: a person's later save of its workflow makes the run theirs.
   const agentAuthor = scheduleRunAgentAuthor(activity);
   const personTakeover = schedulePersonTakeover(activity);
+  const botModeOrigins = unionStoredBotModeOrigins(
+    authorBotModeOrigins(agentAuthor),
+    runNowBotModeOrigins,
+  );
   return {
     initiator: {
       kind: 'automation',
@@ -1318,6 +1384,7 @@ function automationRunIdentity(
       ...(background ? { background: true } : {}),
     },
     ...(agentAuthor ? { agentOrigin: agentAuthor.chat } : {}),
+    ...(botModeOrigins === undefined ? {} : { botModeOrigins }),
     ...(activity.agentAuthor ? { agentScheduled: true as const } : {}),
     ...(personTakeover
       ? {
@@ -1988,7 +2055,8 @@ function isKnownSkipReason(value: unknown): value is AutomationSkipReason {
   return (
     value === 'if_command_exit' ||
     value === 'idempotency' ||
-    value === 'already_running'
+    value === 'already_running' ||
+    value === 'host_unavailable'
   );
 }
 
@@ -2098,6 +2166,8 @@ interface InterruptedUsageResume {
   runId: string;
   activityId: string;
   scheduledFor: string;
+  /** The check's `updatedAt` the run recorded, before recovery. */
+  revision: string;
   /** The check's `updatedAt` after startup recovered the run. */
   recoveredUpdatedAt: string;
 }
@@ -2134,6 +2204,7 @@ function interruptedUsageResumeRuns(
       runId: run.id,
       activityId: run.activityId,
       scheduledFor: run.scheduledFor,
+      revision: run.usageResumeRevision,
       recoveredUpdatedAt: recovered.updatedAt,
     });
   }
@@ -2830,10 +2901,77 @@ export interface BotScheduleTurnOffAttempt {
 
 /** The run failure of a native Bot prompt that names a custom Bot (BOTS-15). */
 export function nativeCustomBotRunMessage(botId: string): string {
-  return `Bot \`${botId}\` can run this prompt only as a workflow, and this automation isn't one.`;
+  return `Bot \`${botId}\` can run this prompt only as a workflow, and this schedule isn't one.`;
+}
+
+/**
+ * The workflow a schedule runs, as one comparable value: its pipeline, where
+ * that comes from, and the project it is looked up in.
+ */
+function workflowScheduleTarget(activity: ScheduledActivity): string | null {
+  const { action } = activity;
+  if (action.type !== 'worktree_pipeline') return null;
+  return JSON.stringify([
+    action.pipelineId,
+    action.pipelineSource ?? null,
+    action.workspaceId ?? null,
+    action.target ?? null,
+  ]);
 }
 
 export class AutomationsService {
+  private startPending: Promise<void> | null = null;
+  /**
+   * Settlements the daemon did not take (it was unavailable or the save's
+   * outcome is unknown), by key; each runs again after the next load.
+   */
+  private readonly settlementRetries = new Map<
+    string,
+    () => Promise<unknown>
+  >();
+  /**
+   * Each owed settlement's attempt in flight, by key, so a history read can
+   * wait for it (CAN-10208).
+   */
+  private readonly settlementRetrying = new Map<string, Promise<void>>();
+  /** Each owed completion's run as its refused settlement left it, by run. */
+  private readonly owedRunResponses = new Map<string, ScheduledActivityRun>();
+  /**
+   * Each cancellation the archive holds and Cancel acknowledged while its
+   * state save was refused, by run. It wins over a completion owed for the
+   * same run.
+   */
+  private readonly acknowledgedCancellations = new Map<
+    string,
+    ScheduledActivityRun
+  >();
+  /** Each Run now's run as its admission saved it, until that call answers. */
+  private readonly admittedRunResponses = new Map<
+    string,
+    ScheduledActivityRun
+  >();
+  /** A start attempt failed and a retry is scheduled or running. */
+  private startRetrying = false;
+  /** Usage checks a recovering load found interrupted, for the scheduler. */
+  private pendingUsageResumes: InterruptedUsageResume[] = [];
+  private markStarted: () => void = () => undefined;
+  private readonly started = new Promise<void>((resolve) => {
+    this.markStarted = resolve;
+  });
+  private startGeneration = 0;
+  private reloadLiveState = false;
+  /**
+   * Startup recovery changed the loaded state and no save of it has gone
+   * through yet. A dropped cache is then no live reload: the next load
+   * recovers again, so runs a previous process left stay not running.
+   */
+  private recoveryUnsaved = false;
+  /**
+   * The usage checks an unsaved startup recovery found interrupted. Its
+   * history append can land while its state save fails; the next recovery
+   * then finds those runs already ended, so it takes them from here.
+   */
+  private unsavedUsageResumes: InterruptedUsageResume[] = [];
   private surfaces: AutomationsServiceSurfaces | null = null;
   private file: AutomationsFile | null = null;
   private cloudRemote: CloudScheduleRemote = UNAVAILABLE_CLOUD_SCHEDULE_REMOTE;
@@ -2875,8 +3013,14 @@ export class AutomationsService {
   private grantRevocationSweptAt = 0;
   private grantRevocationTimer: ReturnType<typeof setTimeout> | null = null;
   private accountChangeUnsubscribe: (() => void) | null = null;
-  private interval: ReturnType<typeof setInterval> | null = null;
-  private sessionActivityUnsubscribe: (() => void) | null = null;
+  /** Started: core-daemon's due passes run here (CAN-9910 A1). */
+  private scheduling = false;
+  /** Startup asked for the scheduler; a due pass retries a failed start. */
+  private startRequested = false;
+  /** Schedules a due pass asked for while another ran; run right after it. */
+  private dueCheckPending: Set<string> | null = null;
+  /** Usage checks woken before the scheduler started: the first pass runs them. */
+  private readonly startupWoken = new Set<string>();
   private providerClearUnsubscribe: (() => void) | null = null;
   private usageLimitRecordedUnsubscribe: (() => void) | null = null;
   /**
@@ -2906,6 +3050,11 @@ export class AutomationsService {
    * running; while any is, the activity's runs need `dispatch`.
    */
   private readonly agentRunActivities = new Map<string, number>();
+  /** A Bot's Run now's set, by its run, for that run only (CAN-10162 R4). */
+  private readonly runNowBotModeOrigins = new Map<
+    string,
+    StoredBotModeOrigins
+  >();
   private enabledIntentRevisions = new Map<string, number>();
   private usageResumeEditTokens = new WeakMap<ScheduledActivity, object>();
   /**
@@ -2923,36 +3072,162 @@ export class AutomationsService {
   private readonly earlyWorkflowEnds = new Map<string, ExecutionState>();
   /** Whether `start()` loaded the runs {@link reconcileWorkflowRuns} reads. */
   private startupRunsLoaded = false;
-  private readonly archive = getAutomationRunArchive();
+  private readonly archive = automationArchive;
+  private storeRevision: string | null | undefined;
   private pendingArchiveWrites: Promise<void>[] = [];
   private archiveMaintenance: Promise<void> = Promise.resolve();
+  /**
+   * Work this service started and does not await (CAN-10210): due passes,
+   * the runs they dispatch, wakes, arms and retries. {@link dispose} waits
+   * for it.
+   */
+  private readonly backgroundWork = new Set<Promise<void>>();
+  /** From {@link dispose} until the next start: owed settlements stay owed. */
+  private disposing = false;
 
   configure(surfaces: AutomationsServiceSurfaces): void {
     this.surfaces = surfaces;
     setAutomationAccountNoticeWindow(surfaces.getMainWindow);
   }
 
-  async start(): Promise<void> {
-    // Under the UI-automation/E2E build, never start the scheduler: due-checks
-    // run on a 30s tick and on every chat-session-activity event and can fire
-    // real automation actions (create worktrees, send messages, run pipelines),
-    // mutating persisted state mid-test. Build-gated, so production is
-    // unaffected. Activities remain listable/editable via the IPC handlers,
-    // which read the file directly.
-    if (isE2eBuild() && !isRealisticStartupPerformanceEnabled()) {
-      return;
+  start(): Promise<void> {
+    if (this.startPending) return this.startPending;
+    this.disposing = false;
+    if (!this.startRequested) {
+      this.startRequested = true;
+      // The daemon may still be starting: its next due pass starts again
+      // after a failed start; main keeps no retry timer.
+      serveAutomationDuePasses((request) => {
+        const pass = this.runDuePass(request);
+        // Its caller handles its outcome; dispose waits for it (CAN-10210).
+        this.track(pass);
+        return pass;
+      });
     }
-    recordRealisticStartupPerformanceEvent('startup:automations:started');
-    if (this.interval !== null) {
-      return;
+    const generation = this.startGeneration;
+    const attempt = this.startScheduler(generation)
+      .catch((error: unknown) => {
+        if (generation === this.startGeneration && !this.scheduling)
+          this.startRetrying = true;
+        throw error;
+      })
+      .finally(() => {
+        if (this.startPending === attempt) this.startPending = null;
+      });
+    this.startPending = attempt;
+    return attempt;
+  }
+
+  /**
+   * `owner.automation.run.execute`: core-daemon's clock found these due at
+   * `revision` (CAN-9910 A1).
+   */
+  private async runDuePass(request: {
+    activityIds: readonly string[];
+    revision: string | null;
+  }): Promise<AutomationDuePassResult> {
+    if (!this.scheduling) {
+      if (!this.startRequested) return { status: 'not_ready', unconfirmed: [] };
+      try {
+        await this.start();
+      } catch {
+        return { status: 'not_ready', unconfirmed: [] };
+      }
+      if (!this.scheduling) return { status: 'not_ready', unconfirmed: [] };
+    }
+    return this.runDueCheck(new Set(request.activityIds), request.revision);
+  }
+
+  /** Resolves once a start (first attempt or a retry) has succeeded. */
+  whenStarted(): Promise<void> {
+    return this.started;
+  }
+
+  /**
+   * The scheduler's startup load and crash recovery, run in the mutation
+   * queue so no edit can save between this load and its write back.
+   */
+  private async loadSchedulerState(
+    generation: number,
+  ): Promise<{ interruptedUsageResumes: InterruptedUsageResume[] } | null> {
+    if (generation !== this.startGeneration) return null;
+    // A retry after a failed start can find state an IPC call loaded since
+    // (and runs it started): that load already recovered, so keep it.
+    // An IPC load already under way settles first, so its older read can
+    // never land after this one.
+    await this.loadingFile?.catch(() => undefined);
+    if (generation !== this.startGeneration) return null;
+    // A load in this process recovered already when the cache is held, or
+    // was dropped since (an unsaved or uncertain edit): cache presence alone
+    // can't tell a retry from a restart. A dropped cache reloads live, so
+    // runs this process started (Run now since the failed start) go on.
+    if (
+      this.startRetrying &&
+      !this.recoveryUnsaved &&
+      (this.file !== null || this.reloadLiveState)
+    ) {
+      await this.ensureFile();
+      if (generation !== this.startGeneration) return null;
+      return { interruptedUsageResumes: this.pendingUsageResumes.splice(0) };
     }
     const file = await this.readFile();
+    if (generation !== this.startGeneration) return null;
     if (this.persistedScheduledMessageContributors === null) {
       this.persistedScheduledMessageContributors = scheduledMessageContributors(
         file.activities,
       );
     }
     this.persistedGrants ??= grantsOf(file.activities);
+    const reconciledFile = await this.reconcileArchivedTerminalRuns(file);
+    const normalizedFile = this.normalizeFile(reconciledFile);
+    const interruptedUsageResumes = this.withUnsavedUsageResumes(
+      file,
+      normalizedFile,
+      interruptedUsageResumeRuns(reconciledFile, normalizedFile),
+    );
+    this.pendingUsageResumes.length = 0;
+    await this.flushPendingArchiveWrites();
+    if (generation !== this.startGeneration) return null;
+    this.file = normalizedFile;
+    this.reloadLiveState = false;
+    if (JSON.stringify(file) !== JSON.stringify(normalizedFile)) {
+      this.recoveryUnsaved = true;
+      await this.writeFile(normalizedFile);
+    } else {
+      // The stored state is already recovered (an earlier save landed
+      // unconfirmed): nothing is left unsaved, and the rearms go out now.
+      this.recoveryUnsaved = false;
+      this.unsavedUsageResumes = [];
+    }
+    return { interruptedUsageResumes };
+  }
+
+  private async startScheduler(generation: number): Promise<void> {
+    // Under the UI-automation/E2E build, never start the scheduler: due-checks
+    // run on a 30s tick and on every chat-session-activity event and can fire
+    // real automation actions (create worktrees, send messages, run pipelines),
+    // mutating persisted state mid-test. Build-gated, so production is
+    // unaffected. Activities remain listable/editable via the IPC handlers,
+    // which load committed state from the daemon.
+    if (isE2eBuild() && !isRealisticStartupPerformanceEnabled()) {
+      return;
+    }
+    recordRealisticStartupPerformanceEvent('startup:automations:started');
+    if (this.scheduling) {
+      return;
+    }
+    // A backfill the daemon missed at startup runs again on each retry.
+    await migrateAutomationRunArchive();
+    if (generation !== this.startGeneration) return;
+    // Load and recover inside the mutation queue: a retried start can run
+    // while IPC edits are saving, and a stale load must never be written
+    // back over a newer save, such as a delete (it would restore the row).
+    const loaded = await this.enqueueMutation(() =>
+      this.loadSchedulerState(generation),
+    );
+    if (loaded === null) return;
+    const { interruptedUsageResumes } = loaded;
+    this.startupRunsLoaded = true;
     this.archiveMaintenance = this.archiveMaintenance
       .then(async () => {
         const preferences = await readPreferencesFile();
@@ -2963,18 +3238,6 @@ export class AutomationsService {
       .catch((error) =>
         logMainProcessError('Failed to prune automation run history', error),
       );
-    const reconciledFile = await this.reconcileArchivedTerminalRuns(file);
-    const normalizedFile = this.normalizeFile(reconciledFile);
-    const interruptedUsageResumes = interruptedUsageResumeRuns(
-      reconciledFile,
-      normalizedFile,
-    );
-    await this.flushPendingArchiveWrites();
-    this.file = normalizedFile;
-    if (JSON.stringify(file) !== JSON.stringify(normalizedFile)) {
-      await this.writeFile(normalizedFile);
-    }
-    this.startupRunsLoaded = true;
     await this.reconcileWorkflowRuns({ missingEnds: true });
     await this.rearmInterruptedUsageResumes(interruptedUsageResumes).catch(
       (error: unknown) =>
@@ -2983,6 +3246,7 @@ export class AutomationsService {
           error,
         ),
     );
+    if (generation !== this.startGeneration) return;
     // CAN-9815 rule D: routines waiting for a usage reset run at the release;
     // the tick is the fallback for a missed event.
     // CAN-9878 R4: a release or a native account switch also wakes a Bot
@@ -2991,10 +3255,13 @@ export class AutomationsService {
     // its own trigger. CAN-10174 rule C: subscribed before the arm below, so
     // a release during startup is never missed.
     const wake = (provider: string): void => {
-      void this.wakeUsageResumeChecks(provider)
-        .catch(() => undefined)
-        .then(() => this.runDueCheck())
-        .catch(() => undefined);
+      this.inBackground(
+        this.wakeUsageResumeChecks(provider)
+          .then(async (woken) => {
+            if (woken.size > 0) await this.runDueCheck(woken);
+          })
+          .catch(() => undefined),
+      );
     };
     this.providerClearUnsubscribe?.();
     this.providerClearUnsubscribe = subscribeProviderClear((event) =>
@@ -3006,39 +3273,50 @@ export class AutomationsService {
     // is recorded and, for stops recorded before, now.
     const { subscribeUsageLimitRecorded } =
       await import('../lib/usage-limited-chats-registry');
+    // A stop meanwhile found nothing to remove; subscribe nothing after it.
+    if (generation !== this.startGeneration) return;
     this.usageLimitRecordedUnsubscribe?.();
-    this.usageLimitRecordedUnsubscribe = subscribeUsageLimitRecorded(
-      (target) => void this.armBotUsageChecks(target),
+    this.usageLimitRecordedUnsubscribe = subscribeUsageLimitRecorded((target) =>
+      this.inBackground(this.armBotUsageChecks(target)),
     );
     await this.armBotUsageChecks();
-    await this.runDueCheck();
-    this.interval = setInterval(() => {
-      void this.runDueCheck().catch(() => undefined);
-    }, TICK_INTERVAL_MS);
-    this.interval.unref?.();
-    this.sessionActivityUnsubscribe = subscribeChatSessionActivity(() => {
-      void this.runDueCheck().catch(() => undefined);
-    });
+    if (generation !== this.startGeneration) return;
+    // Nothing runs from here on its own: core-daemon's clock asks for each
+    // due pass (CAN-9910 A1). A wake that came during startup runs now.
+    this.scheduling = true;
+    if (this.dueCheckRequested)
+      this.inBackground(this.runDueCheck().catch(() => undefined));
+    // CAN-10174 rule C: a check the startup arm woke runs at the first pass.
+    if (this.startupWoken.size > 0) {
+      const woken = new Set(this.startupWoken);
+      this.startupWoken.clear();
+      await this.runDueCheck(woken);
+    }
+    this.startRetrying = false;
+    this.markStarted();
     // CAN-8019 (A6): owed grant revocations retry after startup, never on
     // it, and on sign-in; nothing on the start path calls the network.
     this.grantRevocationTimer = setTimeout(() => {
       this.grantRevocationTimer = null;
-      void this.retryGrantRevocations({ force: true });
+      this.inBackground(this.retryGrantRevocations({ force: true }));
     }, GRANT_REVOCATION_RETRY_MS);
     this.grantRevocationTimer.unref?.();
     this.accountChangeUnsubscribe = subscribeCanopyCloudAccountChanges(
       (entry) => {
-        if (entry !== null) void this.retryGrantRevocations({ force: true });
+        if (entry !== null)
+          this.inBackground(this.retryGrantRevocations({ force: true }));
       },
     );
     // Off the start path, ahead of the next write: a failure never keeps
     // the scheduler from starting.
-    void this.enqueueMutation(() => this.claimInstalledPipelines()).catch(
-      (error: unknown) =>
-        logMainProcessError(
-          'Failed to record installed workflow owners',
-          error,
-        ),
+    this.inBackground(
+      this.enqueueMutation(() => this.claimInstalledPipelines()).catch(
+        (error: unknown) =>
+          logMainProcessError(
+            'Failed to record installed workflow owners',
+            error,
+          ),
+      ),
     );
   }
 
@@ -3061,13 +3339,14 @@ export class AutomationsService {
   }
 
   stop(): void {
+    this.startGeneration += 1;
+    this.startPending = null;
     this.startupRunsLoaded = false;
-    if (this.interval !== null) {
-      clearInterval(this.interval);
-      this.interval = null;
-    }
-    this.sessionActivityUnsubscribe?.();
-    this.sessionActivityUnsubscribe = null;
+    this.scheduling = false;
+    this.startupWoken.clear();
+    if (this.startRequested) serveAutomationDuePasses(null);
+    this.startRequested = false;
+    this.dueCheckPending = null;
     this.providerClearUnsubscribe?.();
     this.providerClearUnsubscribe = null;
     this.usageLimitRecordedUnsubscribe?.();
@@ -3089,12 +3368,63 @@ export class AutomationsService {
     this.cancellableRuns.clear();
   }
 
+  /**
+   * Stops the scheduler and waits until the work it started has settled
+   * (CAN-10210): the start in flight, due passes and the runs they
+   * dispatched, saves, the startup prune, archive writes, and owed
+   * settlements already running. Owed settlements start again only at the
+   * next start, so two whose commits keep failing cannot keep it waiting.
+   * A run that never ends does keep it waiting.
+   */
+  async dispose(): Promise<void> {
+    const starting = this.startPending;
+    this.stop();
+    this.disposing = true;
+    let pending = this.unsettledWork(starting);
+    for (;;) {
+      await Promise.allSettled(pending);
+      const next = this.unsettledWork(null);
+      if (next.every((work) => pending.includes(work))) return;
+      pending = next;
+    }
+  }
+
+  private unsettledWork(starting: Promise<void> | null): Promise<unknown>[] {
+    return [
+      ...(starting ? [starting] : []),
+      ...this.backgroundWork,
+      this.writeQueue,
+      this.archiveMaintenance,
+      ...this.pendingArchiveWrites,
+      ...this.settlementRetrying.values(),
+      ...(this.loadingFile ? [this.loadingFile] : []),
+    ];
+  }
+
+  /** Records work this service does not await, so {@link dispose} waits for it. */
+  private inBackground(work: Promise<unknown>): void {
+    this.track(
+      work.catch((error: unknown) =>
+        logMainProcessError('Automation background work failed', error),
+      ),
+    );
+  }
+
+  /** {@link dispose} waits for `work`; its outcome stays with its caller. */
+  private track(work: Promise<unknown>): void {
+    const settled = work.then(
+      (): void => undefined,
+      (): void => undefined,
+    );
+    this.backgroundWork.add(settled);
+    void settled.then(() => this.backgroundWork.delete(settled));
+  }
+
   async assertActivityResourceContext(id: string): Promise<void> {
     if (!resourceContextEnabled()) return;
     const file = await this.ensureFile();
     const activity = file.activities.find((entry) => entry.id === id);
-    if (!activity)
-      throw new Error('Automation unavailable (unsupported-target)');
+    if (!activity) throw new Error('Workflow unavailable (unsupported-target)');
     await assertAutomationContext(activity);
   }
 
@@ -3400,7 +3730,7 @@ export class AutomationsService {
     // Read committed schedules: a change still being written (a disable
     // whose save may yet fail and roll back) settles first.
     await this.writeQueue;
-    const file = this.file ?? (await this.readFileFromDisk());
+    const file = await this.readFileFromDisk();
     const ids = chatIds === undefined ? undefined : new Set(chatIds);
     const matches = (chat: PipelineAgentChatAddress | undefined): boolean =>
       chat?.projectId === projectId &&
@@ -3809,7 +4139,7 @@ export class AutomationsService {
   async list(): Promise<AutomationsListResponse> {
     // CAN-6183: a read of the cloud stubs' records that finds a change
     // republishes the list.
-    void this.refreshCloudRecords();
+    this.inBackground(this.refreshCloudRecords());
     const file = await this.ensureFile();
     return contextSnapshot(file);
   }
@@ -4120,7 +4450,7 @@ export class AutomationsService {
         (workspace.type !== 'multi-repo' ||
           !workspace.repos.some((repo) => repo.id === repoId))
       ) {
-        throw new Error('The automation repository is outside the workspace.');
+        throw new Error('The workflow repository is outside the workspace.');
       }
       return resolveContainedRealPath(
         getWorkspaceWorktreesRootDir(workspace.id),
@@ -4578,7 +4908,7 @@ export class AutomationsService {
     const { items } = await readAllSidebarItems();
     const workspace = items.find((item) => item.id === projectId);
     if (!workspace)
-      return 'Choose an accessible project in the automation editor.';
+      return 'Choose an accessible project in the workflow editor.';
     const taskId = inputs.task_id;
     if (!taskId) return null;
     try {
@@ -4598,7 +4928,7 @@ export class AutomationsService {
     const tabs = await readTaskTabs(projectId, taskId);
     return tabs.some((tab) => tab.chatId === chatId)
       ? null
-      : 'Choose an existing chat in the automation editor.';
+      : 'Choose an existing chat in the workflow editor.';
   }
 
   /**
@@ -4775,10 +5105,10 @@ export class AutomationsService {
       const decision = await sharedPipelineReadDecision(error);
       if (decision) return backgroundExecutionDeniedMessage(decision.reason);
       return error instanceof SharedPipelinePinMismatchError
-        ? 'Review the selected workflow before saving this automation.'
+        ? 'Review the selected workflow before saving this schedule.'
         : error instanceof Error
           ? error.message
-          : 'Edit this automation and choose an accessible target.';
+          : 'Edit this workflow and choose an accessible target.';
     }
   }
 
@@ -4815,7 +5145,7 @@ export class AutomationsService {
     if (action.type === 'worktree_pipeline' && !pipelineTarget)
       throw new Error(
         validateAutomationAction(action) ??
-          'Edit this automation and choose where the workflow runs.',
+          'Edit this schedule and choose where the workflow runs.',
       );
     if (
       action.type === 'worktree_pipeline' &&
@@ -4874,14 +5204,12 @@ export class AutomationsService {
         }
         if (!legacyTargetExists) {
           throw new Error(
-            'Choose an accessible project in the automation editor.',
+            'Choose an accessible project in the workflow editor.',
           );
         }
         kind = 'cowork';
       } else if (!workspace)
-        throw new Error(
-          'Choose an accessible project in the automation editor.',
-        );
+        throw new Error('Choose an accessible project in the workflow editor.');
       else {
         kind = workspace.type;
         // Caller-provided project kinds are ignored. The owner is a workspace
@@ -4920,7 +5248,7 @@ export class AutomationsService {
             )
           ) {
             throw new Error(
-              'Choose an existing chat or worktree in the automation editor.',
+              'Choose an existing chat or worktree in the workflow editor.',
             );
           }
         }
@@ -4942,7 +5270,7 @@ export class AutomationsService {
     }
     const context = projectKindToTargetContext(kind);
     if (!context)
-      throw new Error('Choose an accessible project in the automation editor.');
+      throw new Error('Choose an accessible project in the workflow editor.');
     const implied = resolveLocalAutomationTargetRequirement(
       action,
       kind,
@@ -4957,7 +5285,7 @@ export class AutomationsService {
         await import('../project-discovery/runtime-state');
       const tabs = await readTaskTabs(action.workspaceId, action.worktreeId);
       if (!tabs.some((tab) => tab.chatId === action.chatId)) {
-        throw new Error('Choose an existing chat in the automation editor.');
+        throw new Error('Choose an existing chat in the workflow editor.');
       }
     }
     if (action.type === 'worktree_pipeline') {
@@ -5051,7 +5379,7 @@ export class AutomationsService {
         throw new Error(
           resolved.status === 'error'
             ? resolved.error
-            : 'Verify the selected workflow in the automation editor.',
+            : 'Verify the selected workflow in the schedule editor.',
         );
       if (!resolved.contexts.includes(context))
         throw new Error(automationTargetMismatchMessage(resolved.contexts));
@@ -5065,7 +5393,7 @@ export class AutomationsService {
   ): Promise<Pipeline> {
     if (!action.sharedPipeline)
       throw new Error(
-        'Verify the selected workflow before saving or enabling this automation.',
+        'Verify the selected workflow before saving or enabling this schedule.',
       );
     const detail = await getSharedPipelineForExecutionContext(
       action.sharedPipeline.remoteId,
@@ -5204,7 +5532,7 @@ export class AutomationsService {
       throw new Error(
         resolved.status === 'error'
           ? resolved.error
-          : 'Verify the selected workflow in the automation editor.',
+          : 'Verify the selected workflow in the schedule editor.',
       );
     const ownerTargetRefusal = await validatePipelineOwnerTargetsOnSave(
       pipeline,
@@ -5229,7 +5557,7 @@ export class AutomationsService {
       throw new Error(
         resolved.status === 'error'
           ? resolved.error
-          : 'Verify the selected workflow in the automation editor.',
+          : 'Verify the selected workflow in the schedule editor.',
       );
     if (!context || !resolved.contexts.includes(context))
       throw new Error(automationTargetMismatchMessage(resolved.contexts));
@@ -5410,6 +5738,12 @@ export class AutomationsService {
           callerContext,
         );
     }
+    // History is empty until the backfill lands; a missed one runs now.
+    await migrateAutomationRunArchive();
+    // CAN-10208: a load (this read's own, above) starts the settlements a
+    // refused save owed; the history shows their outcome, and no record of
+    // theirs is written after it answers.
+    await this.waitForRunHistoryWrites();
     await this.archive.waitForPendingWrites(request.activityId);
     return listAutomationRunsInDaemon({
       activityId: request.activityId,
@@ -5486,7 +5820,7 @@ export class AutomationsService {
           if (trusted.authorize && !(await trusted.authorize()))
             return {
               ok: false,
-              error: 'Automation creation was not authorized.',
+              error: 'Workflow creation was not authorized.',
             };
           if (request.action.type === 'standalone_prompt')
             await assertCoworkWorkspaceRootPresent(
@@ -5803,9 +6137,13 @@ export class AutomationsService {
             // CAN-7285: an install owns the bundled pipeline it saved.
             claimInstalledPipeline(file.activities, activity);
             try {
-              await this.persistAndNotify(file);
+              await this.persistAndNotify(file, {
+                kind: 'create',
+                activityId: activity.id,
+              });
             } catch (error) {
               file.activities = storedActivities;
+              if (error instanceof UnconfirmedAutomationCommit) throw error;
               // An agent's create that never landed takes nothing back.
               if (scheduledPipeline !== undefined && takenBack !== undefined)
                 restoreUserPipelinePersonAuthored(scheduledPipeline, takenBack);
@@ -6207,7 +6545,7 @@ export class AutomationsService {
           (entry) => entry.grantId === issued.grantId,
         )
       ) {
-        void this.retryGrantRevocations({ force: true });
+        this.inBackground(this.retryGrantRevocations({ force: true }));
         return {
           activity: activity && cloneActivity(activity),
           failure: canBind
@@ -6226,6 +6564,12 @@ export class AutomationsService {
             ),
           };
         } catch (error) {
+          if (error instanceof UnconfirmedAutomationCommit) {
+            // The binding may not have saved: unless the committed state
+            // binds the issued grant, it is owed a revocation.
+            await this.oweUnboundIssuedGrant(issued);
+            throw error;
+          }
           const previous = activity.artifactRepublish;
           if (
             previous?.artifactId === issued.artifactId &&
@@ -6239,14 +6583,9 @@ export class AutomationsService {
             };
             activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
           }
-          await this.oweIssuedGrantRevocation(file, issued).catch(
-            (cleanupError: unknown) => {
-              logMainProcessError(
-                'Failed to persist an unbound republish grant for revocation',
-                cleanupError,
-              );
-            },
-          );
+          // The failed save dropped the cache: owe the grant on the state
+          // loaded again, never on the discarded snapshot.
+          await this.oweUnboundIssuedGrant(issued);
           throw error;
         }
       }
@@ -6280,6 +6619,30 @@ export class AutomationsService {
     });
   }
 
+  /**
+   * Owes an issued grant's revocation on the state loaded again, unless that
+   * state binds it. When it can't be recorded yet (the daemon unavailable),
+   * the debt is kept and recorded once state reads again, so the grant is
+   * never left live and unbound.
+   */
+  private async oweUnboundIssuedGrant(
+    issued: PendingGrantRevocation,
+  ): Promise<void> {
+    const owe = async (): Promise<void> =>
+      this.oweIssuedGrantRevocation(await this.ensureFile(), issued);
+    try {
+      await owe();
+    } catch (cleanupError) {
+      logMainProcessError(
+        'Failed to persist an unbound republish grant for revocation',
+        cleanupError,
+      );
+      this.retrySettlementLater(`grant:${issued.grantId}`, () =>
+        this.enqueueMutation(owe),
+      );
+    }
+  }
+
   private async oweIssuedGrantRevocation(
     file: AutomationsFile,
     { accountId, artifactId, grantId }: PendingGrantRevocation,
@@ -6300,7 +6663,7 @@ export class AutomationsService {
       await this.persistAndNotify(file);
     } finally {
       // A failed write still leaves the debt in memory for this sweep.
-      void this.retryGrantRevocations({ force: true });
+      this.inBackground(this.retryGrantRevocations({ force: true }));
     }
   }
 
@@ -6578,7 +6941,7 @@ export class AutomationsService {
           return {
             ok: false,
             error:
-              'A pending usage check cannot change its chat or become another kind of automation.',
+              'A pending usage check cannot change its chat or become another kind of schedule.',
           };
         }
       } else if (requestedAction && isUsageResumeAction(requestedAction)) {
@@ -6596,7 +6959,7 @@ export class AutomationsService {
         return {
           ok: false,
           error:
-            "An agent-scheduled message can't become another kind of automation. Delete it and create a new one.",
+            "An agent-scheduled message can't become another kind of schedule. Delete it and create a new one.",
         };
       if (
         trusted.regeneratesOwnedPipeline &&
@@ -6623,7 +6986,7 @@ export class AutomationsService {
         )
           return {
             ok: false,
-            error: 'The workflow saved isn’t the one this automation runs.',
+            error: 'The workflow saved isn’t the one this schedule runs.',
           };
       }
       const turnsOn = request.enabled === true && !activity.enabled;
@@ -6717,7 +7080,7 @@ export class AutomationsService {
           return {
             ok: false,
             error:
-              'Apply the shared update to replace this automation target requirement.',
+              'Apply the shared update to replace this workflow target requirement.',
           };
         }
         if (request.targetRequirement === null) {
@@ -7047,12 +7410,16 @@ export class AutomationsService {
           )
             workflowContentHash =
               await this.grantDeps.workflowContentHash(activity);
-          await this.writeFile(file);
+          await this.writeFile(file, {
+            kind: 'update',
+            activityId: activity.id,
+          });
         } catch (error) {
           // Unwritten, the update isn't the activity: the cache keeps the
           // stored one, so a caller reading the list sees it didn't land.
           const index = file.activities.indexOf(activity);
           if (index !== -1) file.activities[index] = stored;
+          if (error instanceof UnconfirmedAutomationCommit) throw error;
           trusted.releasesOwnedPipeline?.restore();
           // An agent's edit that never landed takes nothing back.
           if (editedPipeline !== undefined && takenBack !== undefined)
@@ -7122,6 +7489,7 @@ export class AutomationsService {
               };
             return response;
           } catch (error) {
+            if (error instanceof UnconfirmedAutomationCommit) throw error;
             if (!(await rollBackUnwritten()))
               throw Object.assign(
                 new Error(
@@ -7293,8 +7661,12 @@ export class AutomationsService {
         (run) => run.activityId !== request.id,
       );
       try {
-        await this.persistAndNotify(file);
+        await this.persistAndNotify(file, {
+          kind: 'delete',
+          activityId: activity.id,
+        });
       } catch (error) {
+        if (error instanceof UnconfirmedAutomationCommit) throw error;
         if (successor !== undefined && storedSuccessor !== undefined) {
           file.activities[file.activities.indexOf(successor)] = storedSuccessor;
         }
@@ -7406,6 +7778,84 @@ export class AutomationsService {
       if (pipelineStore.getStoredPipelineBySource('user', pipelineId).success)
         return { ok: false, error: WORKFLOW_DELETE_FAILED };
     }
+    // What each schedule ran when the delete chose it: a retry removes only
+    // a schedule that still runs it, never one an edit moved meanwhile.
+    const targets = new Map(
+      schedules.map((schedule) => [
+        schedule.id,
+        workflowScheduleTarget(schedule),
+      ]),
+    );
+    try {
+      await this.removeWorkflowSchedules(
+        file,
+        schedules,
+        pipelineId,
+        provenance,
+      );
+    } catch (error) {
+      // The workflow is gone in its own store, so its schedules must not
+      // stay: removing them is owed, again once state reads, as long as the
+      // workflow stays deleted.
+      this.retrySettlementLater(`workflow-delete:${pipelineId}`, () =>
+        this.enqueueMutation(async () => {
+          if (
+            pipelineStore.getStoredPipelineBySource('user', pipelineId).success
+          )
+            return;
+          const current = await this.ensureFile();
+          // An edit can also move a sourceless schedule onto its project's
+          // workflow (a repository or filename change): look again where
+          // its fire looks, as the delete did.
+          const currentOwner = pipelineOwnerRecord(
+            current.activities,
+            pipelineId,
+          );
+          const left: ScheduledActivity[] = [];
+          let unresolved = false;
+          for (const entry of current.activities) {
+            if (
+              !targets.has(entry.id) ||
+              targets.get(entry.id) !== workflowScheduleTarget(entry)
+            )
+              continue;
+            const runs =
+              entry === currentOwner
+                ? 'stored'
+                : await this.sourcelessScheduleRuns(entry);
+            if (runs === 'stored') left.push(entry);
+            else if (runs === 'unknown') unresolved = true;
+          }
+          if (left.length > 0)
+            await this.removeWorkflowSchedules(
+              current,
+              left,
+              pipelineId,
+              provenance,
+            );
+          // Where a schedule runs couldn't be read: it may still run the
+          // deleted workflow, so its removal stays owed for the next load.
+          if (unresolved)
+            throw new CanopyOperationError({
+              kind: 'unavailable',
+              message:
+                'Could not tell whether a schedule still runs the deleted workflow.',
+              retry: { kind: 'never' },
+            });
+        }),
+      );
+      throw error;
+    }
+    return { ok: true, activity: cloneActivity(requested) };
+  }
+
+  /** Removes a deleted workflow's schedules and their runs in one write. */
+  private async removeWorkflowSchedules(
+    file: AutomationsFile,
+    schedules: readonly ScheduledActivity[],
+    pipelineId: string,
+    provenance: WorkflowProvenanceAuthor | null,
+  ): Promise<void> {
     const ids = new Set(schedules.map((schedule) => schedule.id));
     const { activities, recentRuns, removedScheduleHistory } = file;
     file.activities = activities.filter((entry) => !ids.has(entry.id));
@@ -7432,7 +7882,6 @@ export class AutomationsService {
     }
     for (const schedule of schedules)
       await this.cleanUpDeletedActivity(schedule);
-    return { ok: true, activity: cloneActivity(requested) };
   }
 
   /**
@@ -7466,7 +7915,7 @@ export class AutomationsService {
       )
         return {
           ok: false,
-          error: 'This automation changed while it was being converted.',
+          error: 'This workflow changed while it was being converted.',
           failure: { stage: 'changed' },
         };
       if (isUsageResumeAction(activity.action)) {
@@ -7516,6 +7965,7 @@ export class AutomationsService {
         await this.writeFile(file);
       } catch (error) {
         file.activities[index] = activity;
+        if (error instanceof UnconfirmedAutomationCommit) throw error;
         const restored = await rollBackOwnedPipeline(replacement);
         const message = error instanceof Error ? error.message : String(error);
         return {
@@ -7637,7 +8087,7 @@ export class AutomationsService {
       if (!activity.sharedPipelineReview) {
         return {
           ok: false as const,
-          error: 'This automation does not need workflow review.',
+          error: 'This schedule does not need workflow review.',
         };
       }
       if (
@@ -7646,7 +8096,7 @@ export class AutomationsService {
       ) {
         return {
           ok: false as const,
-          error: 'This automation changed while the workflow was reviewed.',
+          error: 'This schedule changed while the workflow was reviewed.',
         };
       }
       return {
@@ -7686,7 +8136,7 @@ export class AutomationsService {
       ) {
         return {
           ok: false as const,
-          error: 'This automation changed while the workflow was reviewed.',
+          error: 'This schedule changed while the workflow was reviewed.',
         };
       }
       const candidate = cloneActivity(activity);
@@ -7777,8 +8227,14 @@ export class AutomationsService {
     request: AutomationRunNowRequest,
     authorize?: (activity: ScheduledActivity) => Promise<boolean>,
     callerContext?: WorkspaceContext,
-    /** An agent asked for it (`automation.run_now`): it runs only as `dispatch`. */
-    caller?: { readonly agent: true },
+    /**
+     * An agent asked for it (`automation.run_now`): it runs only as
+     * `dispatch`, carrying the calling turn's Bot mode origins (CAN-10162).
+     */
+    caller?: {
+      readonly agent: true;
+      readonly botModeOrigins?: StoredBotModeOrigins;
+    },
   ): Promise<AutomationMutationResponse> {
     if (!isRecord(request) || typeof request.id !== 'string') {
       return { ok: false, error: 'Automation id is required.' };
@@ -7874,13 +8330,16 @@ export class AutomationsService {
       }
       if (refusal) return { ok: false as const, error: refusal };
       const releaseTarget = reserveAutomationTargetStart(activity.action);
+      let startedRunId: string | undefined;
       try {
         const now = new Date().toISOString();
         const run = this.createRun(activity, now, 'manual', executionContext);
+        startedRunId = run.id;
         this.openCancellableWindow(activity, run);
         file.recentRuns.unshift(run);
         file.recentRuns = trimRecentRuns(file.recentRuns);
         await this.persistAndNotify(file);
+        this.admittedRunResponses.set(run.id, cloneRun(run));
         await this.archive.appendRun(run).catch((error) => {
           logMainProcessError(
             'Failed to archive initial automation run',
@@ -7897,6 +8356,8 @@ export class AutomationsService {
         };
       } catch (error) {
         releaseTarget();
+        if (error instanceof UnconfirmedAutomationCommit && startedRunId)
+          this.settleUnstartedRunLater(activity.id, startedRunId);
         throw error;
       }
     });
@@ -7907,13 +8368,25 @@ export class AutomationsService {
         prepared.activityId,
         (this.agentRunActivities.get(prepared.activityId) ?? 0) + 1,
       );
+    if (caller?.botModeOrigins !== undefined)
+      this.runNowBotModeOrigins.set(prepared.runId, caller.botModeOrigins);
     try {
-      const run = await this.finishRun(
-        prepared.activityId,
-        prepared.runId,
-        prepared.enabledIntentRevision,
-        true,
-      );
+      let run: ScheduledActivityRun | null;
+      try {
+        run = await this.finishRun(
+          prepared.activityId,
+          prepared.runId,
+          prepared.enabledIntentRevision,
+          true,
+        );
+      } catch (error) {
+        // A failure, busy skip or refusal completes in finishRun's catch,
+        // so its refused settlement throws here: answer with the run its
+        // first owed outcome left, as a completion from the try does.
+        if (!this.owesCompletion(prepared.runId)) throw error;
+        run = await this.heldRun(prepared.activityId, prepared.runId);
+        if (!run) throw error;
+      }
       if (!run) return { ok: false, error: 'Run was not found.' };
       // CAN-5782: a schedule refusal (a skipped run with no gate reason) is
       // an error to whoever asked for the run, not a run that happened; the
@@ -7925,6 +8398,7 @@ export class AutomationsService {
         };
       return { ok: true, run: cloneRun(run) };
     } finally {
+      this.runNowBotModeOrigins.delete(prepared.runId);
       // Only the agent run that counted itself uncounts itself.
       if (agentRun) {
         const remaining =
@@ -7933,6 +8407,7 @@ export class AutomationsService {
           this.agentRunActivities.set(prepared.activityId, remaining);
         else this.agentRunActivities.delete(prepared.activityId);
       }
+      this.admittedRunResponses.delete(prepared.runId);
       prepared.releaseTarget();
     }
   }
@@ -7958,20 +8433,44 @@ export class AutomationsService {
       if (run.status !== 'running' || !run.cancellable || !controller) {
         return { ok: false, error: 'Run can no longer be canceled.' };
       }
-      run.status = 'canceled';
-      run.cancellable = false;
-      run.completedAt = new Date().toISOString();
-      run.durationMs = Math.max(
-        0,
-        Date.parse(run.completedAt) - Date.parse(run.startedAt),
-      );
-      run.error = 'Canceled before dispatch.';
+      const completedAt = new Date().toISOString();
+      const canceled: ScheduledActivityRun = {
+        ...cloneRun(run),
+        status: 'canceled',
+        cancellable: false,
+        completedAt,
+        durationMs: Math.max(
+          0,
+          Date.parse(completedAt) - Date.parse(run.startedAt),
+        ),
+        error: 'Canceled before dispatch.',
+      };
+      // Staged on a copy: the live run changes only once the archive holds
+      // the cancellation, so a refused append leaves it running.
+      try {
+        await this.archive.appendRun(canceled);
+      } catch (error) {
+        const archived = await this.archive
+          .findRun(run.activityId, run.id)
+          .catch(() => undefined);
+        // Unknown whether it landed: the reload settles the row from the
+        // archive either way.
+        if (archived === undefined) this.discardLiveState();
+        if (archived?.status !== 'canceled') throw error;
+      }
+      Object.assign(run, canceled);
       if (activity) this.applyRunResult(activity, run);
-      await this.archive.appendRun(run);
-      await this.persistAndNotify(file);
       this.cancellableRuns.delete(request.runId);
-      this.notifyRunWatchers(run);
       controller.abort();
+      try {
+        await this.persistAndNotify(file);
+      } catch (error) {
+        // The archive holds the cancellation, so the reload settles the row;
+        // a completion owed meanwhile applies it instead of its own outcome.
+        this.acknowledgedCancellations.set(run.id, cloneRun(run));
+        logMainProcessError('Failed to save a canceled automation run', error);
+      }
+      this.notifyRunWatchers(run);
       return { ok: true, run: cloneRun(run) };
     });
   }
@@ -8218,22 +8717,40 @@ export class AutomationsService {
     });
   }
 
-  private async runDueCheck(): Promise<void> {
+  /**
+   * One due pass over `only` (every schedule when absent). `revision` is the
+   * store revision core-daemon read: a cache from another one reloads.
+   */
+  private async runDueCheck(
+    only?: ReadonlySet<string>,
+    revision?: string | null,
+  ): Promise<AutomationDuePassResult> {
     if (this.dueCheckRunning) {
       this.dueCheckRequested = true;
-      return;
+      if (only && this.dueCheckPending)
+        for (const id of only) this.dueCheckPending.add(id);
+      else if (!only) this.dueCheckPending = null;
+      return { status: 'busy', unconfirmed: [] };
     }
     this.dueCheckRunning = true;
     this.dueCheckRequested = false;
     if (this.botUsageArmRetry) {
       this.botUsageArmRetry = false;
-      void this.armBotUsageChecks(undefined, true);
+      this.inBackground(this.armBotUsageChecks(undefined, true));
     }
+    this.dueCheckPending = new Set();
+    const unconfirmed: AutomationDuePassResult['unconfirmed'] = [];
     try {
       await this.awaitUsageLockStartOnce();
       const now = new Date();
       const usageChecks: DueUsageResumeCheck[] = [];
       const due = await this.enqueueMutation(async () => {
+        if (
+          revision !== undefined &&
+          this.file !== null &&
+          revision !== this.storeRevision
+        )
+          this.discardLiveState();
         const file = await this.ensureFile();
         const dueRuns: DueAutomationRun[] = [];
         const initialRunsToArchive: ScheduledActivityRun[] = [];
@@ -8246,11 +8763,15 @@ export class AutomationsService {
         );
         try {
           for (const activity of file.activities) {
+            if (only && !only.has(activity.id)) continue;
             if (!activity.enabled || !firesLocally(activity)) {
               if (dropStaleUsageWait(activity)) changed = true;
               continue;
             }
+            const saved = activity.nextRunAt;
             activity.nextRunAt = nextRunForEnabledActivity(activity, file, now);
+            // The daemon's clock reads the saved next run.
+            if (activity.nextRunAt !== saved) changed = true;
             if (dropStaleUsageWait(activity)) changed = true;
             const scheduledFor = activity.nextRunAt;
             if (!scheduledFor || Date.parse(scheduledFor) > now.getTime()) {
@@ -8390,6 +8911,15 @@ export class AutomationsService {
           return dueRuns;
         } catch (error) {
           dueRuns.forEach(({ releaseTarget }) => releaseTarget());
+          // Runs this check added are not dispatched: reload committed state
+          // rather than keep them as running in the cache. One the daemon may
+          // have saved as running ends as failed once it can be read.
+          this.discardLiveState();
+          // The store's writer settles a start whose save is unknown: the
+          // answer names it, and main owes nothing.
+          if (error instanceof UnconfirmedAutomationCommit)
+            for (const { activityId, runId } of dueRuns)
+              unconfirmed.push({ activityId, runId });
           throw error;
         }
       });
@@ -8415,10 +8945,15 @@ export class AutomationsService {
       }
     } finally {
       this.dueCheckRunning = false;
-      if (this.dueCheckRequested && this.interval !== null) {
-        void this.runDueCheck().catch(() => undefined);
+      const pending = this.dueCheckPending;
+      this.dueCheckPending = null;
+      if (this.dueCheckRequested && this.scheduling) {
+        this.inBackground(
+          this.runDueCheck(pending ?? undefined).catch(() => undefined),
+        );
       }
     }
+    return { status: 'done', unconfirmed };
   }
 
   /**
@@ -8505,14 +9040,16 @@ export class AutomationsService {
 
   private dispatchDueRuns(runs: DueAutomationRun[]): void {
     for (const entry of runs) {
-      void this.finishRun(
-        entry.activityId,
-        entry.runId,
-        entry.enabledIntentRevision,
-        false,
-      )
-        .catch(() => undefined)
-        .finally(entry.releaseTarget);
+      this.inBackground(
+        this.finishRun(
+          entry.activityId,
+          entry.runId,
+          entry.enabledIntentRevision,
+          false,
+        )
+          .catch(() => undefined)
+          .finally(entry.releaseTarget),
+      );
     }
   }
 
@@ -8550,7 +9087,7 @@ export class AutomationsService {
    * check (the E2E build, which never starts, arms nothing).
    */
   async armBotUsageChecksForSetting(): Promise<void> {
-    if (this.interval === null) {
+    if (!this.scheduling) {
       this.botUsageArmRetry = true;
       return;
     }
@@ -8579,17 +9116,27 @@ export class AutomationsService {
     if (
       (provider === 'claude' || provider === 'codex') &&
       !getProviderUsageLockState(provider).locked
-    )
-      await this.wakeUsageResumeChecks(provider);
+    ) {
+      const woken = await this.wakeUsageResumeChecks(provider);
+      // Due now: the pass the daemon's next tick would ask for runs now, or
+      // the first one once the scheduler starts.
+      if (!this.scheduling) for (const id of woken) this.startupWoken.add(id);
+      else if (woken.size > 0) await this.runDueCheck(woken);
+    }
   }
 
-  private async wakeUsageResumeChecks(provider: string): Promise<void> {
+  private async wakeUsageResumeChecks(provider: string): Promise<Set<string>> {
+    const woken = new Set<string>();
     await this.enqueueMutation(async () => {
       const file = await this.ensureFile();
       const now = Date.now();
       let changed = false;
       for (const activity of file.activities) {
         const action = activity.action;
+        // CAN-9815 rule D: a routine held on this provider runs at the
+        // release too, without waiting for the daemon's next pass.
+        if (activity.usageLimitWait?.provider === provider)
+          woken.add(activity.id);
         if (
           !activity.enabled ||
           activity.disabledReason !== undefined ||
@@ -8613,10 +9160,12 @@ export class AutomationsService {
           activity.nextRunAt = runAt;
         }
         activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
+        woken.add(activity.id);
         changed = true;
       }
       if (changed) await this.persistAndNotify(file);
     });
+    return woken;
   }
 
   private async applyUsageResumeChecks(
@@ -8766,6 +9315,22 @@ export class AutomationsService {
           file.activities[index] = activity;
         file.recentRuns = originalRuns;
         due.forEach(({ releaseTarget }) => releaseTarget());
+        // A start the daemon may have saved sent nothing: once state reads
+        // again it ends as skipped and its check waits again, as a busy
+        // check does, unless someone changed the check meanwhile.
+        if (error instanceof UnconfirmedAutomationCommit)
+          for (const { activityId, runId } of due) {
+            const activity = file.activities.find(
+              (entry) => entry.id === activityId,
+            );
+            if (activity && isUsageResumeAction(activity.action))
+              this.settleUnstartedUsageResumeLater(
+                activityId,
+                runId,
+                activity.action.usageResumeInterruption,
+              );
+            else this.settleUnstartedRunLater(activityId, runId);
+          }
         throw error;
       }
       for (const run of newRuns) {
@@ -9153,6 +9718,11 @@ export class AutomationsService {
         ifCommandOutput,
         ifCommandError,
       });
+    } finally {
+      // An acknowledged cancellation holds until no completion is owed for
+      // its run: a reload that reads it from history may still be undone.
+      if (!this.owesCompletion(runId))
+        this.acknowledgedCancellations.delete(runId);
     }
   }
 
@@ -9183,135 +9753,237 @@ export class AutomationsService {
           ifCommandOutput?: string;
           ifCommandError?: string;
         },
+    /** Set by the owed retry itself; any other call yields to it. */
+    owed = false,
   ): Promise<ScheduledActivityRun | null> {
     return this.enqueueMutation(async () => {
-      const file = await this.ensureFile();
-      const run = file.recentRuns.find((entry) => entry.id === runId);
-      const activity = file.activities.find((entry) => entry.id === activityId);
-      if (!run) {
-        const archived = await this.archive.findRun(activityId, runId);
-        if (!archived) return null;
-        archived.status = outcome.status;
-        archived.cancellable = false;
-        archived.completedAt = new Date().toISOString();
-        archived.durationMs = Math.max(
-          0,
-          Date.parse(archived.completedAt) - Date.parse(archived.startedAt),
-        );
-        archived.ifCommandOutput = outcome.ifCommandOutput;
-        archived.ifCommandError = outcome.ifCommandError;
-        if (outcome.status === 'success') {
-          archived.result = outcome.result;
-          archived.target = runTargetOf(archived, outcome.result);
-          delete archived.error;
-          delete archived.failureReason;
-          delete archived.skipReason;
-        } else if (outcome.status === 'failure') {
-          archived.error = outcome.error;
-          if (outcome.failureReason)
-            archived.failureReason = outcome.failureReason;
-          else delete archived.failureReason;
-          delete archived.skipReason;
-        } else {
-          archived.error = outcome.message;
-          delete archived.failureReason;
-          archived.skipReason = outcome.skipReason;
-        }
-        if (activity) {
-          if (outcome.status === 'failure' && outcome.sharedPipelineReview) {
-            const reviewOutcome = outcome.sharedPipelineReview;
-            if (
-              actionMatchesSharedPipelineReviewOutcome(
-                activity.action,
-                reviewOutcome,
-              )
-            ) {
-              activity.sharedPipelineReview = reviewOutcome.review;
-            }
-            if (
-              activity.sharedPipelineReview === reviewOutcome.review &&
-              activity.schedule.kind === 'one_time' &&
-              !archived.manual &&
-              (this.enabledIntentRevisions.get(activity.id) ?? 0) ===
-                reviewOutcome.enabledIntentRevision
-            ) {
-              activity.enabled = true;
-            }
-          }
-          this.applyRunResult(activity, archived);
-          if (outcome.status === 'skipped' && outcome.rearmBinding)
-            await this.rearmBusyUsageResume(
-              file,
-              activity,
-              archived,
-              outcome.rearmBinding,
-            );
-        }
-        await this.archive.appendRun(archived);
-        if (activity) await this.persistAndNotify(file);
-        this.notifyRunWatchers(archived);
-        return cloneRun(archived);
-      }
-      if (run.status !== 'running') return cloneRun(run);
-      run.status = outcome.status;
-      run.cancellable = false;
-      run.completedAt = new Date().toISOString();
-      run.durationMs = Math.max(
-        0,
-        Date.parse(run.completedAt) - Date.parse(run.startedAt),
+      // The first outcome owed wins: a direct completion of the same run
+      // (finishRun's failure after a success the daemon missed) must not
+      // end it first and leave the owed outcome nothing to settle. The
+      // refused save dropped the cache, so it answers with the run its
+      // history holds, never a missing one.
+      if (!owed && this.owesCompletion(runId))
+        return await this.heldRun(activityId, runId);
+      // The run as this settlement leaves it in memory, for an answer while
+      // its owed completion waits and its history can't be read either.
+      const admitted = this.file?.recentRuns.find(
+        (entry) => entry.id === runId && entry.activityId === activityId,
       );
-      run.ifCommandOutput = outcome.ifCommandOutput;
-      run.ifCommandError = outcome.ifCommandError;
-      if (outcome.status === 'success') {
-        run.result = outcome.result;
-        run.target = runTargetOf(run, outcome.result);
-        delete run.error;
-        delete run.failureReason;
-        delete run.skipReason;
-      } else if (outcome.status === 'failure') {
-        run.error = outcome.error;
-        if (outcome.failureReason) run.failureReason = outcome.failureReason;
-        else delete run.failureReason;
-        delete run.skipReason;
-      } else {
-        run.error = outcome.message;
-        delete run.failureReason;
-        run.skipReason = outcome.skipReason;
-      }
-      if (activity) {
-        if (outcome.status === 'failure' && outcome.sharedPipelineReview) {
-          const reviewOutcome = outcome.sharedPipelineReview;
-          if (
-            actionMatchesSharedPipelineReviewOutcome(
-              activity.action,
-              reviewOutcome,
-            )
-          ) {
-            activity.sharedPipelineReview = reviewOutcome.review;
-          }
-          if (
-            activity.sharedPipelineReview === reviewOutcome.review &&
-            activity.schedule.kind === 'one_time' &&
-            !run.manual &&
-            (this.enabledIntentRevisions.get(activity.id) ?? 0) ===
-              reviewOutcome.enabledIntentRevision
-          ) {
-            activity.enabled = true;
-          }
-        }
-        this.applyRunResult(activity, run);
-        if (outcome.status === 'skipped' && outcome.rearmBinding)
-          await this.rearmBusyUsageResume(
-            file,
-            activity,
-            run,
-            outcome.rearmBinding,
+      // Cancel acknowledged this run and the archive holds that; only its
+      // state save was refused. The cancellation is the outcome.
+      const canceled = this.acknowledgedCancellations.get(runId);
+      const cancellation =
+        canceled?.activityId === activityId ? canceled : undefined;
+      return this.guardSettlement(
+        `complete:${runId}`,
+        () => this.completeRun(activityId, runId, outcome, true),
+        async () => {
+          const file = await this.ensureFile();
+          const run = file.recentRuns.find((entry) => entry.id === runId);
+          const activity = file.activities.find(
+            (entry) => entry.id === activityId,
           );
-      }
-      await this.archive.appendRun(run);
-      await this.persistAndNotify(file);
-      this.notifyRunWatchers(run);
-      return cloneRun(run);
+          if (!run) {
+            const archived = await this.archive.findRun(activityId, runId);
+            if (!archived) return null;
+            if (cancellation && archived.status === 'canceled')
+              return cloneRun(archived);
+            archived.status = outcome.status;
+            archived.cancellable = false;
+            archived.completedAt = new Date().toISOString();
+            archived.durationMs = Math.max(
+              0,
+              Date.parse(archived.completedAt) - Date.parse(archived.startedAt),
+            );
+            archived.ifCommandOutput = outcome.ifCommandOutput;
+            archived.ifCommandError = outcome.ifCommandError;
+            if (outcome.status === 'success') {
+              archived.result = outcome.result;
+              archived.target = runTargetOf(archived, outcome.result);
+              delete archived.error;
+              delete archived.failureReason;
+              delete archived.skipReason;
+            } else if (outcome.status === 'failure') {
+              archived.error = outcome.error;
+              if (outcome.failureReason)
+                archived.failureReason = outcome.failureReason;
+              else delete archived.failureReason;
+              delete archived.skipReason;
+            } else {
+              archived.error = outcome.message;
+              delete archived.failureReason;
+              archived.skipReason = outcome.skipReason;
+            }
+            if (activity) {
+              if (
+                outcome.status === 'failure' &&
+                outcome.sharedPipelineReview
+              ) {
+                const reviewOutcome = outcome.sharedPipelineReview;
+                if (
+                  actionMatchesSharedPipelineReviewOutcome(
+                    activity.action,
+                    reviewOutcome,
+                  )
+                ) {
+                  activity.sharedPipelineReview = reviewOutcome.review;
+                }
+                if (
+                  activity.sharedPipelineReview === reviewOutcome.review &&
+                  activity.schedule.kind === 'one_time' &&
+                  !archived.manual &&
+                  (this.enabledIntentRevisions.get(activity.id) ?? 0) ===
+                    reviewOutcome.enabledIntentRevision
+                ) {
+                  activity.enabled = true;
+                }
+              }
+              this.applyRunResult(activity, archived);
+              if (outcome.status === 'skipped' && outcome.rearmBinding)
+                await this.rearmBusyUsageResume(
+                  file,
+                  activity,
+                  archived,
+                  outcome.rearmBinding,
+                );
+            }
+            await this.archive.appendRun(archived);
+            if (activity) await this.persistAndNotify(file);
+            this.notifyRunWatchers(archived);
+            return cloneRun(archived);
+          }
+          if (run.status !== 'running') return cloneRun(run);
+          if (cancellation) {
+            // The archive and the run's watchers already have it: save the
+            // row and the routine's result only.
+            Object.assign(run, cloneRun(cancellation));
+            if (activity) this.applyRunResult(activity, run);
+            await this.persistAndNotify(file);
+            return cloneRun(run);
+          }
+          run.status = outcome.status;
+          run.cancellable = false;
+          run.completedAt = new Date().toISOString();
+          run.durationMs = Math.max(
+            0,
+            Date.parse(run.completedAt) - Date.parse(run.startedAt),
+          );
+          run.ifCommandOutput = outcome.ifCommandOutput;
+          run.ifCommandError = outcome.ifCommandError;
+          if (outcome.status === 'success') {
+            run.result = outcome.result;
+            run.target = runTargetOf(run, outcome.result);
+            delete run.error;
+            delete run.failureReason;
+            delete run.skipReason;
+          } else if (outcome.status === 'failure') {
+            run.error = outcome.error;
+            if (outcome.failureReason)
+              run.failureReason = outcome.failureReason;
+            else delete run.failureReason;
+            delete run.skipReason;
+          } else {
+            run.error = outcome.message;
+            delete run.failureReason;
+            run.skipReason = outcome.skipReason;
+          }
+          if (activity) {
+            if (outcome.status === 'failure' && outcome.sharedPipelineReview) {
+              const reviewOutcome = outcome.sharedPipelineReview;
+              if (
+                actionMatchesSharedPipelineReviewOutcome(
+                  activity.action,
+                  reviewOutcome,
+                )
+              ) {
+                activity.sharedPipelineReview = reviewOutcome.review;
+              }
+              if (
+                activity.sharedPipelineReview === reviewOutcome.review &&
+                activity.schedule.kind === 'one_time' &&
+                !run.manual &&
+                (this.enabledIntentRevisions.get(activity.id) ?? 0) ===
+                  reviewOutcome.enabledIntentRevision
+              ) {
+                activity.enabled = true;
+              }
+            }
+            this.applyRunResult(activity, run);
+            if (outcome.status === 'skipped' && outcome.rearmBinding)
+              await this.rearmBusyUsageResume(
+                file,
+                activity,
+                run,
+                outcome.rearmBinding,
+              );
+          }
+          await this.archive.appendRun(run);
+          await this.persistAndNotify(file);
+          this.notifyRunWatchers(run);
+          return cloneRun(run);
+        },
+      ).then(
+        (settled) => {
+          this.owedRunResponses.delete(runId);
+          if (cancellation) this.acknowledgedCancellations.delete(runId);
+          return settled;
+        },
+        (error: unknown) => {
+          // The acknowledged cancellation is the answer while it is owed.
+          if (
+            cancellation &&
+            this.owesCompletion(runId) &&
+            !this.owedRunResponses.has(runId)
+          )
+            this.owedRunResponses.set(runId, cloneRun(cancellation));
+          if (
+            admitted &&
+            this.owesCompletion(runId) &&
+            !this.owedRunResponses.has(runId)
+          )
+            this.owedRunResponses.set(runId, cloneRun(admitted));
+          // A sibling's refused completion dropped the cache before this one
+          // read it: the run as Run now admitted it, with this outcome.
+          const admission = this.admittedRunResponses.get(runId);
+          if (
+            !admitted &&
+            admission?.activityId === activityId &&
+            admission.status === 'running' &&
+            this.owesCompletion(runId) &&
+            !this.owedRunResponses.has(runId)
+          ) {
+            const response = cloneRun(admission);
+            response.status = outcome.status;
+            response.cancellable = false;
+            response.completedAt = new Date().toISOString();
+            response.durationMs = Math.max(
+              0,
+              Date.parse(response.completedAt) - Date.parse(response.startedAt),
+            );
+            response.ifCommandOutput = outcome.ifCommandOutput;
+            response.ifCommandError = outcome.ifCommandError;
+            if (outcome.status === 'success') {
+              response.result = outcome.result;
+              response.target = runTargetOf(response, outcome.result);
+              delete response.error;
+              delete response.failureReason;
+              delete response.skipReason;
+            } else if (outcome.status === 'failure') {
+              response.error = outcome.error;
+              if (outcome.failureReason)
+                response.failureReason = outcome.failureReason;
+              else delete response.failureReason;
+              delete response.skipReason;
+            } else {
+              response.error = outcome.message;
+              delete response.failureReason;
+              response.skipReason = outcome.skipReason;
+            }
+            this.owedRunResponses.set(runId, response);
+          }
+          throw error;
+        },
+      );
     });
   }
 
@@ -9330,40 +10002,212 @@ export class AutomationsService {
       ifCommandOutput?: string;
       ifCommandError?: string;
     },
+    /** Set by the owed retry of a refused link; it throws to stay owed. */
+    owed = false,
+    /** The run's watcher already heard of its workflow. */
+    notified = false,
   ): Promise<ScheduledActivityRun | null> {
+    const relink =
+      (watched: boolean) => (): Promise<ScheduledActivityRun | null> =>
+        this.markRunAwaitingWorkflow(
+          activityId,
+          runId,
+          executionId,
+          dispatched,
+          true,
+          watched,
+        );
     return this.enqueueMutation(async () => {
       const early = this.earlyWorkflowEnds.get(executionId);
-      this.earlyWorkflowEnds.delete(executionId);
-      const file = await this.ensureFile();
+      const earlyOutcome = early ? workflowRunOutcome(early.status) : null;
+      let file: AutomationsFile;
+      try {
+        // With the end buffered, a refused read owes the same retry as a
+        // refused settlement: it links the run and settles it from the
+        // state loaded then, so the dispatch failure fallback never runs.
+        // Without it, the workflow already runs: a refused read owes a
+        // retry that links the run however its end arrives, so the failure
+        // fallback never fails it without its execution.
+        file =
+          early && earlyOutcome
+            ? await this.guardSettlement(
+                `workflow:${executionId}`,
+                () =>
+                  this.enqueueMutation(() =>
+                    this.settleEarlyWorkflowEnd(
+                      activityId,
+                      runId,
+                      executionId,
+                      dispatched,
+                      early,
+                      earlyOutcome,
+                      !notified,
+                    ),
+                  ),
+                () => this.ensureFile(),
+              )
+            : await this.guardSettlement(
+                `link:${runId}`,
+                relink(notified),
+                () => this.ensureFile(),
+              );
+      } catch (error) {
+        if (owed) throw error;
+        if (early && earlyOutcome)
+          logMainProcessError('Failed to record how a workflow ended', error);
+        else if (this.settlementRetries.has(`link:${runId}`))
+          logMainProcessError(
+            'Failed to record the workflow a run started',
+            error,
+          );
+        else throw error;
+        return (
+          this.linkedRunResponse(activityId, runId, dispatched) ??
+          (await this.heldRun(activityId, runId))
+        );
+      }
       const run = file.recentRuns.find(
         (entry) => entry.id === runId && entry.activityId === activityId,
       );
-      if (!run) return null;
-      if (run.status !== 'running') return cloneRun(run);
+      if (!run || run.status !== 'running') {
+        this.earlyWorkflowEnds.delete(executionId);
+        return run ? cloneRun(run) : null;
+      }
       run.cancellable = false;
       run.result = dispatched.result;
       run.target = runTargetOf(run, dispatched.result);
       run.ifCommandOutput = dispatched.ifCommandOutput;
       run.ifCommandError = dispatched.ifCommandError;
       try {
-        await this.archive.appendRun(run);
-        await this.persistAndNotify(file);
+        // The link stays owed until it saves: an end that arrives meanwhile
+        // finds no linked run, so it waits for the retry, which settles it.
+        await this.guardSettlement(`link:${runId}`, relink(true), async () => {
+          await this.archive.appendRun(run);
+          await this.persistAndNotify(file);
+        });
       } catch (error) {
+        if (owed) throw error;
         logMainProcessError(
           'Failed to record the workflow a run started',
           error,
         );
       }
-      this.notifyRunWatchers(run);
-      const outcome = early ? workflowRunOutcome(early.status) : null;
-      if (!early || !outcome) return cloneRun(run);
-      return await this.settleAwaitingRun(file, run, outcome, early).catch(
-        (error: unknown) => {
-          logMainProcessError('Failed to record how a workflow ended', error);
-          return cloneRun(run);
-        },
-      );
+      if (!notified) this.notifyRunWatchers(run);
+      if (!early || !earlyOutcome) {
+        this.earlyWorkflowEnds.delete(executionId);
+        return cloneRun(run);
+      }
+      // The end is kept until it saves, with the run it belongs to and the
+      // workflow it started: a refused save of both leaves no run linked to
+      // the execution, so the owed retry links it again before it settles.
+      try {
+        const settled = await this.settleEarlyWorkflowEnd(
+          activityId,
+          runId,
+          executionId,
+          dispatched,
+          early,
+          earlyOutcome,
+        );
+        return settled ?? cloneRun(run);
+      } catch (error) {
+        logMainProcessError('Failed to record how a workflow ended', error);
+        return cloneRun(run);
+      }
     });
+  }
+
+  /**
+   * The run a Run now admitted, linked to the workflow it started: its
+   * answer while the read that records the link is owed.
+   */
+  private linkedRunResponse(
+    activityId: string,
+    runId: string,
+    dispatched: {
+      result: NonNullable<ScheduledActivityRun['result']>;
+      ifCommandOutput?: string;
+      ifCommandError?: string;
+    },
+  ): ScheduledActivityRun | null {
+    const admission = this.admittedRunResponses.get(runId);
+    if (admission?.activityId !== activityId || admission.status !== 'running')
+      return null;
+    const response = cloneRun(admission);
+    response.cancellable = false;
+    response.result = dispatched.result;
+    response.target = runTargetOf(response, dispatched.result);
+    response.ifCommandOutput = dispatched.ifCommandOutput;
+    response.ifCommandError = dispatched.ifCommandError;
+    return response;
+  }
+
+  /**
+   * Settles a run with the end its workflow reported before the run recorded
+   * it. Runs inside the mutation queue; a refused save owes a retry that
+   * runs it again from the state loaded then.
+   */
+  private async settleEarlyWorkflowEnd(
+    activityId: string,
+    runId: string,
+    executionId: string,
+    dispatched: {
+      result: NonNullable<ScheduledActivityRun['result']>;
+      ifCommandOutput?: string;
+      ifCommandError?: string;
+    },
+    early: ExecutionState,
+    outcome: WorkflowRunOutcome,
+    /**
+     * The run's watcher never heard of its workflow (the read that links
+     * them was refused), so the settled run is delivered to it, once.
+     */
+    notify = false,
+  ): Promise<ScheduledActivityRun | null> {
+    const settled = await this.guardSettlement(
+      `workflow:${executionId}`,
+      () =>
+        this.enqueueMutation(() =>
+          this.settleEarlyWorkflowEnd(
+            activityId,
+            runId,
+            executionId,
+            dispatched,
+            early,
+            outcome,
+            notify,
+          ),
+        ),
+      async () => {
+        const current = await this.ensureFile();
+        let waiting = current.recentRuns.find(
+          (entry) =>
+            automationRunAwaitsWorkflow(entry) &&
+            entry.result?.pipelineExecutionId === executionId,
+        );
+        if (!waiting) {
+          // The save that linked the run to its workflow was refused too.
+          waiting = current.recentRuns.find(
+            (entry) =>
+              entry.id === runId &&
+              entry.activityId === activityId &&
+              entry.status === 'running',
+          );
+          if (!waiting) return null;
+          waiting.cancellable = false;
+          waiting.result = dispatched.result;
+          waiting.target = runTargetOf(waiting, dispatched.result);
+          waiting.ifCommandOutput = dispatched.ifCommandOutput;
+          waiting.ifCommandError = dispatched.ifCommandError;
+        }
+        return await this.settleAwaitingRun(current, waiting, outcome, early);
+      },
+    );
+    if (settled) {
+      this.earlyWorkflowEnds.delete(executionId);
+      if (notify) this.notifyRunWatchers(settled);
+    }
+    return settled;
   }
 
   /**
@@ -9380,30 +10224,37 @@ export class AutomationsService {
       typeof end === 'string' ? end : end.status,
     );
     if (!outcome) return;
-    await this.enqueueMutation(async (): Promise<void> => {
-      const file = await this.ensureFile();
-      const run = file.recentRuns.find(
-        (entry) =>
-          automationRunAwaitsWorkflow(entry) &&
-          entry.result?.pipelineExecutionId === executionId,
-      );
-      if (run) {
-        await this.settleAwaitingRun(file, run, outcome, state);
-        return;
-      }
-      const initiator = state?.initiator;
-      if (
-        !state ||
-        initiator?.kind !== 'automation' ||
-        !isActivityRunning(file, initiator.automationId)
-      )
-        return;
-      this.earlyWorkflowEnds.set(executionId, state);
-      for (const id of Array.from(this.earlyWorkflowEnds.keys())) {
-        if (this.earlyWorkflowEnds.size <= EARLY_WORKFLOW_ENDS_MAX) break;
-        this.earlyWorkflowEnds.delete(id);
-      }
-    });
+    await this.enqueueMutation(
+      async (): Promise<void> =>
+        this.guardSettlement(
+          `workflow:${executionId}`,
+          () => this.settleWorkflowRun(executionId, end),
+          async () => {
+            const file = await this.ensureFile();
+            const run = file.recentRuns.find(
+              (entry) =>
+                automationRunAwaitsWorkflow(entry) &&
+                entry.result?.pipelineExecutionId === executionId,
+            );
+            if (run) {
+              await this.settleAwaitingRun(file, run, outcome, state);
+              return;
+            }
+            const initiator = state?.initiator;
+            if (
+              !state ||
+              initiator?.kind !== 'automation' ||
+              !isActivityRunning(file, initiator.automationId)
+            )
+              return;
+            this.earlyWorkflowEnds.set(executionId, state);
+            for (const id of Array.from(this.earlyWorkflowEnds.keys())) {
+              if (this.earlyWorkflowEnds.size <= EARLY_WORKFLOW_ENDS_MAX) break;
+              this.earlyWorkflowEnds.delete(id);
+            }
+          },
+        ),
+    );
   }
 
   /**
@@ -9447,15 +10298,22 @@ export class AutomationsService {
     );
     const activity = file.activities[index];
     const before = activity && cloneStoredActivity(activity);
-    file.recentRuns = trimRecentRuns(
-      recentRuns.map((entry) => (entry === run ? settled : entry)),
-    );
     try {
-      if (activity) await this.applySettledRunResult(activity, settled);
+      // A list reads the cached file unqueued: the run shows its end only
+      // together with the failure count the archive read gives it.
+      const after = activity && cloneStoredActivity(activity);
+      if (after) await this.applySettledRunResult(after, settled);
+      file.recentRuns = trimRecentRuns(
+        recentRuns.map((entry) => (entry === run ? settled : entry)),
+      );
+      if (after) file.activities[index] = after;
       await this.persistAndNotify(file);
     } catch (error) {
       file.recentRuns = recentRuns;
       if (before) file.activities[index] = before;
+      // The archive already holds the end: the reload settles the row from
+      // it instead of keeping it running.
+      this.discardLiveState();
       throw error;
     }
     return cloneRun(settled);
@@ -9471,22 +10329,15 @@ export class AutomationsService {
     activity: ScheduledActivity,
     run: ScheduledActivityRun,
   ): Promise<void> {
-    const runs = await this.archive.readRunRecords(run.activityId, {
-      statuses: ['success', 'failure', 'skipped', 'canceled'],
-      limit: AUTOMATION_RUN_HISTORY_MAX_PAGE_SIZE,
-    });
-    const startedAt = Date.parse(run.startedAt);
-    if (!runs.some((entry) => Date.parse(entry.startedAt) > startedAt)) {
+    const { newer, failures } = await this.archive.settlement(
+      run.activityId,
+      run.startedAt,
+    );
+    if (!newer) {
       this.applyRunResult(activity, run);
       return;
     }
     if (run.status !== 'success' && run.status !== 'failure') return;
-    let failures = 0;
-    // Newest first, back to the last success.
-    for (const { status } of runs) {
-      if (status === 'success') break;
-      if (status === 'failure') failures += 1;
-    }
     activity.failureCount = failures;
   }
 
@@ -9582,6 +10433,45 @@ export class AutomationsService {
     activity.nextRunAt = runAt;
     activity.enabled = true;
     activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
+  }
+
+  /**
+   * This recovery's interrupted usage checks, plus those an earlier one in
+   * this process found before its save failed, whose runs the archive has
+   * ended since. Each still needs a check nobody changed since that run
+   * (`stored` is the state as read, before this recovery).
+   */
+  private withUnsavedUsageResumes(
+    stored: AutomationsFile,
+    recovered: AutomationsFile,
+    found: InterruptedUsageResume[],
+  ): InterruptedUsageResume[] {
+    const interrupted = [...found];
+    if (this.recoveryUnsaved)
+      for (const held of this.unsavedUsageResumes) {
+        if (interrupted.some(({ runId }) => runId === held.runId)) continue;
+        const before = stored.activities.find(
+          ({ id }) => id === held.activityId,
+        );
+        const after = recovered.activities.find(
+          ({ id }) => id === held.activityId,
+        );
+        // A recovery save that landed unconfirmed left the check with the
+        // revision recovery itself wrote, next to the run it ended.
+        const landed =
+          before?.updatedAt === held.recoveredUpdatedAt &&
+          stored.recentRuns.some(
+            (run) =>
+              run.id === held.runId &&
+              run.activityId === held.activityId &&
+              run.status !== 'running',
+          );
+        if (!after || (before?.updatedAt !== held.revision && !landed))
+          continue;
+        interrupted.push({ ...held, recoveredUpdatedAt: after.updatedAt });
+      }
+    this.unsavedUsageResumes = interrupted;
+    return interrupted;
   }
 
   /**
@@ -9697,6 +10587,27 @@ export class AutomationsService {
     });
   }
 
+  /**
+   * The run as this process holds it while a settlement it owes waits for
+   * state to read again: the loaded state, else the run's history, unless
+   * that still shows it running and its refused settlement left an owed
+   * outcome. It never reads state, so the owed settlement keeps its place
+   * ahead of others.
+   */
+  private async heldRun(
+    activityId: string,
+    runId: string,
+  ): Promise<ScheduledActivityRun | null> {
+    const held =
+      this.file?.recentRuns.find(
+        (entry) => entry.id === runId && entry.activityId === activityId,
+      ) ?? (await this.archive.findRun(activityId, runId).catch(() => null));
+    const owed = this.owedRunResponses.get(runId);
+    const response = owed?.activityId === activityId ? owed : null;
+    if (held && (held.status !== 'running' || !response)) return cloneRun(held);
+    return response ? cloneRun(response) : null;
+  }
+
   private async readCurrentRun(
     activityId: string,
     runId: string,
@@ -9732,29 +10643,31 @@ export class AutomationsService {
     ) {
       return;
     }
-    void import('../app-advisor/watchers')
-      .then(({ getAppAdvisorWatcherService }) =>
-        getAppAdvisorWatcherService().handleAutomationRunEvent({
-          kind: 'automation_run',
-          ...(run.executionContext === undefined
-            ? {}
-            : { executionContext: run.executionContext }),
-          activityId: run.activityId,
-          activityName: run.activityName,
-          runId: run.id,
-          manual: run.manual,
-          status,
-          ...(run.error ? { message: run.error } : {}),
-          ...(run.result ? { dispatched: { ...run.result } } : {}),
-          completedAt: run.completedAt ?? new Date().toISOString(),
+    this.inBackground(
+      import('../app-advisor/watchers')
+        .then(({ getAppAdvisorWatcherService }) =>
+          getAppAdvisorWatcherService().handleAutomationRunEvent({
+            kind: 'automation_run',
+            ...(run.executionContext === undefined
+              ? {}
+              : { executionContext: run.executionContext }),
+            activityId: run.activityId,
+            activityName: run.activityName,
+            runId: run.id,
+            manual: run.manual,
+            status,
+            ...(run.error ? { message: run.error } : {}),
+            ...(run.result ? { dispatched: { ...run.result } } : {}),
+            completedAt: run.completedAt ?? new Date().toISOString(),
+          }),
+        )
+        .catch((error) => {
+          // The run outcome is already persisted; a failed notification is
+          // recovered by the watcher service's startup missed-run replay, but
+          // it should not disappear silently in the meantime.
+          logMainProcessError('Automation watcher notification failed', error);
         }),
-      )
-      .catch((error) => {
-        // The run outcome is already persisted; a failed notification is
-        // recovered by the watcher service's startup missed-run replay, but
-        // it should not disappear silently in the meantime.
-        logMainProcessError('Automation watcher notification failed', error);
-      });
+    );
   }
 
   private async reserveIdempotencyKey(args: {
@@ -9837,6 +10750,16 @@ export class AutomationsService {
     const executionContext = backgroundExecutionContextEnabled()
       ? activity.executionContext
       : undefined;
+    // CAN-10162: the Bots behind this run (its schedule's author's, and a
+    // Bot's Run now's), kept on a native send's message.
+    const runBotModeOrigins = unionStoredBotModeOrigins(
+      authorBotModeOrigins(scheduleRunAgentAuthor(activity)),
+      this.runNowBotModeOrigins.get(runId),
+    );
+    const nativeBotModeOrigins =
+      runBotModeOrigins === undefined
+        ? {}
+        : { botModeOrigins: runBotModeOrigins };
     const interpolatedAction =
       ifCommandOutput !== undefined
         ? interpolateAutomationActionIfCommandOutput(
@@ -9915,9 +10838,7 @@ export class AutomationsService {
           executionHarness === 'cursor' &&
           !(await isCursorRuntimeAvailable())
         )
-          throw new Error(
-            'Connect Cursor in Settings to use it in automations.',
-          );
+          throw new Error('Connect Cursor in Settings to use it in workflows.');
         const pluginSelections = await resolveAutomationPromptPlugins(
           defaultPluginSelections(preferences.appAdvisorPluginSelections),
           action.plugins,
@@ -9966,9 +10887,13 @@ export class AutomationsService {
         // shared port instead of the renderer's quick prompt. A new entry is
         // the planned task, and its founding chat shares its ID, as the quick
         // prompt's entry shared its chat's.
-        const caller = await automationSendCaller(activity, {
-          projectId: APP_ADVISOR_PROJECT_ID,
-        });
+        const caller = await automationSendCaller(
+          activity,
+          {
+            projectId: APP_ADVISOR_PROJECT_ID,
+          },
+          this.runNowBotModeOrigins.get(runId),
+        );
         const ids = automationSendIds(runId, 'create', executionHarness);
         const surfaces = this.appAdvisorSurfaces();
         // The quick prompt sent its text trimmed, unless resolved file
@@ -10157,9 +11082,7 @@ export class AutomationsService {
           executionHarness === 'cursor' &&
           !(await isCursorRuntimeAvailable())
         )
-          throw new Error(
-            'Connect Cursor in Settings to use it in automations.',
-          );
+          throw new Error('Connect Cursor in Settings to use it in workflows.');
         // Cowork project defaults are inherited live by the created chat, so
         // they are authorized below but not copied into its selection.
         const pluginSelections = await resolveAutomationPromptPlugins(
@@ -10207,9 +11130,13 @@ export class AutomationsService {
         // CAN-5379: the automation's own Work Entry and chat, through the
         // shared port. A new entry is the planned task, and its founding chat
         // shares its ID, as the native send's entry shared its chat's.
-        const caller = await automationSendCaller(activity, {
-          projectId: coworkWorkspaceId,
-        });
+        const caller = await automationSendCaller(
+          activity,
+          {
+            projectId: coworkWorkspaceId,
+          },
+          this.runNowBotModeOrigins.get(runId),
+        );
         const ids = automationSendIds(runId, 'create', executionHarness);
         const created = await dispatchAutomationCreation(
           action.workEntryId === undefined
@@ -10330,7 +11257,7 @@ export class AutomationsService {
             !(await isCursorRuntimeAvailable())
           )
             throw new Error(
-              'Connect Cursor in Settings to use it in automations.',
+              'Connect Cursor in Settings to use it in workflows.',
             );
           // Project defaults are inherited live by the created chat, so they
           // are authorized below but not copied into its selection.
@@ -10377,10 +11304,14 @@ export class AutomationsService {
             // blank starter, which the seeded chat replaces so the automation's
             // chat is the only one there. An existing worktree's empty tab can
             // be a user's draft, so that target always gets a new chat.
-            const caller = await automationSendCaller(activity, {
-              projectId: action.workspaceId,
-              worktreeId,
-            });
+            const caller = await automationSendCaller(
+              activity,
+              {
+                projectId: action.workspaceId,
+                worktreeId,
+              },
+              this.runNowBotModeOrigins.get(runId),
+            );
             const ids = automationSendIds(runId, 'create', executionHarness);
             executionStarted = true;
             const created = await dispatchAutomationCreation(
@@ -10457,6 +11388,7 @@ export class AutomationsService {
               thinkingLevel: modelConfig.thinkingLevel,
               initiationSource: 'automation',
               nativeAutomationRunInputId: userMessageId,
+              ...nativeBotModeOrigins,
               ...(background ? { preserveActiveTab: true } : {}),
               automationName: activity.name,
               ...(pluginSelections || resolvedPrompt.referencedPluginSelections
@@ -10511,12 +11443,13 @@ export class AutomationsService {
         if (!target)
           throw new Error(
             validateAutomationAction(action) ??
-              'Edit this automation and choose where the workflow runs.',
+              'Edit this schedule and choose where the workflow runs.',
           );
         const identity = automationRunIdentity(
           activity,
           ifCommandOutput,
           background,
+          this.runNowBotModeOrigins.get(runId),
         );
         if (target.kind === 'global')
           return await this.executeGlobalPipelineAction(
@@ -10845,10 +11778,14 @@ export class AutomationsService {
           assertOpenCodeConnectionGeneration(opencodeGeneration);
         if (!staysNativeAutomationSend(activity)) {
           // CAN-4549: the automation's own send, through the shared port.
-          const caller = await automationSendCaller(activity, {
-            projectId: action.workspaceId,
-            worktreeId: action.worktreeId,
-          });
+          const caller = await automationSendCaller(
+            activity,
+            {
+              projectId: action.workspaceId,
+              worktreeId: action.worktreeId,
+            },
+            this.runNowBotModeOrigins.get(runId),
+          );
           // A terminal chat refuses settings it would not apply, with the
           // native send's text, before the shared port accepts the input.
           await assertTerminalChatAcceptsSettings(
@@ -10945,6 +11882,7 @@ export class AutomationsService {
                 )
               : {}),
             initiationSource: 'automation',
+            ...nativeBotModeOrigins,
             nativeAutomationRunInputId: sessionPromptUserMessageId,
             ...(background ? { preserveActiveTab: true } : {}),
             automationName: activity.name,
@@ -11263,6 +12201,13 @@ export class AutomationsService {
       (takeover !== undefined && !takeoverCurrent
         ? takeover.agent.chat
         : undefined);
+    // CAN-10162: the agent taken with its origin brings its set too.
+    const botModeOrigins = unionStoredBotModeOrigins(
+      args.identity?.botModeOrigins,
+      takeover !== undefined && !takeoverCurrent
+        ? authorBotModeOrigins(takeover.agent)
+        : undefined,
+    );
     // A webhook's binding approved one definition: the document this start
     // resolved must be that one, or a change made since its check runs.
     const webhook = args.identity?.webhook;
@@ -11292,12 +12237,14 @@ export class AutomationsService {
           ? {
               initiator: args.identity.initiator,
               ...(agentOrigin ? { agentOrigin } : {}),
+              ...(botModeOrigins === undefined ? {} : { botModeOrigins }),
               ...(takeover && takeoverCurrent && !agentOrigin
                 ? {
                     personTakeover: {
                       pipelineId: takeover.pipelineId,
                       personAuthoredAt: takeover.personAuthoredAt,
                       agentOrigin: takeover.agent.chat,
+                      botModeOrigins: authorBotModeOrigins(takeover.agent),
                     },
                   }
                 : {}),
@@ -12207,6 +13154,7 @@ export class AutomationsService {
    */
   private async reconcileArchivedTerminalRuns(
     file: AutomationsFile,
+    { live = false }: { live?: boolean } = {},
   ): Promise<AutomationsFile> {
     const reconciled: AutomationsFile = {
       ...file,
@@ -12219,6 +13167,13 @@ export class AutomationsService {
     for (let index = 0; index < reconciled.recentRuns.length; index += 1) {
       const hotRun = reconciled.recentRuns[index];
       if (!hotRun || hotRun.status !== 'running') continue;
+      // In a live reload a run waiting on its workflow keeps waiting: its
+      // end settles from the workflow's own event (or its owed retry).
+      if (live && automationRunAwaitsWorkflow(hotRun)) continue;
+      // A completion this process still owes keeps its run: the retry
+      // applies the whole outcome, schedule effects included, which the
+      // archived record alone does not carry.
+      if (this.owesCompletion(hotRun.id)) continue;
       const archived = await this.archive.findRun(hotRun.activityId, hotRun.id);
       if (!archived) continue;
       const started =
@@ -12252,11 +13207,40 @@ export class AutomationsService {
           scheduledMessageContributors(file.activities);
       }
       this.persistedGrants ??= grantsOf(file.activities);
-      const normalized = this.normalizeFile(
-        await this.reconcileArchivedTerminalRuns(file),
-      );
+      // An unrelated refused edit is not a restart. In-flight runs still
+      // belong to this scheduler and must not be failed by startup recovery.
+      // A reload after an unsaved or uncertain change still settles runs
+      // the archive already ended; only startup recovery is skipped.
+      // A recovery whose save never went through recovers again.
+      const live = this.reloadLiveState && !this.recoveryUnsaved;
+      const reconciled = await this.reconcileArchivedTerminalRuns(file, {
+        live,
+      });
+      const normalized = live ? reconciled : this.normalizeFile(reconciled);
+      if (!live)
+        this.pendingUsageResumes.splice(
+          0,
+          this.pendingUsageResumes.length,
+          ...this.withUnsavedUsageResumes(
+            file,
+            normalized,
+            interruptedUsageResumeRuns(reconciled, normalized),
+          ),
+        );
+      this.reloadLiveState = false;
+      // The scheduler's startup load may have installed newer state (and
+      // saved over it) meanwhile: never replace it with this older read.
+      if (this.file !== null) return this.file;
+      if (!live)
+        this.recoveryUnsaved =
+          JSON.stringify(file) !== JSON.stringify(normalized);
       this.file = normalized;
       await this.flushPendingArchiveWrites();
+      // An edit whose load this is goes first: owed settlements run a
+      // macrotask later, behind the mutations already on their way (without
+      // the readback's extra round trip, CAN-9910 A1, they would not).
+      if (this.settlementRetries.size > 0)
+        setTimeout(() => this.drainSettlementRetries(), 0).unref?.();
       return normalized;
     })();
     this.loadingFile = loading;
@@ -12283,78 +13267,67 @@ export class AutomationsService {
    */
   private async readFile(): Promise<AutomationsFile> {
     const writesBefore = this.committedWrites;
-    const file = await this.readFileFromDisk();
+    const file = await this.readFileFromDisk(writesBefore);
     if (this.committedWrites === writesBefore)
       this.committedProvenance = committedScheduleProvenance(file);
     return file;
   }
 
-  private async readFileFromDisk(): Promise<AutomationsFile> {
-    try {
-      const raw = await readFile(getAutomationsFilePath(), 'utf8');
-      const parsed = JSON.parse(raw) as unknown;
-      if (!isRecord(parsed) || parsed.version !== 1) {
-        return emptyAutomationsFile();
-      }
-      const removedScheduleHistory = normalizeRemovedScheduleHistory(
-        parsed.removedScheduleHistory,
-      );
-      return {
-        version: 1,
-        ...(removedScheduleHistory && { removedScheduleHistory }),
-        updatedAt:
-          typeof parsed.updatedAt === 'string'
-            ? parsed.updatedAt
-            : new Date().toISOString(),
-        activities: Array.isArray(parsed.activities)
-          ? parsed.activities.filter(isPersistedActivity).map((record) => {
-              const activity = cloneStoredActivity(record);
-              if (activity.enabled && isUsageResumeAction(activity.action)) {
-                activity.schedule = capUsageResumeSchedule(
-                  activity.schedule,
-                  Date.parse(activity.createdAt),
-                );
-              }
-              return activity;
-            })
-          : [],
-        recentRuns: Array.isArray(parsed.recentRuns)
-          ? trimRecentRuns(
-              parsed.recentRuns.filter(isPersistedRun).map(cloneRun),
-            )
-          : [],
-        ...(Array.isArray(parsed.pendingGrantRevocations)
-          ? {
-              pendingGrantRevocations: parsed.pendingGrantRevocations
-                .filter(isPendingGrantRevocation)
-                .map((entry) => ({
-                  accountId: entry.accountId,
-                  artifactId: entry.artifactId,
-                  grantId: entry.grantId,
-                })),
-            }
-          : {}),
-      };
-    } catch (error) {
-      if (
-        error &&
-        typeof error === 'object' &&
-        'code' in error &&
-        error.code === 'ENOENT'
-      ) {
-        return emptyAutomationsFile();
-      }
-      if (error instanceof SyntaxError) {
-        return emptyAutomationsFile();
-      }
-      throw error;
-    }
+  private async readFileFromDisk(
+    writesBefore?: number,
+  ): Promise<AutomationsFile> {
+    const { state: parsed, revision } = await readAutomationState();
+    if (this.committedWrites === writesBefore) this.storeRevision = revision;
+    if (!parsed) return emptyAutomationsFile();
+    const activities: readonly unknown[] = parsed.activities;
+    const recentRuns: readonly unknown[] = parsed.recentRuns;
+    const pending: unknown = parsed.pendingGrantRevocations;
+    const removedScheduleHistory = normalizeRemovedScheduleHistory(
+      parsed.removedScheduleHistory,
+    );
+    return {
+      version: 1,
+      ...(removedScheduleHistory && { removedScheduleHistory }),
+      updatedAt:
+        typeof parsed.updatedAt === 'string'
+          ? parsed.updatedAt
+          : new Date().toISOString(),
+      activities: activities.filter(isPersistedActivity).map((record) => {
+        const activity = cloneStoredActivity(record);
+        if (activity.enabled && isUsageResumeAction(activity.action)) {
+          activity.schedule = capUsageResumeSchedule(
+            activity.schedule,
+            Date.parse(activity.createdAt),
+          );
+        }
+        return activity;
+      }),
+      recentRuns: trimRecentRuns(
+        recentRuns.filter(isPersistedRun).flatMap((run) => {
+          const parsedRun = StoredAutomationRunSchema.safeParse(run);
+          return parsedRun.success ? [parsedRun.data] : [];
+        }),
+      ),
+      ...(Array.isArray(pending)
+        ? {
+            pendingGrantRevocations: pending
+              .filter(isPendingGrantRevocation)
+              .map((entry) => ({
+                accountId: entry.accountId,
+                artifactId: entry.artifactId,
+                grantId: entry.grantId,
+              })),
+          }
+        : {}),
+    };
   }
 
-  private async writeFile(file: AutomationsFile): Promise<void> {
-    const filePath = getAutomationsFilePath();
-    const dir = dirname(filePath);
-    await mkdir(dir, { recursive: true });
+  private async writeFile(
+    file: AutomationsFile,
+    edit?: AutomationEdit,
+  ): Promise<void> {
+    if (this.storeRevision === undefined)
+      throw new Error('Automation state must be loaded before saving.');
     // CAN-8019: a cloud schedule or an Orchestrator automation holds no
     // binding, so moving one there or changing its kind drops it; any grant
     // this write stops binding is owed a revocation, recorded here (A6).
@@ -12385,45 +13358,59 @@ export class AutomationsService {
     const previousContributors =
       this.persistedScheduledMessageContributors ?? new Map();
     const nextContributors = scheduledMessageContributors(payload.activities);
-    const tempPath = join(
-      dir,
-      `.automations-${process.pid}-${randomUUID()}.tmp`,
-    );
-    let renamed = false;
+    // A disconnected caller cannot tell whether the rename landed. Never
+    // replay the transaction or keep issuing edits against a stale revision.
+    let committed;
     try {
-      await writeFile(
-        tempPath,
-        `${JSON.stringify(payload, null, 2)}\n`,
-        'utf8',
+      committed = await commitOrUnconfirmed(
+        AutomationStateCommitSchema.parse(
+          JSON.parse(
+            JSON.stringify({
+              expectedRevision: this.storeRevision,
+              activities: payload.activities,
+              recentRuns: payload.recentRuns,
+              removedScheduleHistory: payload.removedScheduleHistory,
+              pendingGrantRevocations: payload.pendingGrantRevocations,
+            }),
+          ),
+        ),
+        edit,
       );
-      await rename(tempPath, filePath);
-      renamed = true;
-      file.updatedAt = payload.updatedAt;
-      file.recentRuns = payload.recentRuns;
-      file.pendingGrantRevocations = pendingGrantRevocations;
-      this.persistedGrants = grantsAfter;
-      // Never blocks the write: a newly owed revocation goes out at once,
-      // older ones at most once a minute.
-      const added = pendingGrantRevocations.some(
-        (entry) =>
-          !pendingBefore.some((before) => before.grantId === entry.grantId),
-      );
-      if (pendingGrantRevocations.length > 0)
-        void this.retryGrantRevocations({ force: added });
-      this.persistedScheduledMessageContributors = nextContributors;
-      this.committedWrites += 1;
-      if (this.committedActivityReaders.size > 0) {
-        const activities = payload.activities.map(cloneStoredActivity);
-        for (const reader of this.committedActivityReaders)
-          reader.activities = activities;
-      }
-      this.committedProvenance = committedScheduleProvenance(payload);
-      notifyScheduledMessageChanges(
-        changedScheduledMessageTargets(previousContributors, nextContributors),
-      );
-    } finally {
-      if (!renamed) await unlink(tempPath).catch(() => undefined);
+    } catch (error) {
+      // Memory may hold changes that did not save (a run the caller will
+      // not dispatch, a half-made move): reload the committed state. A
+      // definite refusal still reaches the caller as such, for its rollback.
+      this.discardLiveState();
+      throw error;
     }
+    this.storeRevision = committed.revision;
+    if (file === this.file) {
+      this.recoveryUnsaved = false;
+      this.unsavedUsageResumes = [];
+    }
+    file.updatedAt = committed.updatedAt;
+    file.recentRuns = payload.recentRuns;
+    file.pendingGrantRevocations = pendingGrantRevocations;
+    this.persistedGrants = grantsAfter;
+    // Never blocks the write: a newly owed revocation goes out at once,
+    // older ones at most once a minute.
+    const added = pendingGrantRevocations.some(
+      (entry) =>
+        !pendingBefore.some((before) => before.grantId === entry.grantId),
+    );
+    if (pendingGrantRevocations.length > 0)
+      this.inBackground(this.retryGrantRevocations({ force: added }));
+    this.persistedScheduledMessageContributors = nextContributors;
+    this.committedWrites += 1;
+    if (this.committedActivityReaders.size > 0) {
+      const activities = payload.activities.map(cloneStoredActivity);
+      for (const reader of this.committedActivityReaders)
+        reader.activities = activities;
+    }
+    this.committedProvenance = committedScheduleProvenance(payload);
+    notifyScheduledMessageChanges(
+      changedScheduledMessageTargets(previousContributors, nextContributors),
+    );
   }
 
   /**
@@ -12436,8 +13423,140 @@ export class AutomationsService {
     this.surfaces?.onChange?.(await contextSnapshot(file));
   }
 
-  private async persistAndNotify(file: AutomationsFile): Promise<void> {
-    await this.writeFile(file);
+  /**
+   * Drops the cache after a save whose outcome is unknown or stale. The next
+   * load reads committed state and settles runs the archive already ended,
+   * without failing runs this scheduler still has in flight.
+   */
+  private discardLiveState(): void {
+    this.reloadLiveState = true;
+    this.file = null;
+    this.storeRevision = undefined;
+    this.persistedGrants = null;
+    this.persistedScheduledMessageContributors = null;
+    this.committedProvenance = null;
+  }
+
+  private settleUnstartedRunLater(activityId: string, runId: string): void {
+    this.retrySettlementLater(`unstarted:${runId}`, () =>
+      this.completeRun(
+        activityId,
+        runId,
+        {
+          status: 'failure',
+          error:
+            'The run did not start because saving it could not be confirmed.',
+        },
+        true,
+      ),
+    );
+  }
+
+  private settleUnstartedUsageResumeLater(
+    activityId: string,
+    runId: string,
+    binding: UsageResumeAction['usageResumeInterruption'],
+  ): void {
+    this.retrySettlementLater(`unstarted:${runId}`, () =>
+      this.completeRun(
+        activityId,
+        runId,
+        {
+          status: 'skipped',
+          rearmBinding: binding,
+          message:
+            'The resume did not start because saving it could not be confirmed. It will try again.',
+        },
+        true,
+      ),
+    );
+  }
+
+  /**
+   * Runs a settlement inside the mutation queue. One that fails (the daemon
+   * unavailable or the save uncertain) leaves no unsaved change in memory and
+   * runs again after the next load.
+   */
+  private async guardSettlement<T>(
+    key: string,
+    retry: () => Promise<unknown>,
+    settle: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await settle();
+    } catch (error) {
+      this.discardLiveState();
+      if (
+        error instanceof CanopyOperationError &&
+        ['unavailable', 'conflict'].includes(error.payload.kind)
+      )
+        this.retrySettlementLater(key, retry);
+      throw error;
+    }
+  }
+
+  private retrySettlementLater(
+    key: string,
+    settle: () => Promise<unknown>,
+  ): void {
+    // The first outcome owed wins: a fallback settlement for the same run
+    // (finishRun's failure after a success the daemon missed) never
+    // replaces it.
+    if (!this.settlementRetries.has(key) && !this.settlementRetrying.has(key))
+      this.settlementRetries.set(key, settle);
+  }
+
+  private owesCompletion(runId: string): boolean {
+    return [`complete:${runId}`, `unstarted:${runId}`].some(
+      (key) =>
+        this.settlementRetries.has(key) || this.settlementRetrying.has(key),
+    );
+  }
+
+  /** Runs each owed settlement once state loads again, never two at once. */
+  private drainSettlementRetries(): void {
+    if (this.disposing) return;
+    for (const [key, settle] of this.settlementRetries) {
+      if (this.settlementRetrying.has(key)) continue;
+      this.settlementRetries.delete(key);
+      const attempt: Promise<void> = settle()
+        .then(
+          () => undefined,
+          (error: unknown) => {
+            this.settlementRetries.set(key, settle);
+            logMainProcessError('Failed to settle an automation run', error);
+          },
+        )
+        .finally(() => {
+          if (this.settlementRetrying.get(key) === attempt)
+            this.settlementRetrying.delete(key);
+        });
+      this.settlementRetrying.set(key, attempt);
+    }
+  }
+
+  /**
+   * Waits for the run history writes already in flight when called
+   * (CAN-10208): the startup prune, and each owed settlement a load started,
+   * which writes its run's record (a workflow removal's deletes its
+   * schedule's history). A history read that answered first would show the
+   * runs without them, and their writes would land after it. It takes one
+   * snapshot and never waits for an attempt started later: settlements
+   * whose commits keep failing restart each other on every load, so waiting
+   * until none is in flight could wait forever.
+   */
+  private async waitForRunHistoryWrites(): Promise<void> {
+    await Promise.all([
+      this.archiveMaintenance,
+      ...this.settlementRetrying.values(),
+    ]);
+  }
+
+  private async persistAndNotify(
+    file: AutomationsFile,
+    edit?: AutomationEdit,
+  ): Promise<void> {
+    await this.writeFile(file, edit);
     try {
       this.surfaces?.onChange?.(await contextSnapshot(file));
     } catch (error) {
@@ -13680,14 +14799,8 @@ function withScheduleGuards<T>(
   )();
 }
 
-let archiveSingleton: AutomationRunArchiveWriter | null = null;
-
-/** Main's write-side archive handle until automation execution moves to core. */
-export function getAutomationRunArchive(): AutomationRunArchiveWriter {
-  archiveSingleton ??= new AutomationRunArchiveWriter(
-    getAutomationRunArchiveFilePath,
-  );
-  return archiveSingleton;
+export function getAutomationRunArchive(): typeof automationArchive {
+  return automationArchive;
 }
 
 let singleton: AutomationsService | null = null;

@@ -323,7 +323,7 @@ async function run(
       };
     }
     if (claim.kind === 'replay') {
-      return authorizeStoredResult(claim.result, context);
+      return await authorizeStoredResult(claim.result, context);
     }
     if (claim.kind === 'in_progress') {
       const latest =

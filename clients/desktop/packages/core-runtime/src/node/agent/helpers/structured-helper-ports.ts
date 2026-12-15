@@ -104,6 +104,14 @@ export interface StructuredHelperRequest<T> {
   prepareCwd?: () => Promise<void>;
   /** Re-checked by the worker right before the provider starts. */
   guardCwd?: () => Promise<void>;
+  /**
+   * For a portable request (`HELPER_DAEMON_KINDS`), whose prompt may carry
+   * text from outside, such as a Slack post: a Claude helper launches as the
+   * daemon's Claude helper does, with no settings file, plugin, MCP server,
+   * tool or Mod admission env, and never as a terminal worker. A Codex helper
+   * is report-only with no MCP server either way.
+   */
+  isolated?: boolean;
   isResult: (value: unknown) => value is T;
   onResultRejected?: (payload: unknown) => void;
 }
@@ -203,6 +211,17 @@ export class HelperWorkerUnavailableError extends Error {
     super('The helper could not start on the local worker.');
     this.name = 'HelperWorkerUnavailableError';
     if (options && 'cause' in options) this.cause = options.cause;
+  }
+}
+
+/**
+ * The stored organization model policy blocks the helper's model. It
+ * carries the request's own `policyRefusalMessage`.
+ */
+export class HelperPolicyBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HelperPolicyBlockedError';
   }
 }
 

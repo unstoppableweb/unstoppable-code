@@ -6,7 +6,7 @@ import {
   type UnifiedEntryConnection,
   type MarketplaceShareAction,
 } from '@canopy/ui-shared/lib';
-import { Fact, FactList } from '@canopy/ui-shared/components';
+import { Fact, FactList, useInAccountRow } from '@canopy/ui-shared/components';
 
 import {
   useEffect,
@@ -30,6 +30,12 @@ import type {
 import type { RemoteControlMcpConnectionMetadata } from '@canopy/protocol/remote-control/shell';
 import {
   findAccountMcpRow,
+  mcpAccountProjectsScopeLabel,
+  mcpSignInPlacementOutcomeFor,
+  McpSignInPlacementPicker,
+  McpSignInPlacementNotice,
+  useMcpSignInPlacements,
+  type McpSignInPlacementChoice as PlacementChoice,
   McpAccountControls,
   MCP_WORKSPACE_SETTINGS_HINT,
   mcpConnectionStatusLabel,
@@ -58,6 +64,9 @@ import {
   type AccountMcpConnectionStart,
   type AccountMcpConnectionTarget,
 } from '@/components/remote-control/chat/AccountMcpConnection';
+import { useWorkspaceContextOrganizations } from '@/components/workspace-context-organizations-context';
+import { webMcpSignInPlacements } from '@/lib/remote-control/mcp-sign-in-placement';
+import { useWebMcpSignInPlacementScope } from './use-mcp-sign-in-placement';
 import {
   accountMcpStartRequestKey,
   type AccountMcpStartRequests,
@@ -81,6 +90,8 @@ import {
   CURATED_MCP_TRY_IT_SOURCE_ID,
 } from '@canopy/protocol/try-it';
 import dynamic from 'next/dynamic';
+
+const NO_ACCOUNTS: readonly AccountMcpConnection[] = [];
 
 // The panel is in the signed-in layout (Getting started), so a static import
 // put the whole Try it launcher on every route's first load (CAN-4359).
@@ -297,63 +308,74 @@ function McpPanelDetails({
   signInPending,
   providerStatus,
   versions,
-}: McpPanelDetailsProps): JSX.Element {
+}: McpPanelDetailsProps): JSX.Element | null {
+  const inAccountRow = useInAccountRow();
+  const status =
+    providerStatus?.kind === 'fixed' ? (
+      <span className="inline-flex items-center gap-1">
+        <InstalledItemStatusControl
+          itemName={name}
+          state={providerStatus}
+          pendingKeys={new Set()}
+          testId="remote-control-mcp-panel-provider-status"
+        />
+        <EntrySurfaceIcon
+          surface="desktop"
+          testId="remote-control-mcp-panel-provider-surface"
+        />
+      </span>
+    ) : signInPending ? (
+      <McpSignInPendingStatus />
+    ) : state === 'not_connected' ? (
+      mcpConnectionStatusLabel(
+        name,
+        'account-not-connected',
+        hasLiveConnection(connection),
+      )
+    ) : (
+      statusLabel(name, state)
+    );
+  // In an account's row, as on desktop: no label column, and only a status
+  // the row doesn't already say (CAN-8552). The connection's endpoint, server
+  // and headers are in Edit, and Other versions on the page.
+  if (inAccountRow)
+    return state === 'connected' &&
+      !signInPending &&
+      providerStatus?.kind !== 'fixed' ? null : (
+      <p
+        className="text-pretty text-s fg-secondary"
+        data-testid="remote-control-mcp-panel-status"
+      >
+        {status}
+      </p>
+    );
   return (
     <FactList size="s" rowGap="2">
       <Fact label="Status" dataTestId="remote-control-mcp-panel-status">
-        {providerStatus?.kind === 'fixed' ? (
-          <span className="inline-flex items-center gap-1">
-            <InstalledItemStatusControl
-              itemName={name}
-              state={providerStatus}
-              pendingKeys={new Set()}
-              testId="remote-control-mcp-panel-provider-status"
-            />
-            <EntrySurfaceIcon
-              surface="desktop"
-              testId="remote-control-mcp-panel-provider-surface"
-            />
-          </span>
-        ) : signInPending ? (
-          <McpSignInPendingStatus />
-        ) : state === 'not_connected' ? (
-          mcpConnectionStatusLabel(
-            name,
-            'account-not-connected',
-            hasLiveConnection(connection),
-          )
-        ) : (
-          statusLabel(name, state)
-        )}
+        {status}
       </Fact>
       {endpoint && (
-        <>
-          <Fact
-            label="Endpoint"
-            valueTone="secondary"
-            dataTestId="remote-control-mcp-panel-endpoint"
-          >
-            {endpoint.label}
-          </Fact>
-        </>
+        <Fact
+          label="Endpoint"
+          valueTone="secondary"
+          dataTestId="remote-control-mcp-panel-endpoint"
+        >
+          {endpoint.label}
+        </Fact>
       )}
       {connection?.upstreamHost && (
-        <>
-          <Fact label="Server" mono valueTone="secondary">
-            {connection.upstreamHost}
-          </Fact>
-        </>
+        <Fact label="Server" mono valueTone="secondary">
+          {connection.upstreamHost}
+        </Fact>
       )}
       {connection?.hasExtraHeaders && (
-        <>
-          <Fact
-            label="Headers"
-            valueTone="secondary"
-            dataTestId="remote-control-mcp-panel-custom-headers"
-          >
-            Custom headers
-          </Fact>
-        </>
+        <Fact
+          label="Headers"
+          valueTone="secondary"
+          dataTestId="remote-control-mcp-panel-custom-headers"
+        >
+          Custom headers
+        </Fact>
       )}
       {versions}
     </FactList>
@@ -364,6 +386,8 @@ interface McpPanelProjectsProps {
   serverRef: McpServerSelectionRef;
   workspaces: readonly McpWorkspaceTarget[];
   state: McpConnectionState;
+  /** The account connection shown, if any. */
+  connectionId: string | null;
   /** The person's other accounts of this connector, by configuration. */
   otherAccountConfigIds: readonly string[];
 }
@@ -376,6 +400,7 @@ function McpPanelProjects({
   serverRef,
   workspaces,
   state,
+  connectionId,
   otherAccountConfigIds,
 }: McpPanelProjectsProps): JSX.Element | null {
   if (serverRef.serverId === '') return null;
@@ -385,6 +410,7 @@ function McpPanelProjects({
         workspaces={workspaces}
         serverRef={serverRef}
         signedIn={state === 'connected'}
+        connectionId={connectionId}
         otherAccountConfigIds={otherAccountConfigIds}
       />
     );
@@ -624,7 +650,56 @@ function RemoteControlMcpConnectionDetail({
     cancelOnUnmount: startRequests !== undefined,
     startRequests,
   });
-  const start = signIn ?? ownedStart;
+  const baseStart = signIn ?? ownedStart;
+  // Where a new account goes once signed in (CAN-8552): beside the first
+  // account's sign-in, and in Add another account.
+  const placementScope = useWebMcpSignInPlacementScope(
+    canConnect && server.curated && state !== 'desktop_only'
+      ? target.serverKey
+      : null,
+    server.accountConnections ?? NO_ACCOUNTS,
+  );
+  const [firstPlacement, setFirstPlacement] = useState<PlacementChoice>('all');
+  const firstPlacementScope =
+    placementScope !== null &&
+    (server.accountConnections ?? []).length === 0 &&
+    connection === null
+      ? placementScope
+      : null;
+  const start = useMemo(
+    (): AccountMcpConnectionStart =>
+      firstPlacementScope === null
+        ? baseStart
+        : {
+            ...baseStart,
+            start: (startTarget, credentials) => {
+              const placementAttemptId =
+                startTarget.key === target.key
+                  ? firstPlacementScope.begin(
+                      startTarget.configId,
+                      firstPlacement,
+                    )
+                  : null;
+              return baseStart.start(
+                placementAttemptId === null
+                  ? startTarget
+                  : { ...startTarget, placementAttemptId },
+                credentials,
+              );
+            },
+          },
+    [baseStart, firstPlacement, firstPlacementScope, target.key],
+  );
+  const {
+    accountId: placementAccountId,
+    organizations: placementOrganizations,
+  } = useWorkspaceContextOrganizations();
+  const placementOutcome = mcpSignInPlacementOutcomeFor(
+    useMcpSignInPlacements(webMcpSignInPlacements),
+    placementAccountId === null ? null : String(placementAccountId),
+    target.serverKey,
+    server.accountConnections ?? NO_ACCOUNTS,
+  );
   const resetInjectedSignIn = signIn?.reset;
   useEffect(
     () => (): void => {
@@ -694,6 +769,7 @@ function RemoteControlMcpConnectionDetail({
     template: addTemplate,
     signIn: rowSignIn,
     startRequests,
+    placement: placementScope,
     onRefresh,
   });
   const addKey = accountMcpStartRequestKey({
@@ -743,6 +819,7 @@ function RemoteControlMcpConnectionDetail({
       serverRef={serverRef}
       workspaces={workspaces}
       state={state}
+      connectionId={connection?.id ?? null}
       otherAccountConfigIds={otherAccountConfigIds}
     />
   );
@@ -942,6 +1019,11 @@ function RemoteControlMcpConnectionDetail({
           )}
           {accountConnections.length > 0 || recovery || connectionRecovery ? (
             <>
+              {versions ? (
+                <FactList size="s" rowGap="2">
+                  {versions}
+                </FactList>
+              ) : null}
               <McpAccountControls
                 serverName={server.name}
                 connections={accountConnections}
@@ -957,6 +1039,23 @@ function RemoteControlMcpConnectionDetail({
                 addBusy={addBusy}
                 addRecovery={recovery && { ...recovery, stalePendingId }}
                 connectionRecovery={connectionRecovery}
+                addPlacement={placementScope}
+                placementNotice={
+                  placementOutcome ? (
+                    <McpSignInPlacementNotice
+                      outcome={placementOutcome.outcome}
+                      scopeLabel={mcpAccountProjectsScopeLabel(
+                        placementOutcome.scopeKey,
+                        placementOrganizations,
+                      )}
+                      onDismiss={(): void =>
+                        webMcpSignInPlacements.dismiss(
+                          placementOutcome.attemptId,
+                        )
+                      }
+                    />
+                  ) : null
+                }
                 onSelect={(selection): void => {
                   if (selection.kind === 'account')
                     onSelectAccount(selection.id);
@@ -979,6 +1078,19 @@ function RemoteControlMcpConnectionDetail({
             <>
               {details}
               {deviceCopyNote}
+              {firstPlacementScope && signsIn ? (
+                <McpSignInPlacementPicker
+                  // A first account replaces no one.
+                  offer={{
+                    scopeLabel: firstPlacementScope.scopeLabel,
+                    holderName: null,
+                    choice: firstPlacement,
+                    onChoice: setFirstPlacement,
+                  }}
+                  disabled={rowState.busy || signInPending}
+                  testId="remote-control-mcp-panel-placement"
+                />
+              ) : null}
               {account}
             </>
           )}

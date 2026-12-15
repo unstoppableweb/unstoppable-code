@@ -125,20 +125,6 @@ export function ButtonsSpecimen(): JSX.Element {
               <MagnifyingGlassIcon />
             </Button>
           </SpecimenCell>
-          <SpecimenCell label='ghost calendar day: plain, then aria-current="date"'>
-            <Button variant="ghost" size="compact" iconOnly aria-label="12">
-              12
-            </Button>
-            <Button
-              variant="ghost"
-              size="compact"
-              iconOnly
-              aria-label="13, today"
-              aria-current="date"
-            >
-              13
-            </Button>
-          </SpecimenCell>
           <SpecimenCell label="Destructive with icon">
             <Button variant="destructive" size="compact">
               <TrashIcon />

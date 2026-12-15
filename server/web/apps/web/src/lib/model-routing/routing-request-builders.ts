@@ -11,9 +11,7 @@ import {
 import { isThinkingLevel } from '@canopy/protocol/thinking';
 
 /**
- * Shared Auto routing request builders. Live cloud Auto and the routing
- * backtest both build their Jev request here, so a backtest asks exactly the
- * question production asks.
+ * Shared Auto routing request builders for live cloud Auto.
  */
 
 export interface RoutingCatalogModel {

@@ -1,4 +1,4 @@
-export * from './types';
+export type * from './types';
 export * from './inventory';
 export * from './frontmatter';
 export * from './github-repo';

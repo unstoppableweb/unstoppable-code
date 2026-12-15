@@ -1,6 +1,5 @@
 import { resolveCodexHomeFromEnvironment } from '@canopy/core-platform/codex-home';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
-import type { RuntimeModule } from '@canopy/core-runtime';
 import { createDataRootInvocableInventoryRuntime } from '@canopy/core-runtime/node/catalog/invocable-inventory-data-root';
 import { resolveDaemonBundledSkillsDir } from './plugin-reads';
 
@@ -23,10 +22,7 @@ export interface DaemonInvocableInventoryOptions {
 
 export function createDaemonInvocableInventory(
   options: DaemonInvocableInventoryOptions,
-): {
-  readonly module: RuntimeModule;
-  readonly drain: () => Promise<void>;
-} {
+): ReturnType<typeof createDataRootInvocableInventoryRuntime> {
   const env = options.environment ?? process.env;
   return createDataRootInvocableInventoryRuntime({
     ...options,

@@ -542,6 +542,7 @@ describe('an agent message to a chat that writes the workspace CLAUDE.md without
       projectId: caller.workspaceId,
       worktreeId: caller.worktreeId,
       chatId: caller.chatId,
+      chatTurn: true,
     },
   };
 

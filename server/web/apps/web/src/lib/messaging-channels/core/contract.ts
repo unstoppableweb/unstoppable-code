@@ -137,8 +137,21 @@ export interface ChannelReplyTarget {
  * (CAN-9804).
  */
 export type ChannelPostAgent =
-  | { readonly kind: 'orchestrator' }
-  | { readonly kind: 'bot'; readonly name: string };
+  | {
+      readonly kind: 'orchestrator';
+      /** The Orchestrator's picture; see the Bot's `imageUrl`. */
+      readonly imageUrl?: string;
+    }
+  | {
+      readonly kind: 'bot';
+      readonly name: string;
+      /**
+       * The Bot's picture in its owner's cloud account, as the turn status
+       * gave it: an https URL the adapter shows only when it is one of the
+       * owner's own Bot pictures.
+       */
+      readonly imageUrl?: string;
+    };
 
 /**
  * Whose agent wrote a visible post (CAN-9800): the linked owner and the

@@ -410,7 +410,8 @@ export function liveSettingsWithin(request: ChatSendMessageRequest): boolean {
  * always follows the live approval registry and is never held.
  */
 export function liveSessionSettingsOverlay(
-  target: ChatQueueTarget,
+  target: ChatQueueTarget &
+    Pick<ChatSendMessageRequest, 'thinkingLevel' | 'modelConfig'>,
 ):
   | Omit<SessionTurnSettings, 'approvalMode' | 'sessionApprovalRules'>
   | undefined {
@@ -423,6 +424,14 @@ export function liveSessionSettingsOverlay(
   const overlay = { ...settings };
   delete overlay.approvalMode;
   delete overlay.sessionApprovalRules;
+  const requested = target.modelConfig?.thinkingLevel ?? target.thinkingLevel;
+  if (
+    (requested === 'persistent') !==
+    (settings.thinkingLevel === 'persistent')
+  ) {
+    overlay.thinkingLevel = requested;
+    overlay.modelConfig = { ...overlay.modelConfig, thinkingLevel: requested };
+  }
   return overlay;
 }
 

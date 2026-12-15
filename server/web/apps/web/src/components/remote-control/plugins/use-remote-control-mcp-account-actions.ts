@@ -6,7 +6,10 @@ import {
   type AccountMcpConnection,
   type UpdateAccountMcpConnectionRequest,
 } from '@canopy/protocol/mcp-servers';
-import type { McpAccountActionsPort } from '@canopy/ui-app/capability';
+import type {
+  McpAccountActionsPort,
+  McpSignInPlacementChoice,
+} from '@canopy/ui-app/capability';
 import {
   useAccountMcpConnectionStart,
   type AccountMcpConnectionStart,
@@ -148,6 +151,7 @@ export function useRemoteControlMcpAccountActions({
   signIn,
   startRequests,
   onRefresh,
+  placement = null,
 }: {
   /** The person holds accounts of a curated connector they may manage. */
   manageable: boolean;
@@ -170,6 +174,13 @@ export function useRemoteControlMcpAccountActions({
   } | null;
   startRequests?: AccountMcpStartRequests;
   onRefresh: () => void | Promise<void>;
+  /** Records where an added account goes, as its sign-in starts (CAN-8552). */
+  placement?: {
+    readonly begin: (
+      configId: string,
+      choice: McpSignInPlacementChoice,
+    ) => string | null;
+  } | null;
 }): McpAccountActionsPort | null {
   const start = useAccountMcpConnectionStart(NO_TARGETS, onRefresh, {
     cancelOnUnmount: startRequests !== undefined,
@@ -187,16 +198,24 @@ export function useRemoteControlMcpAccountActions({
       return null;
     };
     const addAccount = template
-      ? async (label: string): Promise<string | null> => {
+      ? async (
+          label: string,
+          choice?: McpSignInPlacementChoice,
+        ): Promise<string | null> => {
           // A new account has no endpoint yet; the panel has no endpoint
           // choice for it, so a connector with several sends the person on.
           if (template.endpointChoiceRequired) return ADD_NEEDS_SETUP;
           const configId =
             startRequests?.retryAddConfigId(template.serverKey) ??
             newAccountMcpInstanceConfigId();
+          const placementAttemptId =
+            choice === undefined
+              ? null
+              : (placement?.begin(configId, choice) ?? null);
           return startFailure(
             await start.start({
               ...template,
+              ...(placementAttemptId === null ? {} : { placementAttemptId }),
               key: `${template.key}:add:${configId}`,
               configId,
               label,
@@ -236,5 +255,13 @@ export function useRemoteControlMcpAccountActions({
         return null;
       },
     };
-  }, [manageable, onRefresh, startRequests, signIn, start, template]);
+  }, [
+    manageable,
+    onRefresh,
+    placement,
+    startRequests,
+    signIn,
+    start,
+    template,
+  ]);
 }

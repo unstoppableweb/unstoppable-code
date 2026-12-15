@@ -55,7 +55,7 @@ export const CHAT_MARKERS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'chat-transcript-origin-markers',
     name: 'Transcript origin markers',
     group: 'Unified',
-    note: 'Markers for where a chat came from or what changed it: a hook or automation start, a rebase or pull request workflow, a rollback, a Claude Code sync warning. The host may put its own control in the hook banner.',
+    note: 'Markers for where a chat came from or what changed it: a hook or schedule start, a rebase or pull request workflow, a rollback, a Claude Code sync warning. The host may put its own control in the hook banner.',
     source:
       'packages/ui-shared/src/components/chat/TranscriptOriginMarkers.tsx',
     prs: [],

@@ -19,4 +19,8 @@ export {
   type SlackThisComputerState,
   type SlackThisComputerPorts,
 } from './slack-settings-host';
+export {
+  SlackAgentConnection,
+  type SlackAgentConnectionProps,
+} from './SlackAgentConnection';
 export { SLACK_MENTION } from './slack-link-copy';

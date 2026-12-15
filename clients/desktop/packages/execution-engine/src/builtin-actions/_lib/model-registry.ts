@@ -377,7 +377,7 @@ function applyModelRegistry(
           route.supportedThinkingLevels ??
           thinkingLevelsByModel[route.modelId] ??
           []
-        ).filter((level): level is ThinkingLevel => isThinkingLevel(level));
+        ).filter(isThinkingLevel);
         return [
           {
             modelId: route.modelId,

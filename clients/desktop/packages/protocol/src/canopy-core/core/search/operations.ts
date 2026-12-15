@@ -2,6 +2,8 @@ import { z } from 'zod';
 
 import { CanopyWorkspaceScopeSchema } from '../../common';
 import {
+  defineCanopyInstruction,
+  defineCanopyInstructionRegistry,
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
@@ -12,7 +14,21 @@ import {
 
 export const CORE_SEARCH_GRANTS = {
   read: 'core.search.read',
+  /**
+   * The index refresh and delete (CAN-9199 B1). Only the launching desktop's
+   * proven peer holds it, never a window, the renderer relay, Remote Control
+   * or the CLI.
+   */
+  index: 'core.search.index',
 } as const;
+
+/** CAN-9199 B2: the `core.events` family the daemon's search index changes go out in. */
+export const CORE_SEARCH_EVENT_FAMILY = 'core.search';
+/**
+ * One burst of daemon chat search index writes, debounced; its payload is
+ * `{ indexRevision }`. A reader re-queries; nothing else is carried.
+ */
+export const CORE_SEARCH_INDEX_CHANGED_EVENT = 'core.search.indexChanged';
 
 export const CORE_SEARCH_SOURCES = [
   'live_chat',
@@ -191,10 +207,82 @@ export const CORE_SEARCH_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   }),
 });
 
+/**
+ * What a `core.search.index.refresh` re-reads (CAN-9199 B1). B2 serves
+ * `archived_container` (a `containerId` names one) and `active_turn`.
+ */
+export const CORE_SEARCH_INDEX_SOURCES = [
+  'live',
+  'archive',
+  'plan',
+  'cowork_archive',
+  'archived_container',
+  'active_turn',
+] as const;
+
+const indexScope = {
+  workspaceId: OpaqueIdSchema,
+  worktreeId: OpaqueIdSchema.optional(),
+  containerId: OpaqueIdSchema.optional(),
+};
+
+export const CoreSearchIndexRefreshParamsSchema = z.strictObject({
+  ...indexScope,
+  sources: z
+    .array(z.enum(CORE_SEARCH_INDEX_SOURCES))
+    .min(1)
+    .max(CORE_SEARCH_INDEX_SOURCES.length),
+});
+export const CoreSearchIndexDeleteParamsSchema = z.strictObject(indexScope);
+export const CoreSearchIndexResultSchema = z.strictObject({
+  indexRevision: z.number().int().min(0),
+});
+
+/**
+ * The daemon's chat search index writes Electron main sends (CAN-9199 B1):
+ * the daemon re-reads a source from disk, or drops a deleted scope's rows.
+ * Both are refused `failed_precondition` while the storage rows do not make
+ * the daemon the index's writer; nothing is written then.
+ */
+export const CORE_SEARCH_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.search.index.refresh': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'search',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      params: CoreSearchIndexRefreshParamsSchema,
+      result: CoreSearchIndexResultSchema,
+      error: CoreSearchErrorSchema,
+      requiredGrants: [CORE_SEARCH_GRANTS.index],
+    }),
+    'core.search.index.delete': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'search',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      params: CoreSearchIndexDeleteParamsSchema,
+      result: CoreSearchIndexResultSchema,
+      error: CoreSearchErrorSchema,
+      requiredGrants: [CORE_SEARCH_GRANTS.index],
+    }),
+  });
+
 export type CoreSearchHit = z.output<typeof CoreSearchHitSchema>;
 export type CoreSearchQueryParams = z.output<
   typeof CoreSearchQueryParamsSchema
 >;
 export type CoreSearchQueryResult = z.output<
   typeof CoreSearchQueryResultSchema
+>;
+export type CoreSearchIndexRefreshParams = z.output<
+  typeof CoreSearchIndexRefreshParamsSchema
+>;
+export type CoreSearchIndexDeleteParams = z.output<
+  typeof CoreSearchIndexDeleteParamsSchema
+>;
+export type CoreSearchIndexResult = z.output<
+  typeof CoreSearchIndexResultSchema
 >;

@@ -594,6 +594,8 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
     },
     onLeaseActive: () => {
       noteDaemonConnectionLeaseActive();
+      // CAN-10232: a reconnect may reach a daemon whose PAT copy is missing or stale.
+      void daemonCredentialRoute.seed();
       notifyLeaseActive();
     },
     // CAN-9912: W5 recovery fences every session; any hold refuses acquire.

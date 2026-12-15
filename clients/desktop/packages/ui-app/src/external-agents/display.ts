@@ -148,9 +148,15 @@ export function connectionAccessLine(
     return accessSummaryLine(connection.access);
   }
   const devices = deviceCount(connection.access.desktops);
+  // A Linear account link (CAN-10227) never chats: it lets the person's own
+  // Linear changes start their Bots.
+  const reach =
+    connection.firstPartyClient === 'linear'
+      ? 'Starts your Bots from Linear'
+      : `Chats with ${ORCHESTRATOR_LABEL}`;
   // Connecting always stores exactly one computer; this is a fail-safe.
-  if (devices === '') return `Chats with ${ORCHESTRATOR_LABEL}.`;
-  return `Chats with ${ORCHESTRATOR_LABEL} on ${devices}.`;
+  if (devices === '') return `${reach}.`;
+  return `${reach} on ${devices}.`;
 }
 
 export function connectionStatusLabel(

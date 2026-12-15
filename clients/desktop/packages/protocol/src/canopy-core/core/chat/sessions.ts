@@ -14,11 +14,9 @@ import {
 import { CoreChatTurnCancelErrorSchema } from './commands-messaging';
 
 /*
- * CAN-9199 B2-B: the live chat session reads and controls the desktop
- * `chat:active-sessions`, `chat:get-context-usage`, `chat:destroy-session`,
- * `chat:transient-retry-get-snapshot` and `chat:transient-retry-cancel`
- * channels answer. Every result is portable: no host working directory,
- * executable, session file path or raw provider error crosses the wire.
+ * CAN-9199 B2-B: live chat sessions, context usage and transient retries.
+ * Every result is portable. No host working directory, executable, session
+ * file path or raw provider error crosses the wire.
  */
 
 /**

@@ -6,9 +6,11 @@
 import type { AgentModelConfig } from '../agent-model-config';
 import type { AgentProviderType, ChatInterfaceMode } from '../agent-providers';
 import type { ApprovalDefaults, ApprovalRule } from '../approval-policy';
+import type { BotMode } from '../bots/bot-mode';
 import type { BrowserDrawerTabId } from '../browser';
 import type { DataSharingOptInFeature } from '../canopy-server';
 import type { ChatDetail } from '../chat-detail';
+import type { CloudSpeechModelId } from '../canopy-core/core/voice/speech';
 import type { ChatModel } from '../chat-models';
 import type { ClaudeModAdmission } from '../claude-mods/admission';
 import type { CopilotHostSelection } from '../copilot-selection';
@@ -35,7 +37,7 @@ import type { SidebarNavLayout } from '../sidebar';
 import type { SuggestionsState } from '../suggestions';
 import type { TelemetryShareScope } from '../telemetry';
 import type { TerminalPreset, TerminalShellProfileId } from '../terminal';
-import type { ThinkingLevel } from '../thinking';
+import type { StandardThinkingLevel } from '../thinking';
 import type { UsageDataPreferences } from '../usage-data';
 import type { WorkspaceContext } from '../workspace-context';
 
@@ -397,6 +399,10 @@ export type PromotionalNotificationCategory = Exclude<
   'enabled'
 >;
 
+interface DefaultModelConfig extends AgentModelConfig {
+  thinkingLevel?: StandardThinkingLevel;
+}
+
 /**
  * A single provider's default model + thinking level. Used inside
  * {@link ModelDefaultsByProvider} to hold per-provider defaults for the
@@ -404,8 +410,8 @@ export type PromotionalNotificationCategory = Exclude<
  */
 export interface ProviderModelSelection {
   model: ChatModel;
-  thinkingLevel: ThinkingLevel;
-  modelConfig?: AgentModelConfig;
+  thinkingLevel: StandardThinkingLevel;
+  modelConfig?: DefaultModelConfig;
 }
 
 /**
@@ -780,6 +786,12 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   defaultBotProvider?: AgentProviderType;
   /** The Default Bot model per provider; seeded and read with {@link defaultBotProvider}. */
   defaultBotModelByProvider?: ModelDefaultsByProvider;
+  /**
+   * CAN-10151: "Default mode for your Bots". Absent when not chosen; a
+   * stored value that is not a mode reads as absent. Read only through
+   * `resolveBotMode` (`@canopy/protocol/bots/bot-mode`).
+   */
+  defaultBotMode?: BotMode;
   defaultWorktreeProvider: AgentProviderType;
   defaultWorktreeModelByProvider: ModelDefaultsByProvider;
   /**
@@ -796,8 +808,6 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   claudeModsDisabled: boolean;
   /** User-authored approval rules that apply across every workspace ("global" scope). */
   globalApprovalRules: ApprovalRule[];
-  /** Whether the user has dismissed the one-time upgrade notice introducing the tool-approval system. */
-  approvalsUpgradeNoticeDismissed: boolean;
   /**
    * Onboarding tips the user dismissed, with when (CAN-4904). A tip listed
    * here stays hidden until "Show tips again" in Settings clears the record.
@@ -827,26 +837,26 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   summaryModel: ChatModel;
   /** Whether the chat-description model was explicitly selected by the user. */
   summaryModelSetByUser?: boolean;
-  summaryThinkingLevel: ThinkingLevel;
+  summaryThinkingLevel: StandardThinkingLevel;
   handoffSummaryModel: ChatModel;
-  handoffSummaryThinkingLevel: ThinkingLevel;
+  handoffSummaryThinkingLevel: StandardThinkingLevel;
   worktreeSummaryEnabled: boolean;
   worktreeSummaryModel: ChatModel;
-  worktreeSummaryThinkingLevel: ThinkingLevel;
+  worktreeSummaryThinkingLevel: StandardThinkingLevel;
   planDiagramModel: ChatModel;
-  planDiagramThinkingLevel: ThinkingLevel;
+  planDiagramThinkingLevel: StandardThinkingLevel;
   codeReviewModel: ChatModel;
-  codeReviewThinkingLevel: ThinkingLevel;
+  codeReviewThinkingLevel: StandardThinkingLevel;
   prGenerationModel: ChatModel;
-  prGenerationThinkingLevel: ThinkingLevel;
+  prGenerationThinkingLevel: StandardThinkingLevel;
   prInstructions: string;
   prInstructionMode: PrInstructionMode;
   commitGenerationModel: ChatModel;
-  commitGenerationThinkingLevel: ThinkingLevel;
+  commitGenerationThinkingLevel: StandardThinkingLevel;
   commitInstructions: string;
   commitInstructionMode: PrInstructionMode;
   branchNamingModel: ChatModel;
-  branchNamingThinkingLevel: ThinkingLevel;
+  branchNamingThinkingLevel: StandardThinkingLevel;
   branchNamingInstructions: string;
   /**
    * Global Instructions configured on the Models settings page. Two sections
@@ -906,7 +916,7 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   localMemoryModel: ChatModel;
   /** Whether the local memory model was explicitly selected by the user. */
   localMemoryModelSetByUser?: boolean;
-  localMemoryThinkingLevel: ThinkingLevel;
+  localMemoryThinkingLevel: StandardThinkingLevel;
   /**
    * Model used by the Pipeline Advisor (persistent supervisor) when it runs
    * its periodic and final turns. Stored as `ChatModel` to align with every
@@ -919,7 +929,7 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * Thinking level for the Pipeline Advisor. Invalid values normalize to
    * `'high'` (the default).
    */
-  pipelineAdvisorThinkingLevel: ThinkingLevel;
+  pipelineAdvisorThinkingLevel: StandardThinkingLevel;
   /**
    * Pipeline ids the user has disabled. Disabled pipelines still appear on the
    * Pipelines management page (so they can be re-enabled) but are excluded from
@@ -944,7 +954,7 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * {@link normalizePersistedThinkingLevel} (e.g. legacy `'auto'` migrates to
    * `'high'`).
    */
-  appAdvisorThinkingLevel: ThinkingLevel;
+  appAdvisorThinkingLevel: StandardThinkingLevel;
   /**
    * Model used by the Automations page to translate natural-language schedule
    * descriptions into five-field cron expressions. Kept separate from App
@@ -954,7 +964,7 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   /**
    * Thinking level for cron-expression generation.
    */
-  cronGenerationThinkingLevel: ThinkingLevel;
+  cronGenerationThinkingLevel: StandardThinkingLevel;
   /**
    * Model used by the Automations page to translate natural-language
    * descriptions into automation If Commands. Kept separate from cron
@@ -962,7 +972,7 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    */
   ifCommandGenerationModel: ChatModel;
   /** Thinking level for If Command generation. */
-  ifCommandGenerationThinkingLevel: ThinkingLevel;
+  ifCommandGenerationThinkingLevel: StandardThinkingLevel;
   /** Minimum total changed lines (additions + deletions) before the Split PR affordance appears. */
   splitPrThresholdLines: number;
   /** Master toggle for the Split PR feature. */
@@ -970,7 +980,7 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   /** Model for the Split PR planner query. Same value domain as {@link PreferencesData.prGenerationModel}. */
   splitPrPlannerModel: ChatModel;
   /** Thinking level for the Split PR planner query. */
-  splitPrPlannerThinkingLevel: ThinkingLevel;
+  splitPrPlannerThinkingLevel: StandardThinkingLevel;
   /**
    * Global default plugin selections. Never copied into workspace or chat
    * files: chat-facing plugin resolution overlays these selections at read
@@ -1064,7 +1074,7 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    */
   codexMultiAgentAppAdvisorEnabled: boolean;
   providerModelConfigDefaults: Partial<
-    Record<AgentProviderType, AgentModelConfig>
+    Record<AgentProviderType, DefaultModelConfig>
   >;
   /**
    * Default per-chat Fast Mode state for newly created Codex chats. This maps
@@ -1102,7 +1112,7 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   /** When null, the agent chat falls back to `defaultWorktreeModel`. */
   agentRebaseResolutionModel: ChatModel | null;
   /** When null, the agent chat falls back to `defaultWorktreeThinkingLevel`. */
-  agentRebaseResolutionThinkingLevel: ThinkingLevel | null;
+  agentRebaseResolutionThinkingLevel: StandardThinkingLevel | null;
   scriptTimeoutMinutes: number;
   codexAppServerIdleTimeoutMinutes: number;
   /**
@@ -1415,6 +1425,19 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * from 0.75 to 2 (CAN-8467). Absent means 1.
    */
   voiceSpeakingSpeed?: number;
+  /**
+   * The speaking-voice model for read aloud, voice mode and calls: `local`
+   * (the free Kokoro voice) or a paid cloud model from
+   * `CLOUD_SPEECH_MODELS`. Absent, or a model this version doesn't list,
+   * means `local`. The paid model applies only while it is available.
+   */
+  voiceSpeechModel?: 'local' | CloudSpeechModelId;
+  /**
+   * The cloud voice the paid model speaks with, a catalog voice id such as
+   * `el_bella`. Kept apart from `voiceReadAloudVoice`, so switching back to
+   * the free voice restores it. Absent means the model's default voice.
+   */
+  voiceCloudVoice?: string;
   /**
    * The model voice mode's voice agent replies with (CAN-8468). Absent
    * means it follows the quick-tasks model (`summaryModel`).

@@ -139,6 +139,7 @@ export function ComposerActionList({
   const [localActiveId, setLocalActiveId] = useState<string | null>(null);
   const highlightedId = activeId === undefined ? localActiveId : activeId;
   const setHighlightedId = onActiveIdChange ?? setLocalActiveId;
+  const deferOffscreenContents = rows.length > 30;
   // No rows means no results group: an empty one would add its bottom margin
   // above the empty and loading message.
   const groups = flat
@@ -312,6 +313,7 @@ export function ComposerActionList({
                     onPointerLeave={() => onHoveredIdChange?.(null)}
                     presentation="composer-action-option"
                     appearance={{
+                      deferOffscreenContents,
                       highlight: highlightedId
                         ? highlightedId ===
                           `${listId}-${encodeURIComponent(row.id)}`
@@ -331,6 +333,7 @@ export function ComposerActionList({
                       </span>
                       {row.description && (
                         <Tooltip
+                          whenClipped
                           label={row.description}
                           clamp
                           allowShrink

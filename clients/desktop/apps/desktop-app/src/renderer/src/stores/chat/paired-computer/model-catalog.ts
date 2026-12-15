@@ -20,6 +20,11 @@ import { pairedComputerAddress } from '@/stores/remoteControlStore';
 export type PairedTaskCatalog = ModelCatalog | 'failed';
 
 export interface PairedComputerModelCatalogState {
+  /** Task catalogs are shared; Persistent proof belongs to one chat and model. */
+  readonly persistentByDevice: ReadonlyMap<
+    string,
+    ReadonlyMap<string, ReadonlyMap<string, string>>
+  >;
   /**
    * Each paired computer's projected catalog per task (`pairedTaskCatalogKey`),
    * from its own targeted session snapshot (CAN-8352): its rows resolve
@@ -40,6 +45,7 @@ export interface PairedComputerModelCatalogState {
 
 export const usePairedComputerModelCatalogStore =
   create<PairedComputerModelCatalogState>(() => ({
+    persistentByDevice: new Map(),
     catalogsByDevice: {},
     availabilityByDevice: {},
   }));
@@ -120,21 +126,65 @@ export function publishPairedTaskCatalog(
   deviceId: string,
   task: { readonly workspaceLocalId: string; readonly worktreeLocalId: string },
   catalog: ModelCatalog | undefined,
+  persistentModels?: ReadonlyMap<string, string>,
 ): void {
   const key = pairedTaskCatalogKey(task.workspaceLocalId, task.worktreeLocalId);
-  usePairedComputerModelCatalogStore.setState((current) => ({
-    catalogsByDevice: {
-      ...current.catalogsByDevice,
-      [deviceId]: {
-        ...current.catalogsByDevice[deviceId],
-        [key]: catalog ?? 'failed',
+  usePairedComputerModelCatalogStore.setState((current) => {
+    const persistentByDevice = new Map(current.persistentByDevice);
+    const tasks = new Map(persistentByDevice.get(deviceId));
+    if (catalog && persistentModels?.size) tasks.set(key, persistentModels);
+    else tasks.delete(key);
+    persistentByDevice.set(deviceId, tasks);
+    return {
+      persistentByDevice,
+      catalogsByDevice: {
+        ...current.catalogsByDevice,
+        [deviceId]: {
+          ...current.catalogsByDevice[deviceId],
+          [key]: catalog ?? 'failed',
+        },
       },
-    },
-  }));
+    };
+  });
+}
+
+export function forgetPairedPersistentModels(deviceId?: string): void {
+  usePairedComputerModelCatalogStore.setState((current) => {
+    if (deviceId === undefined) return { persistentByDevice: new Map() };
+    if (!current.persistentByDevice.has(deviceId)) return current;
+    const persistentByDevice = new Map(current.persistentByDevice);
+    persistentByDevice.delete(deviceId);
+    return { persistentByDevice };
+  });
+}
+
+export function pairedChatHasPersistent(
+  state: PairedComputerModelCatalogState,
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+  model: string,
+): boolean {
+  const project = pairedComputerAddress(projectId);
+  const worktree = pairedComputerAddress(worktreeId);
+  const chat = pairedComputerAddress(chatId);
+  if (
+    !project ||
+    worktree?.deviceId !== project.deviceId ||
+    chat?.deviceId !== project.deviceId
+  )
+    return false;
+  return (
+    state.persistentByDevice
+      .get(project.deviceId)
+      ?.get(pairedTaskCatalogKey(project.localId, worktree.localId))
+      ?.get(chat.localId) === model
+  );
 }
 
 /** Forgets every task catalog of a computer, or of all of them. */
 export function forgetPairedTaskCatalogs(deviceId?: string): void {
+  forgetPairedPersistentModels(deviceId);
   usePairedComputerModelCatalogStore.setState((current) => {
     if (deviceId === undefined)
       return Object.keys(current.catalogsByDevice).length === 0

@@ -7,15 +7,16 @@ import type {
 /**
  * One read of an agent's Slack interest terms (CAN-9847). `unsupported`: the
  * computer doesn't serve the read, so no Slack tab shows. `off`: Slack isn't
- * enabled there, so no tab shows either. `unreadable`: its block list can't
- * be read. `failed`: this read failed; a later one may not.
+ * enabled there; with `offered`, only its listening setting is off, so the
+ * tab shows how to connect, else no tab shows either. `unreadable`: its
+ * block list can't be read. `failed`: this read failed; a later one may not.
  */
 export type SlackInterestTermsRead =
   | {
       readonly kind: 'terms';
       readonly terms: readonly SlackInterestListedTerm[];
     }
-  | { readonly kind: 'off' }
+  | { readonly kind: 'off'; readonly offered: boolean }
   | { readonly kind: 'unreadable' }
   | { readonly kind: 'unsupported' }
   | { readonly kind: 'failed' };

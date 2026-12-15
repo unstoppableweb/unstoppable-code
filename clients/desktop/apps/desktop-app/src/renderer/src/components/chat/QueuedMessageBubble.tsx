@@ -1,3 +1,6 @@
+import { LiveShareQuoteReference } from '@canopy/ui-app/sharing';
+import { parseLiveShareQuoteMarker } from '@canopy/protocol/untrusted-quote';
+import { useLiveShareCommentActions } from '@/live-share/live-share-comments';
 import {
   AgentSentTitle,
   useAgentSentBotTint,
@@ -142,8 +145,17 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
   // A delegate's steering request arrives as a hidden instruction block; show
   // the request and its sender instead.
   const steeringRequest = steeringRequestPresentation(message.text);
+  // An attached live share message's marker reads as its chip (CAN-10119).
+  const quote =
+    agentSent || attachedSubagentReference
+      ? null
+      : parseLiveShareQuoteMarker(message.text);
+  const liveShareActions = useLiveShareCommentActions();
   const visibleText =
-    steeringRequest?.text ?? attachedSubagentReference?.body ?? message.text;
+    steeringRequest?.text ??
+    attachedSubagentReference?.body ??
+    quote?.rest ??
+    message.text;
   const paragraphs = visibleText.split(/\n{2,}/);
   const isScheduled = scheduled !== undefined;
   // Host-mirror rows carry the marker directly; renderer-local rows carry it
@@ -205,15 +217,20 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
     </div>
   );
 
-  const showEdit = isScheduled
-    ? !anyEditing &&
-      scheduled.onEdit !== undefined &&
-      scheduled.onOpenWorkflow === undefined
-    : !message.pendingSend &&
-      !message.editLocked &&
-      Boolean(onEdit) &&
-      message.queuedHookQueueId === undefined &&
-      !anyEditing;
+  // A message carrying an attached live share message isn't edited in
+  // place: the editor is plain text, without the chip or its send checks.
+  // Cancelling it and sending again goes through the composer.
+  const showEdit =
+    quote === null &&
+    (isScheduled
+      ? !anyEditing &&
+        scheduled.onEdit !== undefined &&
+        scheduled.onOpenWorkflow === undefined
+      : !message.pendingSend &&
+        !message.editLocked &&
+        Boolean(onEdit) &&
+        message.queuedHookQueueId === undefined &&
+        !anyEditing);
   // Only the computer holding the row can send it (CAN-7947).
   const heldElsewhere = isScheduled
     ? undefined
@@ -287,7 +304,7 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
   return (
     <div
       className={
-        attachedSubagentReference
+        attachedSubagentReference || quote
           ? 'flex flex-col items-end'
           : 'flex justify-end'
       }
@@ -295,6 +312,15 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
     >
       {attachedSubagentReference ? (
         <SubagentReferenceAttachment title={attachedSubagentReference.title} />
+      ) : null}
+      {quote ? (
+        <div className="pb-1">
+          <LiveShareQuoteReference
+            authorName={
+              liveShareActions?.quotedAuthor?.(quote.commentId) ?? null
+            }
+          />
+        </div>
       ) : null}
       {/*
         `min-w-0` is load-bearing: as a flex item this bubble's automatic

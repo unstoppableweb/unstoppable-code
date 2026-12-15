@@ -1,6 +1,27 @@
+import {
+  codexPersistentPromptText,
+  isCodexPersistentComposerPrompt,
+} from '@canopy/protocol/remote-control';
+import {
+  admitCodexPersistentPrompt,
+  persistentPromptProof,
+  refreshPersistentPromptEvidence,
+} from '../model-routing/codex-persistent-prompt';
+import {
+  assertPersistentSelection,
+  PersistentSettingsRefusal,
+  preparePersistentSettings,
+} from '../model-routing/codex-persistent-settings';
+import { isCodexPersistentSendRoute } from '../lib/codex-persistent-route';
+import {
+  hasPersistentEffort,
+  LegacyEffortRefusal,
+  LEGACY_PERSISTENT_EFFORT_REFUSAL,
+} from '../remote-control/host/persistent-effort-compatibility';
 import '../lib/chat-storage-host-ports';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { outsideW5LockFreeStep } from '@canopy/core-runtime/node/w5/repository-locks';
+import { getSessionTurnSettings } from '@canopy/core-runtime/node/agent/session';
 import {
   WorkflowSettingsPublicationConflictError,
   workflowSettingsPublishGuard,
@@ -194,7 +215,6 @@ import { startChatFormat4Sweep } from './chat-format4-sweep';
 import { installChatScopeResidencyE2eHook } from './chat-scope-residency-e2e';
 import { BACKGROUND_WORK_CHAT_REFUSAL } from '@canopy/core-runtime/node/agent/session';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { isDeepStrictEqual } from 'node:util';
 import {
   mcpActivationRecordSchema,
   readMcpActivationRecord,
@@ -337,7 +357,7 @@ import {
   type TranscriptPreviewOptions,
   type TranscriptPreviewRead,
 } from './chat-state-v2-repository';
-import { applyMutation } from './chat-state-reducer';
+import { applyMutation, applySettingsPatch } from './chat-state-reducer';
 import { markerRevisionOf, raiseMarker } from './chat-markers';
 import {
   CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD,
@@ -526,7 +546,10 @@ import type {
   ChatQueuePersistenceMutation,
   ChatQueuePersistenceWrite,
 } from './chat-queue-service';
-import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
+import {
+  classifyError,
+  readErrorClassification,
+} from '@canopy/protocol/app-errors/classification';
 import { remoteEditRefused } from './remote-edit-refusal';
 import {
   type StageVisualDocument,
@@ -1012,7 +1035,7 @@ type CreateChatTabCommand = Extract<ChatCommand, { type: 'chat.create_tab' }>;
 function canonicalModelConfig(
   config: AgentModelConfig | undefined,
 ): AgentModelConfig | undefined {
-  const normalized = normalizeAgentModelConfig(config);
+  const normalized = normalizeAgentModelConfig(config, 'chat');
   return normalized ? canonicalizeAgentModelConfig(normalized) : undefined;
 }
 
@@ -1353,6 +1376,13 @@ function tabWithSendModel(
     delete next.interfaceMode;
     delete next.executionHarness;
     delete next.executionHarnessExplicitlyChosen;
+  } else if (tab.model !== model && hasPersistentEffort(tab)) {
+    if (next.modelConfig?.thinkingLevel === 'persistent') {
+      const { thinkingLevel: _effort, ...rest } = next.modelConfig;
+      void _effort;
+      next.modelConfig = rest;
+    }
+    if (next.thinkingLevel === 'persistent') delete next.thinkingLevel;
   }
   if (providerChanged && providerType !== undefined) {
     applyProviderSwitchToSession(
@@ -1566,6 +1596,8 @@ interface AdmittedHeldDispatch {
   readonly command: SendMessageCommand;
   readonly revision: number;
   readonly admissionCheck: ChatSendAdmissionCheck | undefined;
+  readonly legacyCodexEffort?: true;
+  readonly persistentModel?: string;
   /** A remote sender's pairing check, in memory only (CAN-7877). */
   readonly canCommit?: ChatPairingCheck;
 }
@@ -1790,7 +1822,7 @@ function recordSnapshotTurnEnds(
   for (const record of Array.from(records.values()))
     if (record.inputIds !== undefined || record.userMessageId === undefined)
       inputIds[record.id] = [...(record.inputIds ?? [])];
-  if (!isDeepStrictEqual(tab.rootTurnInputIds, inputIds))
+  if (!sameChatStateValue(tab.rootTurnInputIds, inputIds))
     mutations.push({
       type: 'tab.metadata_patched',
       tabId: chatId,
@@ -2237,6 +2269,26 @@ function admittedApprovalOf(
   };
 }
 
+function isSendReplay(
+  tab: PersistedChatTab,
+  runtime: ChatRuntimeState | undefined,
+  command: SendMessageCommand,
+): boolean {
+  const { userMessageId } = command;
+  return (
+    // Core precommits an agent's message before it is accepted.
+    (!command.agentSenderProvenance &&
+      tab.messages.some(({ id }) => id === userMessageId)) ||
+    runtime?.queuedMessages?.some(
+      ({ request }) => request.userMessageId === userMessageId,
+    ) === true ||
+    (isInputLedger(tab.inputDelivery) &&
+      tab.inputDelivery.rows.some(
+        (row) => row.payload.userMessageId === userMessageId,
+      ))
+  );
+}
+
 /**
  * A pipeline send's override (D2) commits its model and composer settings to
  * the tab with the message, as the automation session prompt does, so the chat
@@ -2282,7 +2334,12 @@ function turnOverrideRequestFields(
       ? { providerType: override.providerType }
       : {}),
     ...(override.modelConfig !== undefined
-      ? { modelConfig: override.modelConfig }
+      ? {
+          modelConfig:
+            override.modelConfig.thinkingLevel === 'persistent'
+              ? { ...canonical.modelConfig, ...override.modelConfig }
+              : override.modelConfig,
+        }
       : {}),
     ...(override.planMode !== undefined ? { planMode: override.planMode } : {}),
     ...(override.executionHarness
@@ -2384,8 +2441,10 @@ function admittedSendRequest(
   canonical: PersistedChatTab,
   {
     asyncAnswer,
+    legacyCodexEffort,
   }: {
     asyncAnswer?: AsyncQuestionSend;
+    legacyCodexEffort?: boolean;
   },
 ): ChatSendMessageRequest {
   // An automation's own send (CAN-4549) keeps the native send's reading of a
@@ -2434,6 +2493,7 @@ function admittedSendRequest(
         }
       : {}),
     ...(command.agentSent ? { agentSent: command.agentSent } : {}),
+    ...(legacyCodexEffort ? { legacyCodexEffort: true } : {}),
     ...(command.remoteInput === true ? { remoteInput: true } : {}),
     ...(command.remoteInput === true && command.remoteSenderLabel
       ? { remoteSenderLabel: command.remoteSenderLabel }
@@ -2590,6 +2650,34 @@ function settleRefusedAgentInput(
 }
 
 /**
+ * Whether two chat state values hold the same JSON data. Unlike
+ * `isDeepStrictEqual` it ignores prototypes: chat state views share stored
+ * values with the store and copy others, so a caller's value and the stored
+ * one can come from different realms (Jest's `structuredClone` does), and a
+ * tab whose transcript a read didn't select carries its own prototype
+ * (CAN-10236). For JSON data only: it compares own enumerable string keys,
+ * so `Date`, `Map` and `Set` values all compare equal.
+ */
+function sameChatStateValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
+      return false;
+    return a.every((item: unknown, index) =>
+      sameChatStateValue(item, b[index]),
+    );
+  }
+  if (!isRecord(a) || !isRecord(b)) return false;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(b, key) &&
+      sameChatStateValue(a[key], b[key]),
+  );
+}
+
+/**
  * The metadata fields `next` changed from `tab`, as a patch (`null` removes
  * one), or undefined when it changed a field a patch can't carry.
  */
@@ -2603,7 +2691,7 @@ function tabMetadataPatch(
     const before: unknown = Reflect.get(tab, key);
     const after: unknown = Reflect.get(next, key);
     // Structural: a caller may hand back a clone of the whole tab.
-    if (isDeepStrictEqual(before, after)) continue;
+    if (sameChatStateValue(before, after)) continue;
     if (fixed.includes(key)) return undefined;
     Reflect.set(patch, key, after === undefined ? null : after);
   }
@@ -2758,6 +2846,20 @@ function expectedRevisionOption(
 ): { expectedRevision: number } | Record<string, never> {
   const expectedRevision = expectedRevisionForCommand(envelope);
   return expectedRevision === undefined ? {} : { expectedRevision };
+}
+
+function withPersistentPublication(
+  guard: { beforePublish?: () => void; preparePublish?: () => Promise<void> },
+  verify: (() => void) | undefined,
+): typeof guard {
+  if (!verify) return guard;
+  return {
+    ...guard,
+    beforePublish: (): void => {
+      guard.beforePublish?.();
+      verify();
+    },
+  };
 }
 
 /**
@@ -4779,6 +4881,24 @@ export class ChatStateService implements ChatStateCommandPort {
     scope: ChatTurnStateScope,
   ): PersistedChatTurnState | undefined {
     return this.turnHandoff.getState(scope);
+  }
+
+  /**
+   * One chat's tab (its latest page) and runtime as committed, for the Bot
+   * mode origins reader (CAN-10162). Rejects when the scope can't be read.
+   */
+  public async getChatTabAndRuntime(scope: ChatTurnStateScope): Promise<{
+    tab: PersistedChatTab | undefined;
+    runtime: ChatRuntimeState | undefined;
+  }> {
+    const state = await this.repository.getState(
+      { projectId: scope.projectId, worktreeId: scope.worktreeId },
+      { chatIds: [scope.chatId], pageOnly: true },
+    );
+    return {
+      tab: state.tabsFile.tabs.find((tab) => tab.id === scope.chatId),
+      runtime: state.runtimeByChatId[scope.chatId],
+    };
   }
 
   /**
@@ -7467,7 +7587,11 @@ export class ChatStateService implements ChatStateCommandPort {
     } catch (error) {
       const refusal = await this.primaryProtectedCommandResult(envelope, error);
       if (refusal) return refusal;
-      if (error instanceof ChatSendAuthorizationRevokedError) {
+      if (
+        error instanceof ChatSendAuthorizationRevokedError ||
+        error instanceof LegacyEffortRefusal ||
+        error instanceof PersistentSettingsRefusal
+      ) {
         return commandResult(
           envelope,
           await this.repository.getRevision(envelope).catch(() => 0),
@@ -7632,6 +7756,7 @@ export class ChatStateService implements ChatStateCommandPort {
           options.prepareCreateTab,
           options.verifyCanCommitCreate,
           options.remoteController === true,
+          options.legacyCodexEffort,
         );
       case 'chat.create_file_tab':
         return this.createTab(scope, envelope, true);
@@ -7732,12 +7857,26 @@ export class ChatStateService implements ChatStateCommandPort {
       case 'chat.force_queued_message':
       case 'chat.set_queued_message_edit_lock':
         return this.queueCommand(scope, envelope, options);
-      case 'chat.input_delivery_action':
-        return this.inputDelivery.action(
-          envelope,
-          options?.canCommitSend,
-          options?.remoteInput,
-        );
+      case 'chat.input_delivery_action': {
+        const action = (): Promise<ChatCommandResult> =>
+          this.inputDelivery.action(
+            envelope,
+            options.canCommitSend,
+            options.remoteInput,
+            options.legacyCodexEffort,
+          );
+        if (!options.legacyCodexEffort || envelope.command.action !== 'queue')
+          return action();
+        const release = await this.acquireLegacyEffortAdmission({
+          ...scope,
+          chatId: envelope.command.chatId,
+        });
+        try {
+          return await action();
+        } finally {
+          release();
+        }
+      }
       case 'chat.answer_question':
         return this.answerQuestion(scope, envelope, false, options);
       case 'chat.dismiss_question':
@@ -8479,7 +8618,7 @@ export class ChatStateService implements ChatStateCommandPort {
               index === matchingResultIndex ? resultBlock : block,
             );
       const updatedRow: PersistedChatMessage = { ...row, blocks };
-      if (isDeepStrictEqual(row, updatedRow)) return finish([]);
+      if (sameChatStateValue(row, updatedRow)) return finish([]);
       if (archivedCandidate) {
         return finish([
           {
@@ -9418,6 +9557,10 @@ export class ChatStateService implements ChatStateCommandPort {
     if (this.isScopeDeletionBlocking(chatScopeLifecycleKey(scope))) {
       throw new ChatScopeDeletingError();
     }
+    const modelConfigForTab =
+      request.turnOverride?.modelConfig?.thinkingLevel === 'persistent'
+        ? undefined
+        : request.modelConfig;
     const createdAt = new Date(this.now()).toISOString();
     const explicitTitle = explicitChatTitle(request.title);
     const title = explicitTitle ?? initialChatTitle(request.text);
@@ -9440,7 +9583,7 @@ export class ChatStateService implements ChatStateCommandPort {
         title,
         ...(request.providerType ? { providerType: request.providerType } : {}),
         ...(request.model ? { model: request.model } : {}),
-        ...canonicalModelConfigField(request.modelConfig),
+        ...canonicalModelConfigField(modelConfigForTab),
         ...(request.planMode ? { planMode: true } : {}),
         ...(request.codexProposalMode
           ? { proposalMode: request.codexProposalMode }
@@ -9483,6 +9626,14 @@ export class ChatStateService implements ChatStateCommandPort {
         ? { subscriptionBillingOverride: true }
         : {}),
     };
+    const verifyPrompt = persistentPromptProof(request);
+    const verifyPersistent =
+      hasPersistentEffort(tab) && !request.legacyCodexEffort
+        ? await preparePersistentSettings(scope, request.chatId, {
+            ...tab,
+            modelSelectionMode: request.modelSelectionMode,
+          })
+        : undefined;
     let installed = false;
     await this.repository.transactWith(
       scope,
@@ -9490,6 +9641,13 @@ export class ChatStateService implements ChatStateCommandPort {
         const existing = current.tabsFile.tabs.find(
           (candidate) => candidate.id === request.chatId,
         );
+        if (
+          request.legacyCodexEffort &&
+          (hasPersistentEffort(existing) || hasPersistentEffort(request))
+        ) {
+          throw new LegacyEffortRefusal();
+        }
+        verifyPrompt?.(existing ?? tab);
         // A held send's automation banner stays ahead of its prompt.
         const withHeldPrompt = (
           mutations: ChatCoreMutation[],
@@ -9615,11 +9773,15 @@ export class ChatStateService implements ChatStateCommandPort {
                   ? { executionHarness: requestHarness }
                   : {}),
                 ...(backfillRouting
-                  ? canonicalModelConfigField(request.modelConfig)
+                  ? canonicalModelConfigField(modelConfigForTab)
                   : {}),
               },
             },
           ];
+          if (backfillRouting && hasPersistentEffort(patched[0].tab)) {
+            if (!verifyPersistent) throw new PersistentSettingsRefusal();
+            verifyPersistent(patched[0].tab);
+          }
           return withHeldPrompt(patched, existing);
         }
         return withHeldPrompt([], existing);
@@ -9635,10 +9797,12 @@ export class ChatStateService implements ChatStateCommandPort {
               mutationId: `trusted-send-tab:${request.chatId}`,
             }),
         chatIds: [request.chatId],
-        ...(canCommit
+        ...(canCommit || verifyPersistent || verifyPrompt
           ? {
               beforePublish: (): void => {
                 assertChatPairingAuthorized(canCommit);
+                verifyPersistent?.();
+                verifyPrompt?.();
               },
             }
           : {}),
@@ -10488,6 +10652,8 @@ export class ChatStateService implements ChatStateCommandPort {
       hiddenContext: trusted.hiddenContext,
       initiationSource: trusted.initiationSource,
       nativeAutomationRunInputId: trusted.nativeAutomationRunInputId,
+      // The run's Bot mode origins stay with the held input (CAN-10162 C2a).
+      botModeOrigins: trusted.botModeOrigins ?? request.botModeOrigins,
       ...(trusted.nativeAutomationRunInputId && trusted.autoResume
         ? { autoResume: trusted.autoResume, resumesInterruptedTurn: true }
         : {}),
@@ -11079,6 +11245,14 @@ export class ChatStateService implements ChatStateCommandPort {
         const tab = current.tabsFile.tabs.find(
           (candidate) => candidate.id === scope.chatId,
         );
+        if (
+          (mutation?.type === 'force' || mutation?.type === 'restore-input') &&
+          mutation.request.legacyCodexEffort &&
+          (hasPersistentEffort(tab) ||
+            hasPersistentEffort(mutation.request) ||
+            hasPersistentEffort(mutation.request.turnOverride))
+        )
+          throw new LegacyEffortRefusal();
         // A dispatching row leaves `queuedMessageIds` at dequeue, which is
         // how the renderer recognizes a dispatch. Its payload stays durable,
         // flagged, until the prompt commit removes it; once its row exists it
@@ -11950,7 +12124,7 @@ export class ChatStateService implements ChatStateCommandPort {
           !tab ||
           tab.kind === 'file' ||
           tab.readOnly ||
-          !isDeepStrictEqual(
+          !sameChatStateValue(
             readMcpActivationRecord(tab.mcpActivation),
             expected,
           )
@@ -12147,7 +12321,7 @@ export class ChatStateService implements ChatStateCommandPort {
           }),
         };
         const mutations: ChatCoreMutation[] = roleSafeIncoming.tabs
-          .filter((tab) => !isDeepStrictEqual(currentById.get(tab.id), tab))
+          .filter((tab) => !sameChatStateValue(currentById.get(tab.id), tab))
           .map((tab) => ({ type: 'tab.created' as const, tab }));
         if (mutations.length > 0) {
           mutations.push({
@@ -12179,7 +12353,9 @@ export class ChatStateService implements ChatStateCommandPort {
             ]),
           );
           for (const question of roleSafeIncoming.pendingQuestions) {
-            if (!isDeepStrictEqual(remaining.get(question.requestId), question))
+            if (
+              !sameChatStateValue(remaining.get(question.requestId), question)
+            )
               mutations.push({ type: 'pending_question.upserted', question });
             remaining.delete(question.requestId);
           }
@@ -12484,6 +12660,88 @@ export class ChatStateService implements ChatStateCommandPort {
   /** The scope's revision, read behind every commit admitted before the call. */
   public getCommittedRevision(scope: ChatScopeKey): Promise<number> {
     return this.repository.getRevision(scope);
+  }
+
+  /** Read committed settings and a queued request without recovering runtime. */
+  public async hasLegacyIncompatibleEffort(
+    scope: ChatScopeKey,
+    chatId: string,
+    entryId?: string,
+  ): Promise<boolean> {
+    const state = await this.repository.getCommittedStateAt(scope, 0);
+    return this.legacyIncompatibleEffort(state, chatId, entryId);
+  }
+
+  private legacyIncompatibleEffort(
+    state: CanonicalChatState,
+    chatId: string,
+    entryId?: string,
+  ): boolean {
+    const tab = state.tabsFile.tabs.find(
+      (candidate) => candidate.id === chatId,
+    );
+    if (hasPersistentEffort(tab)) return true;
+    if (entryId === undefined) return false;
+    const row = state.runtimeByChatId[chatId]?.queuedMessages?.find(
+      (candidate) => candidate.id === entryId,
+    );
+    return (
+      hasPersistentEffort(row?.request) ||
+      hasPersistentEffort(row?.request.turnOverride)
+    );
+  }
+
+  /**
+   * Acquire ordinary-effort admission before a legacy input action can stop
+   * or withdraw provider work. Only conflicting settings writes are refused
+   * during admission, so the provider can still publish its terminal event.
+   */
+  public acquireLegacyEffortAdmission(
+    target: ChatScopeKey & { chatId: string },
+    options: {
+      request?: ChatSendMessageRequest;
+      entryId?: string;
+    } = {},
+  ): Promise<() => void> {
+    const { chatId } = target;
+    const { request, entryId } = options;
+    return this.repository.acquireMutationGuard(
+      target,
+      (current, mutations) => {
+        if (mutations.length === 0) {
+          if (
+            this.legacyIncompatibleEffort(current, chatId, entryId) ||
+            hasPersistentEffort(request) ||
+            hasPersistentEffort(request?.turnOverride)
+          )
+            throw new LegacyEffortRefusal();
+          return;
+        }
+        const changes = mutations.filter(
+          (mutation) =>
+            (mutation.type === 'tab.created' && mutation.tab.id === chatId) ||
+            (mutation.type === 'tab.metadata_patched' &&
+              mutation.tabId === chatId) ||
+            (entryId !== undefined &&
+              mutation.type === 'runtime.patched' &&
+              mutation.chatId === chatId),
+        );
+        if (
+          changes.length > 0 &&
+          this.legacyIncompatibleEffort(
+            changes.reduce(applyMutation, current),
+            chatId,
+            entryId,
+          )
+        )
+          throw classifyError(
+            new Error(
+              'Wait for the current message action to finish before selecting Persistent.',
+            ),
+            'external.state_changed',
+          );
+      },
+    );
   }
 
   public async getCompatibilityTabs(
@@ -13846,6 +14104,7 @@ export class ChatStateService implements ChatStateCommandPort {
     prepareCreateTab?: ChatCommandExecutionOptions['prepareCreateTab'],
     verifyCanCommitCreate?: ChatCommandExecutionOptions['verifyCanCommitCreate'],
     remoteCaller = false,
+    legacyCodexEffort = false,
   ): Promise<ChatCommandResult> {
     let command = envelope.command;
     let onCommitted: (() => void) | undefined;
@@ -13910,6 +14169,11 @@ export class ChatStateService implements ChatStateCommandPort {
       const revision = await this.repository.getRevision(scope);
       return commandResult(envelope, revision, 'rejected');
     }
+    if (legacyCodexEffort && hasPersistentEffort(tab))
+      throw new LegacyEffortRefusal();
+    const verifyPersistent = hasPersistentEffort(tab)
+      ? await preparePersistentSettings(scope, tab.id, tab)
+      : undefined;
     const starter = command.type === 'chat.create_tab' && command.starter;
     let existingChatId: string | undefined;
     const assertVerifiedCreateCommit = async (): Promise<void> => {
@@ -13963,13 +14227,14 @@ export class ChatStateService implements ChatStateCommandPort {
               preparePublish: assertVerifiedCreateCommit,
             }
           : {}),
-        ...(canCommitCreate
+        ...(canCommitCreate || verifyPersistent
           ? {
               beforePublish: (): void => {
-                if (!canCommitCreate())
+                if (canCommitCreate?.() === false)
                   throw new ChatSendAuthorizationRevokedError(
                     'The paired session no longer authorizes this chat creation.',
                   );
+                verifyPersistent?.();
               },
             }
           : {}),
@@ -14201,6 +14466,21 @@ export class ChatStateService implements ChatStateCommandPort {
     }
   }
 
+  private async preparePersistentTabWrite(
+    scope: ChatScopeKey,
+    tabId: string,
+    project: (tab: PersistedChatTab) => PersistedChatTab | undefined,
+  ): Promise<
+    Awaited<ReturnType<typeof preparePersistentSettings>> | undefined
+  > {
+    const state = await this.repository.getCommittedStateAt(scope, 0);
+    const tab = state.tabsFile.tabs.find((candidate) => candidate.id === tabId);
+    const next = tab && project(tab);
+    return next && hasPersistentEffort(next)
+      ? preparePersistentSettings(scope, tabId, next)
+      : undefined;
+  }
+
   private async patchTabSettings(
     scope: ChatScopeKey,
     envelope: ChatCommandEnvelope,
@@ -14317,6 +14597,27 @@ export class ChatStateService implements ChatStateCommandPort {
     // The request this patch saved a revision for or settled (CAN-8890).
     let patchedRequestId: string | undefined;
     try {
+      const { patch } = command;
+      // Speed and unrelated metadata never opt a chat into Persistent. A
+      // cleared nested record can reveal a previously masked legacy level.
+      const changesSelection =
+        hasPersistentEffort(patch) ||
+        patch.modelConfig === null ||
+        patch.modelSelectionMode !== undefined ||
+        patch.model !== undefined ||
+        patch.providerType !== undefined ||
+        patch.aiCreditsRouting !== undefined ||
+        patch.subscriptionBillingOverride !== undefined;
+      const verifyPersistent =
+        changesSelection && !options.legacyCodexEffort
+          ? await this.preparePersistentTabWrite(scope, command.tabId, (tab) =>
+              applySettingsPatch(tab, patch),
+            )
+          : undefined;
+      const publish = workflowSettingsPublishGuard(
+        envelope,
+        settingsCommitGuard(options),
+      );
       const commit = await this.repository.transactWith(
         scope,
         (current) => {
@@ -14326,6 +14627,29 @@ export class ChatStateService implements ChatStateCommandPort {
           if (!tab) {
             outcome = 'not_found';
             return [];
+          }
+          if (
+            options.legacyCodexEffort &&
+            (command.patch.modelConfig === null ||
+              command.patch.modelConfig?.thinkingLevel !== undefined ||
+              command.patch.thinkingLevel !== undefined ||
+              command.patch.modelSelectionMode === 'auto') &&
+            (hasPersistentEffort(tab) || hasPersistentEffort(command.patch))
+          ) {
+            outcome = 'rejected';
+            reason = LEGACY_PERSISTENT_EFFORT_REFUSAL;
+            return [];
+          }
+          if (changesSelection) {
+            const next = applySettingsPatch(tab, patch);
+            if (hasPersistentEffort(next)) {
+              if (options.legacyCodexEffort) throw new LegacyEffortRefusal();
+              assertPersistentSelection(next);
+              if (!verifyPersistent) throw new PersistentSettingsRefusal();
+              verifyPersistent(next);
+            } else if (verifyPersistent) {
+              throw new PersistentSettingsRefusal();
+            }
           }
           // Another device's Auto never moves a started chat to another
           // provider with its transcript (CAN-7868), decided on the tab
@@ -14427,7 +14751,7 @@ export class ChatStateService implements ChatStateCommandPort {
                 pendingRequest !== tab.pendingPlanExitRequestId) ||
                 (pendingExit !== undefined &&
                   pendingExit !== null &&
-                  !isDeepStrictEqual(pendingExit, tab.pendingPlanExit)))) ||
+                  !sameChatStateValue(pendingExit, tab.pendingPlanExit)))) ||
             (remotePlanLink !== undefined &&
               remotePlanLink !== tab.trackedPlanId &&
               !remotePlanSaved)
@@ -14446,7 +14770,7 @@ export class ChatStateService implements ChatStateCommandPort {
             ((pendingRequest !== undefined &&
               (pendingRequest ?? undefined) !== tab.pendingPlanExitRequestId) ||
               (pendingExit !== undefined &&
-                !isDeepStrictEqual(
+                !sameChatStateValue(
                   pendingExit ?? undefined,
                   tab.pendingPlanExit,
                 )))
@@ -14549,7 +14873,7 @@ export class ChatStateService implements ChatStateCommandPort {
           }
           if (
             command.expectedPluginSelections !== undefined &&
-            !isDeepStrictEqual(
+            !sameChatStateValue(
               normalizePluginSelections(tab.pluginSelections),
               normalizePluginSelections(command.expectedPluginSelections),
             )
@@ -14626,10 +14950,7 @@ export class ChatStateService implements ChatStateCommandPort {
             outcome: 'applied',
             entityId: command.tabId,
           },
-          ...workflowSettingsPublishGuard(
-            envelope,
-            settingsCommitGuard(options),
-          ),
+          ...withPersistentPublication(publish, verifyPersistent),
           ...expectedRevisionOption(envelope),
         },
       );
@@ -14886,11 +15207,37 @@ export class ChatStateService implements ChatStateCommandPort {
         );
       }
     }
+    const settings = command.settings;
+    const verifyPersistent =
+      settings && hasPersistentEffort(settings) && !options.legacyCodexEffort
+        ? await this.preparePersistentTabWrite(scope, command.tabId, (tab) => {
+            // An actual model or harness switch clears the previous effort below.
+            if (
+              tab.model !== command.model ||
+              (command.executionHarness && command.executionHarness !== 'codex')
+            )
+              return undefined;
+            return {
+              ...tab,
+              providerType: command.providerType,
+              modelConfig: settings.modelConfig,
+              thinkingLevel: settings.thinkingLevel,
+              modelSelectionMode: command.preserveModelSelectionMode
+                ? tab.modelSelectionMode
+                : undefined,
+            };
+          })
+        : undefined;
     return this.patchWholeTab(
       scope,
       envelope,
       command.tabId,
       (tab, runtime) => {
+        if (
+          options.legacyCodexEffort &&
+          (hasPersistentEffort(tab) || hasPersistentEffort(command.settings))
+        )
+          throw new LegacyEffortRefusal();
         const currentProvider =
           tab.providerType ??
           (tab.model ? getProviderForModel(tab.model) : command.providerType);
@@ -15133,6 +15480,16 @@ export class ChatStateService implements ChatStateCommandPort {
             delete next.interfaceMode;
           }
         }
+        if (
+          (tab.model !== command.model || harnessChanged) &&
+          (next.modelConfig?.thinkingLevel ?? next.thinkingLevel) ===
+            'persistent'
+        ) {
+          delete next.thinkingLevel;
+          const modelConfig = { ...next.modelConfig };
+          delete modelConfig.thinkingLevel;
+          next.modelConfig = modelConfig;
+        }
         if (targetHarness === 'opencode') {
           next.executionHarness = 'opencode';
           next.executionHarnessExplicitlyChosen = true;
@@ -15149,9 +15506,22 @@ export class ChatStateService implements ChatStateCommandPort {
             delete next.executionHarnessExplicitlyChosen;
           }
         }
+        if (hasPersistentEffort(next)) {
+          assertPersistentSelection(next);
+          if (command.settings) {
+            if (!verifyPersistent) throw new PersistentSettingsRefusal();
+            verifyPersistent(next);
+          }
+        }
         return next;
       },
-      workflowSettingsPublishGuard(envelope, modelChangePublishGuard(options)),
+      withPersistentPublication(
+        workflowSettingsPublishGuard(
+          envelope,
+          modelChangePublishGuard(options),
+        ),
+        verifyPersistent,
+      ),
     );
   }
 
@@ -15609,6 +15979,34 @@ export class ChatStateService implements ChatStateCommandPort {
                 getProviderForModel(sendModel) ?? command.providerType,
             };
     }
+    // Only a fresh human send resolves a command. An agent, an answer or
+    // a replay can carry the same text without changing its meaning.
+    const prompt =
+      !questionSettlement &&
+      isCodexPersistentComposerPrompt(command) &&
+      admissionTab &&
+      !isSendReplay(
+        admissionTab,
+        stateBeforeAuthorization.runtimeByChatId[command.chatId],
+        command,
+      )
+        ? codexPersistentPromptText(command.text)
+        : undefined;
+    if (prompt !== undefined && admissionTab) {
+      const override = await admitCodexPersistentPrompt(
+        scope,
+        command.chatId,
+        {
+          ...tabWithSendModel(admissionTab, command),
+          modelSelectionMode:
+            command.modelSelectionMode ?? admissionTab.modelSelectionMode,
+        },
+        prompt,
+        options.legacyCodexEffort,
+      );
+      if (override) command = { ...command, ...override };
+    }
+    const verifyPrompt = persistentPromptProof(command);
     if (
       tabBeforeAuthorization &&
       tabBeforeAuthorization.kind !== 'file' &&
@@ -15688,6 +16086,23 @@ export class ChatStateService implements ChatStateCommandPort {
         );
       }
     }
+    const verifyPersistent =
+      verifyPrompt ??
+      (command.modelConfig?.thinkingLevel === 'persistent' &&
+      tabBeforeAuthorization &&
+      !options.legacyCodexEffort
+        ? await preparePersistentSettings(
+            scope,
+            command.chatId,
+            applySettingsPatch(
+              tabWithSendModel(tabBeforeAuthorization, command),
+              {
+                modelConfig: command.modelConfig,
+                modelSelectionMode: command.modelSelectionMode,
+              },
+            ),
+          )
+        : undefined);
     const admissionDefault = chatSendAdmissionCheck({
       ...scope,
       chatId: command.chatId,
@@ -15778,6 +16193,18 @@ export class ChatStateService implements ChatStateCommandPort {
             };
             return [];
           }
+          if (
+            options.legacyCodexEffort &&
+            (hasPersistentEffort(persistedTab) ||
+              hasPersistentEffort(command) ||
+              hasPersistentEffort(command.turnOverride))
+          ) {
+            precommitResult = {
+              outcome: 'rejected',
+              reason: LEGACY_PERSISTENT_EFFORT_REFUSAL,
+            };
+            return [];
+          }
           const questionId =
             staleAnswer?.question.requestId ?? asyncAnswer?.questionId;
           const question =
@@ -15832,18 +16259,7 @@ export class ChatStateService implements ChatStateCommandPort {
             };
             return [];
           }
-          if (
-            (tab.messages.some(({ id }) => id === command.userMessageId) &&
-              // Core precommits an agent's message before it is accepted.
-              !command.agentSenderProvenance) ||
-            current.runtimeByChatId[tab.id]?.queuedMessages?.some(
-              ({ request }) => request.userMessageId === command.userMessageId,
-            ) ||
-            (isInputLedger(tab.inputDelivery) &&
-              tab.inputDelivery.rows.some(
-                (row) => row.payload.userMessageId === command.userMessageId,
-              ))
-          ) {
+          if (isSendReplay(tab, current.runtimeByChatId[tab.id], command)) {
             precommitResult = options.portalSend
               ? {
                   outcome: 'rejected',
@@ -16105,15 +16521,57 @@ export class ChatStateService implements ChatStateCommandPort {
               `Accepted chat ${tab.id} is missing from its transaction`,
             );
           }
+          if (
+            prompt !== undefined &&
+            !verifyPrompt &&
+            isCodexPersistentSendRoute(acceptedTab)
+          ) {
+            if (options.legacyCodexEffort) throw new LegacyEffortRefusal();
+            throw new PersistentSettingsRefusal();
+          }
+          verifyPrompt?.(acceptedTab);
+          if (hasPersistentEffort(acceptedTab))
+            assertPersistentSelection(acceptedTab);
+          if (command.modelConfig?.thinkingLevel === 'persistent') {
+            if (!verifyPersistent) throw new PersistentSettingsRefusal();
+            verifyPersistent(acceptedTab);
+          }
           const request = {
             ...admittedSendRequest(scope, command, acceptedTab, {
               asyncAnswer,
+              legacyCodexEffort: options.legacyCodexEffort,
             }),
             ...(admittedApproval ? { admittedApproval } : {}),
             ...(implementation
               ? { queuedPlanImplementation: true as const }
               : {}),
           };
+          const persistent =
+            hasPersistentEffort(request) ||
+            hasPersistentEffort(request.turnOverride);
+          if (
+            persistent &&
+            (request.modelSelectionMode === 'auto' ||
+              !isCodexPersistentSendRoute({
+                ...request,
+                ...(request.turnOverride?.model
+                  ? {
+                      model: request.turnOverride.model,
+                      providerType: request.turnOverride.providerType,
+                      executionHarness: request.turnOverride.executionHarness,
+                    }
+                  : {}),
+              }))
+          ) {
+            precommitResult = {
+              outcome: 'rejected',
+              reason:
+                request.modelSelectionMode === 'auto'
+                  ? 'Choose another effort level before using Auto.'
+                  : 'Persistent effort requires a Codex chat.',
+            };
+            return [];
+          }
           acceptedRequest = request;
           const runtime = current.runtimeByChatId[tab.id] ?? {
             status: 'idle' as const,
@@ -16172,11 +16630,15 @@ export class ChatStateService implements ChatStateCommandPort {
             ...expectedRevisionOption(envelope),
           },
           chatIds: [command.chatId],
-          ...(options.canCommitSend || terminalTurnState || staleAnswer
+          ...(options.canCommitSend ||
+          terminalTurnState ||
+          staleAnswer ||
+          verifyPersistent
             ? {
                 beforePublish: (): void => {
                   if (options.canCommitSend?.() === false)
                     throw new ChatSendAuthorizationRevokedError();
+                  verifyPersistent?.();
                   if (staleQuestionAtAdmission) {
                     if (isQuestionForOtherOwner(staleQuestionAtAdmission))
                       throw new Error(OTHER_QUESTION_OWNER_MESSAGE);
@@ -16282,6 +16744,7 @@ export class ChatStateService implements ChatStateCommandPort {
         ? {
             ...admittedSendRequest(scope, command, canonical, {
               asyncAnswer,
+              legacyCodexEffort: options.legacyCodexEffort,
             }),
             ...(admittedApproval ? { admittedApproval } : {}),
           }
@@ -16323,6 +16786,12 @@ export class ChatStateService implements ChatStateCommandPort {
                     command,
                     revision: commit.revision,
                     admissionCheck,
+                    ...(hasPersistentEffort(request)
+                      ? { persistentModel: request.model }
+                      : {}),
+                    ...(request.legacyCodexEffort
+                      ? { legacyCodexEffort: true as const }
+                      : {}),
                     ...(options.canCommitSend
                       ? { canCommit: options.canCommitSend }
                       : {}),
@@ -16340,7 +16809,8 @@ export class ChatStateService implements ChatStateCommandPort {
         // its admission and reject it, as a refused dispatch is (CAN-7877).
         if (
           !staleAnswer &&
-          !(error instanceof ChatSendAuthorizationRevokedError)
+          !(error instanceof ChatSendAuthorizationRevokedError) &&
+          !(error instanceof PersistentSettingsRefusal)
         )
           throw error;
         const reason = error instanceof Error ? error.message : String(error);
@@ -16667,6 +17137,24 @@ export class ChatStateService implements ChatStateCommandPort {
       command.userMessageId,
     );
     const { dispatch } = held;
+    const promptRequest =
+      dispatch.kind === 'local' ? dispatch.request : dispatch.command;
+    if (
+      promptRequest.turnOverride?.modelConfig?.thinkingLevel === 'persistent'
+    ) {
+      try {
+        await refreshPersistentPromptEvidence();
+      } catch {
+        if (held.state !== 'held' || this.draining) return;
+        await this.settleHeldSend(
+          held,
+          'failed',
+          new PersistentSettingsRefusal().message,
+        );
+        if (dispatch.kind === 'local') await this.undoHeldLocalAdmission(held);
+        return;
+      }
+    }
     const admissionDefault =
       dispatch.kind === 'admitted' && dispatch.admissionCheck
         ? await readAdmissionDefault(scope)
@@ -16692,11 +17180,28 @@ export class ChatStateService implements ChatStateCommandPort {
       await this.settleHeldSend(held, 'cancelled');
       return;
     }
+    try {
+      persistentPromptProof(promptRequest)?.(tab);
+    } catch (error) {
+      if (!(error instanceof PersistentSettingsRefusal)) throw error;
+      await this.settleHeldSend(held, 'failed', error.message);
+      if (dispatch.kind === 'local') await this.undoHeldLocalAdmission(held);
+      return;
+    }
     const key = chatRuntimeHostKey(hold.scope, hold.chatId);
     if (dispatch.kind === 'local') {
       // A remote sender unpaired while setup ran: the turn ends unsent.
       if (dispatch.canCommit?.() === false) {
         await this.settleHeldSend(held, 'cancelled');
+        await this.undoHeldLocalAdmission(held);
+        return;
+      }
+      if (dispatch.request.legacyCodexEffort && hasPersistentEffort(tab)) {
+        await this.settleHeldSend(
+          held,
+          'failed',
+          LEGACY_PERSISTENT_EFFORT_REFUSAL,
+        );
         await this.undoHeldLocalAdmission(held);
         return;
       }
@@ -16746,16 +17251,28 @@ export class ChatStateService implements ChatStateCommandPort {
       return;
     }
     const admittedCommand = dispatch.command;
+    if (dispatch.legacyCodexEffort && hasPersistentEffort(tab)) {
+      await this.settleHeldSend(
+        held,
+        'failed',
+        LEGACY_PERSISTENT_EFFORT_REFUSAL,
+      );
+      return;
+    }
     // A pipeline override's model commits again over a change made during
     // setup, as at acceptance: host routing and the session follow the chat.
-    const routedTab = admittedCommand.turnOverride
-      ? await this.commitTurnOverrideModel(scope, admittedCommand, tab)
-      : tab;
+    const override = admittedCommand.turnOverride;
+    const routedTab =
+      override?.model !== undefined || override?.providerType !== undefined
+        ? await this.commitTurnOverrideModel(scope, admittedCommand, tab)
+        : tab;
     // A Stop can end the send while that write is saved: cancelling its
     // preparation settles it at once (CAN-7873).
     if (held.state !== 'held' || this.draining) return;
     const request = {
-      ...admittedSendRequest(scope, admittedCommand, routedTab, {}),
+      ...admittedSendRequest(scope, admittedCommand, routedTab, {
+        legacyCodexEffort: dispatch.legacyCodexEffort,
+      }),
       ...(dispatch.admissionCheck
         ? { admittedApproval: admittedApprovalOf(tab, admissionDefault) }
         : {}),
@@ -16768,6 +17285,33 @@ export class ChatStateService implements ChatStateCommandPort {
     // (CAN-7877).
     if (dispatch.canCommit?.() === false) {
       await this.settleHeldSend(held, 'cancelled');
+      return;
+    }
+    if (
+      request.legacyCodexEffort &&
+      (hasPersistentEffort(request) ||
+        hasPersistentEffort(request.turnOverride))
+    ) {
+      await this.settleHeldSend(
+        held,
+        'failed',
+        LEGACY_PERSISTENT_EFFORT_REFUSAL,
+      );
+      return;
+    }
+    if (
+      hasPersistentEffort(request) !==
+        (dispatch.persistentModel !== undefined) ||
+      (dispatch.persistentModel !== undefined &&
+        (request.model !== dispatch.persistentModel ||
+          request.modelSelectionMode === 'auto' ||
+          !isCodexPersistentSendRoute(request)))
+    ) {
+      await this.settleHeldSend(
+        held,
+        'failed',
+        'The model or effort changed during setup. Send the message again.',
+      );
       return;
     }
     held.state = 'dispatching';
@@ -17125,6 +17669,7 @@ export class ChatStateService implements ChatStateCommandPort {
     canCommit?: ChatPairingCheck,
   ): Promise<boolean> {
     assertChatPairingAuthorized(canCommit);
+    const verifyPrompt = persistentPromptProof(command);
     let installed = false;
     await this.repository.transactWith(
       scope,
@@ -17140,6 +17685,7 @@ export class ChatStateService implements ChatStateCommandPort {
         ) {
           throw new Error('Target chat no longer accepts this message');
         }
+        verifyPrompt?.(tab);
         const runtime = current.runtimeByChatId[tab.id];
         const runtimeAfterAdmission = removeAdmittingRuntimeEntry(
           runtime,
@@ -17243,10 +17789,11 @@ export class ChatStateService implements ChatStateCommandPort {
         source: 'renderer-command',
         mutationId: `${this.mutationKeyOf(envelope)}:immediate-prompt`,
         chatIds: [command.chatId],
-        ...(canCommit
+        ...(canCommit || verifyPrompt
           ? {
               beforePublish: (): void => {
                 assertChatPairingAuthorized(canCommit);
+                verifyPrompt?.();
               },
             }
           : {}),
@@ -17424,6 +17971,7 @@ export class ChatStateService implements ChatStateCommandPort {
     };
     let dispatchFailure: string | undefined;
     try {
+      persistentPromptProof(request)?.(request);
       // Answers use the same queue-aware dispatch hook as every other input.
       // It owns active-session delivery and calls the prompt commit only after
       // immediate admission; ChatStateService never reaches into a session.
@@ -17956,6 +18504,21 @@ export class ChatStateService implements ChatStateCommandPort {
       );
     }
     const chatId = command.chatId;
+    const legacyEffort =
+      options?.legacyCodexEffort &&
+      (command.type === 'chat.force_queued_message' ||
+        command.type === 'chat.steer_queued_message');
+    const checkCompatible = async (): Promise<void> => {
+      if (
+        await this.hasLegacyIncompatibleEffort(
+          scope,
+          chatId,
+          command.queuedMessageId,
+        )
+      )
+        throw new LegacyEffortRefusal();
+    };
+    if (legacyEffort) await checkCompatible();
     const durableCommandResult = {
       commandId: envelope.commandId,
       outcome: 'applied' as const,
@@ -17973,8 +18536,41 @@ export class ChatStateService implements ChatStateCommandPort {
       expectedRevisionForCommand(envelope),
     );
     assertChatPairingAuthorized(canCommit);
-    const guard =
-      command.queuedMessageRevision === undefined
+    const guard: ChatQueueEntryGuard | undefined = legacyEffort
+      ? {
+          entryRevision: command.queuedMessageRevision,
+          legacyCodexEffort: true,
+          beforeSteer: checkCompatible,
+          admitForce: (request) =>
+            this.acquireLegacyEffortAdmission(
+              { ...scope, chatId },
+              { entryId: command.queuedMessageId, request },
+            ),
+          beforeInterrupt: () => {
+            const { projectId, worktreeId } = scope;
+            const state = getChatTurnOwnership().getSnapshot({
+              ...scope,
+              chatId,
+            });
+            const root = (state.receipt ?? state.committed)?.state.current
+              ?.userMessageId;
+            const applied =
+              root === undefined
+                ? undefined
+                : getSession(
+                    projectId,
+                    worktreeId,
+                    chatId,
+                  )?.getAppliedCodexThinkingLevel?.(root);
+            if (
+              (applied ??
+                getSessionTurnSettings(projectId, worktreeId, chatId)
+                  ?.thinkingLevel) === 'persistent'
+            )
+              throw new LegacyEffortRefusal();
+          },
+        }
+      : command.queuedMessageRevision === undefined
         ? undefined
         : { entryRevision: command.queuedMessageRevision };
     const guardArgs: [] | [ChatQueueEntryGuard] = guard ? [guard] : [];
@@ -19830,8 +20426,17 @@ export class ChatStateService implements ChatStateCommandPort {
           },
         };
         // A continuation runs on the model it names, not the source's Auto.
-        if (command.cloneMode === 'continuation')
+        if (command.cloneMode === 'continuation') {
           delete fork.modelSelectionMode;
+          // High is normally omitted from destination metadata. Start with
+          // no Codex overrides so that omission cannot revive Persistent.
+          if (hasPersistentEffort(source)) {
+            delete fork.thinkingLevel;
+            delete fork.modelConfig;
+            delete fork.codexFastModeEnabled;
+            delete fork.retainedCodexSpeed;
+          }
+        }
         if (command.destinationTab) {
           const canonicalMessages = fork.messages;
           fork = {
@@ -19842,6 +20447,12 @@ export class ChatStateService implements ChatStateCommandPort {
           };
         }
         continuation?.apply(fork);
+        if (command.cloneMode === 'continuation' && hasPersistentEffort(fork)) {
+          handoffRefusal = {
+            reason: 'Persistent effort cannot transfer to another provider.',
+          };
+          return [];
+        }
         delete fork.role;
         // A derived creation title does not transfer the user-owned override.
         delete fork.customTitle;

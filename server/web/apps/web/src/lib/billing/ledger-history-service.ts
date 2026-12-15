@@ -22,6 +22,7 @@ import type {
   AiCreditsLedgerPage,
 } from '@canopy/protocol';
 
+import { findCloudSpeechModel } from '@canopy/protocol/canopy-core';
 import { prisma } from '@/lib/prisma';
 import { isCanonicalUuid } from '@/lib/uuid';
 
@@ -118,6 +119,8 @@ function readMetadataNumber(metadata: unknown, key: string): number | null {
 /** Machine `reason` for a Canopy-billed LLM-proxy usage debit. */
 const PROXY_USAGE_REASON = 'llm_proxy_usage';
 const DIGEST_USAGE_REASON = 'digest_generation';
+/** Cloud speech (`core.voice.speech.synthesize`); see `voice-speech/billing.ts`. */
+const SPEECH_SYNTHESIS_REASON = 'speech_synthesis';
 const DIGEST_CADENCE_LABELS: Readonly<Record<string, string>> = {
   DAILY: 'Daily',
   WEEKLY: 'Weekly',
@@ -191,6 +194,20 @@ function describeLedgerEntry(
     const modelVersion = readMetadataString(metadata, 'modelVersion');
     const model = modelVersion ? displayModelVersion(modelVersion) : null;
     return [humanizeLedgerReason(reason), orgName, cadenceLabel, model]
+      .filter(
+        (segment): segment is string =>
+          typeof segment === 'string' && segment.length > 0,
+      )
+      .join(' · ');
+  }
+
+  if (reason === SPEECH_SYNTHESIS_REASON) {
+    const modelVersion = readMetadataString(metadata, 'modelVersion');
+    const model = modelVersion
+      ? (findCloudSpeechModel(modelVersion)?.label ??
+        displayModelVersion(modelVersion))
+      : null;
+    return [humanizeLedgerReason(reason), model]
       .filter(
         (segment): segment is string =>
           typeof segment === 'string' && segment.length > 0,

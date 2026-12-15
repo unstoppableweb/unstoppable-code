@@ -7,6 +7,7 @@ import { v1Route } from '@/lib/observability/api-route';
 import {
   deleteSharedPlugin,
   getSharedPluginDetail,
+  pluginReaderVersion,
   SharedPluginServiceError,
   updateSharedPlugin,
 } from '@/lib/plugins/shared-plugin-service';
@@ -42,7 +43,13 @@ export const GET = v1Route(
   '[brandNamespace]/plugins/[pluginId]',
   async (request: Request, context: Context) =>
     handleAuthorized(request, context, async (user, pluginId) =>
-      Response.json(await getSharedPluginDetail(user, pluginId)),
+      Response.json(
+        await getSharedPluginDetail(
+          user,
+          pluginId,
+          pluginReaderVersion(request),
+        ),
+      ),
     ),
 );
 
@@ -51,7 +58,10 @@ export const PUT = v1Route(
   async (request: Request, context: Context) =>
     handleAuthorized(request, context, async (user, pluginId) =>
       Response.json(
-        await updateSharedPlugin(user, pluginId, await request.text()),
+        // CAN-10044 rule L2: the REST update keeps a reviewed commit.
+        await updateSharedPlugin(user, pluginId, await request.text(), {
+          keepPluginPins: true,
+        }),
       ),
     ),
 );

@@ -68,6 +68,8 @@ export class OwnedChildError extends Error {
   nativeDiagnostic?: { readonly stage: string; readonly win32: number };
   loadDiagnostic?: string;
   spawnErrno?: string;
+  /** win32: CreateProcessW's error, only from the closed launch set. */
+  spawnWin32?: number;
 
   constructor(
     code: OwnedChildErrorCode,
@@ -963,6 +965,9 @@ function call(run: () => unknown): unknown {
         )?.[0];
         if (name) result.spawnErrno = name;
       }
+      const win32 = field(error, 'win32');
+      if (typeof win32 === 'number' && LAUNCH_WIN32_ERRORS.has(win32))
+        result.spawnWin32 = win32;
     }
     throw result;
   }
@@ -992,6 +997,11 @@ const LAUNCH_ERRNOS: ReadonlySet<string> = new Set([
   'EEXIST',
   'ETIMEDOUT',
   'EINVAL',
+]);
+
+// Paired with core-client's closed LAUNCH_WIN32_ERRORS, for the same reason.
+const LAUNCH_WIN32_ERRORS: ReadonlySet<number> = new Set([
+  2, 3, 5, 193, 225, 226, 577, 1260, 4551,
 ]);
 
 function signalName(value: unknown): string | null {
@@ -1638,7 +1648,7 @@ function createOwnedChildHost(options: {
     if (withChannel && !channelNative)
       throw fail('capability_unavailable', UNSUPPORTED);
     const capture =
-      os === 'linux' &&
+      os !== 'win32' &&
       request.captureStderr === true &&
       field(loaded, 'stderrCapture') === true;
     const result = retaining(() =>
@@ -1846,6 +1856,32 @@ export function loadFolderEntryCommit(
     const source = [from.components, from.folder, from.entry];
     const target = to === undefined ? [] : [to.components, to.folder, to.entry];
     Reflect.apply(commit, native, [operation, anchor, ...source, ...target]);
+  };
+}
+
+/** Removes one non-directory name relative to a checked folder handle. */
+export type FolderEntryUnlink = (
+  anchor: string,
+  entry: FolderCommitEntry,
+) => void;
+
+/**
+ * The addon's handle-relative unlink of any name but a directory (Darwin,
+ * Linux, Windows; CAN-9912): `folderEntryCommit`'s no-follow walk from
+ * `anchor`, but the leaf may be a link, a FIFO or a file with other links,
+ * and a link leaf goes itself, never its target. A missing leaf is `ENOENT`;
+ * a missing or swapped folder is `ERR_MEMORY_FOLDER_CHANGED`.
+ */
+export function loadFolderEntryUnlink(
+  os: PlatformOperatingSystem,
+  nativePath: string,
+): FolderEntryUnlink {
+  const native = loadNative(os, nativePath);
+  const unlink = field(native, 'folderEntryUnlink');
+  if (typeof unlink !== 'function')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  return (anchor, { components, folder, entry }): void => {
+    Reflect.apply(unlink, native, [anchor, components, folder, entry]);
   };
 }
 

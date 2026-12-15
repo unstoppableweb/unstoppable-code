@@ -1,6 +1,9 @@
 import type { SystemMarketplacePlugin } from '@/lib/plugin-marketplaces/public-catalog-model';
 import type { UnifiedMarketplacePluginInput } from '@canopy/ui-app/capability';
-import type { PluginDetails } from '@canopy/protocol/plugins';
+import type {
+  HarnessCompatibility,
+  PluginDetails,
+} from '@canopy/protocol/plugins';
 import type { UnifiedEntryAlternative } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import { backendApiUrl } from '@/lib/backend-api/base';
 import { LOCAL_BACKEND_API_BASE } from '@/lib/backend-api/config';
@@ -20,6 +23,8 @@ export interface CatalogPluginDetailModel {
   homepage: string | null;
   logoUrl: string | null;
   providerSupport: { claude: boolean; codex: boolean };
+  /** How a desktop session loads the plugin (`pluginHarnessCompatibility`). */
+  harnessCompatibility?: HarnessCompatibility;
   details: PluginDetails;
   readme: string | null;
   readmeTruncated: boolean;

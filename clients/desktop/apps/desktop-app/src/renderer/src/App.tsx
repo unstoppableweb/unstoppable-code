@@ -2247,9 +2247,33 @@ function App(): JSX.Element {
             surface shows its own disclosure — so it was a second, less
             informative copy of a message already on screen: it named a count
             but never the reasons (CAN-2551). */}
-          {/* The banners stay in this document and still freeze a Browser
-            page they cover; `empty:hidden` keeps the corner's gap unchanged
-            while none shows. */}
+          {/* Hosts that draw nothing in this column: each raises toasts or
+            suggestion offers, or portals its own dialog to the body. */}
+          {/* Announces each device that starts controlling this computer as a
+            toast; the account menu's Remote Control item then carries the
+            connected dot and opens the dialog below. */}
+          <RemoteControlConnectToasts />
+          {/* Who is controlling this computer, with Disconnect. */}
+          <RemoteControlSessionsDialog />
+          {/* The top standing condition, as a pinned card in the toast stack
+            until it recovers or is closed. */}
+          <Suspense fallback={null}>
+            <DesktopStandingConditions />
+          </Suspense>
+          {/* Read aloud's switch to the Standard voice, as a toast. */}
+          <Suspense fallback={null}>
+            <DesktopReadAloudNotices />
+          </Suspense>
+          <OsNotificationOfferProducer />
+          <RepeatTaskOfferProducer />
+          {/* These banners stay in this document and still freeze a Browser
+            page they cover. The native layer is only the corner's size and is
+            a separate view: the mobile app banner's QR popover and the skill
+            share card's dialog open in the card's own document and would be
+            cut off there, and the notification offer hides when this window
+            loses focus, so focusing it in the layer would remove it.
+            `empty:hidden` keeps the corner's gap unchanged while none
+            shows. */}
           <div
             // The banners keep their state, out of sight, while onboarding is
             // open.
@@ -2257,48 +2281,39 @@ function App(): JSX.Element {
             className="flex flex-col gap-2 empty:hidden"
             data-canopy-browser-native-overlay="true"
           >
-            {/* Announces each device that starts controlling this computer as
-              a toast; the account menu's Remote Control item then carries
-              the connected dot and opens the dialog below. Renders nothing
-              itself. */}
-            <RemoteControlConnectToasts />
-            {/* Who is controlling this computer, with Disconnect; portals to
-              the body, so it adds nothing to this column. */}
-            <RemoteControlSessionsDialog />
-            {/* The top standing condition, as a pinned card in the toast
-              stack until it recovers or is closed; renders nothing here. */}
-            <Suspense fallback={null}>
-              <DesktopStandingConditions />
-            </Suspense>
-            {/* Read aloud's switch to the Standard voice, as a toast;
-              renders nothing here. */}
-            <Suspense fallback={null}>
-              <DesktopReadAloudNotices />
-            </Suspense>
-            <WorkspaceRecoveryNotice />
-            <GuestUpgradeNudge />
-            <OsNotificationOfferProducer />
-            <DeviceAiGatewayConflictNotice />
-            <RepeatTaskOfferProducer />
             <SuggestionCorner />
             <Suspense fallback={null}>
               <MobileAppCtaBanner />
             </Suspense>
           </div>
-          {/* Over a live Browser page the toasts move into a native overlay
-            layer above it, so the page keeps running under them. */}
-          {/* Onboarding is the one thing on screen while it is open: toasts,
-            the standing alerts among them, wait until it closes, except
-            those that must always be seen (another device taking control,
-            with its Disconnect). */}
+          {/* Over a live Browser page the other banners and the toasts move
+            together into a native overlay layer above it, so the page keeps
+            running under them and takes input everywhere else. */}
           <OverlayLayerSlot
             slot="notifications"
             placement={inAppNotificationPlacement}
           >
-            <ToastContainer
-              placement={inAppNotificationPlacement}
-              urgentOnly={onboardingActive}
-            />
+            <div className="flex flex-col gap-2">
+              <div
+                // The banners keep their state, out of sight, while onboarding
+                // is open. `empty:hidden` keeps the column's gap unchanged
+                // while none shows.
+                hidden={onboardingActive}
+                className="flex flex-col gap-2 empty:hidden"
+              >
+                <WorkspaceRecoveryNotice />
+                <GuestUpgradeNudge />
+                <DeviceAiGatewayConflictNotice />
+              </div>
+              {/* Onboarding is the one thing on screen while it is open:
+                toasts, the standing alerts among them, wait until it closes,
+                except those that must always be seen (another device taking
+                control, with its Disconnect). */}
+              <ToastContainer
+                placement={inAppNotificationPlacement}
+                urgentOnly={onboardingActive}
+              />
+            </div>
           </OverlayLayerSlot>
           <ScriptFailureOutputModal />
         </div>

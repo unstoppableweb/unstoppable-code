@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { loadedAccountSchema } from '../settings/account-precondition';
 
 /**
  * How much of an agent's work a chat transcript shows (Appearance → "Chat
@@ -7,8 +8,9 @@ import { z } from 'zod';
  * - `recent`: back-to-back steps fold into one row ("Ran 3 commands"), and
  *   while the turn runs its newest steps stay in view under that row;
  * - `compact`: back-to-back steps fold into one row; open it to see each step.
- *   While the turn runs, one status line under it says what it does now.
- * Once a turn finishes, `recent` and `compact` look the same, except that
+ *   While the turn runs, the run it is adding to is that one row, saying
+ *   what it does now, and the turn's work folds when it finishes on screen.
+ * A finished turn's `recent` and `compact` rows look the same, except that
  * `compact` keeps a single step as a closed line too.
  */
 export const CHAT_DETAILS = ['detailed', 'recent', 'compact'] as const;
@@ -34,10 +36,23 @@ export const RECENT_STEP_COUNT = 3;
 
 /**
  * Web Account → Appearance (`/api/account/appearance`): the account's saved
- * chat detail level. The read and the update both answer with it.
+ * chat detail level. The update answers with it.
  */
 export const accountAppearanceSchema = z.strictObject({
   chatDetail: chatDetailSchema,
 });
 
 export type AccountAppearance = z.infer<typeof accountAppearanceSchema>;
+
+/**
+ * The read, and a save: the level with the account the page was loaded for
+ * (CAN-9860), which a save sends back so it never lands on another account.
+ */
+export const accountAppearanceForAccountSchema = z.strictObject({
+  chatDetail: chatDetailSchema,
+  account: loadedAccountSchema,
+});
+
+export type AccountAppearanceForAccount = z.infer<
+  typeof accountAppearanceForAccountSchema
+>;

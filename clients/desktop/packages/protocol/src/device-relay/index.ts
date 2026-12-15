@@ -175,6 +175,12 @@ export const DesktopKeyRevokeRequestSchema = z.object({
 
 /** Revocations in one page of the relay's pull; bounds each pulled body. */
 export const DEVICE_RELAY_REVOCATIONS_PAGE_SIZE = 1000;
+/**
+ * How long the relay waits for one page of a revocation pull. A first page
+ * that runs past it fails the whole cycle, so the web app keeps the work it
+ * does before answering (live share rechecks) well under it.
+ */
+export const DEVICE_RELAY_REVOCATIONS_PULL_TIMEOUT_MS = 5_000;
 /** Query parameter naming the id after which a page starts. */
 export const DEVICE_RELAY_REVOCATIONS_AFTER_PARAM = 'after';
 

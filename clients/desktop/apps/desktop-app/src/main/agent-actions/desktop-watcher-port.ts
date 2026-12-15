@@ -86,6 +86,16 @@ export function worktreeWatcherDestination(
 }
 
 /**
+ * The watcher runtime's declaration (CAN-10162 C4), copied to every row it
+ * arms; a runtime without a watcher scope arms none.
+ */
+export function worktreeWatcherChatTurn(
+  runtime: Pick<CanopyInjectedToolRuntime, 'worktreeWatcherRuntime'>,
+): boolean {
+  return runtime.worktreeWatcherRuntime?.chatTurn === true;
+}
+
+/**
  * Chat-perspective usage guidance for the triggers whose shared-catalog
  * guidance is written for the App Advisor toolset. Returns `undefined` to
  * keep the shared guidance (github rows).
@@ -121,7 +131,7 @@ function chatScopedWatcherGuidance(
     case 'standalone_new_chat_started':
       return `Fires once when a user message is sent in a newly created or newly tracked chat in the target cowork project: {"watchers":[{"trigger":"standalone_new_chat_started","target":{"projectId":"..."}}]} where projectId is the cowork project id (never the standalone sentinel). ${BRAND.displayName} injects target.kind and the destination chat server-side.`;
     case 'automation_run':
-      return `Fires once when a run of the target automation reaches its outcome. Failed and skipped runs fire immediately with that status; a successful run fires when its dispatched chat turn ends or its dispatched pipeline reaches a terminal status, and Orchestrator prompt dispatches fire at dispatch. Use SetupWatchers with {"watchers":[{"trigger":"automation_run","target":{"automationId":"..."}}]}. Automations are global to the user; discover ids with the automation.list / automation.get dispatch actions, or arm atomically with the optional watchers array on the automation.create / automation.run_now dispatch actions. The watcher is consumed on fire — re-arm per run for recurring automations. Unknown automation ids are rejected.`;
+      return `Fires once when a run of the target schedule reaches its outcome. Failed and skipped runs fire immediately with that status; a successful run fires when its dispatched chat turn ends or its dispatched pipeline reaches a terminal status, and Orchestrator prompt dispatches fire at dispatch. Use SetupWatchers with {"watchers":[{"trigger":"automation_run","target":{"automationId":"..."}}]}. Schedules are global to the user; discover ids with the automation.list / automation.get dispatch actions, or arm atomically with the optional watchers array on the automation.create / automation.run_now dispatch actions. The watcher is consumed on fire — re-arm per run for recurring schedules. Unknown schedule ids are rejected.`;
     default:
       return undefined;
   }
@@ -450,10 +460,10 @@ export async function searchWatchersFor(
 const ADVISOR_ACCESS_OWNER_UNKNOWN_MESSAGE =
   'The project owner could not be confirmed, so Orchestrator watcher access is denied for safety.';
 const AUTOMATION_WATCHER_OWNER_UNKNOWN_MESSAGE =
-  'The project owner could not be confirmed, so automation watcher access is denied for safety.';
+  'The project owner could not be confirmed, so schedule watcher access is denied for safety.';
 
 function automationWatcherNotFoundMessage(automationId: string): string {
-  return `Watcher target automation "${automationId}" was not found. Discover automation ids with the automation.list or automation.get actions.`;
+  return `Watcher target schedule "${automationId}" was not found. Discover schedule ids with the automation.list or automation.get actions.`;
 }
 
 /**
@@ -525,7 +535,11 @@ async function setupWatchers(
   return createWatcherThroughCore(
     destination,
     { kind: 'setup', input: setupWatchersJson(input) },
-    { toolUseId: call.toolUseId, signal: call.signal },
+    {
+      toolUseId: call.toolUseId,
+      signal: call.signal,
+      chatTurn: worktreeWatcherChatTurn(call.host),
+    },
   );
 }
 
@@ -550,7 +564,7 @@ function watcherRecipientCaller(
 export async function setupWatchersFor(
   input: SetupWatchersInput<HookTriggerName>,
   destination: AppAdvisorWatcherDestination,
-  call: { toolUseId?: string; signal?: AbortSignal },
+  call: { toolUseId?: string; signal?: AbortSignal; chatTurn: boolean },
 ): Promise<AgentActionToolResult> {
   const watchers: CanonicalChatWatcherSetupInput['watchers'] = [];
   const caller = watcherRecipientCaller(destination);
@@ -777,12 +791,14 @@ export async function setupWatchersFor(
         ...trustedChatWatcherRecipient(destination),
         watchers,
         ...(call.toolUseId ? { createdByToolUseId: call.toolUseId } : {}),
+        chatTurn: call.chatTurn,
       })
     : await service.setup(
         { watchers: watchers.filter(isTargetWatcher) },
         destination,
         {
           toolUseId: call.toolUseId,
+          armedByAgentTurn: { chatTurn: call.chatTurn },
           ...(call.signal ? { signal: call.signal } : {}),
         },
       );
@@ -990,7 +1006,10 @@ export const desktopChatWatcherPort: AgentChatWatcherPort<CanopyInjectedToolRunt
           ],
         },
         destination,
-        { toolUseId: input.idempotencyKey },
+        {
+          toolUseId: input.idempotencyKey,
+          armedByAgentTurn: { chatTurn: worktreeWatcherChatTurn(call.host) },
+        },
       );
       if (!result.ok) throw new AgentPortError('invalid_target', result.error);
       const created = result.results[0];
@@ -1044,6 +1063,7 @@ export async function createLocalWatcherFor(
     toolUseId: string;
     followUpInstruction?: string;
     signal?: AbortSignal;
+    chatTurn: boolean;
   },
 ): Promise<AgentActionToolResult> {
   try {
@@ -1055,6 +1075,7 @@ export async function createLocalWatcherFor(
           target,
           destination,
           call.toolUseId,
+          { chatTurn: call.chatTurn },
           call.followUpInstruction,
           undefined,
           { signal: call.signal },
@@ -1063,6 +1084,7 @@ export async function createLocalWatcherFor(
           target,
           destination,
           call.toolUseId,
+          { chatTurn: call.chatTurn },
           call.followUpInstruction,
         );
     return {
@@ -1086,7 +1108,12 @@ export async function createLocalWatcherFor(
 export async function watchGitHubItemsFor(
   input: WatchGitHubItemsInput,
   destination: AppAdvisorWatcherDestination,
-  call: { toolUseId?: string; signal?: AbortSignal; repositoryCwd?: string },
+  call: {
+    toolUseId?: string;
+    signal?: AbortSignal;
+    repositoryCwd?: string;
+    chatTurn: boolean;
+  },
 ): Promise<
   AgentActionToolResult & { failure?: { code: string; message: string } }
 > {
@@ -1098,6 +1125,7 @@ export async function watchGitHubItemsFor(
   const result = await (
     await watcherService()
   ).watchGitHubItems(input, destination, {
+    chatTurn: call.chatTurn,
     toolUseId: call.toolUseId,
     ...(call.signal ? { signal: call.signal } : {}),
     repositoryCandidates,

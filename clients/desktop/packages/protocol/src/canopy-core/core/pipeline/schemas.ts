@@ -5,12 +5,12 @@ import {
   CanopyRequestMetadataSchema,
   CanopyWorkspaceScopeSchema,
 } from '../../common';
+import { canopyJsonValueSchemaWithin } from '../../errors';
 import {
   PIPELINE_DEFINITION_SOURCES,
   PipelineRunOwnerSchema,
 } from '../../pipeline-values';
 import { boundedRecord } from '../../bounded-record';
-import { canopyJsonValueSchemaWithin } from '../../errors';
 import type { ShareRemoteMetadata } from '../../../sharing';
 
 export { PIPELINE_DEFINITION_SOURCES, PipelineRunOwnerSchema };
@@ -234,18 +234,34 @@ export const PipelineDefinitionUpsertResultSchema = z.looseObject({
   definition: PipelineDefinitionSchema,
 });
 
+/**
+ * Revision 2 (CAN-7524): the install journal's removal of a document that
+ * no index lists, sent with a null `expectedRevision`. Core removes it only
+ * while its bytes still hash to `contentSha256`, the SHA-256 hex digest of
+ * the document text.
+ */
+export const PipelineDefinitionUnlistedDeleteSchema = z.strictObject({
+  contentSha256: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
 export const PipelineDefinitionDeleteParamsSchema = z.strictObject({
   definitionId: id,
   /** As in upsert: `null` deletes without a precondition. */
   expectedRevision: z.number().int().min(0).nullable(),
+  unlisted: PipelineDefinitionUnlistedDeleteSchema.optional(),
   _meta: PipelineDefinitionKeyedRequestMetadataSchema,
 });
 
 export const PipelineDefinitionDeleteResultSchema = z.looseObject({
   definitionId: id,
   deleted: z.literal(true),
-  /** The revision the deleted definition had. */
+  /** The revision the deleted definition had; 0 for an unlisted delete. */
   revision: z.number().int().min(0),
+  /**
+   * An unlisted delete's answer (revision 2): whether a document was there
+   * to remove. Only a client that sent the unlisted mode reads it.
+   */
+  unlistedRemoval: z.strictObject({ removed: z.boolean() }).optional(),
 });
 
 /**
@@ -271,10 +287,57 @@ export const PipelineDefinitionDuplicateResultSchema = z.looseObject({
   sourceDefinitionId: id,
 });
 
+/** The largest package manifest a prepared import carries, as JSON. */
+export const PIPELINE_DEFINITION_IMPORT_MANIFEST_MAX_BYTES = 1_048_576;
+
+/**
+ * A remote revision the owner already read for an import (CAN-7524): the
+ * daemon owns the definitions but not the remotes, so the app reads the
+ * remote, prepares its package and sends what it read. Core validates it as
+ * it validates a revision it reads itself.
+ */
+export const PipelineDefinitionImportPreparedSchema = z.strictObject({
+  document: z.strictObject({
+    name: z.string(),
+    description: z.string(),
+    icon: z.string(),
+    format: z.enum(PIPELINE_DEFINITION_FORMATS),
+    text: z.string().max(PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH),
+  }),
+  /** The remote content hash read, which `expectedRemoteVersion` pins. */
+  remoteVersion: z.string().max(256),
+  /** The user definition an earlier install of this remote holds, if any. */
+  installTarget: id.nullable(),
+  /** Revision observed when preparing a replacement, required for every update. */
+  expectedRevision: z.number().int().min(0).optional(),
+  /**
+   * The id the owner chose for a new copy, which the owner's install intent
+   * recorded before sending; refused when taken. Absent, core assigns one.
+   */
+  createId: id.optional(),
+  /**
+   * A curated install's catalog origin, which the copy keeps; required for
+   * a `curated:` remote and refused for any other.
+   */
+  curatedOrigin: z
+    .strictObject({
+      key: id,
+      contentHash: z.string().regex(/^[a-f0-9]{64}$/),
+      revision: z.number().int().min(1),
+      importedAt: timestamp,
+    })
+    .optional(),
+  /** The package the revision ships with, prepared by the app. */
+  packageManifest: canopyJsonValueSchemaWithin(
+    PIPELINE_DEFINITION_IMPORT_MANIFEST_MAX_BYTES,
+  ).optional(),
+});
+
 /**
  * An install of a curated or shared definition as a user definition: a new
  * one under an id core assigns, or a replacement of `definitionId`. Core
- * reads the remote itself; the caller never supplies the document.
+ * reads the remote itself, except from the owner: only the owner supplies
+ * the document, and only through `prepared`.
  */
 export const PipelineDefinitionImportParamsSchema = z.strictObject({
   /** A `curated:`, `shared:`, `public-share:` or `package-pipeline:` remote id. */
@@ -291,12 +354,19 @@ export const PipelineDefinitionImportParamsSchema = z.strictObject({
   nameOverride: z.string().nullable(),
   /** A user definition the install replaces; omitted creates one. */
   definitionId: id.optional(),
+  /**
+   * The remote revision the owner read (revision 3). Core refuses it from
+   * any other caller, and from a host that reads remotes itself.
+   */
+  prepared: PipelineDefinitionImportPreparedSchema.optional(),
   /** Owner only (revision 2): see PipelineDefinitionOwnerReceiptSchema. */
   ownerReceipt: PipelineDefinitionOwnerReceiptSchema.optional(),
   _meta: PipelineDefinitionKeyedRequestMetadataSchema,
 });
 
 export const PipelineDefinitionImportResultSchema = z.looseObject({
+  /** A prepared install may retire its journal only after durable acknowledgement. */
+  receiptStored: z.boolean().optional(),
   definition: PipelineDefinitionSchema,
   remoteDefinitionId: id,
   /** The remote content hash installed. */
@@ -492,14 +562,32 @@ export type PipelineDefinitionDuplicateResult = z.output<
 export type PipelineDefinitionImportParams = z.output<
   typeof PipelineDefinitionImportParamsSchema
 >;
+export type PipelineDefinitionImportPrepared = z.output<
+  typeof PipelineDefinitionImportPreparedSchema
+>;
 export type PipelineDefinitionImportResult = z.output<
   typeof PipelineDefinitionImportResultSchema
 >;
 export type PipelineDefinitionOwnerReceipt = z.output<
   typeof PipelineDefinitionOwnerReceiptSchema
 >;
+export type PipelineDefinitionReceiptGetParams = z.output<
+  typeof PipelineDefinitionReceiptGetParamsSchema
+>;
 export type PipelineDefinitionReceiptGetResult = z.output<
   typeof PipelineDefinitionReceiptGetResultSchema
+>;
+export type PipelineDefinitionReceiptUnpinParams = z.output<
+  typeof PipelineDefinitionReceiptUnpinParamsSchema
+>;
+export type PipelineDefinitionReceiptUnpinResult = z.output<
+  typeof PipelineDefinitionReceiptUnpinResultSchema
+>;
+export type PipelineDefinitionReceiptRecordRecoveredParams = z.output<
+  typeof PipelineDefinitionReceiptRecordRecoveredParamsSchema
+>;
+export type PipelineDefinitionReceiptRecordRecoveredResult = z.output<
+  typeof PipelineDefinitionReceiptRecordRecoveredResultSchema
 >;
 export type PipelineDefinitionSetEnabledParams = z.output<
   typeof PipelineDefinitionSetEnabledParamsSchema

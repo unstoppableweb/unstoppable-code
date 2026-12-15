@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { readDisplayAccount } from '@/lib/mountReads';
 import type { CanopyCloudAccountPublicState } from '@canopy/desktop-shared/types';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import { isConclusiveAccountRead } from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
@@ -78,7 +79,7 @@ function useCloudAccountPredicate<T extends boolean | string>(
     const refresh = (): void => {
       const generation = ++readGeneration;
       if (fallback === null) setValue(null);
-      void loadAccount()
+      void readDisplayAccount(generation === 1 ? 'mount' : 'refresh')
         .then((account) => {
           if (!active || generation !== readGeneration) return;
           if (!isConclusiveAccountRead(account)) {

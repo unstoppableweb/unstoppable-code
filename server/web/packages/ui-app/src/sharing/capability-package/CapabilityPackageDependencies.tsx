@@ -72,7 +72,7 @@ const RETRY_LABEL = 'Try again';
 const PIPELINES_HEADING = 'Pipelines';
 const PIPELINES_HELPER =
   'Recipients get their own copy of each pipeline when they install.';
-const ACTION_PIPELINE_LABEL = 'Runs this automation';
+const ACTION_PIPELINE_LABEL = 'Runs this workflow';
 const SUGGESTED_PIPELINE_HINT = 'The prompt mentions it by name';
 const ADD_PIPELINE_LABEL = 'Add a pipeline';
 const ADD_PIPELINE_PLACEHOLDER = 'Add a pipeline…';
@@ -471,21 +471,22 @@ export function CapabilityPackageDependencies({
               {RETRY_LABEL}
             </Button>
           }
+        />
+        {/* Below the heading row, so the alert spans the section rather than
+            the heading's column. One alert region, so the reason is announced
+            with the failure. */}
+        <Notice
+          errorSource="capability-package-dependencies-analysis-label"
+          intent="destructive"
+          detail={
+            <AnalysisFailureReason
+              reason={errorReason}
+              testIdPrefix={testIdPrefix}
+            />
+          }
         >
-          {/* One alert region, so the reason is announced with the failure. */}
-          <Notice
-            errorSource="capability-package-dependencies-analysis-label"
-            intent="destructive"
-            detail={
-              <AnalysisFailureReason
-                reason={errorReason}
-                testIdPrefix={testIdPrefix}
-              />
-            }
-          >
-            {ANALYSIS_FAILURE_LABEL}
-          </Notice>
-        </SummaryRow>
+          {ANALYSIS_FAILURE_LABEL}
+        </Notice>
       </Stack>
     );
   }

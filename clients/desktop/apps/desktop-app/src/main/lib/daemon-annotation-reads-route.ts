@@ -41,7 +41,7 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
 import { logMainProcessWarn } from './main-process-logging';
-import { getDataDir, isAppManagedChatWorkspace } from './paths';
+import { getDataDir, isAppManagedChatWorkspace, isSameDataRoot } from './paths';
 import { getWorkspaceType } from './workspace-registry';
 
 /**
@@ -51,8 +51,8 @@ import { getWorkspaceType } from './workspace-registry';
  * root. Only main's own local desktop caller is routed: a remote device's
  * bridge, the agent tools and every other principal read in process, so the
  * daemon never answers them under main's lease. A scope main resolves from its own registries (Bots and the other
- * app-managed chats, the standalone chat, an unregistered project), a data
- * root main spells differently, or a host file handle, which only the process
+ * app-managed chats, the standalone chat, an unregistered project), a different data
+ * directory, or a host file handle, which only the process
  * that issued it resolves, stays in process. So do a host that isn't
  * selected, a daemon latched or found unreachable (its host setup included),
  * a session that closes under the read, and a read refused for a lapsed
@@ -61,7 +61,7 @@ import { getWorkspaceType } from './workspace-registry';
  * resolve, since the caller decodes it with them. Any other refusal is the
  * answer.
  * The writes follow the file_annotations row. While it names Electron main
- * (every build today) they run in process, as before. Where it names the
+ * they run in process, as before. Where it names the
  * daemon, every caller main admits with the write grant (the windows, the
  * agent comment tools, an agent action, a remote device's bridge) writes on
  * the daemon through main's writer session; nothing falls back to an
@@ -201,8 +201,8 @@ async function askDaemon<T>(
     // Without a trusted host no daemon can start.
     throw markUnreachable(error, 'host_unavailable');
   }
-  // The state file records main's spelling of each path.
-  if (context.canonicalDataRoot !== dataDir) return IN_PROCESS;
+  if (!(await isSameDataRoot(context.canonicalDataRoot, dataDir)))
+    return IN_PROCESS;
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
     clientInstanceId: 'electron-main:annotation-reads',
@@ -327,7 +327,7 @@ async function writesInDaemon(
   return true;
 }
 
-let aliasedRootLogged = false;
+let differentRootLogged = false;
 
 /** An annotation write on the daemon, through main's writer session; never in process. */
 async function writeAnnotationsInDaemon<T>(
@@ -339,13 +339,11 @@ async function writeAnnotationsInDaemon<T>(
   } catch (error) {
     throw unwritten(error);
   }
-  // The daemon would record its own spelling of each path, and stored paths
-  // are absolute, so one state file would mix two spellings (known limit).
-  if (context.canonicalDataRoot !== getDataDir()) {
-    if (!aliasedRootLogged) {
-      aliasedRootLogged = true;
+  if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
+    if (!differentRootLogged) {
+      differentRootLogged = true;
       logMainProcessWarn(
-        'Annotation writes refused: data root reached through an alias',
+        'Annotation writes refused: daemon serves a different data root',
       );
     }
     throw daemonOwnedRefusal();

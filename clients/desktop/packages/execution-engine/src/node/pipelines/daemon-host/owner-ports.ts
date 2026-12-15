@@ -1227,6 +1227,50 @@ export function createDaemonPipelinePlanPorts(
   };
 }
 
+/**
+ * CAN-10162 R5: a daemon run's step port, asking the desktop owner whether
+ * one step of a run Bots started may run now. Each step asks under its own
+ * identity; an answer the owner doesn't give rejects, which refuses the step.
+ */
+export function createDaemonBotModeStepPort(
+  client: PipelineOwnerClient,
+  run: {
+    readonly executionId: string;
+    readonly owner: WorkerPipelineHostRequest['owner'];
+  },
+): NonNullable<ExecutionRuntime['pipelineBotModeSteps']> {
+  return {
+    admit: async (request, signal) => {
+      const { allowed, message } = expectKind(
+        await client.request(
+          {
+            action: 'owner.pipeline.botModeStep',
+            step: request.step,
+            origins:
+              request.origins === 'floor' ? 'floor' : [...request.origins],
+          },
+          {
+            executionId: run.executionId,
+            // A nested workflow's step asks under its parent run.
+            childExecutionId: null,
+            jobId: request.jobId,
+            stepId: request.stepId,
+            attempt: 0,
+            iteration: 0,
+            owner: run.owner,
+            deadlineMs: PIPELINE_OWNER_DEADLINE_MS.short,
+          },
+          signal,
+        ),
+        'pipeline.botModeStep',
+      );
+      return allowed
+        ? { allowed: true }
+        : { allowed: false, message: message ?? UNANSWERED };
+    },
+  };
+}
+
 const GIT_COMMIT_PUSH = 'builtin/git-commit-push';
 
 /** One failed repository of a `git-commit-push` step, as its outputs report it. */

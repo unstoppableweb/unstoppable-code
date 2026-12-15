@@ -74,6 +74,10 @@ import {
   type WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
+import {
+  isWorktreeSnapshotRefusalError,
+  rememberRefusalGitExecutable,
+} from './worktree-snapshot-refusal';
 import { mapWithConcurrency } from './concurrency';
 import {
   assertGitObject,
@@ -1593,10 +1597,10 @@ export async function captureArchivedContainerGitState(args: {
     status: 'capturing',
     repositories: [],
   };
+  let gitExecutable: string | undefined;
   try {
-    const git = archiveGitEnvironment(
-      await getResolvedGitExecutableForSpawn(process.env),
-    );
+    gitExecutable = await getResolvedGitExecutableForSpawn(process.env);
+    const git = archiveGitEnvironment(gitExecutable);
     const captured = await archiveIoExecutor({
       version: 1,
       type: 'capture-git',
@@ -1678,6 +1682,8 @@ export async function captureArchivedContainerGitState(args: {
     } catch {
       // Keep unreadable recovery evidence intact for explicit repair.
     }
+    if (gitExecutable !== undefined && isWorktreeSnapshotRefusalError(error))
+      rememberRefusalGitExecutable(error, gitExecutable);
     throw error;
   }
 }

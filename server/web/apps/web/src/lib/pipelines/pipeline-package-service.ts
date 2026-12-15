@@ -294,22 +294,6 @@ async function assertNoMemberSecret(
   if (finding !== null) throw new PipelinePackageMemberSecretError(finding);
 }
 
-/**
- * The same check for a package already linked by id, such as one a
- * shared-container revision carries from its parent (CAN-7599).
- */
-export async function assertPackageHoldsNoMemberSecret(
-  tx: Prisma.TransactionClient,
-  packageId: number,
-  uploadId: string | undefined,
-): Promise<void> {
-  const packageRow = await tx.pipelinePackage.findUniqueOrThrow({
-    where: { id: packageId },
-    select: { manifest: true, digest: true },
-  });
-  await assertNoMemberSecret(tx, packageRow, uploadId);
-}
-
 type CommittedPackageRow = Pick<
   Awaited<ReturnType<typeof resolveCommittedPackageUpload>>,
   'manifest' | 'digest'
@@ -975,7 +959,7 @@ export async function commitPipelinePackageUpload(
 }
 
 /** Resolve an upload token once, while staging or attaching its durable package pin. */
-export async function resolveCommittedPackageUpload(
+async function resolveCommittedPackageUpload(
   tx: Prisma.TransactionClient,
   input: {
     ownerUserId: number;
@@ -1201,7 +1185,7 @@ export async function getAutomationPackageForUser(
   automationExternalId: string,
 ): Promise<PipelinePackageDownload> {
   if (!isUuid(automationExternalId))
-    throw new PipelinePackageServiceError(404, 'Automation package not found');
+    throw new PipelinePackageServiceError(404, 'Workflow package not found');
   const automation = await prisma.automation.findUnique({
     where: { externalId: automationExternalId },
     include: {
@@ -1214,7 +1198,7 @@ export async function getAutomationPackageForUser(
     !canReadSharedResource(user, automation) ||
     !automation.packageLink
   ) {
-    throw new PipelinePackageServiceError(404, 'Automation package not found');
+    throw new PipelinePackageServiceError(404, 'Workflow package not found');
   }
   return {
     digest: automation.packageLink.package.digest,
@@ -1632,7 +1616,7 @@ export async function getCuratedAutomationPackage(
   if (!isCuratedCatalogKey(key)) {
     throw new PipelinePackageServiceError(
       404,
-      'Curated automation package not found',
+      'Curated workflow package not found',
     );
   }
   const curated = await prisma.curatedAutomation.findFirst({
@@ -1643,13 +1627,13 @@ export async function getCuratedAutomationPackage(
   if (!packageRow) {
     throw new PipelinePackageServiceError(
       404,
-      'Curated automation package not found',
+      'Curated workflow package not found',
     );
   }
   if (!expectedDigest || expectedDigest !== packageRow.digest) {
     throw new PipelinePackageServiceError(
       409,
-      'Curated automation package digest does not match the requested pin',
+      'Curated workflow package digest does not match the requested pin',
       'automation_share_changed',
     );
   }
@@ -1668,7 +1652,7 @@ export async function getCuratedAutomationPackageBlob(
   return readPackageBlob(
     await getCuratedAutomationPackage(brand, key, expectedDigest),
     sha256,
-    'Curated automation package blob not found',
+    'Curated workflow package blob not found',
   );
 }
 
@@ -1847,7 +1831,7 @@ export async function getPublicAutomationPackage(
   expectedDigest: string | null,
 ): Promise<PipelinePackageDownload> {
   if (!isUuid(publicShareExternalId))
-    throw new PipelinePackageServiceError(404, 'Automation package not found');
+    throw new PipelinePackageServiceError(404, 'Workflow package not found');
   const publicShare = await prisma.automationPublicShare.findFirst({
     where: {
       externalId: publicShareExternalId,
@@ -1857,11 +1841,11 @@ export async function getPublicAutomationPackage(
   });
   const packageRow = publicShare?.packageLink?.package;
   if (!packageRow)
-    throw new PipelinePackageServiceError(404, 'Automation package not found');
+    throw new PipelinePackageServiceError(404, 'Workflow package not found');
   if (!expectedDigest || expectedDigest !== packageRow.digest)
     throw new PipelinePackageServiceError(
       409,
-      'This shared automation changed. Refresh the share page to review the updated contents.',
+      'This shared workflow changed. Refresh the share page to review the updated contents.',
       'automation_share_changed',
     );
   return {
@@ -1905,7 +1889,7 @@ export async function getAutomationPackageBlobForUser(
   if (!collectPipelinePackageBlobRequirements(download.manifest).has(sha256))
     throw new PipelinePackageServiceError(
       404,
-      'Automation package blob not found',
+      'Workflow package blob not found',
     );
   const blob = await prisma.capabilityBlob.findUnique({
     where: { sha256 },
@@ -1914,7 +1898,7 @@ export async function getAutomationPackageBlobForUser(
   if (!blob)
     throw new PipelinePackageServiceError(
       404,
-      'Automation package blob not found',
+      'Workflow package blob not found',
     );
   return blob.content;
 }
@@ -1957,7 +1941,7 @@ export async function getPublicAutomationPackageBlob(
   if (!collectPipelinePackageBlobRequirements(download.manifest).has(sha256))
     throw new PipelinePackageServiceError(
       404,
-      'Automation package blob not found',
+      'Workflow package blob not found',
     );
   const blob = await prisma.capabilityBlob.findUnique({
     where: { sha256 },
@@ -1966,7 +1950,7 @@ export async function getPublicAutomationPackageBlob(
   if (!blob)
     throw new PipelinePackageServiceError(
       404,
-      'Automation package blob not found',
+      'Workflow package blob not found',
     );
   return blob.content;
 }

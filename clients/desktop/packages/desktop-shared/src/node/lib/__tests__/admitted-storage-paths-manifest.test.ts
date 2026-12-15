@@ -575,6 +575,103 @@ describe('Collection store paths (CAN-9911)', () => {
   });
 });
 
+describe('Labs store paths (CAN-9905 follow-up A)', () => {
+  const LABS_STORE = 'packages/core-runtime/src/node/labs/store.ts';
+  const FILES = [
+    ['labs-experiments/choices.json', 'labs_experiment_choices'],
+    ['labs-experiments/pending-sync.json', 'labs_experiment_pending_sync'],
+    [
+      'feature-flags/labs-experiments-cache.json',
+      'labs_experiment_availability_cache',
+    ],
+  ] as const;
+  let base = '';
+  let data = '';
+  const saved = {
+    data: process.env.CANOPY_DATA_DIR,
+    secure: process.env.CANOPY_SECURE_DATA_DIR,
+  };
+  beforeAll(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'labs-admission-')));
+    data = join(base, 'data');
+    for (const dir of ['labs-experiments', 'feature-flags'])
+      mkdirSync(join(data, dir), { recursive: true });
+    process.env.CANOPY_DATA_DIR = data;
+    process.env.CANOPY_SECURE_DATA_DIR = join(base, 'secure');
+    registerCanopyDataRootResolver(() => data);
+    registerCanopySecureRootResolver(() => join(base, 'secure'));
+  });
+  afterAll(() => {
+    if (saved.data === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = saved.data;
+    if (saved.secure === undefined) delete process.env.CANOPY_SECURE_DATA_DIR;
+    else process.env.CANOPY_SECURE_DATA_DIR = saved.secure;
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('classifies the three files case-insensitively, and nothing beside them', () => {
+    for (const [tail, row] of FILES) {
+      const upper = tail
+        .split('/')
+        .map((part) => part[0]?.toUpperCase() + part.slice(1))
+        .join('/');
+      for (const spelling of [tail, upper]) {
+        const target = join(ROOT, spelling);
+        expect(isAdmittedStorageCandidate(target)).toBe(true);
+        expect(admittedStorageRowForPath(target, ROOT)).toBe(row);
+        expect(admittedStorageRowForPath(target, null)).toBe(row);
+      }
+    }
+    for (const tail of [
+      'choices.json',
+      'other/choices.json',
+      'labs-experiments/unowned/choices.json',
+      'labs-experiments/choices.json.tmp',
+      'labs-experiments/labs-experiments-cache.json',
+      'feature-flags/choices.json',
+      'feature-flags/pending-sync.json',
+      'pending-sync.json',
+    ])
+      expect(admittedStorageRowForPath(join(ROOT, tail), ROOT)).toBeUndefined();
+  });
+
+  it('refuses shared-writer writes without the core-runtime store claim, and admits that claim', async () => {
+    for (const [tail, namespace] of FILES) {
+      const file = join(data, tail);
+      expect(() => writeFileAtomicallySync(file, '{}')).toThrow(
+        new RegExp(`${namespace}.*unadmitted_writer`),
+      );
+      await expect(writeFileAtomically(file, '{}')).rejects.toThrow(
+        new RegExp(`${namespace}.*unadmitted_writer`),
+      );
+      // The old core-daemon service module and Electron main are not admitted.
+      await expect(
+        writeFileAtomically(file, '{}', {
+          admittedWriter: {
+            namespace,
+            writer: 'daemon',
+            module: 'apps/core-daemon/src/labs-experiments-service.ts',
+          },
+        }),
+      ).rejects.toThrow(/unadmitted_writer/);
+      await expect(
+        writeFileAtomically(file, '{}', {
+          admittedWriter: {
+            namespace,
+            writer: 'electron_main',
+            module: LABS_STORE,
+          },
+        }),
+      ).rejects.toThrow(/daemon_owned/);
+      expect(existsSync(file)).toBe(false);
+      await writeFileAtomically(file, '{"version":1}', {
+        admittedWriter: { namespace, writer: 'daemon', module: LABS_STORE },
+      });
+      expect(readFileSync(file, 'utf8')).toBe('{"version":1}');
+    }
+  });
+});
+
 /*
  * CAN-6995 S7a: clients route chat commands to the daemon only when the daemon
  * composes the chat host, from the same compiled rows. A client that routed

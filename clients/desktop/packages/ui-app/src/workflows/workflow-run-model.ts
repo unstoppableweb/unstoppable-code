@@ -147,7 +147,7 @@ export const WORKFLOW_RUN_STARTER_LABELS: Readonly<
   'run-now': 'Run now',
   // A pipeline run an automation started, when its summary doesn't say
   // whether a schedule or Run now did (the automation run's own row does).
-  automation: 'Automation',
+  automation: 'Scheduled workflow',
   manual: 'Manual',
   'plan-approved': 'Plan approved',
   'task-ready': 'Task ready',

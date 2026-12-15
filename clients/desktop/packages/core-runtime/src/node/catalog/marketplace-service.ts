@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  CORE_CATALOG_PLUGIN_WRITE_CODES,
   WORKER_CATALOG_CACHE_CODES,
   CatalogPluginMarketplaceAddResultSchema,
   CatalogPluginMarketplaceRemoveResultSchema,
@@ -455,6 +456,17 @@ function safeRow(row: MarketplaceRecord): MarketplaceRecord {
   };
 }
 
+/**
+ * A host's pre-write hand-back of this one request (CAN-9911 S1): it reaches
+ * the caller as itself, with no error frame, since main reruns the request.
+ */
+function isHandBack(error: unknown): boolean {
+  return (
+    error instanceof CanopyOperationError &&
+    error.payload.code === CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined
+  );
+}
+
 function isStale(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
@@ -768,6 +780,7 @@ export function createMarketplaceService(
     try {
       return await mutate(() => addUnlocked(repo, context));
     } catch (error) {
+      if (isHandBack(error)) throw error;
       report(context, {
         operation: 'add',
         status: 'error',
@@ -784,6 +797,7 @@ export function createMarketplaceService(
     try {
       return (await addOutcome(repo, context)).result;
     } catch (error) {
+      if (isHandBack(error)) throw error;
       return { success: false, error: errorMessage(error) };
     }
   };
@@ -1064,6 +1078,7 @@ export function createMarketplaceService(
         return result;
       } catch (cause) {
         if (!ids) error = errorMessage(cause);
+        if (isHandBack(cause)) context = undefined;
         throw cause;
       } finally {
         runningOperation = null;
@@ -1107,6 +1122,7 @@ export function createMarketplaceService(
             : (result.error ?? 'The marketplace refresh failed.'),
       );
     } catch (error) {
+      if (isHandBack(error)) throw error;
       return { success: false, error: errorMessage(error) };
     }
   };

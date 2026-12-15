@@ -1,6 +1,5 @@
 import {
   CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
-  CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
   CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
   type CanopyErrorKind,
   type CoreModelHarness,
@@ -243,19 +242,12 @@ export function createCoreModelHarnessAssignmentsModule(options: {
     name: 'core.model.harnessAssignments',
     plane: 'core',
     definitions: {
-      queries: CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
+      queries: {},
       instructions: CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
       streams: CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
     },
     handlers: {
-      queries: {
-        'core.model.harnessAssignments.get': () =>
-          serialized(async (): Promise<CoreModelHarnessAssignmentsState> => {
-            const published = facts;
-            if (!published) return { state: 'catalogPending' };
-            return project(published, await readOverrides(published.catalog));
-          }),
-      },
+      queries: {},
       instructions: {
         'core.model.harnessAssignments.set': ({ modelId, harness }) =>
           change({ modelId, harness, reset: false }),

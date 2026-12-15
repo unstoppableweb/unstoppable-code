@@ -15,6 +15,6 @@ export const STATIC_MODEL_REFERENCE_ALIASES: Readonly<Record<string, string>> =
     $luna: 'gpt-6-luna',
     $opus: 'opus[1m]',
     $fable: 'claude-fable-5-1',
-    $astra: 'gpt-6.2-astra',
+    $astra: 'gpt-6.3-astra',
     $terra: 'gpt-6.1-terra',
   };

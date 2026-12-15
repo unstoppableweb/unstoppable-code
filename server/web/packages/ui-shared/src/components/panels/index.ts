@@ -23,11 +23,14 @@ export { PanelCollapsedBar } from './PanelCollapsedBar';
 export type { PanelCollapsedBarProps } from './PanelCollapsedBar';
 export {
   PANEL_TAB_BUSY_ATTRIBUTE,
+  PanelChatTabAttentionGlyph,
   PanelChatTabBackgroundGlyph,
   PanelChatTabQuestionMarker,
   PanelFillChatTabGlyph,
   PanelTabBar,
+  PanelTabNumber,
   PanelTabStyleProvider,
+  usePanelTabPosition,
   usePanelTabStyle,
 } from './PanelTabBar';
 export type {

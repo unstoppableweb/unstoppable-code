@@ -149,6 +149,7 @@ export function MultiRepoProjectSetupFields({
                       </span>
                       {option.description && (
                         <Tooltip
+                          whenClipped
                           label={option.description}
                           clamp
                           allowShrink

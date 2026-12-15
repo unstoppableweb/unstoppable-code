@@ -143,7 +143,9 @@ export const WorkerCatalogCacheHostPathSchema = z.strictObject({
      * caller does, so a path or source compared verbatim survives: the
      * authority of a `file:` source (`localhost` or none) and the literal
      * tail. The host restores it only when the tail names the same
-     * confined `path`.
+     * confined `path`. `located`: the tail follows where the root really is
+     * (the caller met the value through a symlinked root), and the host
+     * restores it after its own root's real location.
      */
     spelling: z
       .strictObject({
@@ -157,6 +159,7 @@ export const WorkerCatalogCacheHostPathSchema = z.strictObject({
               !tail.includes('\0'),
             'Expected the literal text after the root',
           ),
+        located: z.literal(true).optional(),
       })
       .optional(),
   }),

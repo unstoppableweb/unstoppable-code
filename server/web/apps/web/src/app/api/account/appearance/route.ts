@@ -1,4 +1,4 @@
-import { accountAppearanceSchema } from '@canopy/protocol/chat-detail';
+import { accountAppearanceForAccountSchema } from '@canopy/protocol/chat-detail';
 import { accountRoute } from '@/lib/observability/api-route';
 import {
   getCurrentSessionUser,
@@ -8,11 +8,16 @@ import {
   getAccountAppearance,
   updateAccountChatDetail,
 } from '@/lib/account/appearance-service';
+import {
+  loadedAccount,
+  refuseOtherAccount,
+} from '@/lib/account/account-precondition';
 
 export const dynamic = 'force-dynamic';
 
 // Account → Appearance: the account's chat detail level, which web chats read
-// when they load.
+// when they load. The read names the account it is for, and a save for any
+// other account is refused before it writes (CAN-9860).
 
 export const GET = accountRoute(
   'appearance',
@@ -21,7 +26,10 @@ export const GET = accountRoute(
     if (!authResult.ok) {
       return authResult.response;
     }
-    return Response.json(await getAccountAppearance(authResult.user));
+    return Response.json({
+      ...(await getAccountAppearance(authResult.user)),
+      account: loadedAccount(authResult.user),
+    });
   },
 );
 
@@ -39,10 +47,15 @@ export const PUT = accountRoute(
     } catch {
       return jsonError(400, 'Request body must be valid JSON');
     }
-    const input = accountAppearanceSchema.safeParse(body);
+    const input = accountAppearanceForAccountSchema.safeParse(body);
     if (!input.success) {
-      return jsonError(400, 'Send chatDetail as detailed, recent or compact');
+      return jsonError(
+        400,
+        'Send chatDetail as detailed, recent or compact, with account',
+      );
     }
+    const refused = refuseOtherAccount(authResult.user, input.data.account);
+    if (refused !== null) return refused;
 
     return Response.json(
       await updateAccountChatDetail(authResult.user, input.data.chatDetail),

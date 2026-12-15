@@ -36,14 +36,14 @@ export const TURN_FILE_ROW_CLASS_NAME =
 export const BUBBLE_BADGE_CHROME =
   'flex items-center justify-center rounded-full bg-quaternary fg-secondary shadow-sm ring-[length:var(--border-hairline)] ring-line-secondary';
 
-const SELECTED_ROW_CLASS = 'bg-fg-primary/[0.04] font-semibold';
+const SELECTED_ROW_CLASS = 'bg-fg-primary/[0.04]';
 const UNSELECTED_ROW_CLASS = 'hover:bg-fg-primary/[0.04]';
 const CAPSULE_TOUCH_FLOOR_CLASS =
   'pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:justify-center';
 const TRANSCRIPT_LINK_CLASS =
-  'fg-accent underline decoration-accent/30 decoration-1 underline-offset-4 transition-[text-decoration-color] hover:decoration-current focus-visible:decoration-current';
+  'fg-accent underline decoration-accent/30 decoration-1 underline-offset-4 hover:decoration-current focus-visible:decoration-current';
 const INLINE_CHIP_CLASS =
-  'inline-block max-w-full rounded-sm canopy-inline-chip-geometry no-underline focus-ring cursor-pointer bg-accent-subtle fg-accent-strong transition-colors hover:bg-accent-subtle/80';
+  'inline-block max-w-full rounded-sm canopy-inline-chip-geometry no-underline focus-ring bg-accent-subtle fg-accent-strong transition-colors hover:bg-accent-subtle/80';
 const OPTION_CARD_SELECTED_CLASS_NAME =
   'bg-accent-subtle ring-1 ring-line-accent';
 const OPTION_CARD_RESTING_CLASS_NAME =
@@ -52,17 +52,18 @@ const APP_STATUS_PILL_CLASSNAME = `focus-ring group inline-flex h-7 shrink-0 ite
 
 const AUTOMATION_STATUS_APPEARANCE = {
   working: 'border-fg-info/40 bg-info-subtle fg-primary',
-  attention: 'border-line-attention/40 bg-warning-subtle fg-warning',
-  danger: 'border-line-destructive/40 bg-destructive-subtle fg-destructive',
+  attention: 'border-line-attention/40 bg-warning-subtle fg-warning-strong',
+  danger:
+    'border-line-destructive/40 bg-destructive-subtle fg-destructive-strong',
   success: 'border-line-positive/40 bg-success-subtle fg-primary',
   filter: 'bg-fg-primary/[0.04] fg-secondary',
 } as const;
 
 const WORKFLOW_TRIGGER_APPEARANCE = {
   dispatch: 'bg-accent-subtle fg-accent-strong',
-  plan_ready: 'bg-warning-subtle fg-warning',
+  plan_ready: 'bg-warning-subtle fg-warning-strong',
   task_ready: 'bg-info-subtle fg-info',
-  workflow: 'bg-success-subtle fg-success',
+  workflow: 'bg-success-subtle fg-success-strong',
 } as const;
 
 const SIDEBAR_BANNER_APPEARANCE = {
@@ -97,10 +98,11 @@ const CALENDAR_EVENT_LAYOUT = {
 } as const;
 
 const CALENDAR_EVENT_APPEARANCE = {
-  success: 'border-fg-success-strong/50 bg-success-subtle fg-success-strong',
-  failure: 'border-line-destructive bg-destructive-subtle fg-destructive',
+  success: 'border-line-positive/50 bg-success-subtle fg-success-strong',
+  failure:
+    'border-line-destructive bg-destructive-subtle fg-destructive-strong',
   running: 'border-fg-info/50 bg-info-subtle fg-info',
-  missed: 'bg-warning-subtle fg-warning',
+  missed: 'bg-warning-subtle fg-warning-strong',
   neutral: 'bg-fg-primary/[0.06] fg-secondary',
   scheduled: 'border-fg-info/40 bg-info-subtle fg-info',
   paused: 'border-fg-info/40 bg-info-subtle fg-info border-dashed opacity-50',
@@ -119,7 +121,7 @@ export const DESKTOP_CONTROL_RECIPES = {
   }) =>
     `focus-ring focus-ring-inset flex ${fullPath ? 'w-full min-w-0' : 'w-max min-w-full'} items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-11 text-xs transition-colors ${
       selected
-        ? 'bg-accent/[0.08] fg-primary'
+        ? 'bg-accent-subtle fg-primary'
         : 'fg-primary/80 hover:bg-fg-primary/[0.06]'
     }`,
   'plan-card': 'pointer-events-none focus-ring absolute inset-0 rounded-lg',
@@ -158,13 +160,13 @@ export const DESKTOP_CONTROL_RECIPES = {
     selected: boolean;
     interactive: boolean;
   }) =>
-    `${CALENDAR_EVENT_LAYOUT[layout]} ${CALENDAR_EVENT_APPEARANCE[tone]} ${selected ? 'ring-2 ring-line-selected ring-offset-1 ring-offset-base' : ''} ${interactive ? (tone === 'paused' ? 'cursor-pointer hover:opacity-40' : 'cursor-pointer hover:opacity-90') : 'cursor-default'}`,
+    `${CALENDAR_EVENT_LAYOUT[layout]} ${CALENDAR_EVENT_APPEARANCE[tone]} ${selected ? 'ring-2 ring-line-selected ring-offset-1 ring-offset-base' : ''} ${interactive ? (tone === 'paused' ? 'hover:opacity-40' : 'hover:opacity-90') : ''}`,
   'archive-chats-trigger': (unread: boolean) =>
     `electron-no-drag focus-ring relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors enabled:hover:bg-subtle enabled:hover:fg-primary ${
       unread ? 'fg-warning' : 'fg-secondary'
     }`,
   'attachment-remove': `${BUBBLE_BADGE_CHROME} absolute -right-1.5 -top-1.5 z-10 h-5 w-5 opacity-0 transition-opacity hover:fg-primary focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100`,
-  'transcript-file-link': `focus-ring cursor-pointer ${TRANSCRIPT_LINK_CLASS}`,
+  'transcript-file-link': `focus-ring ${TRANSCRIPT_LINK_CLASS}`,
   'directory-compact-picker': (disabled: boolean) =>
     disabled
       ? 'flex items-center gap-1 rounded-md px-1.5 py-0.5 text-2xs fg-secondary/70 cursor-not-allowed'
@@ -195,8 +197,6 @@ export const DESKTOP_CONTROL_RECIPES = {
   'turn-file-row': `focus-ring text-left ${TURN_FILE_ROW_CLASS_NAME}`,
   'reverted-turn-toggle':
     'focus-ring flex w-full items-center gap-2 rounded-md border bg-fg-primary/[0.02] px-3 py-1.5 text-left text-xs fg-secondary transition-colors hover:bg-fg-primary/[0.04]',
-  'workflow-chat-toggle':
-    'focus-ring flex w-full items-center gap-2 px-3 py-2 text-left',
   'gallery-image-zoom': 'focus-ring absolute inset-0 cursor-zoom-in',
   'gallery-image-thumbnail': (selected: boolean) =>
     `focus-ring h-11 w-16 shrink-0 overflow-hidden rounded-md bg-tertiary ring-[length:var(--border-hairline)] transition-colors ${

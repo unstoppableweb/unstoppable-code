@@ -368,6 +368,22 @@ describe("a person's Linear key for cloud runs", () => {
     expect(credentials.rows.size).toBe(0);
   });
 
+  // CAN-10232: create-if-absent is the daemon's PAT seed; this store only replaces.
+  it('refuses a create-if-absent set without storing anything', async () => {
+    await expect(
+      set({
+        session,
+        params: {
+          credentialKind: 'linear.apiToken',
+          secret: LINEAR_KEY,
+          ifAbsent: true,
+          _meta: { idempotencyKey: 'linear-if-absent' },
+        },
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    expect(credentials.rows.size).toBe(0);
+  });
+
   // `configured` means the slot holds the value as entered, not a valid key.
   it('accepts a whitespace-only key and stores it as entered, untrimmed', async () => {
     await expect(

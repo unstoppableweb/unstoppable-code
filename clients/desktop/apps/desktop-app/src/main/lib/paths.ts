@@ -724,7 +724,10 @@ export function getSharedRunCommentsFilePath(): string {
   return join(getDataDir(), 'shared-run-comments.json');
 }
 
-/** Small main-owned sidecar for durable background-refresh freshness. */
+/**
+ * The PR watcher's refresh ledger. core-daemon is its only reader and writer
+ * (CAN-9912); main names the path only for the storage-ownership row.
+ */
 export function getGitHubRefreshLedgerFilePath(): string {
   return join(getDataDir(), 'github-refresh-ledger.json');
 }

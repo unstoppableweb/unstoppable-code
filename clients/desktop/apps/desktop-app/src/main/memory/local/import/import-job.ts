@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { getClaudeCodeProjectsDir } from '@canopy/execution-engine/node/claude/claude-project-paths';
 import { resolveCodexHomeWithoutSpawn } from '@canopy/core-runtime/node/agent/providers/codex';
-import { scopeHasPendingStagedImports } from '@canopy/memory-store/import/ledger';
 import {
   listLocalMemoryImportSources,
   type LocalMemoryImportSourceTarget,
@@ -19,24 +18,13 @@ import { coworkWorkspaceRootDirFor } from '../../../lib/paths';
 import { readAllSidebarItems } from '../../../lib/sidebar-items';
 import { readWorkspaceConfig } from '../../../lib/workspace-persistence';
 import { broadcastLocalMemoryChanged } from '../change-events';
-import { requestLocalMemoryConsolidation } from '../consolidation-scheduler';
-import { replicaAwareLocalMemoryScopeDir } from '../scope-resolver';
 
 /*
- * INTERIM (CAN-9905, Ruling 19:50 Dec 12): this module is kept only as a thin
- * daemon client because ipc/preferences.ts, which imports
- * enqueueManualLocalMemoryImportBatch from this path, is Val's and is not
- * edited here. Delete it once that caller (and startup-background-tasks.ts,
- * lib/workspace-readiness.ts, ipc/standalone-chat.ts) call the daemon route
- * directly.
- *
  * core-daemon is the one writer of external memory imports; this
- * module only asks it. The startup run, a project opening and Settings'
- * import go to the daemon's trusted trigger (`core.memory.import.automatic`)
- * and confirmed imports to `core.memory.import.external`; nothing is read
- * for an import or staged here, and there is no fallback. Main still tells
- * its windows the memory changed and re-arms consolidation, which it
- * schedules. The list of files a manual import reads is answered here only
+ * module only asks it. Startup and project opens use the trusted trigger
+ * (`core.memory.import.automatic`). Confirmed imports use
+ * `core.memory.import.external`. Main tells its windows the memory changed.
+ * The list of files a manual import reads is answered here only
  * where the daemon cannot prove the same list (see
  * lib/daemon-memory-maintenance-read-route.ts).
  */
@@ -53,14 +41,9 @@ async function runOnDaemon(
   const { importMemoryAutomaticInDaemon } =
     await import('../../../lib/daemon-memory-maintenance-read-route');
   const result = await importMemoryAutomaticInDaemon(params);
+  // core-daemon re-arms consolidation itself (CAN-9910 O6).
   for (const target of result.changed)
     broadcastLocalMemoryChanged(scopeOf(target));
-  if (!result.disabled)
-    await Promise.all(
-      result.rearm.map((target) =>
-        requestLocalMemoryConsolidation(scopeOf(target)),
-      ),
-    );
   return {
     disabled: result.disabled,
     staged: result.staged,
@@ -90,29 +73,17 @@ export function enqueueWorkspaceLocalMemoryImportBatch(
   });
 }
 
-/** Settings' import: what a manual import of the scope reads, now. */
-export function enqueueManualLocalMemoryImportBatch(
-  workspaceId?: string,
-): Promise<LocalMemoryImportResult> {
-  return runOnDaemon({
-    trigger: 'settings',
-    ...(workspaceId === undefined ? {} : { workspaceId }),
-    _meta: key('settings'),
-  });
-}
-
 /**
- * After a confirmed import: the memory it staged into changed, and the
- * consolidation of each memory it involved is re-armed when that memory
- * holds staged imports no consolidation has taken, as the import job always
- * re-armed it. The confirmed result names no scope, so both the user memory
- * and the project's are announced when anything was staged.
+ * After a confirmed import: the memory it staged into changed. The confirmed
+ * result names no scope, so both the user memory and the project's are
+ * announced when anything was staged. core-daemon re-arms consolidation
+ * itself (CAN-9910 O6).
  */
-export async function settleConfirmedImport(
+export function settleConfirmedImport(
   workspaceId: string | undefined,
   result: LocalMemoryImportResult,
 ): Promise<void> {
-  if (result.disabled) return;
+  if (result.disabled) return Promise.resolve();
   const scopes: Array<
     Extract<LocalMemoryScopeRequest, { scope: 'user' | 'workspace' }>
   > = [
@@ -123,18 +94,7 @@ export async function settleConfirmedImport(
   ];
   if (result.staged > 0)
     for (const scope of scopes) broadcastLocalMemoryChanged(scope);
-  await Promise.all(
-    scopes.map(async (scope) => {
-      if (
-        result.staged > 0 ||
-        result.deferred > 0 ||
-        (await scopeHasPendingStagedImports(
-          replicaAwareLocalMemoryScopeDir(scope),
-        ))
-      )
-        await requestLocalMemoryConsolidation(scope);
-    }),
-  );
+  return Promise.resolve();
 }
 
 function repositoryFolders(

@@ -100,6 +100,7 @@ import {
 } from '@canopy/execution-engine/node/pipelines/codex-pipeline-prompt';
 import { desktopCodexPipelinePromptPorts } from './codex-pipeline-prompt-ports';
 import { readGitHubPatForExecution } from '../lib/github-pat-env';
+import { createDesktopBotModeStepPort } from './bot-mode-step-port';
 
 /**
  * Fixed and value-free; the read failure itself was already reported. Names
@@ -397,6 +398,8 @@ export function createElectronExecutionRuntime(
     // Host steps reach core as worker-to-core requests.
     pipelineHostActions: createWorkerPipelineHostActions(desktopHost),
     pipelineOwnership: createDesktopPipelineOwnershipPort(),
+    // Each step of a run Bots started asks the Bot mode gate (CAN-10162 R5).
+    pipelineBotModeSteps: createDesktopBotModeStepPort(),
     codexPromptRunner: {
       runCodexPrompt: (request) =>
         runCodexPipelinePromptWith(request, desktopCodexPipelinePromptPorts),

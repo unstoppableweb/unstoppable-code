@@ -279,6 +279,7 @@ import {
   upsertPipelinePackageInstall,
   upsertCapabilityPackageInstall,
 } from './pipeline-package-install-store';
+import { writeInstalledDefinition } from './installed-definition-writes';
 import type { PipelinePackageDismissalScope } from '@canopy/protocol/canopy-core';
 import {
   getPipelinePackageReadinessInDaemon,
@@ -1388,7 +1389,7 @@ export async function analyzePackageRequest(
                 code: 'ASSETS_REQUIRE_AUTOMATION_SHARE' as const,
                 subject: pipeline.name,
                 message:
-                  'This pipeline declares assets, which only travel with an automation. Share the automation that runs this pipeline instead.',
+                  'This pipeline declares assets, which only travel with a schedule. Share the schedule that runs this pipeline instead.',
                 occurrences: [],
               },
             ]
@@ -2916,7 +2917,7 @@ function assertAutomationPackageHasValidBindings(
 ): void {
   if (!automationPackageHasValidBindings(manifest)) {
     throw new Error(
-      'The automation capability package contains an unbound resource.',
+      'The workflow capability package contains an unbound resource.',
     );
   }
 }
@@ -2941,7 +2942,7 @@ async function verifiedInstalledAutomationPackage(request: {
   ) {
     throw new ShareOperationError(
       'unavailable',
-      'The installed automation capability package is missing or invalid. Reinstall the automation.',
+      'The installed workflow capability package is missing or invalid. Reinstall the workflow.',
     );
   }
   if (
@@ -2951,7 +2952,7 @@ async function verifiedInstalledAutomationPackage(request: {
   ) {
     throw new ShareOperationError(
       'unavailable',
-      'The automation changed since this capability package was installed. Reinstall the automation or share without local skills and plugins.',
+      'The workflow changed since this capability package was installed. Reinstall the workflow or share without local skills and plugins.',
     );
   }
   const packagePath = packagePathForDigest(install.packageDigest);
@@ -2965,7 +2966,7 @@ async function verifiedInstalledAutomationPackage(request: {
   ) {
     throw new ShareOperationError(
       'unavailable',
-      'The installed automation capability package is missing or invalid. Reinstall the automation.',
+      'The installed workflow capability package is missing or invalid. Reinstall the workflow.',
     );
   }
   // Packaged pipelines and files install only through the `packaged` refs of
@@ -3036,7 +3037,7 @@ export async function createReboundAutomationCapabilityPackage(
   if (stored !== request.reboundWorkflow) {
     throw new ShareOperationError(
       'unavailable',
-      'The automation’s workflow changed while it was being shared. Try again.',
+      'The schedule’s workflow changed while it was being shared. Try again.',
     );
   }
   const rebound = await rebindChatAutomationPackage(
@@ -3046,7 +3047,7 @@ export async function createReboundAutomationCapabilityPackage(
   if (!rebound.ok) {
     throw new ShareOperationError(
       'unavailable',
-      'This automation’s installed skills can’t be shared with its workflow. Reinstall the automation or share without local skills and plugins.',
+      'This schedule’s installed skills can’t be shared with its workflow. Reinstall the schedule or share without local skills and plugins.',
     );
   }
   assertAutomationPackageHasValidBindings(rebound.manifest);
@@ -3289,7 +3290,7 @@ export async function createPackagedAutomationCapabilityPackage(
   if ('reboundWorkflow' in request)
     throw new ShareOperationError(
       'unavailable',
-      'A rebuilt package needs the automation’s workflow.',
+      'A rebuilt package needs the schedule’s workflow.',
     );
   const committed =
     'analysisId' in request
@@ -3513,7 +3514,7 @@ export async function downloadAutomationCapabilityPackage(
         : await getAutomationPackage(input.remoteId, input.packageRef.digest);
   if (download.digest !== input.packageRef.digest) {
     throw new Error(
-      'The automation capability package changed. Refresh and review it before installing.',
+      'The workflow capability package changed. Refresh and review it before installing.',
     );
   }
   assertAutomationPackageHasValidBindings(download.manifest);
@@ -3637,12 +3638,12 @@ export async function resolveInstalledAutomationPackageOverlay(
   );
   if (!install || install.distributionMode === 'definition_only') {
     throw new Error(
-      'The installed automation capability package is missing or invalid. Reinstall the automation.',
+      'The installed workflow capability package is missing or invalid. Reinstall the workflow.',
     );
   }
   if (install.packageDigest !== requiredPackage.digest) {
     throw new Error(
-      'The installed automation capability package is missing or invalid. Reinstall the automation.',
+      'The installed workflow capability package is missing or invalid. Reinstall the workflow.',
     );
   }
   const packagePath = packagePathForDigest(install.packageDigest);
@@ -3655,7 +3656,7 @@ export async function resolveInstalledAutomationPackageOverlay(
     manifest.pipelineContentHash !== install.pipelineContentHash
   ) {
     throw new Error(
-      'The installed automation capability package is missing or invalid. Reinstall the automation.',
+      'The installed workflow capability package is missing or invalid. Reinstall the workflow.',
     );
   }
   // Packaged pipelines and their assets are bound to the action for display
@@ -3699,7 +3700,7 @@ export async function resolveInstalledAutomationPackageOverlay(
     )
   ) {
     throw new Error(
-      'The automation capability package is missing its automation action binding.',
+      'The workflow capability package is missing its workflow action binding.',
     );
   }
   return actionResources.length > 0
@@ -3729,19 +3730,19 @@ export async function resolveInstalledAutomationPipelinePackage(
     install.packageDigest !== requiredPackage.digest
   ) {
     throw new Error(
-      'The installed automation capability package is missing or invalid. Reinstall the automation.',
+      'The installed workflow capability package is missing or invalid. Reinstall the workflow.',
     );
   }
   const pipelinePath = localPipelineService.getPipelinePath(localPipelineId);
   if (!pipelinePath.success || !pipelinePath.data) {
     throw new Error(
-      'The workflow bundled with this automation is missing. Reinstall the automation.',
+      'The workflow bundled with this schedule is missing. Reinstall the schedule.',
     );
   }
   const rawPipeline = await readFile(pipelinePath.data, 'utf8');
   if (hashPipelinePackageYaml(rawPipeline) !== install.pipelineContentHash) {
     throw new Error(
-      'The workflow bundled with this automation changed. Reinstall the automation to restore its packaged dependencies.',
+      'The workflow bundled with this schedule changed. Reinstall the schedule to restore its packaged dependencies.',
     );
   }
   const cachedPackagePath = packagePathForDigest(install.packageDigest);
@@ -3754,7 +3755,7 @@ export async function resolveInstalledAutomationPipelinePackage(
     manifest.pipelineContentHash !== install.pipelineContentHash
   ) {
     throw new Error(
-      'The installed automation capability package is missing or invalid. Reinstall the automation.',
+      'The installed workflow capability package is missing or invalid. Reinstall the workflow.',
     );
   }
   assertAutomationPackageHasValidBindings(manifest);
@@ -3975,6 +3976,7 @@ export async function findReusableUnlinkedPipeline(
 async function findPackageUpdateTarget(originExternalId: string): Promise<
   | {
       record: PipelinePackageInstallRecordV1;
+      revision: number | undefined;
       rawPipeline: string;
     }
   | undefined
@@ -4004,7 +4006,11 @@ async function findPackageUpdateTarget(originExternalId: string): Promise<
         await removePackageInstall(record.localPipelineId);
         continue;
       }
-      return { record, rawPipeline: rawPipeline.data };
+      return {
+        record,
+        revision: pipeline.data.info.revision,
+        rawPipeline: rawPipeline.data,
+      };
     }
   }
   return undefined;
@@ -4055,6 +4061,7 @@ type PublicShareInstallPlan =
       kind: 'update';
       localPipelineId: string;
       previousRawPipeline: string;
+      revision: number | undefined;
     }
   | { kind: 'reuse'; localPipelineId: string }
   | { kind: 'create' };
@@ -4218,6 +4225,7 @@ export async function readPublicPipelineShareRemote(
         kind: 'update',
         localPipelineId: updateTarget.record.localPipelineId,
         previousRawPipeline: updateTarget.rawPipeline,
+        revision: updateTarget.revision,
       };
     const reusable = scopedDetail
       ? undefined
@@ -4314,6 +4322,7 @@ export async function readPublicPipelineShareRemote(
       kind: 'update',
       localPipelineId,
       previousRawPipeline: rawPipeline.data,
+      revision: stored.data.info.revision,
     };
   };
 
@@ -4383,9 +4392,19 @@ export async function readPublicPipelineShareRemote(
       change,
       contentHash: hashPipelinePackageYaml(write.text),
     });
+    // Check the bytes again after claiming. The daemon also checks the
+    // prepared revision in case an already admitted edit commits later.
+    if (
+      target.kind === 'update' &&
+      localPipelineService.getPipelineText(localPipelineId).data !==
+        target.previousRawPipeline
+    )
+      throw new Error(
+        'This workflow changed while the shared workflow was installing. Try again.',
+      );
     let written: StoredPipelineInfo | undefined;
     if (created) {
-      const saved = localPipelineService.savePipeline(
+      const saved = await writeInstalledDefinition(
         {
           name: write.name,
           description: write.description,
@@ -4412,7 +4431,8 @@ export async function readPublicPipelineShareRemote(
       );
     await transaction?.check();
     if (updated) {
-      const saved = localPipelineService.savePipeline({
+      const saved = await writeInstalledDefinition({
+        expectedRevision: target.revision,
         id: localPipelineId,
         name: write.name,
         description: write.description,

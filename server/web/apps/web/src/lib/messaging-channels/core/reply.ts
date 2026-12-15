@@ -569,10 +569,14 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
   /** Remembers the agent a located turn status names; see `agentValue`. */
   private noteAgent(status: ChannelTurnStatus): void {
     if (status.state === 'not_found') return;
+    const picture =
+      status.agentImageUrl === undefined
+        ? {}
+        : { imageUrl: status.agentImageUrl };
     this.agentValue =
       status.agent === undefined
-        ? { kind: 'orchestrator' }
-        : { kind: 'bot', name: status.agent.name };
+        ? { kind: 'orchestrator', ...picture }
+        : { kind: 'bot', name: status.agent.name, ...picture };
   }
 
   /**
@@ -970,12 +974,14 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     const result = await this.post(text, 'final');
     const outcome = OUTCOME_OF_KIND[kind];
     if (result.ok) {
+      // The text is kept with the ref: a card edit rebuilds from it.
       await this.write(
         binding.store.confirmFinal(
           this.key,
           this.token,
           result.ref,
           binding.now(),
+          text,
         ),
       );
       return this.finishConfirmed(kind);
@@ -1938,6 +1944,11 @@ type CardEdit = 'edited' | 'refused' | 'failed';
  * card ref, or a permanent edit error); `failed` when this attempt didn't
  * land (the card can't be read, or a transient error), and is tried again
  * later. `line` is already app text.
+ *
+ * CAN-10212: the card is rebuilt from the base the worker posted, so an
+ * edit makes no read: a Slack read-back spends the workspace's one
+ * `conversations.replies` call a minute that the agent's thread read needs.
+ * Only a row with no stored base reads the card back.
  */
 async function editCard<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
@@ -1946,18 +1957,9 @@ async function editCard<K, N, C, T extends ChannelTarget>(
   const { binding, row } = run;
   const ref = row.finalMessageRef;
   if (ref === null) return 'refused';
-  const read = await run.readBack(
-    (row.finalReservedAt ?? row.sentAt).getTime(),
-    'final',
-  );
-  if (!('found' in read) || !read.found || read.text === undefined) {
-    if ('error' in read) await run.storeRetryAfter(read.retryAfterMs);
-    return 'failed';
-  }
-  const text = binding.copy.cardText(
-    binding.copy.cardBase(read.text, run.cardEditedAt !== null),
-    line,
-  );
+  const base = row.finalCardBase ?? (await readCardBase(run));
+  if (base === null) return 'failed';
+  const text = binding.copy.cardText(base, line);
   const result = await run.platformCall(
     () =>
       binding.egress.editPosted(
@@ -1973,6 +1975,22 @@ async function editCard<K, N, C, T extends ChannelTarget>(
   if (binding.egress.isPermanentEdit(result.error)) return 'refused';
   await run.storeRetryAfter(result.retryAfterMs);
   return 'failed';
+}
+
+/** The card's base from the app's copy of it; null when it can't be read. */
+async function readCardBase<K, N, C, T extends ChannelTarget>(
+  run: AnyRun<K, N, C, T>,
+): Promise<string | null> {
+  const { binding, row } = run;
+  const read = await run.readBack(
+    (row.finalReservedAt ?? row.sentAt).getTime(),
+    'final',
+  );
+  if (!('found' in read) || !read.found || read.text === undefined) {
+    if ('error' in read) await run.storeRetryAfter(read.retryAfterMs);
+    return null;
+  }
+  return binding.copy.cardBase(read.text, run.cardEditedAt !== null);
 }
 
 /** Edits the card and records it; best effort for an end line. */

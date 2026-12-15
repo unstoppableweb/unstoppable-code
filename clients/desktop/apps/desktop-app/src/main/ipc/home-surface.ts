@@ -4,7 +4,6 @@ import { IdentifierValidationError } from '../lib/identifier-validation-error';
 import { assertWorkingDirectoryAvailable } from '@canopy/desktop-shared/node/lib/working-directory';
 import { isWorktreeReadAvailable } from '../lib/worktree-read-availability';
 import { subscribeWorkspaceTargetRemoval } from '../lib/workspace-target-exclusion';
-import { basename } from 'node:path';
 import {
   IPC_CHANNELS,
   APP_ADVISOR_PROJECT_ID,
@@ -25,10 +24,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { getRemoteUrlStrict, isGitRepo } from '../lib/git';
 import { resolveHomeBranchRepoPath } from '../lib/home-branch-repo';
-import { buildFileGlobMatcher } from '../lib/file-glob-matcher';
-import { buildFileIndex } from '../lib/file-system-listing';
 import { getCoworkWorkspaceRootDir } from '../lib/paths';
-import { readPreferencesFile } from '../lib/preferences-store';
 import { chatSurfaceUsesGlobalPluginDefaults } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { getInheritedPluginDefaultsRevision } from '../plugins/plugin-defaults-revision';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
@@ -42,6 +38,7 @@ import {
 import {
   ensureRepoShadowInDaemon,
   readBaselineFileIndexInDaemon,
+  readCoworkFileIndexInDaemon,
   resolveWorkspaceReferenceRepoPath,
 } from '../lib/workspace-reference-repo';
 import { buildFileIndexes } from '../services/files-service';
@@ -362,31 +359,12 @@ function handleGetCoworkRoot(request: HomeGetCoworkRootRequest): string {
   return getCoworkWorkspaceRootDir(request.workspaceId);
 }
 
-async function buildCoworkFileIndex(
-  workspaceId: string,
-): Promise<FileIndexResponse> {
-  const root = getCoworkWorkspaceRootDir(workspaceId);
-  const preferences = await readPreferencesFile();
-  const globMatcher = buildFileGlobMatcher(preferences.fileIndexing);
-  const files = await buildFileIndex(root, { gitAware: false, globMatcher });
-  return {
-    repos: [
-      {
-        repoId: 'cowork',
-        repoName: basename(root),
-        absolutePath: root,
-        rootKind: 'standalone',
-        files,
-      },
-    ],
-  };
-}
-
 /**
  * `home:file-index` (CAN-9912 G3). A worktree is `file-index:get`'s own
  * walk, scoped to a child repo before the cap; a baseline is the daemon's
- * `core.workspace.baselineFileIndex.get`, admitted here first. Neither walks
- * in main. The cowork folder's single uncapped root stays in main.
+ * `core.workspace.baselineFileIndex.get`, admitted here first; the cowork
+ * folder is `core.workspace.coworkFileIndex.get` (Ruling 08:25). None walks
+ * in main.
  */
 export async function handleHomeFileIndex(
   request: HomeFileIndexRequest,
@@ -413,7 +391,7 @@ export async function handleHomeFileIndex(
     );
   }
   if (request.target.kind === 'cowork') {
-    return buildCoworkFileIndex(request.workspaceId);
+    return readCoworkFileIndexInDaemon(request.workspaceId);
   }
   await guardBotEntry(request.workspaceId);
   admitShadowLeg(route.caller, senderId, request.workspaceId);

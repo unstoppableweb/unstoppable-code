@@ -10,7 +10,8 @@
 //
 // Every visible post and card edit starts with its author's attribution line
 // (CAN-9800, `slack/attribution.ts`), and a keyed read-back returns the body
-// without it, so an edit never doubles it.
+// without it, read from the blocks rather than Slack's flattened text
+// (CAN-10211), so an edit never doubles it.
 // ---------------------------------------------------------------------------
 
 import 'server-only';
@@ -129,8 +130,11 @@ async function sendAttributed(
     isBlocksRefusal(result.error) &&
     message.blocks !== undefined
   ) {
-    if (line !== null && line.imageUrl !== null) attribution.forgetImage(owner);
-    else attribution.refuseBlocks(owner);
+    if (line !== null && line.imageUrl !== null) {
+      attribution.forgetImage(owner, line.imageUrl);
+    } else {
+      attribution.refuseBlocks(owner);
+    }
   }
   return callResult(result);
 }

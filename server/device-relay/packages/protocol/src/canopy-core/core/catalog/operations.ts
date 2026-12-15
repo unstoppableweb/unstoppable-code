@@ -28,6 +28,20 @@ import {
 export const CATALOG_GRANTS = {
   read: 'core.catalog.read',
   write: 'core.catalog.write',
+  /**
+   * Narrow write grant for the three daemon-served MCP account mutations
+   * (`remove`, `disconnect`, `tools.set`). Kept apart from `core.catalog.write`
+   * so the launching desktop's proven peer receives only those three writes on
+   * the daemon, never broader catalog mutations (CAN-9911 S12).
+   */
+  mcpAccountWrite: 'core.catalog.mcpAccount.write',
+  /**
+   * Narrow read grant for the three daemon-served MCP account reads (`get`,
+   * `list`, `tools.listUpstream`). They run under the daemon's cloud
+   * credential, so only the launching desktop's proven non-window peer holds
+   * it; `core.catalog.read` alone never reaches them (CAN-9911 S12).
+   */
+  mcpAccountRead: 'core.catalog.mcpAccount.read',
 } as const;
 
 const IdSchema = z.string().min(1).max(512);
@@ -53,6 +67,12 @@ export const CatalogSelectionGetResultSchema = z
     revision: z.number().int().min(0),
     selectedItemIds: z.array(IdSchema),
     unavailableItemIds: z.array(IdSchema),
+    /**
+     * A chat's: the stamp of the project defaults `selectedItemIds` was
+     * worked out from. A save naming it (`chat.patch_tab_settings`
+     * `basedOnDefaultsRevision`) is refused once they changed (CAN-9977).
+     */
+    defaultsRevision: z.string().min(1).max(64).optional(),
   })
   .catchall(CanopyJsonValueSchema);
 

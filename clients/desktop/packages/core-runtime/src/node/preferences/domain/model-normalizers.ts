@@ -13,13 +13,13 @@ import {
 } from '@canopy/protocol/preferences';
 import {
   normalizeAgentModelConfig,
-  type AgentModelConfig,
+  type StandardAgentModelConfig,
 } from '@canopy/protocol/agent-model-config';
 import type { AgentProviderType } from '@canopy/protocol/agent-providers';
 import type { ChatModel } from '@canopy/protocol/chat-models';
 import {
   normalizePersistedThinkingLevel,
-  type ThinkingLevel,
+  type StandardThinkingLevel,
 } from '@canopy/protocol/thinking';
 import {
   APPROVAL_DEFAULT_SURFACES,
@@ -44,16 +44,16 @@ function resolveAvailableModel(model: unknown): ChatModel | null {
 
 export function normalizeThinkingLevel(
   value: unknown,
-  fallback: ThinkingLevel = 'high',
-): ThinkingLevel {
+  fallback: StandardThinkingLevel = 'high',
+): StandardThinkingLevel {
   return normalizePersistedThinkingLevel(value, fallback);
 }
 
 export function normalizeOptionalThinkingLevel(
   value: unknown,
-): ThinkingLevel | null {
+): StandardThinkingLevel | null {
   if (typeof value !== 'string') return null;
-  const fallback: ThinkingLevel = 'off';
+  const fallback: StandardThinkingLevel = 'off';
   const normalized = normalizeThinkingLevel(value, fallback);
   return normalized === fallback && value !== fallback ? null : normalized;
 }
@@ -281,8 +281,9 @@ export function normalizeApprovalDefaults(
 export function normalizeProviderModelConfigDefaults(
   value: unknown,
   legacyCodexFastModeDefaultEnabled: unknown,
-): Partial<Record<AgentProviderType, AgentModelConfig>> {
-  const result: Partial<Record<AgentProviderType, AgentModelConfig>> = {};
+): Partial<Record<AgentProviderType, StandardAgentModelConfig>> {
+  const result: Partial<Record<AgentProviderType, StandardAgentModelConfig>> =
+    {};
   const source = isRecord(value) ? value : {};
   const providers: AgentProviderType[] = ['claude', 'codex', 'ollama'];
 

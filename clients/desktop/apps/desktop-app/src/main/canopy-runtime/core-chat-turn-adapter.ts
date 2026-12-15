@@ -1,7 +1,9 @@
 import {
   CanopyClientError,
   runAgentHostRead,
+  runAgentHostWrite,
   type AgentHostReadAttempt,
+  type AgentHostWriteAttempt,
 } from '@canopy/core-client';
 import type {
   CanopyCallerDescriptor,
@@ -11,6 +13,7 @@ import type {
   CanopyInstructionParams,
   CanopyInstructionResult,
   CanopyRequestMetadata,
+  CoreChatTurnCancelAttempt,
 } from '@canopy/protocol/canopy-core';
 import { chatDisplayLabel } from '@canopy/protocol';
 import type {
@@ -37,6 +40,7 @@ import {
   assertDaemonChatWriter,
   openDaemonChatSession,
   resolveDaemonChatRoute,
+  typedChatDaemonError,
 } from './daemon-chat-session';
 
 type TurnCancelResult = CanopyInstructionResult<'core.chat.turn.cancel'>;
@@ -366,6 +370,16 @@ export function routeChatTurnCancel(
   const daemon = options.daemon ?? electronDaemonChatTurnCancel;
   const runsInProcess = options.runsInProcess ?? electronMainRunsChatTurn;
   return async (params, context) => {
+    // CAN-9909 8-C D4-Stop: the attempt arm is the launching desktop's own
+    // (stopAdmittedTurn); a window, relay, Remote Control or Portal caller of
+    // this runtime never sends it, on either route.
+    if (params.attempt !== undefined)
+      throw new CanopyOperationError({
+        kind: 'permission_denied',
+        message: 'Only the launching desktop may stop a launch attempt.',
+        details: { reason: 'peer_required' },
+        retry: { kind: 'never' },
+      });
     if (route() !== 'daemon') return inProcess(params, context);
     // CAN-9199 CQ-2a (Ruling 17:46 Q2): a remote device is refused typed,
     // never served by main's cancel, until a trusted binding carries it.
@@ -415,4 +429,60 @@ export function routeChatTurnCancel(
     if (await runsInProcess(chatId, turnId)) return inProcess(params, context);
     return answer;
   };
+}
+
+/** The daemon's side of an attempt-bound Stop; tests inject one. */
+export type DaemonChatTurnStop = (
+  params: TurnCancelParams,
+  attempt: AgentHostWriteAttempt,
+) => Promise<TurnCancelResult>;
+
+/** Electron main's attempt-bound Stop on its turn cancel peer session. */
+export const electronDaemonChatTurnStop: DaemonChatTurnStop = async (
+  params,
+  attempt,
+) => {
+  const client = await openDaemonChatSession('electron-main:chat-turn-cancel', [
+    'core.chat.write',
+  ]);
+  attempt.markReached();
+  attempt.markDispatched();
+  return client.instruction('core.chat.turn.cancel', params);
+};
+
+/**
+ * CAN-9909 8-C D4-Stop: Electron main's exact Stop of a launch attempt it
+ * holds a binding for, under `daemon` only, with no in-process fallback. It
+ * writes, so a lost reply throws `CanopyOutcomeUnknownError`; the caller
+ * replays the SAME `stopRequestId`, which the daemon answers idempotently.
+ */
+export async function stopAdmittedTurn(
+  input: {
+    readonly chatId: string;
+    readonly attempt: CoreChatTurnCancelAttempt;
+  },
+  options: Pick<ChatTurnCancelRouteOptions, 'route' | 'platform'> & {
+    readonly stop?: DaemonChatTurnStop;
+  } = {},
+): Promise<TurnCancelResult> {
+  if (resolveChatTurnCancelRoute(options)() !== 'daemon')
+    throw new CanopyOperationError({
+      kind: 'failed_precondition',
+      message: 'An attempt-bound Stop runs on the daemon route only.',
+      details: { reason: 'daemon_route_required' },
+      retry: { kind: 'never' },
+    });
+  const stop = options.stop ?? electronDaemonChatTurnStop;
+  try {
+    return await runAgentHostWrite({
+      operation: 'core.chat.turn.cancel',
+      daemon: (attempt) =>
+        stop(
+          { chatId: input.chatId, reason: 'user', attempt: input.attempt },
+          attempt,
+        ),
+    });
+  } catch (error) {
+    throw typedChatDaemonError(error);
+  }
 }

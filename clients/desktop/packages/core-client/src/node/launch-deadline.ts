@@ -17,13 +17,20 @@ export const fixed =
       message,
       codeOf?.(error),
     );
-/** For ports whose typed errors are already redacted (classification, K1 attach). */
+/**
+ * For ports whose typed errors are already redacted (classification, K1
+ * attach). An untyped error takes fixed text; `codeOf` may keep its closed
+ * facts, so the step that failed stays visible (CAN-10181).
+ */
 export const typed =
-  (message: string): Redact =>
+  (
+    message: string,
+    codeOf?: (error: unknown) => Readonly<Record<string, string | number>>,
+  ): Redact =>
   (error) =>
     error instanceof CanopyClientError
       ? error
-      : canopyConnectError('internal', message);
+      : canopyConnectError('internal', message, codeOf?.(error));
 
 /** One monotonic deadline plus caller abort, bounding every awaited port call. */
 export class Deadline {

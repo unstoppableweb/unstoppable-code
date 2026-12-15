@@ -147,7 +147,7 @@ function settlePlanReviewAdmission(
   return rest;
 }
 
-function applySettingsPatch(
+export function applySettingsPatch(
   tab: PersistedChatTab,
   patch: ChatTabMetadataPatch,
 ): PersistedChatTab {

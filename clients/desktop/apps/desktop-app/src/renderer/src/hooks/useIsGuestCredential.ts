@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { readDisplayAccount } from '@/lib/mountReads';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 
@@ -24,21 +25,19 @@ export function useIsGuestCredential(): boolean {
 /** Keeps an unresolved account read distinct from a confirmed non-guest. */
 export function useGuestCredentialState(): boolean | undefined {
   const [isGuest, setIsGuest] = useState<boolean | undefined>(undefined);
-  const mountedRef = useRef(true);
 
   useEffect(() => {
-    mountedRef.current = true;
     const loadAccount = window.api?.loadCanopyCloudAccount;
     if (typeof loadAccount !== 'function') {
-      return (): void => {
-        mountedRef.current = false;
-      };
+      return;
     }
+    let revision = 0;
     const refresh = (): void => {
+      const current = ++revision;
       setIsGuest(undefined);
-      void loadAccount()
+      void readDisplayAccount(current === 1 ? 'mount' : 'refresh')
         .then((account) => {
-          if (mountedRef.current) {
+          if (current === revision) {
             setIsGuest(
               account.read && account.read !== 'ok'
                 ? undefined
@@ -47,13 +46,13 @@ export function useGuestCredentialState(): boolean | undefined {
           }
         })
         .catch(() => {
-          if (mountedRef.current) setIsGuest(undefined);
+          if (current === revision) setIsGuest(undefined);
         });
     };
     refresh();
     window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, refresh);
     return (): void => {
-      mountedRef.current = false;
+      revision++;
       window.removeEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, refresh);
     };
   }, []);

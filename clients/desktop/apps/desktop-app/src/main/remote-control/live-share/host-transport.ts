@@ -1,4 +1,5 @@
 import {
+  LIVE_SHARE_COMMENT_ERROR_CODES,
   LIVE_SHARE_HOST_ERROR_CODES,
   type LiveShareHostScope,
   type LiveShareViewerIdentity,
@@ -13,10 +14,10 @@ import {
   LiveShareCallParamsSchema,
   LiveShareSubscribeParamsSchema,
   LiveShareUnsubscribeParamsSchema,
-  isLiveShareViewerQuery,
+  isLiveShareViewerCall,
   isLiveShareViewerStream,
   type LiveShareHelloResult,
-  type LiveShareViewerQuery,
+  type LiveShareViewerCall,
   type LiveShareViewerStream,
 } from '@canopy/protocol/remote-control';
 import type { DeviceKeyPair } from '../crypto/device-key';
@@ -50,9 +51,10 @@ import {
 /** Core as the transport reaches it: admission plus the viewer reads. */
 export interface LiveShareHostCore {
   admit(viewer: LiveShareViewerIdentity): Promise<LiveShareHostScope>;
+  /** A viewer query, or one of a viewer's own comment instructions. */
   query(
     viewer: LiveShareViewerIdentity,
-    operation: LiveShareViewerQuery,
+    operation: LiveShareViewerCall,
     params: Record<string, unknown>,
   ): Promise<unknown>;
   subscribe(
@@ -159,6 +161,11 @@ function viewerFailure(error: unknown): RpcPublicError {
       'Too many requests. Try again in a moment.',
       code,
     );
+  // A viewer's own messages (CAN-10119): fixed copy, the code kept.
+  const commentCopy =
+    code === undefined ? undefined : LIVE_SHARE_COMMENT_FAILURE_COPY.get(code);
+  if (code !== undefined && commentCopy !== undefined)
+    return new RpcPublicError(commentCopy, code);
   if (kind === 'not_found')
     return new RpcPublicError(
       'That item is no longer there.',
@@ -166,6 +173,23 @@ function viewerFailure(error: unknown): RpcPublicError {
     );
   return new RpcPublicError("Couldn't load this from the owner's computer.");
 }
+
+const LIVE_SHARE_COMMENT_FAILURE_COPY: ReadonlyMap<string, string> = new Map([
+  [LIVE_SHARE_COMMENT_ERROR_CODES.tooLarge, 'That message is too long.'],
+  [
+    LIVE_SHARE_COMMENT_ERROR_CODES.rateLimited,
+    'Too many messages. Try again in a minute.',
+  ],
+  [
+    LIVE_SHARE_COMMENT_ERROR_CODES.chatFull,
+    "This chat can't take more messages.",
+  ],
+  [
+    LIVE_SHARE_COMMENT_ERROR_CODES.notAuthor,
+    'You can delete only your own messages.',
+  ],
+  [LIVE_SHARE_COMMENT_ERROR_CODES.chatNotShared, "This chat isn't shared."],
+]);
 
 function isNotAdmitted(error: unknown): boolean {
   return errorField(error, 'code') === LIVE_SHARE_HOST_ERROR_CODES.notAdmitted;
@@ -577,9 +601,7 @@ export class LiveShareHostTransport {
         const call = LiveShareCallParamsSchema.safeParse(params);
         if (
           !call.success ||
-          !isLiveShareViewerQuery(call.data.operation) ||
-          LIVE_SHARE_VIEWER_OPERATIONS.queries[call.data.operation] !==
-            call.data.version
+          !isLiveShareViewerCall(call.data.operation, call.data.version)
         )
           throw new RpcPublicError(
             'This computer does not serve that request.',

@@ -97,8 +97,10 @@ export interface NestedMenuFlyoutProps {
   /** Keep the leading slot in `disclosure` so the label lines up with rows. */
   readonly keepLeadingSlot?: boolean;
   /**
-   * The flyout holds the current selection. The row keeps the tinted surface
-   * a highlighted picker gives its selected row, in place of a checkmark.
+   * The flyout holds the current selection, in a menu that marks its choice
+   * with a fill: the row keeps that fill in place of a checkmark. Only the
+   * page Filter menu and the harness model browser do (interaction.md,
+   * Decisions, 2026-12-12).
    */
   readonly containsSelection?: boolean;
 }
@@ -226,6 +228,7 @@ export function NestedMenuFlyout({
         className="relative min-w-0"
         tone={disclosure ? 'tertiary' : 'default'}
         expanded={open || containsSelection}
+        multiline={description !== undefined && description !== ''}
         data-contains-selection={containsSelection ? 'true' : undefined}
         data-testid={triggerTestId}
         aria-haspopup="menu"
@@ -257,7 +260,7 @@ export function NestedMenuFlyout({
         ) : null}
         {disclosure ? (
           <ChevronRightMediumIcon
-            size={16}
+            size="sm"
             className="shrink-0 fg-tertiary"
             aria-hidden="true"
           />
@@ -265,7 +268,7 @@ export function NestedMenuFlyout({
         <span className="flex min-w-0 flex-1 flex-col truncate whitespace-nowrap">
           <span className="truncate">{label}</span>
           {description ? (
-            <span className="truncate text-2xs fg-tertiary">{description}</span>
+            <span className="truncate text-xs fg-tertiary">{description}</span>
           ) : null}
         </span>
         {!disclosure && trailing !== undefined ? (
@@ -273,7 +276,7 @@ export function NestedMenuFlyout({
         ) : null}
         {disclosure ? null : (
           <ChevronRightMediumIcon
-            size={16}
+            size="sm"
             className="shrink-0 fg-quaternary"
             aria-hidden="true"
           />

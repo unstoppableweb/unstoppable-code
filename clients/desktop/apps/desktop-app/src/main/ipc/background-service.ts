@@ -9,6 +9,10 @@ import { projectRemoteBackgroundService } from '@canopy/protocol/remote-control/
 import { onDaemonMutationFenceReady } from '../canopy-runtime/daemon-split-lock-fences';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { retryDesktopDaemonFilesConnection } from '../canopy-runtime/electron-daemon-files-access';
+import {
+  securityPolicyItDetails,
+  startSecurityToolDetection,
+} from '../canopy-runtime/security-policy-diagnostics';
 import { sendToAllWindows } from '../lib/window-send';
 import { onDaemonPanelLayoutOwnerAdopted } from '../panels/daemon-panel-layout-route';
 import { panelLayoutModePersistenceStore } from '../panels/layout-mode-persistence';
@@ -35,6 +39,15 @@ export function registerBackgroundServiceHandlers(
     (event) =>
       retryDesktopDaemonFilesConnection(event.sender, resolveCaller(event)),
   );
+  // Local text for IT: paths and signing identity never ride the status.
+  registerIpcHandler<[], string | null>(
+    IPC_CHANNELS.backgroundServiceItDetails,
+    (event) => {
+      resolveCaller(event);
+      return securityPolicyItDetails();
+    },
+  );
+  const stopSecurityToolDetection = startSecurityToolDetection(health);
   let previous = health.getStatus();
   let pending: ReturnType<typeof setTimeout> | undefined;
   const stopHealth = health.onStatusChanged((status) => {
@@ -83,6 +96,7 @@ export function registerBackgroundServiceHandlers(
       notifyMountedRenderersIfOk,
     );
   return (): void => {
+    stopSecurityToolDetection();
     stopPanelLayoutReplaySucceeded();
     stopMutationFenceReady();
     stopPanelLayoutOwnerAdopted();

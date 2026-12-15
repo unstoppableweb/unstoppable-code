@@ -1,6 +1,6 @@
 'use client';
 
-import type { JSX } from 'react';
+import type { JSX, ReactNode } from 'react';
 import {
   DelayedLoadingPlaceholder,
   SettingsRowsGroup,
@@ -19,6 +19,8 @@ export interface WebhooksSectionProps {
   readonly messageOffered: boolean;
   /** Opens a workflow webhook request's run, where the host can. */
   readonly onOpenRun?: (run: WorkflowWebhookRecentRun) => void;
+  /** Shown in the section's place when neither kind is offered. */
+  readonly whenAbsent?: ReactNode;
 }
 
 /**
@@ -27,12 +29,14 @@ export interface WebhooksSectionProps {
  * the Orchestrator, get a response) and Workflow webhooks (run a workflow
  * with inputs, get results), each a type row with Add and its defined
  * webhooks beneath it. Message webhooks stay reachable when workflow
- * webhooks aren't offered; the section is absent when neither is.
+ * webhooks aren't offered; the section is absent when neither is, or
+ * `whenAbsent` stands in its place.
  */
 export function WebhooksSection({
   userId,
   messageOffered,
   onOpenRun,
+  whenAbsent = null,
 }: WebhooksSectionProps): JSX.Element {
   return (
     <MessageWebhooks userId={userId} offered={messageOffered}>
@@ -42,7 +46,7 @@ export function WebhooksSection({
           {...(onOpenRun === undefined ? {} : { onOpenRun })}
         >
           {(workflow) => {
-            if (!message.offered && !workflow.available) return null;
+            if (!message.offered && !workflow.available) return whenAbsent;
             const loading =
               (message.offered && message.loading) ||
               (workflow.available && workflow.loading);

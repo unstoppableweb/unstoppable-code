@@ -11,6 +11,12 @@
  * A panel the change hides is kept on screen (`data-layout-leaving`) while it
  * shrinks toward its far edge; a panel it shows grows from its far edge.
  * Dividers stay hidden until the boxes settle. Reduced motion skips all of it.
+ *
+ * `animate: false` lays the grid out at once: it first ends any open or close
+ * still running on the grid, so nothing keeps sliding toward the old layout.
+ * Run inside an animated change on the same grid (a store subscriber reacting
+ * to it, such as a chat switch), it makes that whole change instant too: a
+ * slide around panels that already jumped would pull shared edges apart.
  */
 
 /** How long an open or close takes, in milliseconds. */
@@ -27,6 +33,13 @@ export const PANEL_LAYOUT_ANIMATING_ATTRIBUTE = 'data-layout-animating';
  * until the boxes settle.
  */
 export const PANEL_LAYOUT_ANIMATION_EVENT = 'canopy-panel-layout-animation';
+/**
+ * Dispatched on the grid's window when a running open or close is ended early
+ * (an instant change laid the grid out), so a page drawn above the app need
+ * not wait out the slide it was told about.
+ */
+export const PANEL_LAYOUT_ANIMATION_SETTLED_EVENT =
+  'canopy-panel-layout-animation-settled';
 
 interface Box {
   left: number;
@@ -82,8 +95,37 @@ function shut(box: Box, horizontal: boolean): Box {
  */
 interface Transition {
   leaving: Set<HTMLElement>;
+  /** Every animation its unfinished transitions started, to end them early. */
+  animations: Animation[];
 }
 const latestTransitions = new WeakMap<HTMLElement, Transition>();
+
+/** An animated change on a grid, from before its change runs until after. */
+interface Measurement {
+  /** An instant change ran inside it, so it lays out at once too. */
+  instant: boolean;
+}
+const measuring = new WeakMap<HTMLElement, Set<Measurement>>();
+
+function readBoxes(root: HTMLElement): Map<HTMLElement, Box> {
+  const boxes = new Map<HTMLElement, Box>();
+  root.querySelectorAll<HTMLElement>(VIEW_SELECTOR).forEach((element) => {
+    boxes.set(element, readBox(element));
+  });
+  return boxes;
+}
+
+/**
+ * Runs `change` with no animation, and makes any animated change measuring
+ * the same grid around it instant as well.
+ */
+function changeAtOnce<T>(root: HTMLElement, change: () => T): T {
+  settlePanelLayoutAnimation(root);
+  for (const measurement of measuring.get(root) ?? []) {
+    measurement.instant = true;
+  }
+  return change();
+}
 
 function prefersReducedMotion(view: Window): boolean {
   return (
@@ -92,10 +134,25 @@ function prefersReducedMotion(view: Window): boolean {
   );
 }
 
+/** Ends `root`'s running open or close at once, as if it had settled. */
+function settlePanelLayoutAnimation(root: HTMLElement): void {
+  const transition = latestTransitions.get(root);
+  if (transition === undefined) return;
+  latestTransitions.delete(root);
+  for (const animation of transition.animations) animation.cancel();
+  for (const element of transition.leaving)
+    element.removeAttribute('data-layout-leaving');
+  root.removeAttribute(PANEL_LAYOUT_ANIMATING_ATTRIBUTE);
+  const view = root.ownerDocument.defaultView;
+  view?.dispatchEvent(new view.Event(PANEL_LAYOUT_ANIMATION_SETTLED_EVENT));
+}
+
 export function animatePanelLayoutChange<T>(
   root: HTMLElement | null | undefined,
   change: () => T,
+  options?: { readonly animate?: boolean },
 ): T {
+  if (root && options?.animate === false) return changeAtOnce(root, change);
   const view = root?.ownerDocument.defaultView;
   if (
     !root ||
@@ -105,14 +162,26 @@ export function animatePanelLayoutChange<T>(
   ) {
     return change();
   }
-  const before = new Map<HTMLElement, Box>();
-  root.querySelectorAll<HTMLElement>(VIEW_SELECTOR).forEach((element) => {
-    before.set(element, readBox(element));
-  });
-  const result = change();
+  const before = readBoxes(root);
+  const measurement: Measurement = { instant: false };
+  let active = measuring.get(root);
+  if (active === undefined) {
+    active = new Set();
+    measuring.set(root, active);
+  }
+  active.add(measurement);
+  let result: T;
+  try {
+    result = change();
+  } finally {
+    active.delete(measurement);
+  }
+  if (measurement.instant) return result;
   const animations: Animation[] = [];
+  const previous = latestTransitions.get(root);
   const transition: Transition = {
-    leaving: new Set(latestTransitions.get(root)?.leaving),
+    leaving: new Set(previous?.leaving),
+    animations: [...(previous?.animations ?? [])],
   };
   root.querySelectorAll<HTMLElement>(VIEW_SELECTOR).forEach((element) => {
     const from = before.get(element);
@@ -153,6 +222,7 @@ export function animatePanelLayoutChange<T>(
     }
   });
   if (animations.length === 0) return result;
+  transition.animations.push(...animations);
   latestTransitions.set(root, transition);
   root.setAttribute(PANEL_LAYOUT_ANIMATING_ATTRIBUTE, '');
   view.dispatchEvent(new view.Event(PANEL_LAYOUT_ANIMATION_EVENT));

@@ -208,6 +208,12 @@ const updateAction = z.discriminatedUnion('type', [
       .strictObject({ planId: id, revisionNumber: revision })
       .optional(),
     expectedPluginSelections: json.optional(),
+    /**
+     * With a `pluginSelections` patch: the stamp of the project defaults the
+     * picker showed, which a cloud chat's save is refused against when they
+     * changed meanwhile (CAN-9977).
+     */
+    basedOnDefaultsRevision: z.string().min(1).max(64).optional(),
   }),
   z.strictObject({
     type: z.literal('chat.set_model'),
@@ -410,6 +416,8 @@ export const CoreChatCapabilityStateSchema = z.strictObject({
   capabilityBundleStateVersion: z.number().int().nonnegative(),
   capabilitySelections: capabilityStateJson.optional(),
   inheritedCapabilitySelections: capabilityStateJson.optional(),
+  /** The stamp of the defaults the selections used (CAN-9977). */
+  capabilityDefaultsRevision: z.string().min(1).max(64).optional(),
   capabilityUnavailable: capabilityStateJson.optional(),
   capabilityPruned: capabilityStateJson.optional(),
   warnings: z.array(z.string()),
@@ -581,9 +589,14 @@ export const CoreChatLifecycleResultSchema = z
 export const CoreChatLifecycleErrorSchema = CanopyErrorPayloadSchema.extend({
   code: z
     .enum([
+      'core.chat.scopeReadOnly',
       'core.chat.invalidState',
       'core.chat.revisionConflict',
       'core.chat.notFound',
+      // CAN-9199 S27a: the daemon chat host refused before admitting the
+      // command, since its scope's storage did not resolve while a deletion
+      // fence was held (kind unavailable, retry never).
+      'core.chat.scope.storageUnresolved',
     ])
     .optional(),
   retry: z.discriminatedUnion('kind', [
@@ -596,11 +609,13 @@ export const CoreChatLifecycleErrorSchema = CanopyErrorPayloadSchema.extend({
 export const CoreChatForkErrorSchema = CoreChatLifecycleErrorSchema.extend({
   code: z
     .enum([
+      'core.chat.scopeReadOnly',
       'core.chat.notFound',
       'core.chat.revisionConflict',
       'core.chat.forkBoundaryNotFound',
       'core.chat.notTransferable',
       'core.chat.limitReached',
+      'core.chat.scope.storageUnresolved',
     ])
     .optional(),
 });

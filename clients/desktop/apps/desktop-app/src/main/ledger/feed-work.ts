@@ -4,19 +4,18 @@ import {
   isDefaultWorktreeBranchName,
   worktreeNameFromId,
 } from '@canopy/protocol/worktree-branch-names';
-import {
-  readLedgerContainerLiveChats,
-  type LedgerActorDirectory,
-} from './actor-directory';
-import type {
-  LedgerFeedLocalScope,
-  LedgerFeedWorkContext,
-  LedgerFeedWorkContextReader,
-} from './feed-service';
+import type { LedgerContainer } from '@canopy/protocol/canopy-core';
 
 const SAFE_REGISTRY_ID = /^[a-z0-9][a-z0-9-]*$/;
 
-interface LedgerFeedScopeNames {
+/*
+ * The Feed's project and task names for a container, from main's workspace
+ * index, worktree registry, archive manifests and Work Entry registry (CAN-9905
+ * LG-4): core-daemon asks for them as the `workNames` host request, until L6
+ * moves those stores. Display names only, never entry text.
+ */
+
+export interface LedgerFeedScopeNames {
   readonly projectName: string | null;
   readonly taskName: string | null;
 }
@@ -26,10 +25,9 @@ function nonemptyName(value: string | undefined): string | null {
   return trimmed === undefined || trimmed.length === 0 ? null : trimmed;
 }
 
-async function scopeNames(
-  scope: LedgerFeedLocalScope,
+export async function readLedgerFeedWorkNames(
+  container: LedgerContainer,
 ): Promise<LedgerFeedScopeNames> {
-  const { container } = scope;
   // A global (workflow) Ledger has no project or task.
   if (container.kind === 'global') return { projectName: null, taskName: null };
   const projectId =
@@ -115,66 +113,5 @@ async function scopeNames(
   return {
     projectName: nonemptyName(workspace?.name),
     taskName,
-  };
-}
-
-function activityTime(chat: {
-  readonly lastActivityAt?: string;
-  readonly createdAt: string | null;
-}): number | null {
-  const value = chat.lastActivityAt ?? chat.createdAt;
-  if (value === null) return null;
-  const time = Date.parse(value);
-  return Number.isFinite(time) ? time : null;
-}
-
-async function mostRecentTaskChatId(
-  scope: LedgerFeedLocalScope,
-): Promise<string | null> {
-  const chats = await readLedgerContainerLiveChats(scope.container).catch(
-    (): [] => [],
-  );
-  let mostRecent: {
-    readonly chatId: string;
-    readonly activity: number;
-  } | null = null;
-  for (const chat of chats) {
-    const activity = activityTime(chat);
-    if (
-      activity !== null &&
-      (mostRecent === null || activity > mostRecent.activity)
-    ) {
-      mostRecent = { chatId: chat.chatId, activity };
-    }
-  }
-  return mostRecent?.chatId ?? null;
-}
-
-/**
- * Resolves the main-process registry names and this-device actor metadata for
- * Feed work rows. Names use the workspace index, worktree registry or
- * Work Entry registry; chat recency uses the persisted tab's last message
- * time, falling back to creation time for an empty chat. A chat owner gets its
- * own live chat as the Message target; non-chat owners use the most recently
- * active live chat in the task scope, or null when there is no such chat.
- */
-export function createLedgerFeedWorkContextReader(
-  actors: Pick<LedgerActorDirectory, 'workViewFor'>,
-): LedgerFeedWorkContextReader {
-  return async (
-    scope: LedgerFeedLocalScope,
-    actorIds: readonly string[],
-  ): Promise<LedgerFeedWorkContext> => {
-    const [names, mostRecentChatId, actorView] = await Promise.all([
-      scopeNames(scope),
-      mostRecentTaskChatId(scope),
-      actors.workViewFor(scope, actorIds),
-    ]);
-    return {
-      ...names,
-      mostRecentChatId,
-      actors: actorView.actors,
-      actorHosts: actorView.actorHosts,
-    };
   };
 }

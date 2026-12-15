@@ -20,6 +20,17 @@ import {
 } from '@canopy/desktop-shared/types';
 import type * as Scheduler from '../canopy-runtime/plan-diagram-host';
 import type * as PlanPersistence from '../lib/plan-persistence';
+import type * as InProcessPlanWrites from './helpers/in-process-plan-writes';
+
+// No daemon process here: tracked-plans writes run the daemon's own writer in
+// process (CAN-9910).
+jest.mock('../lib/daemon-plan-write-route', () =>
+  jest
+    .requireActual<
+      typeof InProcessPlanWrites
+    >('./helpers/in-process-plan-writes')
+    .inProcessPlanWriteRoute(),
+);
 
 jest.setTimeout(60_000);
 

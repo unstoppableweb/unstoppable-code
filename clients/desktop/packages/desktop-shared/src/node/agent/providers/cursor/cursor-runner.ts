@@ -304,6 +304,9 @@ export function createCursorDelegationRunner(options: {
                 projectId: request.parent.projectId,
                 worktreeId: request.parent.worktreeId,
                 chatId: request.parent.chatId,
+                // A delegate's calls run through its delegate tools, which read
+                // the root chat's turn.
+                chatTurn: false,
                 cwd: prepared.tools.cwd,
                 sdkSessionId: key,
                 providerType: 'cursor',

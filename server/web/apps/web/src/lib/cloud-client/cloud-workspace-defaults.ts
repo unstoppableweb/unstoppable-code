@@ -1,9 +1,4 @@
 import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
-import {
-  withMcpServerAccount,
-  withoutMcpServerRef,
-  type McpServerSelectionRef,
-} from '@canopy/ui-app/capability';
 import { parsePluginSelectionsInput } from '@/lib/capabilities/cloud-chat-capabilities';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { readCloudWorkspaceSettings } from '@/lib/cloud-client/cloud-workspace-settings';
@@ -23,12 +18,6 @@ export interface CloudWorkspaceDefaults {
   /** Stored defaults the server couldn't parse, read as null above. */
   readonly defaultPluginSelectionsUnreadable?: true;
 }
-
-const EMPTY_SELECTIONS: RemoteControlChatTabPluginSelections = {
-  collectionIds: [],
-  skillRefs: [],
-  pluginRefs: [],
-};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -106,9 +95,6 @@ const RETRYABLE_CONFLICT_CODES: ReadonlySet<string> = new Set(
   Object.values(WORKSPACE_DEFAULTS_CONFLICT_CODES),
 );
 
-/** The first write plus one retry against freshly read defaults. */
-const DEFAULTS_WRITE_ATTEMPTS = 2;
-
 /**
  * `webCore` once past its first connect, when online: the panel's reads and
  * writes then go over it (CAN-6924). Null, for REST, without one.
@@ -153,70 +139,31 @@ async function setDefaultsOverWebCore(
   throw new Error("Couldn't save the default plugins.");
 }
 
-async function isRetryableConflict(response: Response): Promise<boolean> {
-  if (response.status !== 409) return false;
-  try {
-    const body: unknown = await response.json();
-    return (
-      isRecord(body) &&
-      typeof body.code === 'string' &&
-      RETRYABLE_CONFLICT_CODES.has(body.code)
-    );
-  } catch {
-    return false;
-  }
-}
-
 /**
- * Read the stored defaults, apply `update`, and write the result on the
- * condition that the defaults are still at the revision just read. A
- * concurrent write refuses this one instead of being overwritten by it; the
- * edit is then reapplied once to the defaults as they now stand. Over
- * `webCore` while it is online, else the REST routes.
+ * Saves a cloud project's default plugins the Projects editor computed from
+ * its read (CAN-8553), only while they are still at `revision`. One attempt:
+ * a project changed since is refused, and the editor reads it again. Over
+ * `webCore` while it is online, else the REST route.
  */
-async function updateCloudWorkspaceMcpDefaults(
+export async function saveCloudWorkspaceDefaultsAt(
   workspaceExternalId: string,
-  update: (
-    current: RemoteControlChatTabPluginSelections,
-  ) => RemoteControlChatTabPluginSelections,
-  webCore: WebCoreConnection | null,
+  defaultPluginSelections: RemoteControlChatTabPluginSelections,
+  expectedDefaultPluginSelectionsRevision: number,
+  webCore: WebCoreConnection | null = null,
 ): Promise<void> {
   const live = await onlineWebCore(webCore);
-  // Kept open from the read to the write, so leaving the page mid-save keeps it.
-  return live?.keepOpen
-    ? live.keepOpen(() => saveDefaults(workspaceExternalId, update, live))
-    : saveDefaults(workspaceExternalId, update, live);
-}
-
-async function saveDefaults(
-  workspaceExternalId: string,
-  update: (
-    current: RemoteControlChatTabPluginSelections,
-  ) => RemoteControlChatTabPluginSelections,
-  live: WebCoreConnection | null,
-): Promise<void> {
-  for (let attempt = 1; attempt <= DEFAULTS_WRITE_ATTEMPTS; attempt += 1) {
-    const defaults = await fetchCloudWorkspaceDefaults(
-      workspaceExternalId,
-      undefined,
-      live,
-    );
-    if (defaults === null)
-      throw new Error("Couldn't read the default plugins.");
-    const current = defaults.defaultPluginSelections ?? EMPTY_SELECTIONS;
-    const next = update(current);
-    if (next === current) return;
+  const save = async (): Promise<void> => {
     if (live !== null) {
       if (
         await setDefaultsOverWebCore(
           live,
           workspaceExternalId,
-          next,
-          defaults.defaultPluginSelectionsRevision,
+          defaultPluginSelections,
+          expectedDefaultPluginSelectionsRevision,
         )
       )
         return;
-      continue;
+      throw new Error('The project changed. Check it and save again.');
     }
     const response = await fetchBackendUrl(
       `/cloud/workspaces/${encodeURIComponent(workspaceExternalId)}`,
@@ -225,58 +172,12 @@ async function saveDefaults(
         cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          defaultPluginSelections: next,
-          expectedDefaultPluginSelectionsRevision:
-            defaults.defaultPluginSelectionsRevision,
+          defaultPluginSelections,
+          expectedDefaultPluginSelectionsRevision,
         }),
       },
     );
-    if (response.ok) return;
-    if (!(await isRetryableConflict(response))) break;
-  }
-  throw new Error("Couldn't save the default plugins.");
-}
-
-/**
- * Adds one MCP server to a cloud workspace's default plugins. Defaults are
- * live: new chats start with it, and every existing chat that has not turned
- * it off picks it up from its next turn. Reads the stored defaults first and
- * writes nothing when the server is already one of them. A concurrent change
- * to the defaults is reread and the add retried once, never overwritten.
- * Rejects when a request fails.
- */
-export function enableMcpServerInCloudWorkspace(
-  workspaceExternalId: string,
-  ref: McpServerSelectionRef,
-  /**
-   * The person's other accounts of the connector, by configuration: an
-   * account added to a project replaces them there (CAN-6229).
-   */
-  otherAccountConfigIds: readonly string[] = [],
-  webCore: WebCoreConnection | null = null,
-): Promise<void> {
-  return updateCloudWorkspaceMcpDefaults(
-    workspaceExternalId,
-    (current) => withMcpServerAccount(current, ref, otherAccountConfigIds),
-    webCore,
-  );
-}
-
-/**
- * Removes one MCP server from a cloud workspace's default plugins. Existing
- * chats that only inherited it drop it from their next turn; a chat that
- * turned it on itself keeps it. Writes nothing when the server is not one of
- * them. Retries a concurrent change like the add. Rejects when a request
- * fails.
- */
-export function disableMcpServerInCloudWorkspace(
-  workspaceExternalId: string,
-  ref: McpServerSelectionRef,
-  webCore: WebCoreConnection | null = null,
-): Promise<void> {
-  return updateCloudWorkspaceMcpDefaults(
-    workspaceExternalId,
-    (current) => withoutMcpServerRef(current, ref),
-    webCore,
-  );
+    if (!response.ok) throw new Error("Couldn't save the default plugins.");
+  };
+  return live?.keepOpen ? live.keepOpen(save) : save();
 }

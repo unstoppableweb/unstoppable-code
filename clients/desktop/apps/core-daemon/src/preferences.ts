@@ -199,6 +199,22 @@ export interface DaemonPreferenceDocument {
   readonly events: readonly RuntimeModule[];
   /** The keep-awake preference, read from this document. */
   readonly keepAwake: KeepAwakePreferenceSource;
+  /**
+   * The typed preferences and whether they could be read (CAN-9911 T05:
+   * the global catalog selection). Writes nothing.
+   */
+  readTyped(): Promise<{
+    preferences: PreferencesData;
+    authority: 'ok' | 'absent' | 'unreadable';
+  }>;
+  /**
+   * A client's typed change, through the write latch and the commit events
+   * every save publishes (CAN-9911 T05). `null`, or a change that leaves the
+   * document as it is, writes nothing.
+   */
+  updateTyped(
+    updater: (latest: PreferencesData) => Partial<PreferencesData> | null,
+  ): Promise<{ previous: PreferencesData; next: PreferencesData }>;
   /** The one admission check every preferences write path asks first. */
   readonly writes: Pick<WriteLatch, 'admit' | 'state'>;
   /** Publishes a `core.config.committed` event after a direct repository update. */
@@ -641,6 +657,39 @@ export function createDaemonPreferenceDocument(
     return quiescing;
   };
 
+  const readTyped: DaemonPreferenceDocument['readTyped'] = async () => {
+    const read = await repository.readAuthority();
+    return { preferences: typed(read.preferences), authority: read.authority };
+  };
+  const updateTyped: DaemonPreferenceDocument['updateTyped'] = async (
+    updater,
+  ) => {
+    latch.admit('client');
+    let previous: DaemonStoredPreferences | undefined;
+    const change = await repository.update(
+      (latest) => {
+        previous = undefined;
+        const patch = updater(typed(latest));
+        if (patch === null) return null;
+        const record = recordOf(patch);
+        const next = codec.merge(latest, record, {
+          loadError: repository.peekLoadError(),
+          migrationTimestamp: () => repository.migrationTimestamp(),
+        });
+        // As the document handlers: an unchanged revision writes nothing.
+        if (configDocumentRevision(next) === configDocumentRevision(latest))
+          return null;
+        previous = latest;
+        return record;
+      },
+      (committed) => {
+        if (previous !== undefined)
+          events.committed({ previous, next: committed });
+      },
+    );
+    return { previous: typed(change.previous), next: typed(change.next) };
+  };
+
   const keepAwake: KeepAwakePreferenceSource = {
     read: async () => {
       const value = (await repository.read('persisted'))
@@ -700,6 +749,8 @@ export function createDaemonPreferenceDocument(
 
   return {
     preferences,
+    readTyped,
+    updateTyped,
     commitEvents: events,
     module: defineRuntimeModule({
       name: 'core.config.document',

@@ -3,13 +3,16 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
+import type * as DesktopRouteMock from '../../pipelines/__tests__/fixtures/daemon-store-desktop-route-mock';
 import log from 'electron-log/main.js';
 import { brandEnvName } from '@canopy/execution-engine/brand/env';
-import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { IPC_CHANNELS, initClaudeModels } from '@canopy/desktop-shared/types';
+import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels';
 import * as executionStore from '@canopy/execution-engine/node/pipelines/executor/execution-state';
 import { useFakeSplitLockKeys } from '../split-lock-key-fixture';
 import { createDefaultEnvironmentConfig } from '@canopy/desktop-shared/lib/user-environment';
@@ -20,6 +23,7 @@ import { executionSecretFingerprints } from '@canopy/core-runtime/node/execution
 import {
   forkGoldenUtilityProcess,
   invokeIpc,
+  invokeIpcFromSender,
   registerGoldenIpcHandler,
   type GoldenIpcHandler,
 } from './harness';
@@ -27,6 +31,7 @@ import {
   createPipelineGoldenWorld,
   GOLDEN_WORKSPACE_ID,
   GOLDEN_WORKTREE_ID,
+  keepPipelineStartsInProcess,
   type GoldenWorld,
 } from './world';
 import { waitForExecution } from './executions';
@@ -35,6 +40,15 @@ const mockForkUtilityProcess = (): unknown => forkGoldenUtilityProcess();
 jest.mock('../../ipc/register', () => ({
   registerIpcHandler: (channel: string, handler: GoldenIpcHandler): void =>
     registerGoldenIpcHandler(channel, handler),
+}));
+/** The Remote Control bridge window's sender id in `invokeIpcFromSender`. */
+const REMOTE_CONTROL_SENDER = 2;
+jest.mock('../../remote-control/host/bridge-window', () => ({
+  ...jest.requireActual<typeof BridgeWindow>(
+    '../../remote-control/host/bridge-window',
+  ),
+  resolveRemoteBridgeSender: (sender: { id: number }): string | null =>
+    sender.id === 2 ? 'golden-controller' : null,
 }));
 jest.mock('../../lib/helper-process', () => ({
   forkHelperProcess: (): unknown => mockForkUtilityProcess(),
@@ -46,6 +60,15 @@ jest.mock('../../lib/github-pat-env', () => ({
   readGitHubPatForExecution: jest.fn(),
 }));
 jest.mock('../../lib/linear-auth', () => ({ resolveLinearToken: jest.fn() }));
+// The daemon owns the definitions (CAN-7524): main's reads go out on its
+// route, here to a daemon over the golden world's data root.
+jest.mock('../../canopy-runtime/daemon-pipeline-definition-route', () =>
+  jest
+    .requireActual<
+      typeof DesktopRouteMock
+    >('../../pipelines/__tests__/fixtures/daemon-store-desktop-route-mock')
+    .desktopRouteThroughDaemonStore(),
+);
 jest.mock('../../organization-capabilities/pipeline-gate', () => ({
   ...jest.requireActual<object>(
     '../../organization-capabilities/pipeline-gate',
@@ -58,6 +81,8 @@ import { readGitHubPatForExecution } from '../../lib/github-pat-env';
 import { resolveLinearToken } from '../../lib/linear-auth';
 import { assertOrganizationPipelineAllowed } from '../../organization-capabilities/pipeline-gate';
 import * as daemonRoute from '../../pipelines/daemon-pipeline-route';
+import type * as PipelineHandlers from '../../pipelines/pipeline-handlers';
+import type * as BridgeWindow from '../../remote-control/host/bridge-window';
 import * as daemonRouteContext from '../../pipelines/daemon-pipeline-route-context';
 import * as daemonAccess from '../../canopy-runtime/electron-daemon-access';
 import * as splitLock from '../../services/split-lock-service';
@@ -78,6 +103,18 @@ import { setDesktopCanopyRuntime } from '../../canopy-runtime/desktop-runtime-ac
 import { resetDesktopExecutionSecretsForTests } from '../../execution-secrets/owner';
 import * as host from '../../pipelines/pipeline-worker-host';
 import * as daemonOwner from '../../canopy-runtime/electron-daemon-owner';
+import { getCoworkWorkspaceRootDir } from '../../lib/paths';
+import {
+  getWorkspaceType,
+  listRegisteredWorkspaceIds,
+  registerWorkspaceTypes,
+} from '../../lib/workspace-registry';
+import type { WorkspaceType } from '@canopy/protocol/workspace-type';
+import * as nodeRuntime from '../../lib/node-runtime';
+import * as pipelineOwner from '../../pipelines/daemon-pipeline-owner';
+import * as definitionOwner from '../../pipelines/daemon-definition-owner-requests';
+import * as modelOwner from '../../pipelines/daemon-pipeline-model-owner';
+import type { PipelineOwnerRun } from '../../pipelines/pipeline-owner-requests';
 
 jest.setTimeout(120_000);
 const canaries = [
@@ -249,6 +286,8 @@ afterAll(async () => {
     await world.dispose();
   }
 });
+
+beforeEach(keepPipelineStartsInProcess);
 
 it('a pipeline step receives its secrets only through the redeemed launch', async () => {
   const staged = jest.spyOn(host, 'stagePipelineLaunch');
@@ -510,6 +549,8 @@ describe('a run the app sent to the daemon (CAN-9910 S3)', () => {
       .spyOn(daemonRouteContext, 'resolvePipelineDaemonRoute')
       .mockResolvedValue({
         ...daemonRoute,
+        // The run itself starts in the app; only its controls are routed.
+        selectDaemonPipeline: () => false,
         selectDaemonPipelineControl: () => selected,
         controlPipelineInDaemon: send,
       });
@@ -1256,9 +1297,9 @@ ${extraSteps}`;
         'resuming a workflow execution is unavailable',
       );
       expect(send).not.toHaveBeenCalled();
-      // The app's own resume is refused the same way, before the run goes on.
-      selected = false;
-      await expect(resume(state)).rejects.toThrow(
+      // The app's own resume (one with its own folder) is refused the same
+      // way, before the run goes on.
+      await expect(resume(state, { cwd: world.worktreePath })).rejects.toThrow(
         'resuming a workflow execution is unavailable',
       );
       expect(send).not.toHaveBeenCalled();
@@ -1412,6 +1453,152 @@ ${extraSteps}`;
     }
   });
 
+  it('refuses a control of a run the daemon has while the daemon is latched, never taking it over (CAN-9910 P1-G8)', async () => {
+    const state = await run('daemon-latched-control', true);
+    markDaemonRun(state.id);
+    const before = readFileSync(join(executionsDir, `${state.id}.json`));
+    selected = false;
+    await expect(resume(state)).rejects.toMatchObject({
+      payload: {
+        code: daemonRoute.PIPELINE_DAEMON_UNAVAILABLE_CODE,
+        details: { reason: 'latched', effects: 'none' },
+      },
+    });
+    const { registerExecutionHandlers } =
+      await import('../../pipelines/pipeline-handlers');
+    registerExecutionHandlers(() => null);
+    await expect(
+      invokeIpc(PIPELINE_CHANNELS.RERUN_EXECUTION, state.id),
+    ).resolves.toMatchObject({
+      success: false,
+      error: 'The background service is unavailable. Try again.',
+    });
+    expect(send).not.toHaveBeenCalled();
+    // Nothing ran in the app, and the run stays the daemon's.
+    expect(
+      existsSync(join(world.root, 'daemon-latched-control-after.env')),
+    ).toBe(false);
+    expect(readFileSync(join(executionsDir, `${state.id}.json`))).toEqual(
+      before,
+    );
+    expect(
+      await daemonRoute.readDaemonRunMark(executionsDir, state.id),
+    ).not.toBeNull();
+  });
+
+  it('refuses a matrix retry while latched and sends it to the daemon after recovery', async () => {
+    const state = await matrixRun('daemon-latched-matrix', ['alpha'], true);
+    markDaemonRun(state.id);
+    const { registerExecutionHandlers } =
+      await import('../../pipelines/pipeline-handlers');
+    registerExecutionHandlers(() => null);
+    const request = { executionId: state.id, jobId: 'check', mode: 'failed' };
+    const retry = (): Promise<unknown> =>
+      invokeIpc(PIPELINE_CHANNELS.RETRY_MATRIX_JOB, request);
+    selected = false;
+    await expect(retry()).rejects.toMatchObject({
+      payload: {
+        code: daemonRoute.PIPELINE_DAEMON_UNAVAILABLE_CODE,
+        details: { reason: 'latched', effects: 'none' },
+      },
+    });
+    expect(send).not.toHaveBeenCalled();
+    selected = true;
+    send.mockResolvedValue({ outcome: 'started', state });
+    await expect(retry()).resolves.toEqual(state);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[0]).toMatchObject({
+      operation: 'worker.pipeline.matrixJob.retry',
+      params: request,
+    });
+  });
+
+  async function rerun(
+    state: ExecutionState,
+    extra: Partial<
+      Parameters<typeof PipelineHandlers.rerunPipelineExecutionFromMain>[0]
+    > = {},
+  ): ReturnType<typeof PipelineHandlers.rerunPipelineExecutionFromMain> {
+    const { rerunPipelineExecutionFromMain } =
+      await import('../../pipelines/pipeline-handlers');
+    return rerunPipelineExecutionFromMain({
+      executionId: state.id,
+      rerunExecutionId: `${state.id}-over`,
+      getWindow: () => null,
+      ...extra,
+    });
+  }
+
+  async function settleRerun(executionId: string): Promise<void> {
+    const { getActiveExecutionHandle, hasActiveExecution } =
+      await import('../../pipelines/pipeline-execution-registry');
+    await getActiveExecutionHandle(executionId)?.waitForCompletion();
+    expect(hasActiveExecution(executionId)).toBe(false);
+  }
+
+  it('starts a run the daemon has over in the daemon, as a run of its own (CAN-9910 P1-G8)', async () => {
+    const state = await run('daemon-rerun');
+    markDaemonRun(state.id);
+    rmSync(join(world.root, 'daemon-rerun.env'), { force: true });
+    send.mockResolvedValue({
+      outcome: 'started',
+      state: { ...state, id: `${state.id}-over` },
+    });
+    const result = await rerun(state, { initiationSource: 'automation' });
+    expect(result).toMatchObject({
+      success: true,
+      data: { id: `${state.id}-over` },
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    const [control, carry] = send.mock.calls[0] ?? [];
+    expect(control).toMatchObject({
+      operation: 'worker.pipeline.execution.retry',
+      params: {
+        executionId: state.id,
+        mode: 'from_start',
+        newExecutionId: `${state.id}-over`,
+        initiationSource: 'automation',
+      },
+    });
+    expect(carry?.env).toEqual(expect.any(Object));
+    expect(carry?.holdPaused).toBeUndefined();
+    // The app ran nothing, and the run it started over stays the daemon's.
+    expect(existsSync(join(world.root, 'daemon-rerun.env'))).toBe(false);
+    expect(existsSync(join(executionsDir, `${state.id}-over.json`))).toBe(
+      false,
+    );
+    expect(
+      await daemonRoute.readDaemonRunMark(executionsDir, state.id),
+    ).not.toBeNull();
+  });
+
+  it("starts over in the app only where a start can't go to the daemon, and never takes its source over (CAN-9910 P1-G8)", async () => {
+    const state = await run('daemon-rerun-app');
+    markDaemonRun(state.id);
+    // The daemon no longer holds the run.
+    send.mockResolvedValue(null);
+    const fallback = await rerun(state);
+    if (!fallback.success) throw new Error(fallback.error);
+    expect(send).toHaveBeenCalledTimes(1);
+    await waitForExecution(executionsDir, `${state.id}-over`, ['success']);
+    // The stored record reads success before the handle settles, and only
+    // the settle frees the source for another start over.
+    await settleRerun(`${state.id}-over`);
+    expect(
+      await daemonRoute.readDaemonRunMark(executionsDir, state.id),
+    ).not.toBeNull();
+    // A Remote Control start over keeps its event forwarding in the app.
+    send.mockClear();
+    const remote = await rerun(state, {
+      rerunExecutionId: `${state.id}-remote`,
+      initiationSource: 'portal',
+    });
+    if (!remote.success) throw new Error(remote.error);
+    expect(send).not.toHaveBeenCalled();
+    await waitForExecution(executionsDir, `${state.id}-remote`, ['success']);
+    await settleRerun(`${state.id}-remote`);
+  });
+
   it('is refused while another live process still executes it, after an app restart too', async () => {
     const state = await run('daemon-live', true);
     markDaemonRun(state.id);
@@ -1437,6 +1624,1038 @@ ${extraSteps}`;
     } finally {
       writeFileSync(join(executionsDir, `${state.id}.json`), original);
     }
+  });
+});
+
+describe('every local start goes to the daemon (CAN-9910 P1)', () => {
+  const inDaemon = jest.fn<
+    ReturnType<typeof daemonRoute.startPipelineInDaemon>,
+    Parameters<typeof daemonRoute.startPipelineInDaemon>
+  >();
+  let latched: jest.SpyInstance<boolean, []>;
+  beforeEach(async () => {
+    // Earlier cases leave main's health latched; each case sets its own.
+    const { getElectronDaemonHealth } =
+      await import('../../canopy-runtime/electron-daemon-health');
+    latched = jest
+      .spyOn(getElectronDaemonHealth(), 'isLatched')
+      .mockReturnValue(false);
+    inDaemon.mockReset();
+    // The daemon answers as one that cannot be reached once a session is asked for.
+    inDaemon.mockRejectedValue(
+      daemonRoute.daemonPipelineUnavailable('unreachable'),
+    );
+    jest
+      .spyOn(daemonRouteContext, 'resolvePipelineDaemonRoute')
+      .mockResolvedValue({
+        ...daemonRoute,
+        buildDaemonPipelineLaunch: () =>
+          Promise.resolve({
+            ok: true,
+            launch: {
+              pipelineLaunch: {} as never,
+              processEnvironment: {},
+            },
+          }),
+        startPipelineInDaemon: inDaemon,
+      });
+  });
+  afterEach(async () => {
+    latched.mockRestore();
+    await keepPipelineStartsInProcess();
+  });
+  async function startAs(
+    name: string,
+    extra: Partial<
+      Parameters<
+        typeof PipelineHandlers.startPipelineExecutionFromMain
+      >[0]['options']
+    >,
+    source = yaml(false),
+  ): ReturnType<typeof PipelineHandlers.startPipelineExecutionFromMain> {
+    const pipelineId = await world.saveUserPipeline(source, name);
+    const { startPipelineExecutionFromMain } =
+      await import('../../pipelines/pipeline-handlers');
+    return startPipelineExecutionFromMain({
+      pipeline: parsePipelineText(source),
+      options: {
+        pipelineId,
+        cwd: world.worktreePath,
+        scope: 'worktree',
+        projectId: GOLDEN_WORKSPACE_ID,
+        worktreeId: GOLDEN_WORKTREE_ID,
+        target: {
+          scope: 'worktree',
+          workspace_id: GOLDEN_WORKSPACE_ID,
+          worktree_id: GOLDEN_WORKTREE_ID,
+          path: world.worktreePath,
+          created: false,
+        },
+        env: { OBSERVED: join(world.root, `${name}.env`) },
+        ...extra,
+      },
+      getWindow: () => null,
+    });
+  }
+
+  it('sends an authorized child through the real launch builder and fails closed on daemon loss', async () => {
+    const { childPipelineAuthorization } =
+      await import('@canopy/execution-engine/node/pipelines/executor/child-pipeline-resolver');
+    const action = join(world.root, 'resources', 'actions', 'run-pipeline');
+    mkdirSync(action, { recursive: true });
+    writeFileSync(
+      join(action, 'action.yml'),
+      readFileSync(
+        join(
+          __dirname,
+          '../../../../../../packages/desktop-shared/resources/actions/run-pipeline/action.yml',
+        ),
+      ),
+    );
+    const child = yaml(false);
+    const authorization = childPipelineAuthorization(
+      { cwd: world.worktreePath, pipelineYaml: child },
+      { pipeline: parsePipelineText(child), pipelineId: 'inline-pipeline' },
+    );
+    const source = JSON.stringify({
+      name: 'With child',
+      on: 'dispatch',
+      jobs: {
+        run: {
+          steps: [
+            {
+              id: 'invoke',
+              uses: 'builtin/run-pipeline',
+              with: { pipeline_yaml: child },
+            },
+          ],
+        },
+      },
+    });
+    jest
+      .mocked(daemonRouteContext.resolvePipelineDaemonRoute)
+      .mockResolvedValue({
+        ...daemonRoute,
+        startPipelineInDaemon: inDaemon,
+      });
+    const extra = {
+      initiationSource: 'automation' as const,
+      childPipelineAuthorizations: [authorization],
+    };
+    const result = await startAs('g3-child', extra, source);
+    expect(inDaemon).toHaveBeenCalledTimes(1);
+    expect(
+      inDaemon.mock.calls[0]?.[0].launch.pipelineLaunch
+        .childPipelineAuthorizations,
+    ).toEqual([authorization]);
+    expect(result.success).toBe(false);
+    if (!result.success)
+      expect(result.error).toContain('The background service is unavailable.');
+    expect(existsSync(join(world.root, 'g3-child.env'))).toBe(false);
+    latched.mockReturnValue(true);
+    const before = starts.length;
+    const latchedResult = await startAs('g3-latched', extra, source);
+    expect(latchedResult.success).toBe(false);
+    if (!latchedResult.success)
+      expect(latchedResult.error).toContain(
+        'The background service is unavailable.',
+      );
+    expect(starts).toHaveLength(before);
+    expect(inDaemon).toHaveBeenCalledTimes(1);
+  });
+
+  it("admits a composite's input-named model as the daemon host does, never keeping it in process (CAN-6316 G4, P1-G8)", async () => {
+    const bundled = process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+    process.env.CANOPY_BUNDLED_RESOURCES_DIR = join(
+      process.cwd(),
+      'packages/desktop-shared/resources',
+    );
+    const owner = jest
+      .spyOn(daemonOwner, 'isDaemonPipelineOwnerPossible')
+      .mockReturnValue(true);
+    // The composite's node step takes the staged runtime a build stages.
+    const staged = jest
+      .spyOn(nodeRuntime, 'getDesktopNodeRuntime')
+      .mockResolvedValue({
+        nodeProcess: { command: process.execPath },
+        tsxCli: join(world.root, 'tsx-cli.mjs'),
+      });
+    // The app's catalog names the model, as it does once models load.
+    initClaudeModels([{ id: 'sonnet', label: 'Sonnet' }]);
+    try {
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      const built = await daemonRoute.buildDaemonPipelineLaunch(
+        parsePipelineText(
+          JSON.stringify({
+            name: 'Composite model',
+            on: 'dispatch',
+            jobs: {
+              run: {
+                steps: [
+                  {
+                    id: 'assess',
+                    uses: 'builtin/complexity-assessor',
+                    with: { model: 'sonnet' },
+                  },
+                ],
+              },
+            },
+          }),
+        ),
+        {
+          pipelineId: 'composite-model',
+          runtime: createElectronExecutionRuntime(),
+          cwd: world.worktreePath,
+          scope: 'worktree',
+          projectId: GOLDEN_WORKSPACE_ID,
+          worktreeId: GOLDEN_WORKTREE_ID,
+        },
+      );
+      expect(built.ok ? null : built.reason).toBeNull();
+      expect(built).toMatchObject({
+        ok: true,
+        launch: { pipelineLaunch: { ownerBound: true } },
+      });
+      if (built.ok)
+        expect(built.launch.nativeModelSelections).toEqual([
+          expect.objectContaining({
+            harness: 'claude',
+            model: 'sonnet',
+            action: 'agent-prompt',
+          }),
+        ]);
+    } finally {
+      initClaudeModels([]);
+      staged.mockRestore();
+      owner.mockRestore();
+      if (bundled === undefined)
+        delete process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+      else process.env.CANOPY_BUNDLED_RESOURCES_DIR = bundled;
+    }
+  });
+
+  it.each([
+    ['an agent tool', 'p1-agent', {}],
+    ['an automation', 'p1-automation', { initiationSource: 'automation' }],
+    ['a hook', 'p1-hook', { initiationSource: 'hook' }],
+    ['App Advisor', 'p1-advisor', { initiationSource: 'app_advisor' }],
+  ] as const)(
+    "sends %s's start to the daemon and refuses it, unrun, when the daemon cannot be reached",
+    async (_caller, name, extra) => {
+      const result = await startAs(name, extra);
+      expect(result.success).toBe(false);
+      if (!result.success)
+        expect(result.error).toContain(
+          'The background service is unavailable.',
+        );
+      expect(inDaemon).toHaveBeenCalledTimes(1);
+      expect(inDaemon.mock.calls[0]?.[0].params.initiationSource).toBe(
+        'initiationSource' in extra ? extra.initiationSource : 'unknown',
+      );
+      // Nothing ran in process instead (Ruling 17:00 option b).
+      expect(existsSync(join(world.root, `${name}.env`))).toBe(false);
+    },
+  );
+
+  it("sends a window's pipelines:execute to worker.pipeline.execution.start in the daemon, and keeps the Remote Control bridge's in process", async () => {
+    const { registerExecutionHandlers } =
+      await import('../../pipelines/pipeline-handlers');
+    registerExecutionHandlers(() => null);
+    const source = yaml(false);
+    const request = async (name: string): Promise<unknown[]> => [
+      parsePipelineText(source),
+      {
+        pipelineId: await world.saveUserPipeline(source, name),
+        cwd: world.worktreePath,
+        scope: 'worktree',
+        target: {
+          scope: 'worktree',
+          workspace_id: GOLDEN_WORKSPACE_ID,
+          worktree_id: GOLDEN_WORKTREE_ID,
+          path: world.worktreePath,
+          created: false,
+        },
+        env: { OBSERVED: join(world.root, `${name}.env`) },
+      },
+    ];
+    const before = starts.length;
+    const local = await invokeIpc(
+      PIPELINE_CHANNELS.EXECUTE,
+      ...(await request('p1-ipc-window')),
+    );
+    expect(local).toMatchObject({ success: false });
+    expect(inDaemon).toHaveBeenCalledTimes(1);
+    expect(starts).toHaveLength(before + 1);
+    expect(existsSync(join(world.root, 'p1-ipc-window.env'))).toBe(false);
+    const bridged = await invokeIpcFromSender(
+      REMOTE_CONTROL_SENDER,
+      PIPELINE_CHANNELS.EXECUTE,
+      ...(await request('p1-ipc-bridge')),
+    );
+    expect(bridged).toMatchObject({ success: true });
+    const { data } = bridged as { data: ExecutionState };
+    await waitForExecution(executionsDir, data.id, ['success']);
+    expect(inDaemon).toHaveBeenCalledTimes(1);
+    expect(starts).toHaveLength(before + 2);
+    // Its step ran here, in the app's executor.
+    expect(existsSync(join(world.root, 'p1-ipc-bridge.env'))).toBe(true);
+  });
+
+  describe('host launch admission (CAN-9910 P1-G6)', () => {
+    beforeEach(() => {
+      // Exercise the real builder and grant lifecycle up to the daemon send.
+      jest
+        .mocked(daemonRouteContext.resolvePipelineDaemonRoute)
+        .mockResolvedValue({
+          ...daemonRoute,
+          startPipelineInDaemon: inDaemon,
+        });
+    });
+
+    async function dispatch(
+      name: string,
+      value: unknown,
+      over = 0,
+    ): Promise<unknown> {
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      const { startPipelineThroughLocalWorker } =
+        await import('../../pipelines/pipeline-worker-dispatch');
+      const env: Record<string, string> = {
+        OBSERVED: join(world.root, name + '.env'),
+      };
+      const inputs: Record<string, string> = {
+        text: 'a'.repeat(65_536 + over),
+      };
+      // Runtime caller data can include scalars despite the static string type.
+      Object.assign(env, { VALUE: value, ZERO: 0, OMIT: undefined });
+      Object.assign(inputs, { enabled: false });
+      const pipeline = parsePipelineText(yaml(false));
+      pipeline.on = {
+        dispatch: {
+          inputs: { text: { type: 'string' }, enabled: { type: 'boolean' } },
+        },
+      };
+      return startPipelineThroughLocalWorker(pipeline, {
+        pipelineId: name,
+        executionId: name,
+        executionContext: 'personal',
+        cwd: world.worktreePath,
+        scope: 'worktree',
+        projectId: GOLDEN_WORKSPACE_ID,
+        worktreeId: GOLDEN_WORKTREE_ID,
+        env,
+        inputs,
+        secretBindings: [],
+        runtime: createElectronExecutionRuntime(),
+      });
+    }
+
+    it.each([0, 1])(
+      'sends scalar values and inputs at the old width plus %i, without a local retry',
+      async (over) => {
+        const name = 'g6-width-' + over;
+        await expect(dispatch(name, false, over)).rejects.toMatchObject({
+          payload: { code: daemonRoute.PIPELINE_DAEMON_UNAVAILABLE_CODE },
+        });
+        expect(inDaemon).toHaveBeenCalledTimes(1);
+        const launch = inDaemon.mock.calls[0][0].launch.pipelineLaunch;
+        expect(launch.env).toMatchObject({ VALUE: 'false', ZERO: '0' });
+        expect(launch.env).not.toHaveProperty('OMIT');
+        expect(launch.inputs).toEqual({
+          text: 'a'.repeat(65_536 + over),
+          enabled: 'false',
+        });
+        expect(existsSync(join(world.root, name + '.env'))).toBe(false);
+      },
+    );
+
+    it.each([
+      ['object', { nested: canaries[0] }],
+      ['infinite', Infinity],
+      ['nul', 'bad\0value'],
+      ['excessive', 'a'.repeat(1024 * 1024 + 1)],
+    ] as const)(
+      'refuses %s environment data before staging a run',
+      async (label, value) => {
+        const name = 'g6-' + label;
+        const before = starts.length;
+        await expect(dispatch(name, value)).rejects.toMatchObject({
+          payload: {
+            kind: 'invalid_argument',
+            code: 'worker.pipeline.launchRefused',
+            retry: { kind: 'never' },
+          },
+        });
+        expect(starts).toHaveLength(before);
+        expect(inDaemon).not.toHaveBeenCalled();
+        expect(existsSync(join(world.root, name + '.env'))).toBe(false);
+      },
+    );
+  });
+
+  it.each([
+    'environment',
+    'host_actions',
+    'owner_unavailable',
+    'owner_lost_before_admission',
+  ] as const)(
+    'refuses %s without executing the staged launch in main (CAN-9910 G9)',
+    async (gate) => {
+      const executor =
+        await import('@canopy/execution-engine/node/pipelines/executor/pipeline-executor');
+      const owner = await import('../../pipelines/daemon-pipeline-owner');
+      const { CanopyClientError } = await import('@canopy/core-client');
+      const { pipelineOwnerUnavailableError } =
+        await import('@canopy/core-runtime/node/pipeline');
+      const { hasDaemonCommitHooksPending } =
+        await import('../../pipelines/daemon-pipeline-commit-hooks');
+      const lost = gate === 'owner_lost_before_admission';
+      const local = jest
+        .spyOn(executor, 'executePipeline')
+        .mockRejectedValue(new Error('Unexpected in-process launch'));
+      const settle = jest
+        .spyOn(owner, 'ensureDaemonPipelineOwnerSettlement')
+        .mockResolvedValue(undefined);
+      if (gate === 'owner_unavailable')
+        settle.mockRejectedValue(new Error('Subscription closed'));
+      const send = jest
+        .fn()
+        .mockRejectedValue(
+          new CanopyClientError(pipelineOwnerUnavailableError().payload),
+        );
+      const files = jest
+        .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'golden-authority',
+          canonicalDataRoot: world.root,
+        });
+      const connections = jest
+        .spyOn(daemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({
+          get: () => Promise.resolve({ client: { instruction: send } }),
+        } as unknown as ReturnType<
+          typeof daemonAccess.getElectronDaemonConnections
+        >);
+      try {
+        // Exercise the real dispatch gates after core has redeemed the bindings.
+        inDaemon.mockImplementation(({ params, options, secrets }) =>
+          daemonRoute.startPipelineInDaemon({
+            params,
+            // A runtime copy has no registered host actions.
+            options:
+              gate === 'host_actions'
+                ? { ...options, runtime: { ...options.runtime } }
+                : options,
+            secrets:
+              gate === 'environment'
+                ? { env: { SECRET_KEY: 'invalid\0value' } }
+                : secrets,
+            launch: {
+              processEnvironment: {},
+              pipelineLaunch: {
+                cwd: options.cwd,
+                bundledActionsDir: options.runtime.bundledActionsDir,
+                env: {},
+                ownerBound: true,
+                precommitHooks: 'owner',
+                pipeline: {
+                  jobs: {
+                    run: { steps: [{ uses: 'builtin/git-commit-push' }] },
+                  },
+                },
+              },
+            },
+          }),
+        );
+        const name = `g9-${gate}`;
+        const result = await startAs(name, {});
+        expect(inDaemon).toHaveBeenCalledTimes(1);
+        expect(local.mock.calls.length).toBe(0);
+        expect(result.success).toBe(false);
+        expect(existsSync(join(world.root, `${name}.env`))).toBe(false);
+        expect(send).toHaveBeenCalledTimes(lost ? 1 : 0);
+        const executionId = inDaemon.mock.calls[0][0].params.executionId;
+        expect(
+          await hasDaemonCommitHooksPending(executionsDir, executionId),
+        ).toBe(false);
+        const run = (
+          await operations.service.list({
+            kinds: ['core.pipeline.run'],
+            limit: 500,
+          })
+        ).items.find((item) => item.scope.executionId === executionId);
+        expect(run?.status).toBe('failed');
+        await expect(inDaemon.mock.results[0].value).rejects.toMatchObject({
+          name: 'CanopyOperationError',
+          payload:
+            gate === 'environment'
+              ? {
+                  kind: 'invalid_argument',
+                  code: 'worker.pipeline.launchRefused',
+                  retry: { kind: 'never' },
+                }
+              : {
+                  kind: 'unavailable',
+                  code: 'worker.pipeline.daemonUnavailable',
+                  retry: { kind: 'same_request' },
+                  details: {
+                    reason: lost ? 'owner_unavailable' : gate,
+                    effects: 'none',
+                  },
+                },
+        });
+      } finally {
+        connections.mockRestore();
+        files.mockRestore();
+        settle.mockRestore();
+        local.mockRestore();
+      }
+    },
+  );
+
+  it('refuses a start while the daemon is latched before core records it, never running it in process', async () => {
+    latched.mockReturnValue(true);
+    const runRecords = async (): Promise<number> =>
+      (
+        await operations.service.list({
+          kinds: ['core.pipeline.run'],
+          limit: 500,
+        })
+      ).items.length;
+    const recordedBefore = await runRecords();
+    const before = starts.length;
+    const result = await startAs('p1-latched', {
+      initiationSource: 'automation',
+    });
+    expect(result.success).toBe(false);
+    if (!result.success)
+      expect(result.error).toContain('The background service is unavailable.');
+    expect(inDaemon).not.toHaveBeenCalled();
+    expect(starts).toHaveLength(before);
+    // Core recorded no run: the refusal came before admission's record.
+    expect(await runRecords()).toBe(recordedBefore);
+    expect(existsSync(join(world.root, 'p1-latched.env'))).toBe(false);
+    expect(
+      daemonRoute.daemonPipelineUnavailable('latched').payload,
+    ).toMatchObject({
+      kind: 'unavailable',
+      code: daemonRoute.PIPELINE_DAEMON_UNAVAILABLE_CODE,
+      retry: { kind: 'same_request' },
+      details: { reason: 'latched', effects: 'none' },
+    });
+  });
+
+  it('keeps Remote Control starts in process, a named CAN-8398 residual', async () => {
+    const portal = await startAs('p1-portal', { initiationSource: 'portal' });
+    if (!portal.success) throw new Error(portal.error);
+    await waitForExecution(executionsDir, portal.data.id, ['success']);
+    const bridged = await daemonRouteContext.withDaemonPipelineRoute(
+      { remoteControl: true },
+      () => startAs('p1-bridge', {}),
+    );
+    if (!bridged.success) throw new Error(bridged.error);
+    await waitForExecution(executionsDir, bridged.data.id, ['success']);
+    expect(inDaemon).not.toHaveBeenCalled();
+    expect(existsSync(join(world.root, 'p1-portal.env'))).toBe(true);
+    expect(existsSync(join(world.root, 'p1-bridge.env'))).toBe(true);
+  });
+
+  it.each([
+    ['posix', '/outside/worktree'],
+    ['win32', 'D:\\outside\\worktree'],
+  ])(
+    'refuses an unreachable daemon for an out-of-root %s launch without executing locally (CAN-9910 G7)',
+    async (platform, repoPath) => {
+      // Use the real launch builder, dispatch and session failure path. Supply
+      // both path dialects independently of the OS running the golden.
+      inDaemon.mockImplementation(daemonRoute.startPipelineInDaemon);
+      const files = jest
+        .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+        .mockRejectedValue(
+          markUnreachable(new Error('offline'), 'connection_lost'),
+        );
+      jest
+        .mocked(daemonRouteContext.resolvePipelineDaemonRoute)
+        .mockResolvedValue({
+          ...daemonRoute,
+          startPipelineInDaemon: inDaemon,
+          buildDaemonPipelineLaunch: (pipeline, options) =>
+            daemonRoute.buildDaemonPipelineLaunch(pipeline, {
+              ...options,
+              repoPath,
+            }),
+        });
+      const name = 'g7-unavailable-' + platform;
+      try {
+        const result = await startAs(name, {});
+        expect(inDaemon).toHaveBeenCalledTimes(1);
+        expect(inDaemon.mock.calls[0]?.[0].launch.pipelineLaunch.repoPath).toBe(
+          repoPath,
+        );
+        expect(files).toHaveBeenCalled();
+        expect(result.success).toBe(false);
+        if (!result.success)
+          expect(result.error).toContain(
+            'The background service is unavailable.',
+          );
+        expect(existsSync(join(world.root, name + '.env'))).toBe(false);
+      } finally {
+        files.mockRestore();
+      }
+    },
+  );
+
+  describe('plan and task trigger payloads (CAN-9910 P1-G2)', () => {
+    type TriggerExtra = Partial<
+      Parameters<
+        typeof PipelineHandlers.startPipelineExecutionFromMain
+      >[0]['options']
+    >;
+    const TRIGGER_SOURCE = `pipeline:
+  name: Trigger fixture
+  on:
+    dispatch: {}
+    plan_ready: {}
+    task_ready: {}
+  jobs:
+    run:
+      steps:
+        - id: mark
+          run: echo ran > "$OBSERVED"
+`;
+    const routed = jest.fn<
+      ReturnType<typeof daemonRoute.startPipelineInDaemon>,
+      Parameters<typeof daemonRoute.startPipelineInDaemon>
+    >((args) => daemonRoute.startPipelineInDaemon(args));
+    const ownerRuns: PipelineOwnerRun[] = [];
+    let restore: (() => void)[] = [];
+    beforeEach(() => {
+      routed.mockClear();
+      ownerRuns.length = 0;
+      // The real launch build and route; only the owner and the connection are stubbed.
+      const spies = [
+        jest
+          .spyOn(daemonRouteContext, 'resolvePipelineDaemonRoute')
+          .mockResolvedValue({ ...daemonRoute, startPipelineInDaemon: routed }),
+        jest
+          .spyOn(daemonOwner, 'isDaemonPipelineOwnerPossible')
+          .mockReturnValue(true),
+        jest
+          .spyOn(pipelineOwner, 'ensureDaemonPipelineOwnerSettlement')
+          .mockResolvedValue(undefined),
+        jest
+          .spyOn(definitionOwner, 'registerDaemonDefinitionOwnerRequests')
+          .mockImplementation(() => undefined),
+        jest
+          .spyOn(modelOwner, 'attachDaemonPipelineOwnerRun')
+          .mockImplementation((run) => {
+            ownerRuns.push(run);
+            return (): Promise<void> => Promise.resolve();
+          }),
+        jest
+          .spyOn(daemonAccess, 'getElectronDaemonConnections')
+          .mockReturnValue({
+            get: () =>
+              Promise.reject(
+                markUnreachable(
+                  new Error('golden: no daemon'),
+                  'connection_lost',
+                ),
+              ),
+          } as unknown as ReturnType<
+            typeof daemonAccess.getElectronDaemonConnections
+          >),
+        jest
+          .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+          .mockResolvedValue({
+            authorityId: 'golden-authority',
+            canonicalDataRoot: world.root,
+          }),
+      ];
+      restore = spies.map((spy) => (): void => spy.mockRestore());
+    });
+    afterEach(() => {
+      for (const undo of restore) undo();
+      restore = [];
+    });
+    async function startTriggered(
+      name: string,
+      extra: Partial<
+        Parameters<
+          typeof PipelineHandlers.startPipelineExecutionFromMain
+        >[0]['options']
+      >,
+    ): ReturnType<typeof PipelineHandlers.startPipelineExecutionFromMain> {
+      const pipelineId = await world.saveUserPipeline(TRIGGER_SOURCE, name);
+      const { startPipelineExecutionFromMain } =
+        await import('../../pipelines/pipeline-handlers');
+      return startPipelineExecutionFromMain({
+        pipeline: parsePipelineText(TRIGGER_SOURCE),
+        options: {
+          pipelineId,
+          cwd: world.worktreePath,
+          scope: 'worktree',
+          projectId: GOLDEN_WORKSPACE_ID,
+          worktreeId: GOLDEN_WORKTREE_ID,
+          target: {
+            scope: 'worktree',
+            workspace_id: GOLDEN_WORKSPACE_ID,
+            worktree_id: GOLDEN_WORKTREE_ID,
+            path: world.worktreePath,
+            created: false,
+          },
+          env: { OBSERVED: join(world.root, `${name}.env`) },
+          ...extra,
+        },
+        getWindow: () => null,
+      });
+    }
+    function triggerFile(name: string, text: string): string {
+      const file = join(world.root, name);
+      writeFileSync(file, text);
+      return file;
+    }
+
+    it.each([
+      [
+        "the renderer's plan_ready (plan text, tracked plan id)",
+        'g2-plan-text',
+        (): TriggerExtra => ({
+          planId: 'plan-g2-text',
+          eventName: 'plan_ready' as const,
+          eventData: { plan_ready: { plan_text: '# Plan\n\nShip it.\n' } },
+        }),
+        {
+          name: 'plan_ready',
+          planText: '# Plan\n\nShip it.\n',
+          planId: 'plan-g2-text',
+        },
+      ],
+      [
+        "App Advisor's plan_ready (tracked plan file)",
+        'g2-plan-path',
+        (): TriggerExtra => ({
+          initiationSource: 'app_advisor' as const,
+          eventName: 'plan_ready' as const,
+          eventData: {
+            plan_ready: {
+              plan_path: triggerFile('g2-plan.md', '# Advisor plan\n'),
+              planId: 'plan-g2-path',
+            },
+          },
+        }),
+        {
+          name: 'plan_ready',
+          planText: '# Advisor plan\n',
+          planId: 'plan-g2-path',
+        },
+      ],
+      [
+        "the renderer's task_ready (task text)",
+        'g2-task-text',
+        (): TriggerExtra => ({
+          eventName: 'task_ready' as const,
+          eventData: { task_ready: { task_text: 'Fix the flaky test.' } },
+        }),
+        { name: 'task_ready', taskText: 'Fix the flaky test.' },
+      ],
+      [
+        "an agent tool's task_ready (task file)",
+        'g2-task-path',
+        (): TriggerExtra => ({
+          eventName: 'task_ready' as const,
+          eventData: {
+            task_ready: {
+              task_path: triggerFile('g2-task.md', 'Task from a file.\n'),
+            },
+          },
+        }),
+        { name: 'task_ready', taskText: 'Task from a file.\n' },
+      ],
+    ] as const)(
+      "sends %s to the daemon with its payload intact, and refuses it, unrun, when the daemon can't be reached",
+      async (_caller, name, extra, event) => {
+        const result = await startTriggered(name, extra());
+        expect(result.success).toBe(false);
+        if (!result.success)
+          expect(result.error).toContain(
+            'The background service is unavailable.',
+          );
+        expect(routed).toHaveBeenCalledTimes(1);
+        const { launch, params } = routed.mock.calls[0][0];
+        expect(launch.pipelineLaunch.event).toEqual(event);
+        // Its plan writes reach the owner, so the run is owner-bound.
+        expect(launch.pipelineLaunch.ownerBound).toBe(true);
+        expect(ownerRuns).toHaveLength(1);
+        expect(ownerRuns[0]?.executionId).toBe(params.executionId);
+        expect(ownerRuns[0]?.scope().planId).toBe(
+          'planId' in event ? event.planId : undefined,
+        );
+        // Nothing ran in process instead.
+        expect(existsSync(join(world.root, `${name}.env`))).toBe(false);
+      },
+    );
+
+    it('keeps the triggers the launch cannot carry on their named residual', async () => {
+      const pipeline = parsePipelineText(TRIGGER_SOURCE);
+      const base = {
+        cwd: world.worktreePath,
+        scope: 'worktree' as const,
+        projectId: GOLDEN_WORKSPACE_ID,
+        worktreeId: GOLDEN_WORKTREE_ID,
+        runtime: { bundledActionsDir: world.root },
+      };
+      const reasonOf = async (
+        extra: Record<string, unknown>,
+      ): Promise<string | undefined> => {
+        const built = await daemonRoute.buildDaemonPipelineLaunch(pipeline, {
+          ...base,
+          ...extra,
+        } as unknown as Parameters<
+          typeof daemonRoute.buildDaemonPipelineLaunch
+        >[1]);
+        return built.ok ? undefined : built.reason;
+      };
+      const planFile = triggerFile('g2-untracked.md', '# Untracked\n');
+      for (const extra of [
+        // A plan file with no tracked plan: in process, the run edits that file.
+        {
+          eventName: 'plan_ready',
+          eventData: { plan_ready: { plan_path: planFile } },
+        },
+        // A task run that names its own plan file.
+        {
+          eventName: 'task_ready',
+          eventData: { task_ready: { task_text: 'x', plan_path: planFile } },
+        },
+        // Two different plans.
+        {
+          planId: 'a',
+          eventName: 'plan_ready',
+          eventData: { plan_ready: { plan_text: 'x', planId: 'b' } },
+        },
+        // A plan id on a dispatch start, and an empty plan.
+        { planId: 'a' },
+        { eventName: 'plan_ready', eventData: { plan_ready: {} } },
+        { eventName: 'workflow' },
+      ])
+        expect(await reasonOf(extra)).toBe('trigger');
+      // Without a daemon owner, nothing receives the run's plan writes.
+      jest
+        .spyOn(daemonOwner, 'isDaemonPipelineOwnerPossible')
+        .mockReturnValue(false);
+      expect(
+        await reasonOf({
+          eventName: 'task_ready',
+          eventData: { task_ready: { task_text: 'x' } },
+        }),
+      ).toBe('trigger');
+    });
+  });
+
+  it('selects the daemon on every daemon platform, win32 included, for every local caller', () => {
+    for (const platform of ['darwin', 'linux', 'win32'] as const) {
+      expect(
+        daemonRoute.daemonPipelineRouteExclusion({
+          platform,
+          context: undefined,
+          daemonLatched: false,
+        }),
+      ).toBeNull();
+      expect(
+        daemonRoute.daemonPipelineRouteExclusion({
+          platform,
+          context: { remoteControl: true },
+          daemonLatched: false,
+        }),
+      ).toBe('remote_control');
+      expect(
+        daemonRoute.daemonPipelineRouteExclusion({
+          platform,
+          context: undefined,
+          daemonLatched: true,
+        }),
+      ).toBe('latched');
+    }
+  });
+});
+
+describe('global and cowork runs go to the daemon (CAN-9910 P1-G1)', () => {
+  const COWORK_ID = 'golden-cowork-g1';
+  const inDaemon = jest.fn<
+    ReturnType<typeof daemonRoute.startPipelineInDaemon>,
+    Parameters<typeof daemonRoute.startPipelineInDaemon>
+  >();
+  const ineligible = jest.fn<void, [string]>();
+  let latched: jest.SpyInstance<boolean, []>;
+  let restoreTypes: Map<string, WorkspaceType>;
+  let restoreIndex: string;
+  beforeEach(async () => {
+    const { getElectronDaemonHealth } =
+      await import('../../canopy-runtime/electron-daemon-health');
+    latched = jest
+      .spyOn(getElectronDaemonHealth(), 'isLatched')
+      .mockReturnValue(false);
+    inDaemon.mockReset();
+    ineligible.mockReset();
+    inDaemon.mockRejectedValue(
+      daemonRoute.daemonPipelineUnavailable('unreachable'),
+    );
+    // The real launch is built; only the send is the daemon's.
+    jest
+      .spyOn(daemonRouteContext, 'resolvePipelineDaemonRoute')
+      .mockResolvedValue({
+        ...daemonRoute,
+        noteDaemonPipelineIneligible: ineligible,
+        startPipelineInDaemon: inDaemon,
+      });
+    restoreTypes = new Map(
+      listRegisteredWorkspaceIds().map((id) => [
+        id,
+        getWorkspaceType(id) as WorkspaceType,
+      ]),
+    );
+    // A real cowork workspace beside the golden project.
+    const index = join(world.dataDir, 'workspaces', 'index.json');
+    restoreIndex = readFileSync(index, 'utf8');
+    const parsed = JSON.parse(restoreIndex) as {
+      workspaces: Record<string, unknown>[];
+    };
+    parsed.workspaces.push({
+      id: COWORK_ID,
+      name: 'Cowork',
+      type: 'cowork',
+      color: '#38BDF8',
+      collapsed: false,
+      order: 1,
+    });
+    writeFileSync(index, JSON.stringify(parsed));
+    const coworkDir = join(world.dataDir, 'workspaces', COWORK_ID);
+    mkdirSync(coworkDir, { recursive: true });
+    writeFileSync(
+      join(coworkDir, 'workspace.json'),
+      JSON.stringify({ version: 1, type: 'cowork', repos: [] }),
+    );
+    registerWorkspaceTypes(
+      new Map([...restoreTypes, [COWORK_ID, 'cowork' as const]]),
+    );
+    mkdirSync(getCoworkWorkspaceRootDir(COWORK_ID), { recursive: true });
+  });
+  afterEach(async () => {
+    writeFileSync(
+      join(world.dataDir, 'workspaces', 'index.json'),
+      restoreIndex,
+    );
+    registerWorkspaceTypes(restoreTypes);
+    latched.mockRestore();
+    await keepPipelineStartsInProcess();
+  });
+  type StartOptions = Parameters<
+    typeof PipelineHandlers.startPipelineExecutionFromMain
+  >[0]['options'];
+  async function startAs(
+    name: string,
+    location: Partial<StartOptions>,
+  ): ReturnType<typeof PipelineHandlers.startPipelineExecutionFromMain> {
+    // A workflow runs global only when it says so.
+    const source = yaml(false).replace(
+      '  on: dispatch\n',
+      `  on: dispatch\n  scope: [${location.scope ?? 'directory'}]\n`,
+    );
+    const pipelineId = await world.saveUserPipeline(source, name);
+    const { startPipelineExecutionFromMain } =
+      await import('../../pipelines/pipeline-handlers');
+    const options: StartOptions = {
+      pipelineId,
+      initiationSource: 'automation',
+      env: { OBSERVED: join(world.root, `${name}.env`) },
+      ...location,
+    };
+    return startPipelineExecutionFromMain({
+      pipeline: parsePipelineText(source),
+      options,
+      getWindow: () => null,
+    });
+  }
+
+  function coworkLocation(): Partial<StartOptions> {
+    const cwd = getCoworkWorkspaceRootDir(COWORK_ID);
+    return {
+      cwd,
+      projectId: COWORK_ID,
+      worktreeId: 'home',
+      scope: 'directory',
+      target: { scope: 'directory', path: cwd },
+    };
+  }
+
+  it.each([
+    [
+      'a global run',
+      'g1-global',
+      (): Partial<StartOptions> => ({
+        scope: 'global',
+        target: { scope: 'global' },
+      }),
+      'global',
+      (): string => world.dataDir,
+    ],
+    [
+      'a cowork directory run, its workspace and worktree carried',
+      'g1-cowork',
+      coworkLocation,
+      'directory',
+      (): string => getCoworkWorkspaceRootDir(COWORK_ID),
+    ],
+  ] as const)(
+    'sends %s to the daemon and refuses it, unrun, when the daemon cannot be reached',
+    async (_run, name, location, runScope, cwd) => {
+      const result = await startAs(name, location());
+      expect(result.success).toBe(false);
+      if (!result.success)
+        expect(result.error).toContain(
+          'The background service is unavailable.',
+        );
+      expect(ineligible).not.toHaveBeenCalled();
+      expect(inDaemon).toHaveBeenCalledTimes(1);
+      const [{ params, launch }] = inDaemon.mock.calls[0] ?? [];
+      expect(params?.runScope).toBe(runScope);
+      // Core's run record keeps the start's own workspace and worktree.
+      expect(params?.workspaceId).toBe(
+        runScope === 'global' ? null : COWORK_ID,
+      );
+      expect(params?.worktreeId).toBe(runScope === 'global' ? null : 'home');
+      expect(launch?.pipelineLaunch.cwd).toBe(cwd());
+      // Nothing ran in process instead.
+      expect(existsSync(join(world.root, `${name}.env`))).toBe(false);
+    },
+  );
+
+  it('refuses a global run while the daemon is latched, never running it in process', async () => {
+    latched.mockReturnValue(true);
+    const result = await startAs('g1-global-latched', {
+      scope: 'global',
+      target: { scope: 'global' },
+    });
+    expect(result.success).toBe(false);
+    expect(inDaemon).not.toHaveBeenCalled();
+    expect(existsSync(join(world.root, 'g1-global-latched.env'))).toBe(false);
+  });
+
+  it('keeps a project-root directory run in process, the parked G1b residual', async () => {
+    const result = await startAs('g1-project-root', {
+      cwd: world.worktreePath,
+      projectId: GOLDEN_WORKSPACE_ID,
+      scope: 'directory',
+      target: { scope: 'directory', path: world.worktreePath },
+    });
+    if (!result.success) throw new Error(result.error);
+    await waitForExecution(executionsDir, result.data.id, ['success']);
+    expect(ineligible).toHaveBeenCalledWith('scope');
+    expect(inDaemon).not.toHaveBeenCalled();
+    expect(existsSync(join(world.root, 'g1-project-root.env'))).toBe(true);
   });
 });
 

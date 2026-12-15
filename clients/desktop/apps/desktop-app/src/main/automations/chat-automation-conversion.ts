@@ -391,12 +391,12 @@ async function saveOwnedChatPipelineUnguarded(
   if (!verdict.convertible)
     throw new OwnedChatConversionError(
       verdict.reason,
-      `This automation can't convert (${verdict.reason}).`,
+      `This schedule can't convert (${verdict.reason}).`,
     );
   if (!convertsToOwnedChatPipeline(activity))
     throw new OwnedChatConversionError(
       'target_requirement',
-      "This automation can't convert (target_requirement).",
+      "This schedule can't convert (target_requirement).",
     );
   const { action } = activity;
   if (
@@ -407,7 +407,7 @@ async function saveOwnedChatPipelineUnguarded(
   )
     throw new OwnedChatConversionError(
       'not_a_chat_action',
-      "This automation can't convert (not_a_chat_action).",
+      "This schedule can't convert (not_a_chat_action).",
     );
   // CAN-5479: the selections that travel are the pipeline's defaults.
   // CAN-5782: an in-place save keeps the stored Workflow and Manual

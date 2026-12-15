@@ -27,9 +27,9 @@ import type {
 } from '../agent-messaging/sender-context';
 import type { PipelineTrustedCaller } from '../agent-messaging/pipeline-caller';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
 import type { DesktopEnvironmentPort } from './desktop-environment-port';
 import type { ChatSendAdmissionTab } from '../services/chat-send-admission';
+import { worktreeWatcherChatTurn } from './desktop-watcher-port';
 
 type DesktopAgentActionCall = AgentActionCall<CanopyInjectedToolRuntime>;
 
@@ -448,6 +448,8 @@ export function createDesktopProjectBotPort(
       const sendContext = {
         caller: { kind: 'project_root', source } as const,
         watcherDestination: source,
+        // The calling runtime's declaration (CAN-10162 C4).
+        watcherChatTurn: worktreeWatcherChatTurn(call.host),
         ...sendAdmissions(admissions, call),
         ...(call.toolUseId ? { toolUseId: call.toolUseId } : {}),
       };
@@ -548,8 +550,7 @@ function pipelineCreationSource(
     pipelineName: '',
     owner: caller.owner,
     ...(caller.agentOrigin ? { agentOrigin: caller.agentOrigin } : {}),
-    // CAN-10162 C2a carries the run's stored set (`bot_mode_origins`) here.
-    botModeOrigins: NO_BOT_MODE_ORIGINS,
+    botModeOrigins: caller.botModeOrigins,
   };
 }
 

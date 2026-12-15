@@ -1,3 +1,4 @@
+import { LEGACY_PERSISTENT_EFFORT_REFUSAL } from '../remote-control/host/persistent-effort-compatibility';
 import { BRAND } from '@canopy/brand/current';
 import { botModeHarnessRefusal } from './bot-mode-gate';
 import { botTaskResultContextFrom } from '@canopy/core-runtime/node/bots/task-result-delivery';
@@ -57,6 +58,7 @@ import {
 import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
 import { assertTurnModelGatewayRoute } from '../lib/model-gateway-turn';
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
+import { assertPersistentPromptDispatch } from '../model-routing/codex-persistent-prompt';
 import { applyAgentSessionCodexSpeed } from '@canopy/execution-engine/lib/codex-speed';
 import {
   applyQuickTurnThinking,
@@ -590,11 +592,15 @@ export async function dispatchAppAdvisorChatMessage(
     if (ambientTurn && authoritativeExecutionHarness !== 'claude') {
       throw new Error(SLACK_AMBIENT_UNAVAILABLE_REFUSAL);
     }
-    // Bot modes (CAN-10155): only Claude checks each tool call against the
-    // Bot's mode, so a Bot turn on another harness runs only on Autopilot.
+    // Bot modes (CAN-10155): Claude, Cursor, Copilot and OpenCode
+    // (CAN-10173) check each tool call against the Bot's mode, so a Bot turn
+    // on another harness runs only on Autopilot, and only when every Bot the
+    // request carries is on it (CAN-10162).
     const harnessRefusal = await botModeHarnessRefusal(
-      request.projectId,
+      request,
       authoritativeExecutionHarness,
+      // A Bot chat's own send (CAN-10162 C4).
+      { chatTurn: true },
     );
     if (harnessRefusal !== null) throw new Error(harnessRefusal);
     if (
@@ -875,6 +881,12 @@ export async function dispatchAppAdvisorChatMessage(
       },
       preferences.providerModelConfigDefaults,
     );
+    if (chatModelConfig.thinkingLevel === 'persistent') {
+      if (request.legacyCodexEffort)
+        throw new Error(LEGACY_PERSISTENT_EFFORT_REFUSAL);
+      if (request.modelSelectionMode === 'auto' || !model)
+        throw new Error('Choose a specific Codex model to use Persistent.');
+    }
     // A quick turn (voice mode's lookups) caps this turn only: the chat and
     // its session keep the chat's own settings.
     const modelConfig =
@@ -1919,6 +1931,12 @@ export async function dispatchAppAdvisorChatMessage(
     // Checked before the route activates: nothing awaits from here to the
     // handoff, so a refusal leaves no live route for an unsent turn.
     assertChatPairingAuthorized(options.canCommit);
+    assertPersistentPromptDispatch(
+      request,
+      model,
+      executionHarness,
+      modelConfig.thinkingLevel,
+    );
     // The destination activates at the send for every provider: a Claude
     // start carries no binding receipt, and a Codex start forks from it.
     if (options.authorization)
@@ -1939,6 +1957,9 @@ export async function dispatchAppAdvisorChatMessage(
         // The last check before the provider: a refusal ends the turn unsent.
         handOffWithPairingCheck(options.canCommit, () =>
           session.sendMessage(providerSubmittedText, {
+            ...(executionHarness === 'codex'
+              ? { codexThinkingLevel: modelConfig.thinkingLevel }
+              : {}),
             userInitiatedTurn: isDirectChatTurn(request, presentationSource),
             userMessageId: request.userMessageId,
             ...(executionHarness === 'opencode' &&

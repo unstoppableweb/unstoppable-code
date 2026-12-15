@@ -8,6 +8,7 @@ const FORBIDDEN_CHAT_INPUT_FIELDS = [
   // Main-owned (CAN-8335): only main marks another computer's input, and
   // names it only from this computer's own pairing record (CAN-7947).
   'remoteInput',
+  'legacyCodexEffort',
   'remoteSenderLabel',
   // Main marks a tracked plan's Execute when it admits it (CAN-8826).
   'queuedPlanImplementation',
@@ -28,6 +29,8 @@ const FORBIDDEN_CHAT_INPUT_FIELDS = [
   // Main-only (CAN-7735): only main's own retry classifies itself.
   'systemInitiation',
   'nativeAutomationRunInputId',
+  // Main-only (CAN-10162): an automation run's Bot mode origins.
+  'botModeOrigins',
   'executionHarnessChoice',
   // Main-owned provider-switch state (CAN-6445): a caller must not pick which
   // parked session resumes or force a seed.
@@ -35,7 +38,12 @@ const FORBIDDEN_CHAT_INPUT_FIELDS = [
   'providerSwitchSeedPending',
 ] as const;
 
-const AGENT_SENDER_CONTEXT_KIND = 'agent-sender-context';
+/** hiddenContext kinds only main creates; untrusted ingress refuses them. */
+const MAIN_ONLY_HIDDEN_CONTEXT_KINDS: ReadonlySet<unknown> = new Set([
+  'agent-sender-context',
+  // CAN-10119: main resolves an attached live share message itself.
+  'live-share-quote',
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -53,10 +61,10 @@ function inspectAuthoritativeFields(value: Record<string, unknown>): void {
   const hiddenContext = value.hiddenContext;
   if (
     isRecord(hiddenContext) &&
-    hiddenContext.kind === AGENT_SENDER_CONTEXT_KIND
+    MAIN_ONLY_HIDDEN_CONTEXT_KINDS.has(hiddenContext.kind)
   ) {
     throw new Error(
-      'Untrusted chat input cannot contain hiddenContext kind "agent-sender-context".',
+      `Untrusted chat input cannot contain hiddenContext kind "${String(hiddenContext.kind)}".`,
     );
   }
 }

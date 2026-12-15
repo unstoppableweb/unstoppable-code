@@ -1,10 +1,7 @@
 import { z } from 'zod';
 
-import { BotRecordSchema } from '../canopy-core/core/bots/record';
-import {
-  BotArchiveParamsSchema,
-  BotArchiveStepSchema,
-} from '../canopy-core/core/bots/schemas';
+import { BotIdSchema, BotRecordSchema } from '../canopy-core/core/bots/record';
+import { BotArchiveStepSchema } from '../canopy-core/core/bots/schemas';
 
 /**
  * Archive and Unarchive a Bot over Remote Control (CAN-8299, BOTS-56): the
@@ -20,8 +17,13 @@ import {
  * stopped, and that the Bot was not archived).
  */
 
-/** The request of each channel: the one custom Bot it names. */
-export const RemoteBotArchiveRequestSchema = BotArchiveParamsSchema;
+/**
+ * The request of each channel: the one custom Bot it names. CAN-9988: no
+ * sharing choice crosses Remote Control; its archive always stops sharing.
+ */
+export const RemoteBotArchiveRequestSchema = z.strictObject({
+  botId: BotIdSchema,
+});
 export type RemoteBotArchiveRequest = z.output<
   typeof RemoteBotArchiveRequestSchema
 >;

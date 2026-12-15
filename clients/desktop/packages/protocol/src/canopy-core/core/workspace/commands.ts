@@ -468,6 +468,14 @@ export type CoreWorktreeDeleteResult = z.output<
  */
 export const CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION = 2;
 
+/**
+ * Schema revision 3 of `core.worktree.update` (CAN-9912): no wire change; a
+ * core advertising it reconciles the sidebar group sidecar whenever a save
+ * changes a branch stack, so a client sends `branchGroupingOverride` only to
+ * such a core.
+ */
+export const CORE_WORKTREE_UPDATE_GROUP_RECONCILE_REVISION = 3;
+
 /** The most ids a revision-2 `worktreeOrder` names. */
 export const CORE_WORKTREE_UPDATE_ORDER_MAX_ITEMS = 4096;
 
@@ -519,11 +527,11 @@ export type CoreWorktreeUpdateParams = z.output<
   typeof CoreWorktreeUpdateParamsSchema
 >;
 
-/** The revisions a host serving `core.worktree.update`'s host fields advertises. */
+/** The revisions a host serving `core.worktree.update`'s host fields and group reconcile advertises. */
 export const CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {
-  'core.worktree.update': CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION,
+  'core.worktree.update': CORE_WORKTREE_UPDATE_GROUP_RECONCILE_REVISION,
 };
 
 export const CoreWorktreeArchiveParamsSchema = z.strictObject({

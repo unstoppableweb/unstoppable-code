@@ -3430,7 +3430,7 @@ export function pendingSharedAutomationEntry(
     id: entryId,
     kind: 'automation',
     origin: 'shared',
-    name: 'Shared automation',
+    name: 'Shared workflow',
     description: '',
     categories: [],
     typeLabel: WORKFLOW_ITEM_LABEL,

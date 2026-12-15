@@ -1,26 +1,20 @@
-import { realpath } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import {
   getBrandOwnedDataDirRoots,
   getCanopySecureDataDir,
 } from '@canopy/execution-engine/canopy-paths';
+import { collectExcludedRoots as collectRoots } from '@canopy/core-runtime/node/external-projects/excluded-roots';
+import {
+  collectOwnOpenCodeSessionIds as collectOwnSessionIds,
+  type OwnOpenCodeSessionOptions,
+} from '@canopy/core-runtime/node/external-projects/own-opencode-sessions';
 import { getDataDir } from '../lib/paths';
 
-/**
- * The directories whose contents are never a person's own projects: Canopy's
- * data roots and the OS temp roots. One definition serves the discovery scan
- * and the presence probe, so the invite never fires for evidence a scan would
- * then drop.
- */
+export { safeRealpath } from '@canopy/core-runtime/node/external-projects/excluded-roots';
 
-export async function safeRealpath(candidate: string): Promise<string> {
-  try {
-    return await realpath(candidate);
-  } catch {
-    return path.resolve(candidate);
-  }
-}
+/**
+ * Main's own roots for the discovery scan (CAN-2439); core-daemon answers the
+ * presence probe over the same rules with its own roots (CAN-9912).
+ */
 
 /**
  * Temporary directories never hold real projects, only tool and test
@@ -38,21 +32,23 @@ function temporaryRootsExcluded(): boolean {
   return true;
 }
 
-export async function collectExcludedRoots(): Promise<string[]> {
-  const roots = new Set<string>();
-  const candidates = [
-    getDataDir(),
-    getCanopySecureDataDir(),
-    ...getBrandOwnedDataDirRoots(),
-  ];
-  if (temporaryRootsExcluded()) {
-    candidates.push(tmpdir(), '/tmp', '/private/tmp', '/private/var/folders');
-  }
-  for (const candidate of candidates) {
-    roots.add(await safeRealpath(candidate));
-    // Provider stores record paths as the app passed them, which may be the
-    // unresolved spelling; the Claude adapter's slug rule needs both.
-    roots.add(path.resolve(candidate));
-  }
-  return Array.from(roots);
+export function collectExcludedRoots(): Promise<string[]> {
+  return collectRoots({
+    dataRoots: [
+      getDataDir(),
+      getCanopySecureDataDir(),
+      ...getBrandOwnedDataDirRoots(),
+    ],
+    excludeTemporaryRoots: temporaryRootsExcluded(),
+  });
+}
+
+/** Canopy's own OpenCode session ids across every data root the brand owns. */
+export function collectOwnOpenCodeSessionIds(
+  options: Omit<OwnOpenCodeSessionOptions, 'dataDirs'> = {},
+): Promise<Set<string>> {
+  return collectOwnSessionIds({
+    ...options,
+    dataDirs: [getDataDir(), ...getBrandOwnedDataDirRoots()],
+  });
 }

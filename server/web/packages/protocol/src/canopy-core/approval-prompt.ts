@@ -65,6 +65,13 @@ export type ApprovalRequestDetails =
       displayPath?: string;
       inputSummary?: string;
       reason?: string;
+      /**
+       * An agent app action: the card leads with its plain-language
+       * description and keeps the action name and input behind Details.
+       */
+      presentation?: 'app-action';
+      /** The request in plain words, shown under Details ("When", "Runs"). */
+      facts?: { label: string; value: string }[];
     }
   | {
       kind: 'browser-upload';
@@ -122,6 +129,11 @@ export interface ApprovalPromptDecision {
   message?: string;
   /** Deny-only: also interrupt the turn. */
   stopTurn?: boolean;
+  /**
+   * CAN-9953: allow once, and turn on Always allow Bot changes. Only for a
+   * request that offers it (`offersBotAlwaysAllow`), from this computer.
+   */
+  botAlwaysAllow?: true;
 }
 
 /** The part of a pending approval request its prompt renders. */
@@ -140,6 +152,11 @@ export interface ApprovalPromptRequest {
   details: ApprovalRequestDetails;
   /** Pre-computed rule candidate for the prompt's "always" buttons. */
   suggestedTarget?: ApprovalRuleTarget;
+  /**
+   * CAN-9953: a Bot's routine change the person may choose not to be asked
+   * about again. The choice covers every Bot and is no tool rule.
+   */
+  offersBotAlwaysAllow?: true;
   /** Set when a subagent, not the root turn, made the tool call. */
   subagentId?: string;
 }

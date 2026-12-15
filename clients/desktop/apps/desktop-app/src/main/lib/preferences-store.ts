@@ -1684,6 +1684,11 @@ export async function flushPreferencesWrites(): Promise<void> {
 }
 
 let adoptRetry: ReturnType<typeof setTimeout> | undefined;
+/**
+ * Bumped when the store is reset: a retry armed, or a re-read already
+ * started, before the reset never confirms authority after it.
+ */
+let adoptRetryEpoch = 0;
 
 /**
  * Confirms approval authority after a re-read in a held slot, unless an
@@ -1707,14 +1712,17 @@ export function confirmAuthorityAfterAdopt(adopted: boolean): void {
  */
 export function retryAdopt(attempt = 0): void {
   clearTimeout(adoptRetry);
+  const epoch = adoptRetryEpoch;
   if (attempt < 8)
     adoptRetry = setTimeout(
       () => {
-        void runSerializedWithPreferencesWrites(async (slot) =>
-          confirmAuthorityAfterAdopt(
-            await slot.adoptCommittedDirect({ readOnly: true }),
-          ),
-        ).catch(() => retryAdopt(attempt + 1));
+        if (epoch !== adoptRetryEpoch) return;
+        void runSerializedWithPreferencesWrites(async (slot) => {
+          const adopted = await slot.adoptCommittedDirect({ readOnly: true });
+          if (epoch === adoptRetryEpoch) confirmAuthorityAfterAdopt(adopted);
+        }).catch(() => {
+          if (epoch === adoptRetryEpoch) retryAdopt(attempt + 1);
+        });
       },
       Math.min(30_000, 1_000 * 2 ** attempt),
     ).unref();
@@ -1978,6 +1986,10 @@ export function acknowledgePreferencesLoadError(): void {
 
 export function resetPreferencesLoadErrorForTests(): void {
   stopPreferencesGenerationStamp();
+  // A retry another test armed must not confirm this one's authority.
+  clearTimeout(adoptRetry);
+  adoptRetry = undefined;
+  adoptRetryEpoch += 1;
   unsettledDaemonPreferencesWrites.length = 0;
   domainPreferences.resetForTests();
   clientLocalPreferences.resetForTests();

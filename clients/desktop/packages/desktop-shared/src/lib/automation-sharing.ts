@@ -235,23 +235,23 @@ export const AUTOMATION_SHARE_BLOCK_MESSAGES: Record<
   string
 > = {
   action_execution_bound:
-    'This automation resumes a workflow run on this machine and cannot be shared.',
+    'This schedule resumes a workflow run on this machine and cannot be shared.',
   document_invalid:
-    'This automation could not be converted into a shareable document.',
+    'This workflow could not be converted into a shareable document.',
   installed_prompt_reference:
-    'This automation mentions a plugin available only on this machine. Choose a portable plugin before sharing.',
+    'This workflow mentions a plugin available only on this machine. Choose a portable plugin before sharing.',
   session_target_unresolved:
-    'Choose an accessible chat before sharing this automation.',
+    'Choose an accessible chat before sharing this workflow.',
   pipeline_target_unresolved:
-    'Verify the selected workflow before sharing this automation.',
+    'Verify the selected workflow before sharing this schedule.',
   pipeline_dependencies_stale:
-    'This automation changed after its workflows were checked. Check them again before sharing.',
+    'This schedule changed after its workflows were checked. Check them again before sharing.',
   installed_pipeline_dependencies:
-    'This automation was installed from a share with its workflows, so it cannot be shared again. Share the original instead.',
+    'This schedule was installed from a share with its workflows, so it cannot be shared again. Share the original instead.',
   agent_model_required:
-    'Choose an explicit model for this Agent before sharing the automation (agent@model).',
+    'Choose an explicit model for this Agent before sharing the workflow (agent@model).',
   local_agent_unavailable:
-    'This automation uses a local-only or unavailable Agent. Choose a shared or organization Agent and a model before sharing.',
+    'This workflow uses a local-only or unavailable Agent. Choose a shared or organization Agent and a model before sharing.',
 };
 
 /** User-facing copy for each stripped-field notice. */
@@ -273,13 +273,13 @@ export const AUTOMATION_SHARE_NOTICE_MESSAGES: Record<
   attachments_stripped:
     'Attached files and file references stay on this machine.',
   local_agent_model_stripped:
-    'The custom Agent this automation uses stays on this machine. Recipients get their default model.',
+    'The custom Agent this workflow uses stays on this machine. Recipients get their default model.',
   plugin_collection_preferences_stripped:
     'Collection preferences stay on this machine; recipients get the workflow defaults.',
   pipeline_reference_unresolved:
     'This workflow only exists on this machine. Recipients pick one of their own workflows when installing.',
   pipeline_definition_bundled:
-    'The workflow definition travels with this automation so recipients can install it too.',
+    'The workflow definition travels with this schedule so recipients can install it too.',
   local_plugins_stripped:
     'Some plugins, skills, servers, and collections only exist on this machine and stay behind:',
   cowork_project_binding_stripped: `The ${CHAT_LABEL} project stays on this machine; recipients pick their own when installing.`,
@@ -288,12 +288,12 @@ export const AUTOMATION_SHARE_NOTICE_MESSAGES: Record<
   plan_mode_stripped:
     'Plan mode stays on this machine. Recipients get a copy that runs without planning first.',
   shared_connection_writes_stripped:
-    'The write actions this automation may take on shared connections stay on this machine. Recipients choose their own, and until they do, scheduled runs can only read.',
+    'The write actions this workflow may take on shared connections stay on this machine. Recipients choose their own, and until they do, scheduled runs can only read.',
   // CAN-8019: a grant is bound to this automation and this account.
   artifact_republish_stripped:
-    'The artifact this automation keeps updated stays with you. Recipients choose their own artifact.',
+    'The artifact this workflow keeps updated stays with you. Recipients choose their own artifact.',
   // BOTS-15: the shared action has no botId, so a copy runs in the default Bot.
-  bot_target_stripped: `The Bot this automation runs in stays on this machine. Recipients' copies run in ${ORCHESTRATOR_LABEL}.`,
+  bot_target_stripped: `The Bot this workflow runs in stays on this machine. Recipients' copies run in ${ORCHESTRATOR_LABEL}.`,
 };
 
 export interface ResolvedAutomationPlugins {
@@ -409,7 +409,7 @@ function buildSharedModelConfig(
   const thinkingLevel =
     action.modelConfig?.thinkingLevel ??
     ('thinking' in action ? action.thinking : undefined);
-  if (thinkingLevel !== undefined) {
+  if (thinkingLevel !== undefined && thinkingLevel !== 'persistent') {
     config.thinkingLevel = thinkingLevel;
   }
   const speed: unknown = action.modelConfig?.speed;

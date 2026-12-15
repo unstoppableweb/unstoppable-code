@@ -64,6 +64,10 @@ export const HOSTED_DELEGATION_MAX_MS = 10 * 60_000;
  * authority (catalog, publish, disable, health, start and status), never the
  * Orchestrator. An older desktop refuses it at the handshake, which reads as
  * "update your app" for a computer that predates workflow webhooks.
+ *
+ * `linear` is not a messaging channel either: it names the first-party
+ * connection a member's Linear account link holds (CAN-10227), which never
+ * opens a session; its call profile allows nothing.
  */
 export const HOSTED_FIRST_PARTY_CLIENTS = [
   'slack',
@@ -71,20 +75,30 @@ export const HOSTED_FIRST_PARTY_CLIENTS = [
   'discord',
   'webhook',
   'webhook-workflow',
+  'linear',
 ] as const;
 export type HostedFirstPartyClient =
   (typeof HOSTED_FIRST_PARTY_CLIENTS)[number];
 
-/** The first-party clients that are messaging channels to the Orchestrator. */
-export type HostedMessagingFirstPartyClient = Exclude<
-  HostedFirstPartyClient,
-  'webhook-workflow'
->;
+/**
+ * The first-party clients that are messaging channels to the Orchestrator:
+ * an allow-list, so a client added later is never one by default.
+ */
+export const HOSTED_MESSAGING_FIRST_PARTY_CLIENTS = [
+  'slack',
+  'telegram',
+  'discord',
+  'webhook',
+] as const satisfies readonly HostedFirstPartyClient[];
+export type HostedMessagingFirstPartyClient =
+  (typeof HOSTED_MESSAGING_FIRST_PARTY_CLIENTS)[number];
 
 export function isHostedMessagingFirstPartyClient(
   client: HostedFirstPartyClient,
 ): client is HostedMessagingFirstPartyClient {
-  return client !== 'webhook-workflow';
+  return HOSTED_MESSAGING_FIRST_PARTY_CLIENTS.some(
+    (messaging) => messaging === client,
+  );
 }
 export const HostedDelegationSchema = z.object({
   rootPublicKey: canonicalBase64urlSchema(32),

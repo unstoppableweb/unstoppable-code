@@ -2,6 +2,7 @@ import {
   removeRepositoryGitEnv,
   useUnsignedGitConfig,
 } from './git-repository-env.mjs';
+import prepareJestBrandCache from './jest-brand-cache.mjs';
 import { createJestRunDataRoot } from './jest-data-root.mjs';
 import { removeModelRegistryEnv } from './jest-model-registry-env.mjs';
 
@@ -13,7 +14,12 @@ import { removeModelRegistryEnv } from './jest-model-registry-env.mjs';
 //
 // It also makes the run's data root directory, which every worker's private
 // data root goes in, and globalTeardown removes it (CAN-6669).
-export default function isolateGitEnv() {
+//
+// First it generates the mapped .cache/brand modules when they are missing,
+// so a direct `jest <file>` run loads brand imports without the pretest hook
+// (CAN-9907).
+export default function isolateGitEnv(globalConfig, projectConfig) {
+  prepareJestBrandCache(globalConfig, projectConfig);
   removeRepositoryGitEnv(process.env);
   removeModelRegistryEnv(process.env);
   globalThis.canopyRestoreTestGitConfig = useUnsignedGitConfig(process.env);

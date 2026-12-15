@@ -242,6 +242,48 @@ export interface ChatInputRefusal {
   summary: string;
 }
 
+/**
+ * Why an agent's message was refused, by the code its row stores as
+ * `agent_send:<code>`. Fixed text: it never repeats the message or a name.
+ * `not_found` covers the sender and this chat, as the code does.
+ */
+const AGENT_SEND_REFUSALS: ReadonlyMap<string, string> = new Map([
+  [
+    'not_found',
+    'The chat that sent this message, or this chat, is no longer available.',
+  ],
+  [
+    'agent_origin_unavailable',
+    'The chat that set up this workflow is no longer available.',
+  ],
+  ['owner_boundary', 'The sender and this chat have different owners.'],
+  ['target_not_ready', "This chat wasn't ready to receive the message."],
+  [
+    'owner_context_unavailable',
+    "The sender's access couldn't be checked. Its task may have been archived.",
+  ],
+  [
+    'advisor_access_disabled',
+    "The sender's project isn't allowed to message this chat.",
+  ],
+  ['authorization_conflict', 'The sender can no longer message this chat.'],
+]);
+/** A code, and the sentence a row handed back for ordinary delivery adds. */
+const AGENT_SEND_REASON = /^agent_send:([^.\s]*)(?:\.\s+([^]+))?$/;
+
+/** A row's stored reason as a person reads it. */
+export function chatInputReasonText(
+  reason: string | undefined,
+): string | undefined {
+  const refusal = reason === undefined ? null : AGENT_SEND_REASON.exec(reason);
+  if (!refusal) return reason;
+  const [, code = '', next] = refusal;
+  const text =
+    AGENT_SEND_REFUSALS.get(code) ??
+    "The sender's message couldn't be verified.";
+  return next ? `${text} ${next}` : text;
+}
+
 function isFailureCode(value: unknown): value is ChatInputDeliveryFailureCode {
   return (
     typeof value === 'string' &&

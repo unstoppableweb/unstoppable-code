@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { sep } from 'node:path';
 /**
  * Typed refusals from `assertWorktreeSnapshotSupported` (CAN-6776). Each names
  * a worktree state the three-commit Git snapshot cannot reproduce exactly; an
@@ -79,17 +81,45 @@ export function redactWorktreeSnapshotRefusalMessage(message: string): string {
     .replace(POSIX_PATH, '<path>');
 }
 
+const refusalGitExecutables = new WeakMap<Error, string>();
+
+/**
+ * Records the Git executable a capture spawned when it refused, so the local
+ * log names the Git whose version the refusal checked (CAN-10194).
+ */
+export function rememberRefusalGitExecutable(
+  error: Error,
+  executable: string,
+): void {
+  refusalGitExecutables.set(error, executable);
+}
+
+/** An absolute path with the home directory shown as `~`. */
+function homeRelative(path: string): string {
+  const home = homedir();
+  return home && (path === home || path.startsWith(`${home}${sep}`))
+    ? `~${path.slice(home.length)}`
+    : path;
+}
+
 /**
  * The local log fields for an archive that takes the files-only recovery
  * after a snapshot refusal; undefined for every other failure, which stays
- * fatal.
+ * fatal. `gitExecutable` is the Git the capture spawned, home-relative, or
+ * null when it wasn't recorded.
  */
-export function worktreeSnapshotRefusalDiagnostic(
-  error: unknown,
-): { code: WorktreeSnapshotRefusalCode; message: string } | undefined {
+export function worktreeSnapshotRefusalDiagnostic(error: unknown):
+  | {
+      code: WorktreeSnapshotRefusalCode;
+      message: string;
+      gitExecutable: string | null;
+    }
+  | undefined {
   if (!isWorktreeSnapshotRefusalError(error)) return undefined;
+  const executable = refusalGitExecutables.get(error);
   return {
     code: error.code,
     message: redactWorktreeSnapshotRefusalMessage(error.message),
+    gitExecutable: executable === undefined ? null : homeRelative(executable),
   };
 }

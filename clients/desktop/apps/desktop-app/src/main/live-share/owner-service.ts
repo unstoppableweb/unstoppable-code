@@ -68,7 +68,8 @@ export interface LiveShareHostList {
     ownerAccountId: string;
   }): Promise<unknown>;
   removeShare(shareId: string): Promise<unknown>;
-  putViewer(shareId: string, viewerId: string): Promise<unknown>;
+  /** `label` names the viewer's messages: the email the owner entered. */
+  putViewer(shareId: string, viewerId: string, label: string): Promise<unknown>;
   removeViewer(shareId: string, viewerId: string): Promise<unknown>;
 }
 
@@ -284,7 +285,7 @@ export class LiveShareOwnerService {
         continue;
       }
       try {
-        await this.host.putViewer(shareId, viewer.viewerId);
+        await this.host.putViewer(shareId, viewer.viewerId, viewer.email);
       } catch {
         // Not on this computer's list means no access: undo the web grant.
         await web.removeViewer(shareId, viewer.viewerId).catch(() => false);

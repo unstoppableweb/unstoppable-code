@@ -1,8 +1,11 @@
 import {
   DEVICE_RELAY_REVOCATIONS_AFTER_PARAM,
   DEVICE_RELAY_REVOCATIONS_PAGE_SIZE,
+  DEVICE_RELAY_REVOCATIONS_PULL_TIMEOUT_MS,
   DEVICE_RELAY_TOKEN_TTL_MS,
+  DeviceRelayLiveShareRevocationsResponseSchema,
   DeviceRelayRevocationsResponseSchema,
+  deviceRelayLiveShareGrant,
   deviceRelayTokenMintedAt,
   type DeviceRelayTokenClaims,
 } from '@canopy/protocol/device-relay';
@@ -23,8 +26,6 @@ export const REVOCATION_CYCLE_BUDGET_MS = 9_000;
 export const REVOCATION_STARTUP_BUDGET_MS = 45_000;
 /** No cycle completed for this long (three cycles): the list is stale. */
 export const REVOCATION_LIST_STALE_MS = 30_000;
-/** How long one page request may take, capped by what is left of its cycle. */
-export const REVOCATION_PULL_TIMEOUT_MS = 5_000;
 /**
  * Revocations held for refusing tokens at upgrade: only those a live token
  * can still match, so the last token lifetime's worth. 20,000 is 2,000 a
@@ -126,13 +127,83 @@ async function readCapped(
   }
 }
 
-function key(userId: string, deviceId: string): string {
-  return `${userId}\u0000${deviceId}`;
+/**
+ * What one list revokes: how a pulled page parses into keyed cutoffs, and
+ * which key a token's claims match. A token with no key is never matched.
+ */
+export interface RevocationKind {
+  parse(
+    body: unknown,
+  ): { entries: Map<string, number>; nextAfter: number | null } | null;
+  keyOf(claims: DeviceRelayTokenClaims): string | null;
+  /** Added to the list's log lines; empty for the device list. */
+  logFields: Readonly<Record<string, string>>;
 }
 
-function matcher(entries: ReadonlyMap<string, number>): RevocationMatch {
+function keyed<T>(
+  rows: readonly T[],
+  keyOf: (row: T) => string,
+  revokedAtOf: (row: T) => number,
+): Map<string, number> {
+  const entries = new Map<string, number>();
+  for (const row of rows) {
+    const entryKey = keyOf(row);
+    entries.set(
+      entryKey,
+      Math.max(entries.get(entryKey) ?? 0, revokedAtOf(row)),
+    );
+  }
+  return entries;
+}
+
+const deviceKey = (userId: string, deviceId: string): string =>
+  `${userId}\u0000${deviceId}`;
+
+/** Revoked devices (CAN-7468): every token for an account's device. */
+export const DEVICE_REVOCATIONS: RevocationKind = {
+  parse(body) {
+    const parsed = DeviceRelayRevocationsResponseSchema.safeParse(body);
+    if (!parsed.success) return null;
+    return {
+      entries: keyed(
+        parsed.data.revocations,
+        (row) => deviceKey(row.userId, row.deviceId),
+        (row) => row.revokedAt,
+      ),
+      nextAfter: parsed.data.nextAfter,
+    };
+  },
+  keyOf: (claims) => deviceKey(claims.userId, claims.deviceId),
+  logFields: {},
+};
+
+/** Revoked live-share grants (CAN-10166): every viewer token for a grant. */
+export const LIVE_SHARE_GRANT_REVOCATIONS: RevocationKind = {
+  parse(body) {
+    const parsed =
+      DeviceRelayLiveShareRevocationsResponseSchema.safeParse(body);
+    if (!parsed.success) return null;
+    return {
+      entries: keyed(
+        parsed.data.revocations,
+        (row) => row.grantId,
+        (row) => row.revokedAt,
+      ),
+      nextAfter: parsed.data.nextAfter,
+    };
+  },
+  keyOf: (claims) => deviceRelayLiveShareGrant(claims)?.grantId ?? null,
+  logFields: { list: 'live-share' },
+};
+
+function matcher(
+  kind: RevocationKind,
+  entries: ReadonlyMap<string, number>,
+): RevocationMatch {
   return (claims) => {
-    const revokedAt = entries.get(key(claims.userId, claims.deviceId));
+    const entryKey = kind.keyOf(claims);
+    if (entryKey === null) return false;
+    const revokedAt = entries.get(entryKey);
     return (
       revokedAt !== undefined && deviceRelayTokenMintedAt(claims) <= revokedAt
     );
@@ -153,8 +224,14 @@ export function createRevocationList(
   options: RevocationPullOptions,
   logger: Logger,
   now: () => number = Date.now,
+  kind: RevocationKind = DEVICE_REVOCATIONS,
 ): RevocationList {
   const fetchList = options.fetch ?? fetch;
+  const warn = (message: string, meta?: Record<string, unknown>): void => {
+    const fields = { ...meta, ...kind.logFields };
+    if (Object.keys(fields).length === 0) logger.warn(message);
+    else logger.warn(message, fields);
+  };
   const intervalMs = options.intervalMs ?? DEFAULT_REVOCATION_PULL_INTERVAL_MS;
   const cycleBudgetMs = options.cycleBudgetMs ?? REVOCATION_CYCLE_BUDGET_MS;
   const timers = options.timers ?? SYSTEM_TIMERS;
@@ -186,36 +263,27 @@ export function createRevocationList(
         signal: AbortSignal.any([stopping.signal, timeout]),
       });
       if (!response.ok) {
-        logger.warn('device relay revocation pull refused', {
+        warn('device relay revocation pull refused', {
           status: response.status,
         });
         return null;
       }
       const text = await readCapped(response, REVOCATION_PAGE_MAX_BYTES);
       if (text === null) {
-        logger.warn('device relay revocation page over its size limit', {
+        warn('device relay revocation page over its size limit', {
           maxBytes: REVOCATION_PAGE_MAX_BYTES,
         });
         return null;
       }
-      const body: unknown = JSON.parse(text);
-      const parsed = DeviceRelayRevocationsResponseSchema.safeParse(body);
-      if (!parsed.success) {
-        logger.warn('device relay revocation pull returned an invalid list');
+      const page = kind.parse(JSON.parse(text));
+      if (page === null) {
+        warn('device relay revocation pull returned an invalid list');
         return null;
       }
-      const entries = new Map<string, number>();
-      for (const entry of parsed.data.revocations) {
-        const entryKey = key(entry.userId, entry.deviceId);
-        entries.set(
-          entryKey,
-          Math.max(entries.get(entryKey) ?? 0, entry.revokedAt),
-        );
-      }
-      return { entries, nextAfter: parsed.data.nextAfter };
+      return page;
     } catch (error) {
       if (stopped) return null;
-      logger.warn('device relay revocation pull failed', safeErrorMeta(error));
+      warn('device relay revocation pull failed', safeErrorMeta(error));
       return null;
     }
   };
@@ -247,7 +315,7 @@ export function createRevocationList(
       }
     }
     if (evicted > 0) {
-      logger.warn('device relay revocation list over its bound', {
+      warn('device relay revocation list over its bound', {
         held: held.size,
         evicted,
       });
@@ -273,15 +341,17 @@ export function createRevocationList(
     }
     for (let first = true; ; first = false) {
       // The first page always runs, so a zero budget still makes progress.
-      const left = first ? REVOCATION_PULL_TIMEOUT_MS : deadline - timers.now();
+      const left = first
+        ? DEVICE_RELAY_REVOCATIONS_PULL_TIMEOUT_MS
+        : deadline - timers.now();
       if (left <= 0) {
-        logger.warn('device relay revocation cycle did not finish', {
+        warn('device relay revocation cycle did not finish', {
           resumesAfter: cursor,
         });
         return 'paused';
       }
       const timeout = timers.timeout(
-        Math.min(REVOCATION_PULL_TIMEOUT_MS, left),
+        Math.min(DEVICE_RELAY_REVOCATIONS_PULL_TIMEOUT_MS, left),
       );
       const page = await pullPage(timeout);
       if (stopped) return 'paused';
@@ -290,9 +360,10 @@ export function createRevocationList(
           // A page cut at what was left of the budget ran out of it, even
           // when its timer fires a moment before the clock reads the
           // deadline.
-          const cut = left < REVOCATION_PULL_TIMEOUT_MS && timeout.aborted;
+          const cut =
+            left < DEVICE_RELAY_REVOCATIONS_PULL_TIMEOUT_MS && timeout.aborted;
           if (cut || timers.now() >= deadline) {
-            logger.warn('device relay revocation cycle did not finish', {
+            warn('device relay revocation cycle did not finish', {
               resumesAfter: cursor,
             });
           }
@@ -302,7 +373,7 @@ export function createRevocationList(
         return 'failed';
       }
       hold(page.entries);
-      onPage(matcher(page.entries));
+      onPage(matcher(kind, page.entries));
       if (page.nextAfter === null) {
         cursor = 0;
         lastCompletedAt = now();
@@ -317,7 +388,9 @@ export function createRevocationList(
 
   return {
     isRevoked: (claims) =>
-      matcher(held)(claims) || deviceRelayTokenMintedAt(claims) <= evictedFloor,
+      kind.keyOf(claims) !== null &&
+      (matcher(kind, held)(claims) ||
+        deviceRelayTokenMintedAt(claims) <= evictedFloor),
     ageMs,
     size: () => held.size,
     async start(onPage) {
@@ -340,7 +413,7 @@ export function createRevocationList(
           status = await runCycle(onPage);
         const age = ageMs();
         if (age === null || age > REVOCATION_LIST_STALE_MS) {
-          logger.warn('device relay revocation list is stale', {
+          warn('device relay revocation list is stale', {
             ageMs: age,
           });
         }

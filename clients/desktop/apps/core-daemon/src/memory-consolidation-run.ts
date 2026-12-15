@@ -8,11 +8,13 @@ import {
   CORE_MEMORY_CONSOLIDATION_RUN_OPERATIONS,
   createCoreMemoryConsolidationRunModule,
   createConsolidationRunTracker,
+  runManualConsolidation,
   type ConsolidationModelResolution,
   type ConsolidationRebuildExecutionOutcome,
   type ConsolidationRecordedOutcome,
   type ConsolidationReplicaScope,
   type ConsolidationRunTracker,
+  type ConsolidationScheduler,
   type CoreMemoryConsolidationHostPort,
   type CoreMemoryConsolidationStorePort,
 } from '@canopy/core-runtime/node/memory/consolidation';
@@ -36,12 +38,15 @@ import {
   RestageImportRefusedError,
   SourceRestoreError,
   clearConsolidatedMemory,
+  collectConsolidationInput,
   consolidatedMemoryClearedState,
   consolidatedSourcesFullyRestored,
   consolidationRunOutcome,
   drainConsolidation,
+  isConsolidationInputClean,
   localMemorySnapshotHoldsState,
   planConsolidatedSourceRestore,
+  readConsolidationState,
   readConsolidationStatus,
   readLocalMemoryState,
   recordConsolidationRun,
@@ -82,6 +87,7 @@ import {
 import {
   workerPipelineOwnerRequestRevision,
   type ExplorerMemoryTarget,
+  type MemoryConsolidationStatus,
   type WorkerPipelineOwnerAction,
   type WorkerPipelineOwnerRequest,
   type WorkerPipelineOwnerResult,
@@ -157,6 +163,8 @@ export interface DaemonMemoryConsolidationRunOptions {
    * before each commit (as Explorer writes). Absent, only unbound runs pass.
    */
   readonly checkBotGateGeneration?: BotGateGenerationCheck;
+  /** Background consolidation started and stopped with this module (O6). */
+  readonly scheduler?: Pick<ConsolidationScheduler, 'start' | 'stop'>;
 }
 
 /**
@@ -177,6 +185,7 @@ export interface DaemonReplicaConsolidation {
 export interface DaemonMemoryConsolidationShared {
   readonly replicas: DaemonReplicaConsolidation;
   readonly runTracker: ConsolidationRunTracker;
+  readonly scheduler?: Pick<ConsolidationScheduler, 'start' | 'stop'>;
 }
 
 export const daemonMemoryConsolidationShared = (
@@ -891,6 +900,7 @@ function createMemoryStorePort(
       model,
       host,
       snapshotBeforeWrite,
+      shouldContinue,
       signal,
     }) =>
       withDataRoot(async () => {
@@ -898,6 +908,7 @@ function createMemoryStorePort(
           scopeDir,
           model: runModelCall(host, target, model, signal),
           allowTopicPruning: false,
+          ...(shouldContinue !== undefined ? { shouldContinue } : {}),
           ...(snapshotBeforeWrite !== undefined ? { snapshotBeforeWrite } : {}),
         });
         const outcome = consolidationRunOutcome(result);
@@ -1161,11 +1172,86 @@ export function createDaemonMemoryConsolidationRunModule(
     onStart: (): void => {
       previousResolver = registeredCanopyDataRootResolver();
       registerCanopyDataRootResolver(() => options.dataRoot);
+      options.scheduler?.start();
     },
     onStop: (): void => {
+      options.scheduler?.stop();
       registerCanopyDataRootResolver(previousResolver);
     },
   });
+}
+
+/** What the background scheduler reads from a scope folder (CAN-9910 O6). */
+export function daemonConsolidationScopeReads(dataRoot: string): {
+  readState: (scopeDir: string) => ReturnType<typeof readConsolidationState>;
+  collectInput: (scopeDir: string) => Promise<{
+    readonly inputHash: string;
+    readonly clean: boolean;
+    readonly omittedImportFiles: number;
+  }>;
+} {
+  return {
+    readState: (scopeDir) =>
+      runWithMemoryDataDir(dataRoot, () => readConsolidationState(scopeDir)),
+    collectInput: (scopeDir) =>
+      runWithMemoryDataDir(dataRoot, async () => {
+        const input = await collectConsolidationInput(scopeDir);
+        return {
+          inputHash: input.inputHash,
+          clean: isConsolidationInputClean(input),
+          omittedImportFiles: input.omittedImportFiles?.fileCount ?? 0,
+        };
+      }),
+  };
+}
+
+/**
+ * One background run (CAN-9910 O6) through the same store, owner host and
+ * run tracker as `core.memory.consolidation.run`. Null when another run
+ * already holds the scope.
+ */
+export function daemonBackgroundConsolidationRun(
+  options: DaemonMemoryConsolidationRunOptions,
+): (
+  target: ExplorerMemoryTarget,
+  scopeDir: string,
+  shouldContinue: () => Promise<boolean>,
+  signal: AbortSignal,
+) => Promise<MemoryConsolidationStatus | null> {
+  const host = onDeviceForBots(
+    options.host ??
+      createOwnerHostPort(
+        options.owner,
+        options.metadataDeadlineMs ?? OWNER_METADATA_DEADLINE_MS,
+        options.helperDeadlineMs ?? OWNER_HELPER_DEADLINE_MS,
+      ),
+  );
+  const store = createMemoryStorePort(options.dataRoot);
+  const runTracker = options.runTracker ?? createConsolidationRunTracker();
+  const { replicas } = options;
+  return async (target, scopeDir, shouldContinue, signal) => {
+    if (runTracker.isRunning(scopeDir)) return null;
+    const replica =
+      replicas !== undefined && replicas.resolveScope(target)?.dir === scopeDir;
+    return runManualConsolidation({
+      scopeDir,
+      target,
+      store: replica
+        ? {
+            ...store,
+            runConsolidationOnce:
+              replicaScopeFor(replicas).runConsolidationOnce,
+          }
+        : store,
+      host,
+      runTracker,
+      shouldContinue,
+      signal,
+      ...(options.onScopeChanged !== undefined
+        ? { onScopeChanged: options.onScopeChanged }
+        : {}),
+    });
+  };
 }
 
 /** `core.memory.consolidation.{run,rebuild}` composed for `daemon.ts` (CAN-9910 M2b). */

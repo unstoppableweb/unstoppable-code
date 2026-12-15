@@ -6,14 +6,8 @@ import {
 import { SIDEBAR_ITEM_GROUP_COLORS } from '../../sidebar-values';
 import { keyedOperationErrorSchema } from '../shared';
 
-/*
- * Sidebar item group writes (CAN-4727 L7a), spec-first. Groups hold code
- * worktrees, Cowork Work Entries and Orchestrator Work Entries, so they get
- * their own domain rather than `core.workEntry`. L7c composes them into the
- * in-process desktop dispatcher over CAN-4477's store; until then no host
- * serves them, and no daemon route or grant exists. Group collapse is not
- * here: it moves with Phase 2's presentation split.
- */
+// Local code projects use the W5 daemon. The desktop dispatcher retains
+// paired windows and Work Entry scopes for its five compatibility commands.
 
 // The workspace, worktree and repository id charset (`validateId`), with the
 // catalog's 512-character identifier bound.
@@ -74,6 +68,17 @@ export const CoreSidebarGroupCreateResultSchema = z.strictObject({
   group: SidebarCreatedGroupSchema,
 });
 
+export const CoreSidebarGroupAssignParamsSchema = z.strictObject({
+  scope: SidebarGroupScopeSchema,
+  itemId: SidebarIdSchema,
+  name: z.string(),
+  color: SidebarGroupColorSchema.optional(),
+});
+export const CoreSidebarGroupAssignResultSchema = z.strictObject({
+  group: SidebarGroupSchema,
+  created: z.boolean(),
+});
+
 export const CoreSidebarGroupUpdateParamsSchema = z.strictObject({
   scope: SidebarGroupScopeSchema,
   groupId: SidebarGroupIdSchema,
@@ -124,6 +129,12 @@ export type CoreSidebarGroupCreateParams = z.output<
 export type CoreSidebarGroupCreateResult = z.output<
   typeof CoreSidebarGroupCreateResultSchema
 >;
+export type CoreSidebarGroupAssignParams = z.output<
+  typeof CoreSidebarGroupAssignParamsSchema
+>;
+export type CoreSidebarGroupAssignResult = z.output<
+  typeof CoreSidebarGroupAssignResultSchema
+>;
 export type CoreSidebarGroupUpdateParams = z.output<
   typeof CoreSidebarGroupUpdateParamsSchema
 >;
@@ -156,6 +167,12 @@ export const CORE_SIDEBAR_GROUP_ERROR_CODES = {
     'core.sidebar.groupLimitReached',
     'core.sidebar.itemNotGroupable',
   ],
+  'core.sidebar.group.assign': [
+    ...SCOPE_CODES,
+    'core.sidebar.groupLimitReached',
+    'core.sidebar.itemNotGroupable',
+    'core.sidebar.groupNameRequired',
+  ],
   'core.sidebar.group.update': [...SCOPE_CODES, 'core.sidebar.groupNotFound'],
   'core.sidebar.group.ungroup': [...SCOPE_CODES, 'core.sidebar.groupNotFound'],
   'core.sidebar.group.item.move': [
@@ -171,7 +188,6 @@ export const CORE_SIDEBAR_GROUP_ERROR_CODES = {
   ],
 } as const;
 
-/** Spec-first (CAN-4727 L7a); L7c composes them into the desktop dispatcher. */
 export const CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.sidebar.group.create': defineCanopyInstruction({
@@ -185,6 +201,19 @@ export const CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS =
       result: CoreSidebarGroupCreateResultSchema,
       error: keyedOperationErrorSchema(
         CORE_SIDEBAR_GROUP_ERROR_CODES['core.sidebar.group.create'],
+      ),
+    }),
+    'core.sidebar.group.assign': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'sidebar',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'keyed',
+      requiredGrants: ['core.sidebar.write'],
+      params: CoreSidebarGroupAssignParamsSchema,
+      result: CoreSidebarGroupAssignResultSchema,
+      error: keyedOperationErrorSchema(
+        CORE_SIDEBAR_GROUP_ERROR_CODES['core.sidebar.group.assign'],
       ),
     }),
     'core.sidebar.group.update': defineCanopyInstruction({

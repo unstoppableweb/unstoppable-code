@@ -15,7 +15,7 @@ import {
 import { mergeAccountMcpInventory } from '@canopy/ui-app/capability/accountMcpRows';
 import { accountMcpConnectionsAvailable } from '../local-only/hosted-features';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
-import { listAccountMcpConnections } from '../canopy-cloud/mcp-connections';
+import type * as AccountMcpMainRoute from './account-mcp-main-route';
 
 export {
   accountMcpIndexEntry,
@@ -28,19 +28,31 @@ export {
  */
 export { accountMcpConnectionsAvailable };
 
+/**
+ * The daemon route, loaded on first use: it reaches Electron main's IPC error
+ * policy, which reads `app` when loaded, and this module sits under
+ * workspace persistence that Electron-free callers load (CAN-9911 S2).
+ */
+function mainRoute(): Promise<typeof AccountMcpMainRoute> {
+  return import('./account-mcp-main-route');
+}
+
 interface AccountMcpRefLoadOptions {
   /** Loaders on hydration paths give up after this long and keep the refs. */
   waitMs?: number;
 }
 
-/** Null when account connections are off or the list cannot be read. */
+/**
+ * Null when account connections are off or the list cannot be read, on the
+ * daemon route (an outage or any daemon answer) as in process (CAN-9911 S2).
+ */
 export async function loadAccountMcpRefConnections(
   options: AccountMcpRefLoadOptions = {},
 ): Promise<AccountMcpConnection[] | null> {
   if (!accountMcpConnectionsAvailable()) return null;
-  const request = listAccountMcpConnections().catch(
-    (): AccountMcpConnection[] | null => null,
-  );
+  const request = mainRoute()
+    .then((route) => route.listAccountMcpConnectionsOnMain())
+    .catch((): AccountMcpConnection[] | null => null);
   if (options.waitMs === undefined) return request;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<null>((resolve): void => {
@@ -97,8 +109,9 @@ export async function withAccountMcpInventory(
   index: McpServersIndexFile,
 ): Promise<McpServersIndexFile> {
   if (!accountMcpConnectionsAvailable()) return index;
+  const route = await mainRoute();
   try {
-    const connections = await listAccountMcpConnections();
+    const connections = await route.listAccountMcpConnectionsOnMain();
     if (!accountMcpConnectionsAvailable()) return index;
     return {
       ...index,
@@ -106,8 +119,13 @@ export async function withAccountMcpInventory(
       accountConnectionsAvailable: true,
     };
   } catch (error) {
+    // The daemon route's outage or account switch: nothing was learned about
+    // the account, so the index stays as it is (CAN-9911 S2).
+    if (route.isMcpAccountRouteUnavailable(error)) return index;
     if (
       error instanceof CanopyCloudClientError ||
+      // Any daemon answer to the read is a failed cloud request.
+      route.isAccountMcpRouteFailure(error) ||
       error instanceof AccountMcpConnectionError ||
       (typeof error === 'object' &&
         error !== null &&

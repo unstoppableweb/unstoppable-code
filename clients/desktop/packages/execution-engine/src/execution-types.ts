@@ -138,7 +138,7 @@ export function buildClaudeThinkingOptions(
   }
   return {
     thinking: { type: 'adaptive', display: 'summarized' },
-    effort: level,
+    effort: level === 'persistent' ? 'high' : level,
   };
 }
 

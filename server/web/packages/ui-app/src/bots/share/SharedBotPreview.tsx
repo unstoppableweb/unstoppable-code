@@ -1,10 +1,13 @@
 'use client';
 
 import type { JSX, ReactNode } from 'react';
-import type { SharedBotDocument } from '@canopy/protocol/bots';
+import {
+  isSharedWorkflowRoutine,
+  type SharedBotDocument,
+} from '@canopy/protocol/bots';
 import {
   getShareablePluginRefKey,
-  type ShareablePluginRef,
+  type PinnedShareablePluginRef,
 } from '@canopy/protocol/plugins';
 import {
   BotGlyph,
@@ -14,8 +17,14 @@ import {
 } from '@canopy/ui-shared/components';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { BOT_SHARE_COPY, SHARED_BOT_PREVIEW_COPY } from '../bots-copy';
+import {
+  namesGitHubRepository,
+  sharedPluginKind,
+  sharedPluginName,
+} from './SharedBotPluginList';
+import { SharedBotWorkflowRoutineList } from './SharedBotWorkflowRoutineList';
 
-export type SharedBotPreviewVariant = 'page' | 'install' | 'share-dialog';
+export type SharedBotPreviewVariant = 'page' | 'install';
 
 export interface SharedBotPreviewProps {
   readonly document: SharedBotDocument;
@@ -36,10 +45,11 @@ export interface SharedBotPreviewProps {
  */
 export function sharedBotNeededPlugins(
   document: Pick<SharedBotDocument, 'plugins' | 'routines'>,
-): ShareablePluginRef[] {
+): PinnedShareablePluginRef[] {
   const seen = new Set<string>();
-  const needed: ShareablePluginRef[] = [];
-  const add = (ref: ShareablePluginRef): void => {
+  // The Bot's own plugins come first and keep their pinned commit (CAN-10045).
+  const needed: PinnedShareablePluginRef[] = [];
+  const add = (ref: PinnedShareablePluginRef): void => {
     const key = getShareablePluginRefKey(ref);
     if (seen.has(key)) return;
     seen.add(key);
@@ -47,19 +57,23 @@ export function sharedBotNeededPlugins(
   };
   for (const ref of document.plugins) add(ref);
   for (const routine of document.routines) {
-    for (const ref of routine.action.plugins) add(ref);
+    // A workflow routine carries no plugins (CAN-9550).
+    if (routine.action.kind === 'chat')
+      for (const ref of routine.action.plugins) add(ref);
   }
   return needed;
 }
 
-function needName(ref: ShareablePluginRef): string {
-  return ref.type === 'skill' ? ref.skill_name : ref.plugin_name;
-}
-
-function needKind(ref: ShareablePluginRef): string {
-  return ref.type === 'skill'
-    ? SHARED_BOT_PREVIEW_COPY.needKind.skill
-    : SHARED_BOT_PREVIEW_COPY.needKind.plugin;
+/**
+ * Whether a shared copy names or carries something its sharer must see before
+ * it goes out, so the Share dialog opens Includes by itself: a GitHub
+ * repository (CAN-9924) or a workflow's whole text (CAN-9550).
+ */
+export function sharedBotNeedsReview(document: SharedBotDocument): boolean {
+  return (
+    sharedBotNeededPlugins(document).some(namesGitHubRepository) ||
+    document.routines.some(isSharedWorkflowRoutine)
+  );
 }
 
 function DetailSection({
@@ -83,8 +97,9 @@ function DetailSection({
  * What a shared Bot is (CAN-9526), the same on the web page, the desktop
  * install modal and the share dialog: its glyph, name, sharer and
  * description, then, under Show details, its full instructions, what it
- * needs, its routines (not added with the Bot yet) and what never travels
- * with it.
+ * needs, its routines (added turned off) and what never travels
+ * with it. The page also says what each workflow routine runs (CAN-9550); the
+ * dialogs list that themselves, outside the details.
  * Presentational only: each host loads the document and brings its own
  * actions.
  */
@@ -96,6 +111,9 @@ export function SharedBotPreview({
 }: SharedBotPreviewProps): JSX.Element {
   const large = variant === 'page';
   const needed = sharedBotNeededPlugins(document);
+  const workflows = large
+    ? document.routines.filter(isSharedWorkflowRoutine)
+    : [];
   return (
     // Replay (CAN-9526): what a shared Bot shows (its name, sharer,
     // description, instructions, needs and routines) is Bot content, and an
@@ -188,10 +206,10 @@ export function SharedBotPreview({
                       data-testid="shared-bot-preview-need"
                     >
                       <span className="truncate fg-primary">
-                        {needName(ref)}
+                        {sharedPluginName(ref)}
                       </span>
                       <span className="text-xs fg-tertiary">
-                        {needKind(ref)}
+                        {sharedPluginKind(ref)}
                       </span>
                     </li>
                   );
@@ -217,10 +235,19 @@ export function SharedBotPreview({
               </ul>
               <span
                 className="text-xs fg-tertiary"
-                data-testid="shared-bot-preview-routines-not-added"
+                data-testid="shared-bot-preview-routines-paused"
               >
-                {SHARED_BOT_PREVIEW_COPY.routinesNotAdded}
+                {SHARED_BOT_PREVIEW_COPY.routinesArrivePaused}
               </span>
+            </DetailSection>
+          )}
+          {workflows.length > 0 && (
+            <DetailSection title={SHARED_BOT_PREVIEW_COPY.workflowRoutines}>
+              <SharedBotWorkflowRoutineList
+                routines={workflows}
+                dataTestId="shared-bot-preview-workflows"
+                rowTestId="shared-bot-preview-workflow"
+              />
             </DetailSection>
           )}
           <DetailSection title={SHARED_BOT_PREVIEW_COPY.neverIncluded}>

@@ -1,4 +1,4 @@
-import { THINKING_LEVELS, type ThinkingLevel } from '../thinking/index';
+import { THINKING_LEVELS, type StandardThinkingLevel } from '../thinking/index';
 
 export const AI_GATEWAY_MODEL_CATALOG_VERSION = 10 as const;
 /** First clients that honor exact thinking sets without adding legacy Off. */
@@ -18,7 +18,7 @@ export const AI_GATEWAY_MODEL_FAMILY_KEY_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 export type AiGatewayHarness = 'claude' | 'codex';
 export type AiGatewayModelFamily = string;
-export type AiGatewayThinkingLevel = ThinkingLevel;
+export type AiGatewayThinkingLevel = StandardThinkingLevel;
 
 /**
  * Controls only the JSON Schema projection used for dynamically injected

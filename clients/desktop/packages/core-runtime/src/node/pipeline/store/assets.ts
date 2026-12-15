@@ -158,7 +158,7 @@ export interface PipelineAssetStore {
 }
 
 const LINK_MESSAGE =
-  "This workflow's supporting files include a link, so they can't be updated safely. Remove the link and install the automation again.";
+  "This workflow's supporting files include a link, so they can't be updated safely. Remove the link and install the workflow again.";
 
 const NEWER_MANIFEST_MESSAGE =
   'The supporting files of this workflow were saved by a newer version of the app. Update the app and try again.';
@@ -266,7 +266,7 @@ function refuseCollisions(
     const earlier = seen.get(key);
     if (earlier !== undefined) {
       throw new Error(
-        `The automation package has two files with the same name (${earlier} and ${name}).`,
+        `The workflow package has two files with the same name (${earlier} and ${name}).`,
       );
     }
     seen.set(key, name);
@@ -277,7 +277,7 @@ function refuseCollisions(
     const earlier = seen.get(key);
     if (earlier !== undefined) {
       throw new Error(
-        `The automation package has a file and a folder with the same name (${earlier}).`,
+        `The workflow package has a file and a folder with the same name (${earlier}).`,
       );
     }
     // Two spellings of one folder would be two folders on some systems and
@@ -285,7 +285,7 @@ function refuseCollisions(
     const spelled = folders.get(key);
     if (spelled !== undefined && spelled !== folder) {
       throw new Error(
-        `The automation package has two folders with the same name (${spelled} and ${folder}).`,
+        `The workflow package has two folders with the same name (${spelled} and ${folder}).`,
       );
     }
     folders.set(key, folder);
@@ -325,7 +325,7 @@ function fileAssetId(resource: PipelinePackageResource): string {
     assetId === undefined ||
     !PIPELINE_ASSET_ID_PATTERN.test(assetId)
   ) {
-    throw new Error('The automation package has an invalid file resource.');
+    throw new Error('The workflow package has an invalid file resource.');
   }
   return assetId;
 }
@@ -333,13 +333,13 @@ function fileAssetId(resource: PipelinePackageResource): string {
 /** Where a packaged asset file goes under its asset dir; refuses escapes. */
 function assetFileDestination(assetRoot: string, entryPath: string): string {
   if (!isSafeCapabilityRelativePath(entryPath)) {
-    throw new Error('The automation package has an unsafe file path.');
+    throw new Error('The workflow package has an unsafe file path.');
   }
   const destination = path.resolve(assetRoot, ...entryPath.split('/'));
   const relative = path.relative(assetRoot, destination);
   if (relative.startsWith('..') || path.isAbsolute(relative)) {
     throw new Error(
-      `The automation package has an unsafe file path (${entryPath}).`,
+      `The workflow package has an unsafe file path (${entryPath}).`,
     );
   }
   return destination;
@@ -483,7 +483,7 @@ export function createPipelineAssetStore(
         createHash('sha256').update(bytes).digest('hex') !== file.sha256
       ) {
         throw new Error(
-          `The cached package file ${file.path} failed verification. Install the automation again.`,
+          `The cached package file ${file.path} failed verification. Install the workflow again.`,
         );
       }
       verified.push({ file, bytes });

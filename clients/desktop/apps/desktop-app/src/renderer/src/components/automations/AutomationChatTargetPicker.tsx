@@ -51,7 +51,7 @@ export const AUTOMATION_CHAT_TARGET_UNAVAILABLE_ERROR =
   'That chat is no longer available. Pick another destination.';
 
 export const AUTOMATION_CHAT_TARGET_INCOMPLETE_ERROR =
-  'Pick a destination for this automation.';
+  'Pick a destination for this workflow.';
 
 /** Label of the default chat option that starts a new chat each run. */
 export const AUTOMATION_NEW_CHAT_TARGET_LABEL = `New ${CHAT_UNIT_LABEL.toLowerCase()}`;

@@ -182,11 +182,6 @@ export function syncActivationTray(): boolean {
   return !wanted || ready;
 }
 
-/** The live background tray, if one exists (B2 host bridge tray calls). */
-export function getBackgroundTray(): Tray | null {
-  return tray !== null && !tray.isDestroyed() ? tray : null;
-}
-
 export function destroyBackgroundTray(): void {
   if (tray !== null && !tray.isDestroyed()) {
     tray.destroy();

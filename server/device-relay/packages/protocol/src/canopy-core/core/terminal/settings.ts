@@ -12,6 +12,8 @@ import {
   defineCanopyQueryRegistry,
 } from '../../definitions';
 import { WORKER_TERMINAL_PROFILE_IDS } from '../../worker/terminal';
+import { TERMINAL_PRESET_IMAGE_MAX_DATA_URL_LENGTH } from '../../../preferences';
+import { boundedRecord } from '../../bounded-record';
 import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
@@ -32,6 +34,8 @@ export const CORE_TERMINAL_SETTINGS_LIMITS = {
   command: 4000,
   iconCharacter: 16,
   artifactId: 512,
+  presetImages: 100,
+  presetImageDataUrl: TERMINAL_PRESET_IMAGE_MAX_DATA_URL_LENGTH,
 } as const;
 
 const ID = z.string().min(1).max(512);
@@ -75,11 +79,23 @@ const DISABLED_PROFILE_IDS = z
 const PRESETS = z
   .array(CoreTerminalPresetSchema)
   .max(CORE_TERMINAL_SETTINGS_LIMITS.presets);
+const PRESET_IMAGES = boundedRecord(
+  z.record(
+    ARTIFACT_ID,
+    z.string().min(1).max(CORE_TERMINAL_SETTINGS_LIMITS.presetImageDataUrl),
+  ),
+  CORE_TERMINAL_SETTINGS_LIMITS.presetImages,
+);
 
 export const CoreTerminalSettingsSchema = z.strictObject({
   revision: z.number().int().min(0),
   disabledProfileIds: DISABLED_PROFILE_IDS,
   presets: PRESETS,
+  /**
+   * Artifact-id-to-data-url map for preset image icons; present when the
+   * daemon serves the response (CAN-9905). Absent for in-process responses.
+   */
+  presetImages: PRESET_IMAGES.optional(),
 });
 export type CoreTerminalSettings = z.output<typeof CoreTerminalSettingsSchema>;
 
@@ -96,6 +112,12 @@ export const CoreTerminalSettingsUpdateParamsSchema = z.strictObject({
   expectedRevision: z.number().int().min(0),
   disabledProfileIds: DISABLED_PROFILE_IDS,
   presets: PRESETS,
+  /**
+   * Artifact-id-to-data-url map for new preset image icons; present when the
+   * dispatcher cannot stage images in-process (CAN-9905, daemon path). Absent
+   * for in-process dispatches.
+   */
+  presetImages: PRESET_IMAGES.optional(),
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
 });
 export type CoreTerminalSettingsUpdateParams = z.output<
@@ -109,9 +131,9 @@ const BASE = {
   placement: 'core-only',
 } as const;
 
-// Served by the desktop dispatcher over Electron main's preference repository
-// (CAN-4148). The daemon serves them once CAN-5722 places that repository; the
-// web core does not serve them.
+// Served by the desktop dispatcher: in-process over Electron main's preference
+// repository (CAN-4148) or through the daemon on macOS, Linux, and Windows once
+// the daemon owns preferences (CAN-9905). The web core does not serve them.
 export const CORE_TERMINAL_SETTINGS_QUERIES = defineCanopyQueryRegistry(
   'core',
   {

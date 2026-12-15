@@ -31,6 +31,10 @@ import { AuthRecoveryCard } from './AuthRecoveryCard';
 import { readToolAuthRecoveryFailures } from './tool-auth-recovery';
 import { BotProposalToolCard } from './BotProposalToolCard';
 import { BotDecisionToolLine } from './BotDecisionToolLine';
+import { BotApprovalRowLine } from './BotApprovalRowLine';
+import { useBotApprovalRowsEnabled } from './bot-approval-rows';
+import { readBotApprovalRefusal } from '@canopy/desktop-shared/lib/bot-approvals';
+import { useBotApprovalAnchoredRow } from '@/lib/bots/bot-approval-rows';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { readBotDecisionToolCall } from '@canopy/desktop-shared/lib/bot-decisions';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
@@ -104,6 +108,20 @@ export const ToolCallBlock = memo(function ToolCallBlock({
     () =>
       botModesEnabled ? readBotDecisionToolCall(toolName, input, result) : null,
     [botModesEnabled, input, result, toolName],
+  );
+  // A call the Bot's mode held for the person (CAN-10159) shows its
+  // "Waiting for you" row in its place: only on the first loaded call for
+  // that approval, and only once the chat's rows have it.
+  const approvalRowsEnabled = useBotApprovalRowsEnabled();
+  const approvalId = useMemo(
+    () =>
+      approvalRowsEnabled ? readBotApprovalRefusal(toolName, result) : null,
+    [approvalRowsEnabled, result, toolName],
+  );
+  const approvalView = useBotApprovalAnchoredRow(
+    approvalId === null ? undefined : originChatTabId,
+    approvalId,
+    toolUseId,
   );
   // Work a Bot started (a Task, chat, worktree or workflow run) shows as an
   // inline work card in place of the tool row.
@@ -202,6 +220,9 @@ export const ToolCallBlock = memo(function ToolCallBlock({
 
   if (workStart !== null) {
     return <WorkStartToolCard work={workStart} toolUseId={toolUseId} />;
+  }
+  if (approvalView !== null && originChatTabId !== undefined) {
+    return <BotApprovalRowLine chatId={originChatTabId} view={approvalView} />;
   }
   if (decision !== null && toolUseId !== undefined) {
     return (

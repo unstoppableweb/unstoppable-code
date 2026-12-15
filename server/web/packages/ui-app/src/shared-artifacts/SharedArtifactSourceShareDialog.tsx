@@ -305,6 +305,7 @@ export function SharedArtifactSourceShareDialog({
       onReload={reload}
       notice={notice}
       publicLinkOrganizationId={publicLinkOrganizationId}
+      {...(workContext === undefined ? {} : { workContext })}
       onUnshared={onUnshared}
       onClose={onClose}
       viewer={host.viewer}

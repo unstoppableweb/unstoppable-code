@@ -1,34 +1,26 @@
 import { z } from 'zod';
 
+import { CanopyQueryRequestMetadataSchema } from '../../common';
 import {
-  CanopyQueryRequestMetadataSchema,
-  CanopyRequestMetadataSchema,
-} from '../../common';
-import {
-  defineCanopyInstruction,
-  defineCanopyInstructionRegistry,
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
-import { CanopyJsonValueSchema } from '../../errors';
+import { canopyJsonValueSchemaWithin } from '../../errors';
 import { LedgerQueryErrorSchema } from './operations';
 import { LedgerErrorReasonSchema } from './schemas';
 
 /*
  * The Agent Ledger store's custody on core-daemon (CAN-9905 LG-2a, boss
  * Ruling 12:23 UK Dec 14). The daemon opens `<data>/ledger/ledger.sqlite` and
- * the Ledger's intent journals and is their only writer. Electron main still
- * runs the Ledger engine; its store client sends each storage call here, and
- * its journals read and write through the journal operations.
+ * the Ledger's intent journals and is their only writer; since LG-3b2 the
+ * whole Ledger engine runs there, over its own typed store client (the
+ * storage contract below: a method name from a fixed list and that method's
+ * positional, typed arguments, never SQL). The transitional store call and
+ * journal operations are gone. Main keeps only the database probe.
  *
- * `core.ledger.store.call` is TRANSITIONAL: LG-3 moves the engine into the
- * daemon and deletes it. It carries one call of the storage contract main's
- * storage worker already used (a method name from a fixed list and that
- * method's positional, typed arguments), never SQL.
- *
- * Every operation here needs `core.ledger.store`, which the daemon grants
- * only to the launching desktop's proven peer: never to a window, the
- * renderer relay, Remote Control or another peer.
+ * The probe needs `core.ledger.store`, which the daemon grants only to the
+ * launching desktop's proven peer: never to a window, the renderer relay,
+ * Remote Control or another peer.
  */
 
 export const LEDGER_STORE_GRANT = 'core.ledger.store' as const;
@@ -84,9 +76,20 @@ export const LedgerJournalSchema = z.enum([
 ]);
 export type LedgerJournal = z.output<typeof LedgerJournalSchema>;
 
-/** A journal's whole content, at most this long. */
-export const LEDGER_JOURNAL_MAX_CHARS = 4 * 1024 * 1024;
-const JournalContentSchema = z.string().max(LEDGER_JOURNAL_MAX_CHARS);
+/**
+ * UTF-8 JSON budgets for one store call. A 128 KiB entry request travels
+ * with host attribution. A receipt lookup can carry 100 keys of 1,024 code
+ * points each, so allow 1 MiB for one argument or a conflict's current entry.
+ * A search page can carry 100 entries with their origins. Allow 128 KiB per
+ * entry plus 32 KiB for its projection and origin, rounded up to 16 MiB.
+ * The transport splits larger messages across 8 MiB frames. Revisit these
+ * budgets if LEDGER_LIMITS.requestMaxBytes or searchPageMax grows.
+ */
+export const LEDGER_STORE_MAX_BYTES = {
+  args: 1024 * 1024,
+  details: 1024 * 1024,
+  result: 16 * 1024 * 1024,
+} as const;
 
 /**
  * A storage call's failure. `message` is the store's fixed, content-free
@@ -96,32 +99,22 @@ const JournalContentSchema = z.string().max(LEDGER_JOURNAL_MAX_CHARS);
 export const LedgerStoreFailureSchema = z.strictObject({
   reason: z.union([LedgerErrorReasonSchema, z.literal('INTERNAL')]),
   message: z.string().max(512),
-  details: CanopyJsonValueSchema.optional(),
+  details: canopyJsonValueSchemaWithin(
+    LEDGER_STORE_MAX_BYTES.details,
+  ).optional(),
 });
 export type LedgerStoreFailure = z.output<typeof LedgerStoreFailureSchema>;
 
 export const LedgerStoreCallOutcomeSchema = z.discriminatedUnion('ok', [
-  z.strictObject({ ok: z.literal(true), result: CanopyJsonValueSchema }),
+  z.strictObject({
+    ok: z.literal(true),
+    result: canopyJsonValueSchemaWithin(LEDGER_STORE_MAX_BYTES.result),
+  }),
   z.strictObject({ ok: z.literal(false), error: LedgerStoreFailureSchema }),
 ]);
 export type LedgerStoreCallOutcome = z.output<
   typeof LedgerStoreCallOutcomeSchema
 >;
-
-export const LedgerJournalWriteSchema = z.discriminatedUnion('kind', [
-  /** Replaces the journal atomically and durably. */
-  z.strictObject({
-    kind: z.literal('replace'),
-    content: JournalContentSchema,
-  }),
-  /** Saves a damaged journal's content beside it, under `detectedAt`. */
-  z.strictObject({
-    kind: z.literal('preserveDamaged'),
-    content: JournalContentSchema,
-    detectedAt: z.string().min(1).max(64),
-  }),
-]);
-export type LedgerJournalWrite = z.output<typeof LedgerJournalWriteSchema>;
 
 export const LEDGER_STORE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
@@ -140,59 +133,5 @@ export const LEDGER_STORE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       }),
       result: z.strictObject({ mayExist: z.boolean() }),
     }),
-    'core.ledger.journal.read': defineCanopyQuery({
-      plane: 'core',
-      domain: 'ledger',
-      version: 1,
-      placement: 'core-only',
-      // Daemon refusals only (grant, validation, outage): store refusals are results.
-      error: LedgerQueryErrorSchema,
-      requiredGrants: ['core.ledger.store'],
-      idempotency: 'inherent',
-      params: z.strictObject({
-        journal: LedgerJournalSchema,
-        _meta: CanopyQueryRequestMetadataSchema.optional(),
-      }),
-      result: z.strictObject({ content: JournalContentSchema.nullable() }),
-    }),
   },
 );
-
-export const LEDGER_STORE_INSTRUCTION_DEFINITIONS =
-  defineCanopyInstructionRegistry('core', {
-    // TRANSITIONAL (Ruling 12:23 UK Dec 14): LG-3 deletes it.
-    'core.ledger.store.call': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'ledger',
-      version: 1,
-      placement: 'core-only',
-      // Daemon refusals only (grant, validation, outage): store refusals are results.
-      error: LedgerQueryErrorSchema,
-      requiredGrants: ['core.ledger.store'],
-      // Keyed writes carry the store's own idempotency key in their input.
-      idempotency: 'inherent',
-      params: z.strictObject({
-        method: LedgerStoreMethodSchema,
-        args: z.array(CanopyJsonValueSchema).max(1),
-        _meta: CanopyRequestMetadataSchema.optional(),
-      }),
-      result: z.strictObject({ outcome: LedgerStoreCallOutcomeSchema }),
-    }),
-    'core.ledger.journal.write': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'ledger',
-      version: 1,
-      placement: 'core-only',
-      // Daemon refusals only (grant, validation, outage): store refusals are results.
-      error: LedgerQueryErrorSchema,
-      requiredGrants: ['core.ledger.store'],
-      // The journal's own serialized read-modify-write makes a repeat a no-op.
-      idempotency: 'inherent',
-      params: z.strictObject({
-        journal: LedgerJournalSchema,
-        write: LedgerJournalWriteSchema,
-        _meta: CanopyRequestMetadataSchema.optional(),
-      }),
-      result: z.strictObject({ written: z.literal(true) }),
-    }),
-  });

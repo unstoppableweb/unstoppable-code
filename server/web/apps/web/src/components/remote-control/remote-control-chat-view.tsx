@@ -6,6 +6,7 @@ import { outputlessProjectedAutoResumes } from '@canopy/ui-shared/components/cha
 import { resumeFailureUserIndex } from '@canopy/protocol/session-recovery';
 import {
   ComposerNoticeRank,
+  InterruptedCreditRefusalsProvider,
   SessionResumeNotice,
 } from '@canopy/ui-shared/components';
 import { carriedComposerDrafts } from '@/lib/remote-control/composer-draft-cache';
@@ -187,6 +188,10 @@ import {
   resolveRemoteControlExecutionHarness,
 } from './chat/chat-input';
 import type { DirectoryPickerOption } from '@canopy/ui-app';
+import {
+  PluginsPickerDefaultsChangedError,
+  type PluginsPickerSaveBase,
+} from '@canopy/ui-app';
 import { ChatTabBar } from './chat/chat-tab-bar';
 import {
   readPersistedRemoteControlChatId,
@@ -228,12 +233,21 @@ import { snapshotChatMessages } from './remote-control-shared-chat-panel';
 import { chatBackgroundTaskActions } from '@/lib/cloud-client/agent-tasks/cloud-background-task-actions';
 import { useCloudChatBackgroundTasks } from '@/lib/cloud-client/agent-tasks/use-cloud-background-tasks';
 import { useCloudChatTaskStops } from '@/lib/cloud-client/agent-tasks/use-cloud-task-stops';
-import { AgentCardHeaderActionContext } from '@canopy/ui-app';
+import {
+  AgentCardHeaderActionContext,
+  chatAgentSentRunMessage,
+  chatAgentSentRunText,
+  type ChatAgentSentRunMessage,
+} from '@canopy/ui-app';
+import { AgentSentRunsProvider } from '@canopy/ui-shared';
 import { useChatHistory } from './use-chat-history';
 import { useRemoteControlAskUserQuestionInteraction } from './use-remote-control-ask-user-question-interaction';
 import { useRemoteControlComposerQuestion } from './use-remote-control-composer-question';
 import { useRemoteControlModelAccessRecoveryInteraction } from './use-remote-control-model-access-recovery';
-import { creditNoticeVisibility } from '@canopy/ui-shared/lib';
+import {
+  createCreditRefusalScan,
+  creditNoticeVisibility,
+} from '@canopy/ui-shared/lib';
 import { RemoteControlDeliveryList } from './remote-control-delivery-list';
 import type { RemoteControlPanelProps } from './remote-control-panel-stub';
 import type { RemoteControlSidebarTarget } from './remote-control-target-types';
@@ -253,7 +267,12 @@ import { CloudBackgroundWorkCapNotice } from '@/components/chat/cloud-background
 import { useCloudComposerQuestion } from '@/components/chat/use-cloud-composer-question';
 import type { ChatSelectionChangeHandler } from './chat-selection-change';
 import { provisionalWorktreeChatId } from './provisional-chat-id';
-import { useQueuedHeldOn } from '@/components/chat/direct-remote-control-provider';
+import {
+  useQueuedHeldOn,
+  useSelectedDirectComputerClient,
+} from '@/components/chat/direct-remote-control-provider';
+import { VoiceModeViewHost } from '@canopy/ui-app/voice';
+import { BrandLogo } from '@/components/canopy-logo';
 import { COWORK_HOME_WORKTREE_ID } from '@canopy/protocol/chat-targets';
 
 /**
@@ -267,6 +286,11 @@ const REMOTE_CONTROL_QUEUED_CREDITS_OWNER: CreditsNoticeOwner = {
 const REMOTE_CONTROL_QUEUED_CREDITS_PURCHASE: CreditsNoticePurchase = {
   kind: 'elsewhere',
 };
+
+/** The product mark in voice mode's view and bar, for a chat with no Bot. */
+function renderVoiceModeProductMark(size: number): ReactNode {
+  return <BrandLogo size={size} aria-hidden />;
+}
 
 /** Fence primary bodies without remounting the transcript or collapsing cards. */
 function RemoteControlPrimaryOutputProvider({
@@ -2636,6 +2660,7 @@ function RemoteControlWorktreeChatView({
   };
   const handlePluginSelectionsCommand = (
     next: RemoteControlChatTabPluginSelections,
+    base?: PluginsPickerSaveBase,
   ): Promise<void> => {
     // Optimistic chip/selector update, then the persistent
     // `portal.chat.set_plugin_selections` setter. The desktop normalizes and
@@ -2651,6 +2676,11 @@ function RemoteControlWorktreeChatView({
       worktreeLocalId,
       chatId: effectiveChatId,
       selections: next,
+      // A cloud chat's save names the defaults the picker showed (CAN-9977).
+      ...(isCloudLocalId(workspaceLocalId) &&
+      base?.defaultsRevision !== undefined
+        ? { basedOnDefaultsRevision: base.defaultsRevision }
+        : {}),
     });
     // Preserve the desktop-connected portal's existing best-effort behavior.
     // Only cloud slash rows need to await the version-guarded hot swap before
@@ -2671,6 +2701,9 @@ function RemoteControlWorktreeChatView({
       .then((response) => {
         if (response.error !== undefined) {
           clearMatchingOverride();
+          // The picker keeps the person's edits for the chat it shows next.
+          if (response.errorCode === 'workspace_defaults_changed')
+            throw new PluginsPickerDefaultsChangedError();
           throw new Error(response.error);
         }
       })
@@ -3103,375 +3136,400 @@ function RemoteControlWorktreeChatView({
   const firstSendInFlight =
     queuedMessages.length > 0 && snapshotViewMessages.length === 0;
 
+  // Voice mode's view covers this panel, never the sidebar (CAN-8468).
+  const [voiceModeHost, setVoiceModeHost] = useState<HTMLElement | null>(null);
+  const voiceModeComputerName =
+    useSelectedDirectComputerClient().selection?.name;
   return (
     <RemoteControlTranscriptReadProviders
       host={transcriptReadHost}
       primaryContentReads={targetCapabilities.primaryContentReads === true}
     >
       <Surface
+        ref={setVoiceModeHost}
         as="section"
         variant="workspace-panel"
         className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
         data-testid="remote-control-panel-chat"
       >
-        {!hideChatTabBar && showChatTabBar && (
-          <div className="shrink-0">
-            <ChatTabBar
-              summaries={tabSummaries}
-              // Highlight what is actually RENDERED, not the local pick. The
-              // transcript below is driven by `effectiveChatId`, which prefers the
-              // shell's derivation; highlighting `selectedChatId` let the two
-              // diverge whenever the shell resolved a chat the local state had not
-              // adopted — e.g. opening a worktree whose live chat was started by a
-              // hook, which rendered the hook chat while the tab bar highlighted
-              // the restored first tab (CAN-2446). The standalone tab bar below
-              // already highlights the id it renders.
-              selectedChatId={effectiveChatId ?? null}
-              onSelect={handleSelectChatTab}
-              onCreateNew={sharedChat ? undefined : handleCreateNewChat}
-              onCloseChat={
-                commandsDisabled || sharedChat ? undefined : handleCloseChat
-              }
-              streamingChatIds={streamingChatIds}
-              {...(isCloudChat && effectiveChatId
-                ? {
-                    trailing: (
-                      <CloudChatSecrets
-                        key={effectiveChatId}
-                        chatId={effectiveChatId}
-                      />
-                    ),
-                  }
-                : {})}
-            />
-          </div>
-        )}
-        {/* Without the tab bar (a bound panel), the cloud chat's Secrets
+        <VoiceModeViewHost
+          element={voiceModeHost}
+          title={activeSummary?.title ?? null}
+          computerName={voiceModeComputerName ?? null}
+          renderProductMark={renderVoiceModeProductMark}
+        >
+          {!hideChatTabBar && showChatTabBar && (
+            <div className="shrink-0">
+              <ChatTabBar
+                summaries={tabSummaries}
+                // Highlight what is actually RENDERED, not the local pick. The
+                // transcript below is driven by `effectiveChatId`, which prefers the
+                // shell's derivation; highlighting `selectedChatId` let the two
+                // diverge whenever the shell resolved a chat the local state had not
+                // adopted — e.g. opening a worktree whose live chat was started by a
+                // hook, which rendered the hook chat while the tab bar highlighted
+                // the restored first tab (CAN-2446). The standalone tab bar below
+                // already highlights the id it renders.
+                selectedChatId={effectiveChatId ?? null}
+                onSelect={handleSelectChatTab}
+                onCreateNew={sharedChat ? undefined : handleCreateNewChat}
+                onCloseChat={
+                  commandsDisabled || sharedChat ? undefined : handleCloseChat
+                }
+                streamingChatIds={streamingChatIds}
+                {...(isCloudChat && effectiveChatId
+                  ? {
+                      trailing: (
+                        <CloudChatSecrets
+                          key={effectiveChatId}
+                          chatId={effectiveChatId}
+                        />
+                      ),
+                    }
+                  : {})}
+              />
+            </div>
+          )}
+          {/* Without the tab bar (a bound panel), the cloud chat's Secrets
           control floats at the panel's top edge; it renders nothing while
           the chat holds no secret. */}
-        {isCloudChat &&
-        effectiveChatId &&
-        (hideChatTabBar || !showChatTabBar) ? (
-          <div className="absolute right-2 top-2 z-10">
-            <CloudChatSecrets key={effectiveChatId} chatId={effectiveChatId} />
-          </div>
-        ) : null}
-        {/* Height-constrained slot for the shared ChatPanel: the panel renders
+          {isCloudChat &&
+          effectiveChatId &&
+          (hideChatTabBar || !showChatTabBar) ? (
+            <div className="absolute right-2 top-2 z-10">
+              <CloudChatSecrets
+                key={effectiveChatId}
+                chatId={effectiveChatId}
+              />
+            </div>
+          ) : null}
+          {/* Height-constrained slot for the shared ChatPanel: the panel renders
           `h-full`, so it must sit in a `min-h-0 flex-1` flex child rather than
           competing with the tab bar's height inside the section's flex column.
           Without this the panel's `h-full` resolves to the full section height,
           the tab-bar height overflows the section, and (with a long transcript)
           the composer's toolbar row is pushed below the viewport fold instead
           of the transcript scrolling internally (CAN-1221). */}
-        <div className="flex min-h-0 flex-1 flex-col">
-          <PipelineRunReceiptHostProvider host={pipelineRunHost}>
-            <ModelAccessRecoveryInteractionProvider
-              value={modelAccessInteraction}
-            >
-              <AgentCardHeaderActionContext.Provider
-                value={cloudTaskStops.agentCardTaskStop}
+          <div className="flex min-h-0 flex-1 flex-col">
+            <PipelineRunReceiptHostProvider host={pipelineRunHost}>
+              <ModelAccessRecoveryInteractionProvider
+                value={modelAccessInteraction}
               >
-                <RemoteControlFailureRecoveryPanel
-                  recovery={{
-                    target: {
-                      projectId: workspaceLocalId,
-                      worktreeId: worktreeLocalId,
-                      chatId: activeChatId,
-                    },
-                    messages: snapshotMessages,
-                    turnEnd: activeSummary?.lastTurnEnd,
-                    turnActive: activeSummary?.turnActive,
-                    // Worktree chats only; Cowork retry stays a recorded
-                    // divergence (CAN-7435).
-                    supported:
-                      failureRetrySupported &&
-                      !isCloudChat &&
-                      activeWorkspace?.type !== 'cowork',
-                    disabled: commandsDisabled || Boolean(sharedChat),
-                  }}
-                  watchedGitHubItems={state.watchers}
-                  onDeleteWatcher={deleteWatcher}
-                  renderLatestTurnAction={(context) =>
-                    renderLatestTurnAction?.(activeChatId, context)
-                  }
-                  worktreeTipContext={
-                    activeWorkspace?.type === 'cowork'
-                      ? undefined
-                      : worktreeTipContext
-                  }
-                  forkContext={
-                    sharedChat ? undefined : activeSummary?.forkContext
-                  }
-                  composerNotice={
-                    // Each member takes its rank in the composer's one-notice
-                    // slot here: the fragment is opaque to the panel.
-                    <>
-                      {transcriptPending && snapshotViewMessages.length > 0 ? (
-                        <ComposerNoticeRank kind="transcript-pending">
-                          <TranscriptPendingNotice />
-                        </ComposerNoticeRank>
-                      ) : null}
-                      {composerNotice?.(activeChatId)}
-                      {!sharedChat &&
-                      activeSummary?.providerType === 'antigravity' &&
-                      resumeFailedMessage ? (
-                        <ComposerNoticeRank kind="resume-failed">
-                          <SessionResumeNotice
-                            disabled={
-                              commandsDisabled ||
-                              streamingChatIds.has(activeChatId)
-                            }
-                            onCreateChat={() =>
-                              createNewChat({
-                                text: resumeFailedMessage.text,
-                                model: activeSummary?.model,
-                                pluginSelections: structuredClone(
-                                  activeSummary?.pluginSelectionsDetail,
-                                ),
-                              })
-                            }
-                          />
-                        </ComposerNoticeRank>
-                      ) : null}
-                      {!isCloudChat &&
-                        creditNoticeVisibility({
-                          creditHeld: queuedMessages.some(
-                            (row) =>
-                              row.retryBlockedReason === 'insufficient_credits',
-                          ),
-                          // This view renders no No billing source notice;
-                          // the paired desktop's composer owns it.
-                          noBillingSource: false,
-                          aiCreditsBannerVisible: false,
-                        }).queuedCreditNoticeVisible && (
-                          // Provider choice lives on the paired desktop's
-                          // composer notice (CAN-6860), so this one only says
-                          // the message is saved and offers no purchase.
-                          <ComposerNoticeRank kind="credits-held">
-                            <CreditsNotice
-                              condition="queued_held"
-                              owner={REMOTE_CONTROL_QUEUED_CREDITS_OWNER}
-                              placement="composer"
-                              purchase={REMOTE_CONTROL_QUEUED_CREDITS_PURCHASE}
+                <AgentCardHeaderActionContext.Provider
+                  value={cloudTaskStops.agentCardTaskStop}
+                >
+                  <RemoteControlFailureRecoveryPanel
+                    recovery={{
+                      target: {
+                        projectId: workspaceLocalId,
+                        worktreeId: worktreeLocalId,
+                        chatId: activeChatId,
+                      },
+                      messages: snapshotMessages,
+                      turnEnd: activeSummary?.lastTurnEnd,
+                      turnActive: activeSummary?.turnActive,
+                      // Worktree chats only; Cowork retry stays a recorded
+                      // divergence (CAN-7435).
+                      supported:
+                        failureRetrySupported &&
+                        !isCloudChat &&
+                        activeWorkspace?.type !== 'cowork',
+                      disabled: commandsDisabled || Boolean(sharedChat),
+                    }}
+                    watchedGitHubItems={state.watchers}
+                    onDeleteWatcher={deleteWatcher}
+                    renderLatestTurnAction={(context) =>
+                      renderLatestTurnAction?.(activeChatId, context)
+                    }
+                    worktreeTipContext={
+                      activeWorkspace?.type === 'cowork'
+                        ? undefined
+                        : worktreeTipContext
+                    }
+                    forkContext={
+                      sharedChat ? undefined : activeSummary?.forkContext
+                    }
+                    composerNotice={
+                      // Each member takes its rank in the composer's one-notice
+                      // slot here: the fragment is opaque to the panel.
+                      <>
+                        {transcriptPending &&
+                        snapshotViewMessages.length > 0 ? (
+                          <ComposerNoticeRank kind="transcript-pending">
+                            <TranscriptPendingNotice />
+                          </ComposerNoticeRank>
+                        ) : null}
+                        {composerNotice?.(activeChatId)}
+                        {!sharedChat &&
+                        activeSummary?.providerType === 'antigravity' &&
+                        resumeFailedMessage ? (
+                          <ComposerNoticeRank kind="resume-failed">
+                            <SessionResumeNotice
+                              disabled={
+                                commandsDisabled ||
+                                streamingChatIds.has(activeChatId)
+                              }
+                              onCreateChat={() =>
+                                createNewChat({
+                                  text: resumeFailedMessage.text,
+                                  model: activeSummary?.model,
+                                  pluginSelections: structuredClone(
+                                    activeSummary?.pluginSelectionsDetail,
+                                  ),
+                                })
+                              }
                             />
                           </ComposerNoticeRank>
-                        )}
-                      {sendFailure?.chatId === activeChatId ? (
-                        // A later send's failure: news only, dropped when
-                        // outranked.
-                        <ComposerNoticeRank kind="send-refused">
-                          <SendFailureNotice
-                            message={sendFailure.message}
-                            authored={sendFailure.authored === true}
-                            onDismiss={(): void => setSendFailure(null)}
-                          />
-                        </ComposerNoticeRank>
-                      ) : null}
-                      {notSentFirstMessage !== null ? (
-                        // Not a plain clear: dismissing withdraws the
-                        // message, so it waits as a blocker, never drops.
-                        <ComposerNoticeRank kind="first-send-failed">
-                          <SendFailureNotice
-                            message={notSentFirstMessage.message}
-                            title={notSentFirstMessage.title}
-                            onDismiss={() => {
-                              void withdrawFirstMessage('dismiss').catch(
-                                () => undefined,
-                              );
-                            }}
-                            onEdit={(): void =>
-                              editFirstMessage(notSentFirstMessage.text)
-                            }
-                          />
-                        </ComposerNoticeRank>
-                      ) : null}
-                    </>
-                  }
-                  sendBlocked={firstMessageBlocksSend || modelOverride !== null}
-                  draftCarryKey={
-                    // Creating a bound panel mounts another view instance; its
-                    // local recovery set is empty, but the staged draft survives.
-                    resumeRecoveryDraftChats.has(activeChatId) ||
-                    carriedComposerDrafts.has(
-                      resumeRecoveryDraftKey(activeChatId),
-                    )
-                      ? resumeRecoveryDraftKey(activeChatId)
-                      : heldFirstMessage !== undefined && showsFirstMessage
-                        ? provisionalChatId
-                        : undefined
-                  }
-                  restoreDraft={
-                    restoresFirstMessage === null
-                      ? undefined
-                      : {
-                          key: `${activeChatId}:${restoresFirstMessage.nonce}`,
-                          text: restoresFirstMessage.text,
-                        }
-                  }
-                  usageLimit={activeSummary?.usageLimit}
-                  claudeConnectorAvailability={
-                    activeSummary?.claudeConnectorAvailability
-                  }
-                  planReview={sharedChat ? null : activeSummary?.planReview}
-                  question={cloudQuestion ?? remoteControlQuestion}
-                  chatId={activeChatId}
-                  snapshotMessages={snapshotMessages}
-                  snapshotTurnGroups={activeSummary?.chatTurnGroups}
-                  projectName={activeWorkspace?.name}
-                  transcriptEpoch={transcriptEpochByChat?.[activeChatId]}
-                  turnActive={activeSummary?.turnActive}
-                  settingApplication={activeSummary?.settingApplication}
-                  turnSettings={activeSummary?.turnSettings}
-                  waitingDelegationIds={activeSummary?.waitingDelegationIds}
-                  backgroundDelegations={activeSummary?.backgroundDelegations}
-                  backgroundTasks={cloudBackgroundTasks}
-                  backgroundTaskActions={chatBackgroundTaskActions(
-                    isCloudChat,
-                    cloudTaskStops.backgroundTaskActions,
-                  )}
-                  {...(cloudTaskStops.onStopAllBackgroundWork === undefined
-                    ? {}
-                    : {
-                        onStopAllBackgroundWork:
-                          cloudTaskStops.onStopAllBackgroundWork,
-                      })}
-                  backgroundWorkNotice={
-                    isCloudChat ? (
-                      <CloudBackgroundWorkCapNotice chatId={activeChatId} />
-                    ) : null
-                  }
-                  backgroundProcesses={state.backgroundProcesses.filter(
-                    (process) =>
-                      process.chatId === activeChatId &&
-                      process.workspaceLocalId === workspaceLocalId &&
-                      process.worktreeLocalId === worktreeLocalId,
-                  )}
-                  snapshotMessagesAuthoritative={
-                    snapshotMessagesAuthoritativeByChat?.[activeChatId]
-                  }
-                  queuedMessages={queuedMessages}
-                  inputDelivery={activeSummary?.inputDelivery}
-                  steeringCapabilities={activeSummary?.steeringCapabilities}
-                  queueTargetReady={activeSummary !== undefined}
-                  providerType={activeProviderType}
-                  thinkingProviderHint={thinkingProviderHint}
-                  onSend={
-                    commandsDisabled || chatUnknown ? undefined : handleSend
-                  }
-                  onStop={commandsDisabled ? undefined : handleStop}
-                  onCancelQueuedMessage={handleCancelQueuedMessage}
-                  emptyState={
-                    chatUnknown && chatListStatus === 'failed' ? (
-                      <ErrorState
-                        space="panel"
-                        message="Couldn't load this worktree's chats."
-                        onRetry={retryChatList}
-                        testId="remote-control-chat-list-failed"
-                      />
-                    ) : undefined
-                  }
-                  historyLoading={
-                    (chatUnknown && chatListStatus === 'loading') ||
-                    transcriptPending ||
-                    historyLoading ||
-                    ((activeSummary?.messageCount ?? 0) > 0 &&
-                      snapshotViewMessages.length === 0)
-                  }
-                  firstSendInFlight={firstSendInFlight}
-                  worktreeSetup={activeWorktreeSetup}
-                  firstMessageHeld={firstMessageWaiting && showsFirstMessage}
-                  sessionId={
-                    isCloudLocalId(workspaceLocalId) ? sessionId : undefined
-                  }
-                  workspaceLocalId={workspaceLocalId}
-                  worktreeLocalId={worktreeLocalId}
-                  modelLabel={activeSummary?.modelLabel}
-                  model={effectiveModel}
-                  availableModels={availableModels}
-                  providerAvailability={providerAvailability}
-                  capturedHarness={effectiveHarness}
-                  modelHarnessLocked={activeSummary?.modelHarnessLocked}
-                  usage={activeSummary?.usage}
-                  streamingStatus={activeSummary?.streamingStatus}
-                  onSelectModel={handleModelCommand}
-                  modelSelectionMode={
-                    effectiveModelMode === 'auto' ? 'auto' : undefined
-                  }
-                  modelRoutingSupported={
-                    activeSummary?.modelRoutingSupported === true
-                  }
-                  onSelectAuto={handleAutoModelCommand}
-                  pluginSelections={effectivePluginSelections}
-                  inheritedPluginSelections={
-                    activeSummary?.inheritedPluginSelectionsDetail
-                  }
-                  onChangePluginSelections={handlePluginSelectionsCommand}
-                  deferredPluginPolicy={
-                    targetCapabilities.deferredPluginPolicy === true &&
-                    typeof activeSummary?.deferredToolsAllowed === 'boolean' &&
-                    ['claude', 'codex', 'copilot'].includes(
-                      thinkingProviderHint ?? '',
-                    ) &&
-                    !commandsDisabled &&
-                    effectiveChatId
-                      ? {
-                          key: JSON.stringify([
-                            workspaceLocalId,
-                            worktreeLocalId,
-                            effectiveChatId,
-                          ]),
-                          allowed: activeSummary.deferredToolsAllowed,
-                          save: (selections, allowed): Promise<void> =>
-                            saveRemoteControlDeferredPluginPolicy(
-                              onSendCommand,
-                              {
-                                kind: 'worktree',
-                                workspaceLocalId,
-                                worktreeLocalId,
-                                chatId: effectiveChatId,
-                                selections,
-                                deferredToolsAllowed: allowed,
-                              },
+                        ) : null}
+                        {!isCloudChat &&
+                          creditNoticeVisibility({
+                            creditHeld: queuedMessages.some(
+                              (row) =>
+                                row.retryBlockedReason ===
+                                'insufficient_credits',
                             ),
-                        }
-                      : undefined
-                  }
-                  {...(isCloudChat && !sharedChat ? { mcpSignIn } : {})}
-                  {...(pluginSelectionsUnavailable === undefined
-                    ? {}
-                    : { pluginSelectionsUnavailable })}
-                  visibleStatus={visibleStatus}
-                  fastMode={effectiveFastMode}
-                  speed={effectiveSpeed}
-                  fastModeSupported={fastModeSupported}
-                  onFastModeChange={handleFastModeCommand}
-                  onPlanModeCommand={handlePlanModeCommand}
-                  canUsePlanMode={canUsePlanMode}
-                  onThinkingLevelCommand={handleThinkingLevelCommand}
-                  thinkingLevelOverride={displayedThinkingLevel}
-                  allowThinkingDefault={isCloudChat}
-                  thinkingDefaultSelected={
-                    effectiveThinkingSetting === 'default'
-                  }
-                  multiRepo={isMultiRepo}
-                  childRepos={childRepos}
-                  selectedRepoId={effectiveSelectedRepoId}
-                  onSelectRepo={(repoId): void =>
-                    setRepoOverride({ chatId: activeChatId, repoId })
-                  }
-                  directorySessionLocked={hasStartedSession}
-                  askUserInteraction={askUserInteraction}
-                  onOpenCode={onOpenCode}
-                  ownerControlsEnabled={!sharedChat}
-                  promptingEnabled={promptingEnabled}
-                  olderFormatChat={olderFormatChat}
-                  onCreateChat={(): void => createNewChat()}
-                  lostShareId={lostShareId}
-                />
-              </AgentCardHeaderActionContext.Provider>
-            </ModelAccessRecoveryInteractionProvider>
-          </PipelineRunReceiptHostProvider>
-        </div>
+                            // This view renders no No billing source notice;
+                            // the paired desktop's composer owns it.
+                            noBillingSource: false,
+                            aiCreditsBannerVisible: false,
+                          }).queuedCreditNoticeVisible && (
+                            // Provider choice lives on the paired desktop's
+                            // composer notice (CAN-6860), so this one only says
+                            // the message is saved and offers no purchase.
+                            <ComposerNoticeRank kind="credits-held">
+                              <CreditsNotice
+                                condition="queued_held"
+                                owner={REMOTE_CONTROL_QUEUED_CREDITS_OWNER}
+                                placement="composer"
+                                purchase={
+                                  REMOTE_CONTROL_QUEUED_CREDITS_PURCHASE
+                                }
+                              />
+                            </ComposerNoticeRank>
+                          )}
+                        {sendFailure?.chatId === activeChatId ? (
+                          // A later send's failure: news only, dropped when
+                          // outranked.
+                          <ComposerNoticeRank kind="send-refused">
+                            <SendFailureNotice
+                              message={sendFailure.message}
+                              authored={sendFailure.authored === true}
+                              onDismiss={(): void => setSendFailure(null)}
+                            />
+                          </ComposerNoticeRank>
+                        ) : null}
+                        {notSentFirstMessage !== null ? (
+                          // Not a plain clear: dismissing withdraws the
+                          // message, so it waits as a blocker, never drops.
+                          <ComposerNoticeRank kind="first-send-failed">
+                            <SendFailureNotice
+                              message={notSentFirstMessage.message}
+                              title={notSentFirstMessage.title}
+                              onDismiss={() => {
+                                void withdrawFirstMessage('dismiss').catch(
+                                  () => undefined,
+                                );
+                              }}
+                              onEdit={(): void =>
+                                editFirstMessage(notSentFirstMessage.text)
+                              }
+                            />
+                          </ComposerNoticeRank>
+                        ) : null}
+                      </>
+                    }
+                    sendBlocked={
+                      firstMessageBlocksSend || modelOverride !== null
+                    }
+                    draftCarryKey={
+                      // Creating a bound panel mounts another view instance; its
+                      // local recovery set is empty, but the staged draft survives.
+                      resumeRecoveryDraftChats.has(activeChatId) ||
+                      carriedComposerDrafts.has(
+                        resumeRecoveryDraftKey(activeChatId),
+                      )
+                        ? resumeRecoveryDraftKey(activeChatId)
+                        : heldFirstMessage !== undefined && showsFirstMessage
+                          ? provisionalChatId
+                          : undefined
+                    }
+                    restoreDraft={
+                      restoresFirstMessage === null
+                        ? undefined
+                        : {
+                            key: `${activeChatId}:${restoresFirstMessage.nonce}`,
+                            text: restoresFirstMessage.text,
+                          }
+                    }
+                    usageLimit={activeSummary?.usageLimit}
+                    claudeConnectorAvailability={
+                      activeSummary?.claudeConnectorAvailability
+                    }
+                    planReview={sharedChat ? null : activeSummary?.planReview}
+                    question={cloudQuestion ?? remoteControlQuestion}
+                    chatId={activeChatId}
+                    snapshotMessages={snapshotMessages}
+                    snapshotTurnGroups={activeSummary?.chatTurnGroups}
+                    projectName={activeWorkspace?.name}
+                    transcriptEpoch={transcriptEpochByChat?.[activeChatId]}
+                    turnActive={activeSummary?.turnActive}
+                    settingApplication={activeSummary?.settingApplication}
+                    turnSettings={activeSummary?.turnSettings}
+                    waitingDelegationIds={activeSummary?.waitingDelegationIds}
+                    backgroundDelegations={activeSummary?.backgroundDelegations}
+                    backgroundTasks={cloudBackgroundTasks}
+                    backgroundTaskActions={chatBackgroundTaskActions(
+                      isCloudChat,
+                      cloudTaskStops.backgroundTaskActions,
+                    )}
+                    {...(cloudTaskStops.onStopAllBackgroundWork === undefined
+                      ? {}
+                      : {
+                          onStopAllBackgroundWork:
+                            cloudTaskStops.onStopAllBackgroundWork,
+                        })}
+                    backgroundWorkNotice={
+                      isCloudChat ? (
+                        <CloudBackgroundWorkCapNotice chatId={activeChatId} />
+                      ) : null
+                    }
+                    backgroundProcesses={state.backgroundProcesses.filter(
+                      (process) =>
+                        process.chatId === activeChatId &&
+                        process.workspaceLocalId === workspaceLocalId &&
+                        process.worktreeLocalId === worktreeLocalId,
+                    )}
+                    snapshotMessagesAuthoritative={
+                      snapshotMessagesAuthoritativeByChat?.[activeChatId]
+                    }
+                    queuedMessages={queuedMessages}
+                    inputDelivery={activeSummary?.inputDelivery}
+                    steeringCapabilities={activeSummary?.steeringCapabilities}
+                    queueTargetReady={activeSummary !== undefined}
+                    providerType={activeProviderType}
+                    thinkingProviderHint={thinkingProviderHint}
+                    onSend={
+                      commandsDisabled || chatUnknown ? undefined : handleSend
+                    }
+                    onStop={commandsDisabled ? undefined : handleStop}
+                    onCancelQueuedMessage={handleCancelQueuedMessage}
+                    emptyState={
+                      chatUnknown && chatListStatus === 'failed' ? (
+                        <ErrorState
+                          space="panel"
+                          message="Couldn't load this worktree's chats."
+                          onRetry={retryChatList}
+                          testId="remote-control-chat-list-failed"
+                        />
+                      ) : undefined
+                    }
+                    historyLoading={
+                      (chatUnknown && chatListStatus === 'loading') ||
+                      transcriptPending ||
+                      historyLoading ||
+                      ((activeSummary?.messageCount ?? 0) > 0 &&
+                        snapshotViewMessages.length === 0)
+                    }
+                    firstSendInFlight={firstSendInFlight}
+                    worktreeSetup={activeWorktreeSetup}
+                    firstMessageHeld={firstMessageWaiting && showsFirstMessage}
+                    sessionId={
+                      isCloudLocalId(workspaceLocalId) ? sessionId : undefined
+                    }
+                    workspaceLocalId={workspaceLocalId}
+                    worktreeLocalId={worktreeLocalId}
+                    modelLabel={activeSummary?.modelLabel}
+                    model={effectiveModel}
+                    availableModels={availableModels}
+                    providerAvailability={providerAvailability}
+                    capturedHarness={effectiveHarness}
+                    modelHarnessLocked={activeSummary?.modelHarnessLocked}
+                    usage={activeSummary?.usage}
+                    streamingStatus={activeSummary?.streamingStatus}
+                    onSelectModel={handleModelCommand}
+                    modelSelectionMode={
+                      effectiveModelMode === 'auto' ? 'auto' : undefined
+                    }
+                    modelRoutingSupported={
+                      activeSummary?.modelRoutingSupported === true
+                    }
+                    onSelectAuto={handleAutoModelCommand}
+                    pluginSelections={effectivePluginSelections}
+                    inheritedPluginSelections={
+                      activeSummary?.inheritedPluginSelectionsDetail
+                    }
+                    pluginDefaultsRevision={
+                      activeSummary?.pluginDefaultsRevision
+                    }
+                    onChangePluginSelections={handlePluginSelectionsCommand}
+                    deferredPluginPolicy={
+                      targetCapabilities.deferredPluginPolicy === true &&
+                      typeof activeSummary?.deferredToolsAllowed ===
+                        'boolean' &&
+                      ['claude', 'codex', 'copilot'].includes(
+                        thinkingProviderHint ?? '',
+                      ) &&
+                      !commandsDisabled &&
+                      effectiveChatId
+                        ? {
+                            key: JSON.stringify([
+                              workspaceLocalId,
+                              worktreeLocalId,
+                              effectiveChatId,
+                            ]),
+                            allowed: activeSummary.deferredToolsAllowed,
+                            save: (selections, allowed): Promise<void> =>
+                              saveRemoteControlDeferredPluginPolicy(
+                                onSendCommand,
+                                {
+                                  kind: 'worktree',
+                                  workspaceLocalId,
+                                  worktreeLocalId,
+                                  chatId: effectiveChatId,
+                                  selections,
+                                  deferredToolsAllowed: allowed,
+                                },
+                              ),
+                          }
+                        : undefined
+                    }
+                    {...(isCloudChat && !sharedChat ? { mcpSignIn } : {})}
+                    {...(pluginSelectionsUnavailable === undefined
+                      ? {}
+                      : { pluginSelectionsUnavailable })}
+                    visibleStatus={visibleStatus}
+                    fastMode={effectiveFastMode}
+                    speed={effectiveSpeed}
+                    fastModeSupported={fastModeSupported}
+                    onFastModeChange={handleFastModeCommand}
+                    onPlanModeCommand={handlePlanModeCommand}
+                    canUsePlanMode={canUsePlanMode}
+                    onThinkingLevelCommand={handleThinkingLevelCommand}
+                    thinkingLevelOverride={displayedThinkingLevel}
+                    allowThinkingDefault={isCloudChat}
+                    thinkingDefaultSelected={
+                      effectiveThinkingSetting === 'default'
+                    }
+                    multiRepo={isMultiRepo}
+                    childRepos={childRepos}
+                    selectedRepoId={effectiveSelectedRepoId}
+                    onSelectRepo={(repoId): void =>
+                      setRepoOverride({ chatId: activeChatId, repoId })
+                    }
+                    directorySessionLocked={hasStartedSession}
+                    askUserInteraction={askUserInteraction}
+                    onOpenCode={onOpenCode}
+                    ownerControlsEnabled={!sharedChat}
+                    promptingEnabled={promptingEnabled}
+                    olderFormatChat={olderFormatChat}
+                    onCreateChat={(): void => createNewChat()}
+                    lostShareId={lostShareId}
+                  />
+                </AgentCardHeaderActionContext.Provider>
+              </ModelAccessRecoveryInteractionProvider>
+            </PipelineRunReceiptHostProvider>
+          </div>
+        </VoiceModeViewHost>
       </Surface>
       {archiveCheck.dialog}
     </RemoteControlTranscriptReadProviders>
@@ -4188,6 +4246,10 @@ function RemoteControlStandaloneChatView({
     await onSendCommand(request);
   };
 
+  // Voice mode's view covers this panel, never the sidebar (CAN-8468).
+  const [voiceModeHost, setVoiceModeHost] = useState<HTMLElement | null>(null);
+  const voiceModeComputerName =
+    useSelectedDirectComputerClient().selection?.name;
   return (
     <RemoteControlTranscriptReadProviders
       host={transcriptReadHost}
@@ -4198,6 +4260,7 @@ function RemoteControlStandaloneChatView({
       <ChatMessageAttachmentInteractionProvider value={null}>
         <TranscriptFileLinkInteractionProvider value={null}>
           <Surface
+            ref={setVoiceModeHost}
             as="section"
             variant="workspace-panel"
             className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
@@ -4205,7 +4268,13 @@ function RemoteControlStandaloneChatView({
             // Chat keeps plain line breaks (see canopy-tokens-core.css).
             data-chat-window
           >
-            {/*
+            <VoiceModeViewHost
+              element={voiceModeHost}
+              title={chatTitle}
+              computerName={voiceModeComputerName ?? null}
+              renderProductMark={renderVoiceModeProductMark}
+            >
+              {/*
         Hidden on phone, for the same reason the worktree strip is (D10) and
         with even less to lose: this bar is ALWAYS exactly one read-only tab
         with a dead `+` and no close button, so at phone width it is a full row
@@ -4213,332 +4282,349 @@ function RemoteControlStandaloneChatView({
         tab to switch to. There is no action to relocate — `onCreateNew` is
         already a no-op here — so it simply goes. Tablet and desktop keep it.
       */}
-            {isPhoneStandalone ? null : (
-              <ChatTabBar
-                summaries={singleSummary}
-                selectedChatId={resolvedChatId}
-                onSelect={() => {}}
-                onCreateNew={() => {}}
-                streamingChatIds={
-                  turnInFlight ? new Set([resolvedChatId]) : undefined
-                }
-              />
-            )}
-            <ChatVisualHostProvider value={visualHost}>
-              <ClaudeModsSkippedHostProvider value={modsSkippedHost}>
-                <ChatTranscript
-                  messages={visibleMessages}
-                  hydrating={hydrating}
-                  turnInFlight={turnInFlight}
-                  chatHistoryLoading={transcriptPending || chatHistoryLoading}
-                  chatId={resolvedChatId}
-                  waitingDelegationIds={standaloneChat?.waitingDelegationIds}
-                  interaction={askUserInteraction}
-                />
-              </ClaudeModsSkippedHostProvider>
-            </ChatVisualHostProvider>
-            {((standaloneChat?.inputDelivery?.length ?? 0) > 0 ||
-              (standaloneChat?.queuedMessages?.length ?? 0) > 0 ||
-              queueError !== '' ||
-              unsavedQueueEdits.length > 0) && (
-              <fieldset
-                disabled={commandsDisabled || !queueTarget}
-                className="grid grid-cols-1 content-start max-h-[40vh] shrink-0 gap-3 overflow-y-auto px-4 py-2"
-                aria-label="Pending and queued messages"
-              >
-                {pairedStandalone &&
-                  creditNoticeVisibility({
-                    creditHeld:
-                      standaloneQueuedMessages?.some(
-                        (row) =>
-                          row.retryBlockedReason === 'insufficient_credits',
-                      ) === true,
-                    // No No billing source notice renders here (see above).
-                    noBillingSource: false,
-                    aiCreditsBannerVisible: false,
-                  }).queuedCreditNoticeVisible && (
-                    <CreditsNotice
-                      condition="queued_held"
-                      owner={REMOTE_CONTROL_QUEUED_CREDITS_OWNER}
-                      placement="composer"
-                      purchase={REMOTE_CONTROL_QUEUED_CREDITS_PURCHASE}
-                    />
-                  )}
-                <RemoteControlDeliveryList
-                  onError={setQueueError}
-                  rows={standaloneChat?.inputDelivery ?? []}
-                  target={queueTarget}
-                  onFocusedRowRemoved={() => {
-                    composerContainer.current
-                      ?.querySelector<HTMLElement>(
-                        '[contenteditable="true"], textarea',
-                      )
-                      ?.focus();
-                  }}
-                  send={sendQueueCommand}
-                />
-                <UnsavedMessageEdits
-                  drafts={unsavedQueueEdits}
-                  onDismiss={(draft) =>
-                    setUnsavedQueueEdits((drafts) =>
-                      drafts.filter((candidate) => candidate !== draft),
-                    )
+              {isPhoneStandalone ? null : (
+                <ChatTabBar
+                  summaries={singleSummary}
+                  selectedChatId={resolvedChatId}
+                  onSelect={() => {}}
+                  onCreateNew={() => {}}
+                  streamingChatIds={
+                    turnInFlight ? new Set([resolvedChatId]) : undefined
                   }
-                  onRestore={(draft) => {
-                    // Into the live editor, which this view's ChatInput takes
-                    // for this chat (insertChatId): the held text reaches an
-                    // editor only while it is empty. The edit stays until the
-                    // composer took it, and a cleared edit sends nothing
-                    // (CAN-6801).
-                    if (
-                      resolvedChatId !== undefined &&
-                      requestChatComposerText({
-                        chatId: resolvedChatId,
-                        text: draft.text,
-                      })
-                    )
+                />
+              )}
+              <ChatVisualHostProvider value={visualHost}>
+                <ClaudeModsSkippedHostProvider value={modsSkippedHost}>
+                  <ChatTranscript
+                    messages={visibleMessages}
+                    hydrating={hydrating}
+                    turnInFlight={turnInFlight}
+                    chatHistoryLoading={transcriptPending || chatHistoryLoading}
+                    chatId={resolvedChatId}
+                    waitingDelegationIds={standaloneChat?.waitingDelegationIds}
+                    interaction={askUserInteraction}
+                  />
+                </ClaudeModsSkippedHostProvider>
+              </ChatVisualHostProvider>
+              {((standaloneChat?.inputDelivery?.length ?? 0) > 0 ||
+                (standaloneChat?.queuedMessages?.length ?? 0) > 0 ||
+                queueError !== '' ||
+                unsavedQueueEdits.length > 0) && (
+                <fieldset
+                  disabled={commandsDisabled || !queueTarget}
+                  className="grid grid-cols-1 content-start max-h-[40vh] shrink-0 gap-3 overflow-y-auto px-4 py-2"
+                  aria-label="Pending and queued messages"
+                >
+                  {pairedStandalone &&
+                    creditNoticeVisibility({
+                      creditHeld:
+                        standaloneQueuedMessages?.some(
+                          (row) =>
+                            row.retryBlockedReason === 'insufficient_credits',
+                        ) === true,
+                      // No No billing source notice renders here (see above).
+                      noBillingSource: false,
+                      aiCreditsBannerVisible: false,
+                    }).queuedCreditNoticeVisible && (
+                      <CreditsNotice
+                        condition="queued_held"
+                        owner={REMOTE_CONTROL_QUEUED_CREDITS_OWNER}
+                        placement="composer"
+                        purchase={REMOTE_CONTROL_QUEUED_CREDITS_PURCHASE}
+                      />
+                    )}
+                  <RemoteControlDeliveryList
+                    onError={setQueueError}
+                    rows={standaloneChat?.inputDelivery ?? []}
+                    target={queueTarget}
+                    onFocusedRowRemoved={() => {
+                      composerContainer.current
+                        ?.querySelector<HTMLElement>(
+                          '[contenteditable="true"], textarea',
+                        )
+                        ?.focus();
+                    }}
+                    send={sendQueueCommand}
+                  />
+                  <UnsavedMessageEdits
+                    drafts={unsavedQueueEdits}
+                    onDismiss={(draft) =>
                       setUnsavedQueueEdits((drafts) =>
                         drafts.filter((candidate) => candidate !== draft),
-                      );
-                  }}
-                />
-                {standaloneChat?.queuedMessages?.map((queuedMessage) => {
-                  const message = pairedStandalone
-                    ? hideCreditHeldForceAction(queuedMessage)
-                    : queuedMessage;
-                  const forceKind = queuedMessageForceKind(message);
-                  const forceQueuedMessage =
-                    queueTarget && !(message.forceLocked ?? message.editLocked)
-                      ? () =>
-                          runQueueAction(() =>
-                            sendQueueCommand({
-                              type: 'portal.chat.queue.force',
-                              payload: { ...queueTarget, entryId: message.id },
-                            }),
-                          )
-                      : undefined;
-                  // The entry being edited steps out of the queue: its editor
-                  // takes the composer's place (CAN-3607).
-                  return queueEdit?.id === message.id ? null : (
-                    <QueuedMessageBubble
-                      key={message.id}
-                      onEdit={
-                        queueTarget &&
-                        !queueEditPending &&
-                        !queueEdit &&
-                        !message.editLocked &&
-                        (!message.hasAttachments ||
-                          message.attachmentEditsPreservePayload === true)
-                          ? () => runQueueAction(() => beginQueueEdit(message))
-                          : undefined
-                      }
-                      message={message}
-                      steeringSupported={
-                        standaloneChat.steeringCapabilities?.steer === true
-                      }
-                      turnPhase={message.turnPhase}
-                      heldOn={queuedHeldOn}
-                      onCancel={() => {
-                        if (queueTarget)
-                          runQueueAction(() =>
-                            sendQueueCommand({
-                              type: 'portal.chat.queue.cancel',
-                              payload: { ...queueTarget, entryId: message.id },
-                            }),
-                          );
-                      }}
-                      onSteer={
-                        queueTarget &&
-                        standaloneChat.steeringCapabilities?.steer &&
-                        message.canSteer === true &&
-                        !message.editLocked
-                          ? () =>
-                              runQueueAction(() =>
-                                sendQueueCommand({
-                                  type: 'portal.chat.queue.steer',
-                                  payload: {
-                                    ...queueTarget,
-                                    entryId: message.id,
-                                  },
-                                }),
-                              )
-                          : undefined
-                      }
-                      onRetry={
-                        forceKind === 'retry' ? forceQueuedMessage : undefined
-                      }
-                      onForce={
-                        forceKind === 'interrupt'
-                          ? forceQueuedMessage
-                          : undefined
-                      }
-                      onRunNow={
-                        forceKind === 'run-now' ? forceQueuedMessage : undefined
-                      }
-                    />
-                  );
-                })}
-                <ErrorBanner
-                  errorSource="portal-standalone-chat-queue"
-                  className=""
-                  error={queueError}
-                  onDismiss={(): void => setQueueError('')}
-                />
-              </fieldset>
-            )}
-            {transcriptPending && visibleMessages.length > 0 ? (
-              <TranscriptPendingNotice />
-            ) : null}
-            {sendFailure &&
-            (sendFailure.chatId === resolvedChatId ||
-              sendFailure.chatId === targetChatId) ? (
-              <div className="shrink-0 px-4 pb-2">
-                <SendFailureNotice
-                  message={sendFailure.message}
-                  authored={sendFailure.authored === true}
-                  onDismiss={(): void => setSendFailure(null)}
-                />
-              </div>
-            ) : null}
-            {/* The surface's own composer gutter. `ChatInput` no longer carries a
+                      )
+                    }
+                    onRestore={(draft) => {
+                      // Into the live editor, which this view's ChatInput takes
+                      // for this chat (insertChatId): the held text reaches an
+                      // editor only while it is empty. The edit stays until the
+                      // composer took it, and a cleared edit sends nothing
+                      // (CAN-6801).
+                      if (
+                        resolvedChatId !== undefined &&
+                        requestChatComposerText({
+                          chatId: resolvedChatId,
+                          text: draft.text,
+                        })
+                      )
+                        setUnsavedQueueEdits((drafts) =>
+                          drafts.filter((candidate) => candidate !== draft),
+                        );
+                    }}
+                  />
+                  {standaloneChat?.queuedMessages?.map((queuedMessage) => {
+                    const message = pairedStandalone
+                      ? hideCreditHeldForceAction(queuedMessage)
+                      : queuedMessage;
+                    const forceKind = queuedMessageForceKind(message);
+                    const forceQueuedMessage =
+                      queueTarget &&
+                      !(message.forceLocked ?? message.editLocked)
+                        ? () =>
+                            runQueueAction(() =>
+                              sendQueueCommand({
+                                type: 'portal.chat.queue.force',
+                                payload: {
+                                  ...queueTarget,
+                                  entryId: message.id,
+                                },
+                              }),
+                            )
+                        : undefined;
+                    // The entry being edited steps out of the queue: its editor
+                    // takes the composer's place (CAN-3607).
+                    return queueEdit?.id === message.id ? null : (
+                      <QueuedMessageBubble
+                        key={message.id}
+                        onEdit={
+                          queueTarget &&
+                          !queueEditPending &&
+                          !queueEdit &&
+                          !message.editLocked &&
+                          (!message.hasAttachments ||
+                            message.attachmentEditsPreservePayload === true)
+                            ? () =>
+                                runQueueAction(() => beginQueueEdit(message))
+                            : undefined
+                        }
+                        message={message}
+                        steeringSupported={
+                          standaloneChat.steeringCapabilities?.steer === true
+                        }
+                        turnPhase={message.turnPhase}
+                        heldOn={queuedHeldOn}
+                        onCancel={() => {
+                          if (queueTarget)
+                            runQueueAction(() =>
+                              sendQueueCommand({
+                                type: 'portal.chat.queue.cancel',
+                                payload: {
+                                  ...queueTarget,
+                                  entryId: message.id,
+                                },
+                              }),
+                            );
+                        }}
+                        onSteer={
+                          queueTarget &&
+                          standaloneChat.steeringCapabilities?.steer &&
+                          message.canSteer === true &&
+                          !message.editLocked
+                            ? () =>
+                                runQueueAction(() =>
+                                  sendQueueCommand({
+                                    type: 'portal.chat.queue.steer',
+                                    payload: {
+                                      ...queueTarget,
+                                      entryId: message.id,
+                                    },
+                                  }),
+                                )
+                            : undefined
+                        }
+                        onRetry={
+                          forceKind === 'retry' ? forceQueuedMessage : undefined
+                        }
+                        onForce={
+                          forceKind === 'interrupt'
+                            ? forceQueuedMessage
+                            : undefined
+                        }
+                        onRunNow={
+                          forceKind === 'run-now'
+                            ? forceQueuedMessage
+                            : undefined
+                        }
+                      />
+                    );
+                  })}
+                  <ErrorBanner
+                    errorSource="portal-standalone-chat-queue"
+                    className=""
+                    error={queueError}
+                    onDismiss={(): void => setQueueError('')}
+                  />
+                </fieldset>
+              )}
+              {transcriptPending && visibleMessages.length > 0 ? (
+                <TranscriptPendingNotice />
+              ) : null}
+              {sendFailure &&
+              (sendFailure.chatId === resolvedChatId ||
+                sendFailure.chatId === targetChatId) ? (
+                <div className="shrink-0 px-4 pb-2">
+                  <SendFailureNotice
+                    message={sendFailure.message}
+                    authored={sendFailure.authored === true}
+                    onDismiss={(): void => setSendFailure(null)}
+                  />
+                </div>
+              ) : null}
+              {/* The surface's own composer gutter. `ChatInput` no longer carries a
           horizontal inset of its own, so the 16px that used to come from the
           control is stated here instead; `shrink-0` moves with it, because this
           wrapper is now the flex item the flex-1 transcript would otherwise
           squeeze. */}
-            <QueuedEditComposerSlot editor={queuedMessageEditor}>
-              <div ref={composerContainer} className="shrink-0 px-4">
-                <ClaudeConnectorNotice
-                  chatKey={JSON.stringify([
-                    standaloneChat?.projectLocalId,
-                    standaloneChat?.workEntryId ?? COWORK_HOME_WORKTREE_ID,
-                    resolvedChatId,
-                  ])}
-                  availability={
-                    standaloneChat?.providerType === 'claude'
-                      ? standaloneChat.claudeConnectorAvailability
-                      : undefined
-                  }
-                  appName={brand?.displayName ?? 'the app'}
-                  onManageConnections={(): void =>
-                    router.push(customizeManagementPath('mcp'))
-                  }
-                />
-                <ChatInput
-                  question={standaloneQuestion}
-                  // A Cowork chat's attachments went through the Portal
-                  // session, retired with Portal (CAN-5986): none here.
-                  cloudAttachmentChatId={resolvedChatId}
-                  insertChatId={resolvedChatId}
-                  composerText={composerText}
-                  setComposerText={setComposerText}
-                  commandsDisabled={commandsDisabled}
-                  turnInFlight={turnInFlight}
-                  settingApplication={standaloneChat?.settingApplication}
-                  turnSettings={standaloneChat?.turnSettings}
-                  visibleStatus={visibleStatus}
-                  onSend={handleSend}
-                  sendBlocked={modelOverride !== null}
-                  onStop={handleStop}
-                  sessionId={
-                    standaloneChat?.projectLocalId &&
-                    isCloudLocalId(standaloneChat.projectLocalId)
-                      ? sessionId
-                      : undefined
-                  }
-                  workspaceLocalId={standaloneChat?.projectLocalId}
-                  worktreeLocalId={
-                    standaloneChat?.workEntryId ?? COWORK_HOME_WORKTREE_ID
-                  }
-                  // The computer resolves a Cowork chat's `/` inventory only
-                  // once it has a Work Entry; until then the menu lists the
-                  // computer's discovery rows (CAN-7217). The computer reads
-                  // the tab by the chat's canonical id, as the queue does.
-                  standaloneInventoryChatId={
-                    standaloneChat?.workEntryId ? resolvedChatId : undefined
-                  }
-                  providerType={standaloneChat?.providerType}
-                  usage={
-                    state.standaloneChats.find(
-                      (chat) => chat.localId === resolvedChatId,
-                    )?.usage
-                  }
-                  modelLabel={standaloneChat?.modelLabel}
-                  // Standalone/cowork model picker (CAN-1219): mirrors desktop cowork's
-                  // persistent picker. The catalog + availability come projected on the
-                  // standalone summary; selecting fires `portal.standalone_chat.set_model`.
-                  model={effectiveModel}
-                  availableModels={standaloneChat?.availableModels}
-                  providerAvailability={standaloneChat?.providerAvailability}
-                  capturedHarness={effectiveHarness}
-                  modelHarnessLocked={standaloneChat?.modelHarnessLocked}
-                  pluginSelections={standaloneChat?.pluginSelectionsDetail}
-                  onChangePluginSelections={
-                    standaloneChat?.projectLocalId &&
-                    standaloneChat.pluginSelectionsDetail &&
-                    standaloneCapabilities.deferredPluginPolicy === true &&
-                    !commandsDisabled
-                      ? (selections): Promise<void> =>
-                          saveRemoteControlStandalonePluginSelections(
-                            onSendCommand,
-                            {
-                              projectLocalId: standaloneChat.projectLocalId,
-                              chatId: resolvedChatId,
-                              selections,
-                            },
-                          )
-                      : undefined
-                  }
-                  deferredPluginPolicy={
-                    standaloneCapabilities.deferredPluginPolicy === true &&
-                    typeof standaloneChat?.deferredToolsAllowed === 'boolean' &&
-                    standaloneProjectLocalId &&
-                    !commandsDisabled &&
-                    ['claude', 'codex', 'copilot'].includes(
-                      standaloneChat.executionHarness ??
-                        standaloneChat.providerType ??
-                        '',
-                    )
-                      ? {
-                          key: JSON.stringify([
-                            standaloneChat.projectLocalId,
-                            resolvedChatId,
-                          ]),
-                          allowed: standaloneChat.deferredToolsAllowed,
-                          save: (selections, allowed): Promise<void> =>
-                            saveRemoteControlDeferredPluginPolicy(
+              <QueuedEditComposerSlot editor={queuedMessageEditor}>
+                <div ref={composerContainer} className="shrink-0 px-4">
+                  <ClaudeConnectorNotice
+                    chatKey={JSON.stringify([
+                      standaloneChat?.projectLocalId,
+                      standaloneChat?.workEntryId ?? COWORK_HOME_WORKTREE_ID,
+                      resolvedChatId,
+                    ])}
+                    availability={
+                      standaloneChat?.providerType === 'claude'
+                        ? standaloneChat.claudeConnectorAvailability
+                        : undefined
+                    }
+                    appName={brand?.displayName ?? 'the app'}
+                    onManageConnections={(): void =>
+                      router.push(customizeManagementPath('mcp'))
+                    }
+                  />
+                  <ChatInput
+                    question={standaloneQuestion}
+                    // A Cowork chat's attachments went through the Portal
+                    // session, retired with Portal (CAN-5986): none here.
+                    cloudAttachmentChatId={resolvedChatId}
+                    insertChatId={resolvedChatId}
+                    // Voice mode talks in the chat once the computer has it:
+                    // the same project, Work Entry and chat desktop uses.
+                    voiceModeChatId={
+                      standaloneChat ? resolvedChatId : undefined
+                    }
+                    composerText={composerText}
+                    setComposerText={setComposerText}
+                    commandsDisabled={commandsDisabled}
+                    turnInFlight={turnInFlight}
+                    settingApplication={standaloneChat?.settingApplication}
+                    turnSettings={standaloneChat?.turnSettings}
+                    visibleStatus={visibleStatus}
+                    onSend={handleSend}
+                    sendBlocked={modelOverride !== null}
+                    onStop={handleStop}
+                    sessionId={
+                      standaloneChat?.projectLocalId &&
+                      isCloudLocalId(standaloneChat.projectLocalId)
+                        ? sessionId
+                        : undefined
+                    }
+                    workspaceLocalId={standaloneChat?.projectLocalId}
+                    worktreeLocalId={
+                      standaloneChat?.workEntryId ?? COWORK_HOME_WORKTREE_ID
+                    }
+                    // The computer resolves a Cowork chat's `/` inventory only
+                    // once it has a Work Entry; until then the menu lists the
+                    // computer's discovery rows (CAN-7217). The computer reads
+                    // the tab by the chat's canonical id, as the queue does.
+                    standaloneInventoryChatId={
+                      standaloneChat?.workEntryId ? resolvedChatId : undefined
+                    }
+                    providerType={standaloneChat?.providerType}
+                    usage={
+                      state.standaloneChats.find(
+                        (chat) => chat.localId === resolvedChatId,
+                      )?.usage
+                    }
+                    modelLabel={standaloneChat?.modelLabel}
+                    // Standalone/cowork model picker (CAN-1219): mirrors desktop cowork's
+                    // persistent picker. The catalog + availability come projected on the
+                    // standalone summary; selecting fires `portal.standalone_chat.set_model`.
+                    model={effectiveModel}
+                    availableModels={standaloneChat?.availableModels}
+                    providerAvailability={standaloneChat?.providerAvailability}
+                    capturedHarness={effectiveHarness}
+                    modelHarnessLocked={standaloneChat?.modelHarnessLocked}
+                    pluginSelections={standaloneChat?.pluginSelectionsDetail}
+                    onChangePluginSelections={
+                      standaloneChat?.projectLocalId &&
+                      standaloneChat.pluginSelectionsDetail &&
+                      standaloneCapabilities.deferredPluginPolicy === true &&
+                      !commandsDisabled
+                        ? (selections): Promise<void> =>
+                            saveRemoteControlStandalonePluginSelections(
                               onSendCommand,
                               {
-                                kind: 'standalone',
-                                projectLocalId: standaloneProjectLocalId,
+                                projectLocalId: standaloneChat.projectLocalId,
                                 chatId: resolvedChatId,
                                 selections,
-                                deferredToolsAllowed: allowed,
                               },
-                            ),
-                        }
-                      : undefined
-                  }
-                  onSelectModel={handleSelectModel}
-                  // Cowork/standalone chats have no plan mode on desktop (the composer
-                  // disables it for cowork targets and sends dispatch with
-                  // `planMode: false`), so hide the chip here for parity. Thinking-level
-                  // and fast-mode are controlled here and carried on the
-                  // `portal.standalone_chat.send` payload's additive `thinkingLevel` /
-                  // `modelConfig.fastMode` fields (CAN-1217).
-                  canUsePlanMode={false}
-                  thinkingLevel={standaloneThinking}
-                  onCycleThinking={(next): void => {
-                    setStandaloneThinkingTouched(true);
-                    setStandaloneThinking(next === 'default' ? 'off' : next);
-                  }}
-                  fastMode={standaloneFast}
-                  onFastModeChange={(next): void => {
-                    setStandaloneFastTouched(true);
-                    setStandaloneFast(next);
-                  }}
-                />
-              </div>
-            </QueuedEditComposerSlot>
+                            )
+                        : undefined
+                    }
+                    deferredPluginPolicy={
+                      standaloneCapabilities.deferredPluginPolicy === true &&
+                      typeof standaloneChat?.deferredToolsAllowed ===
+                        'boolean' &&
+                      standaloneProjectLocalId &&
+                      !commandsDisabled &&
+                      ['claude', 'codex', 'copilot'].includes(
+                        standaloneChat.executionHarness ??
+                          standaloneChat.providerType ??
+                          '',
+                      )
+                        ? {
+                            key: JSON.stringify([
+                              standaloneChat.projectLocalId,
+                              resolvedChatId,
+                            ]),
+                            allowed: standaloneChat.deferredToolsAllowed,
+                            save: (selections, allowed): Promise<void> =>
+                              saveRemoteControlDeferredPluginPolicy(
+                                onSendCommand,
+                                {
+                                  kind: 'standalone',
+                                  projectLocalId: standaloneProjectLocalId,
+                                  chatId: resolvedChatId,
+                                  selections,
+                                  deferredToolsAllowed: allowed,
+                                },
+                              ),
+                          }
+                        : undefined
+                    }
+                    onSelectModel={handleSelectModel}
+                    // Cowork/standalone chats have no plan mode on desktop (the composer
+                    // disables it for cowork targets and sends dispatch with
+                    // `planMode: false`), so hide the chip here for parity. Thinking-level
+                    // and fast-mode are controlled here and carried on the
+                    // `portal.standalone_chat.send` payload's additive `thinkingLevel` /
+                    // `modelConfig.fastMode` fields (CAN-1217).
+                    canUsePlanMode={false}
+                    thinkingLevel={standaloneThinking}
+                    onCycleThinking={(next): void => {
+                      setStandaloneThinkingTouched(true);
+                      setStandaloneThinking(next === 'default' ? 'off' : next);
+                    }}
+                    fastMode={standaloneFast}
+                    onFastModeChange={(next): void => {
+                      setStandaloneFastTouched(true);
+                      setStandaloneFast(next);
+                    }}
+                  />
+                </div>
+              </QueuedEditComposerSlot>
+            </VoiceModeViewHost>
           </Surface>
         </TranscriptFileLinkInteractionProvider>
       </ChatMessageAttachmentInteractionProvider>
@@ -4669,12 +4755,21 @@ export function ChatTranscript({
   const brand = useBrandOptional();
   const brandDisplayName = brand?.displayName ?? 'the desktop app';
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const { neutralMessages, interruptedRefusals } = useMemo(() => {
+    const refusals = createCreditRefusalScan();
+    const neutral = messages.map((message) => {
+      const projected = viewToRemoteControlChatMessage(message);
+      refusals.visit(projected);
+      return projected;
+    });
+    return { neutralMessages: neutral, interruptedRefusals: refusals.ids() };
+  }, [messages]);
   const showStarting = useMemo(() => {
-    const neutral = messages.map(viewToRemoteControlChatMessage);
     return (
       turnInFlight &&
-      neutral.filter((message) => message.role === 'user').length === 1 &&
-      !neutral.some(
+      neutralMessages.filter((message) => message.role === 'user').length ===
+        1 &&
+      !neutralMessages.some(
         (message) =>
           message.status === 'failed' ||
           message.status === 'cancelled' ||
@@ -4693,16 +4788,16 @@ export function ChatTranscript({
           ),
       )
     );
-  }, [messages, turnInFlight]);
+  }, [neutralMessages, turnInFlight]);
   const renderedMessages = useMemo(
     () =>
-      messages.filter((message) => {
+      messages.filter((message, index) => {
         const isEmptyAssistantTurnPlaceholder =
           message.role === 'assistant' &&
           (message.status === 'pending' || message.status === 'streaming') &&
           !message.content &&
           (!Array.isArray(message.parts) || message.parts.length === 0);
-        const neutral = viewToRemoteControlChatMessage(message);
+        const neutral = neutralMessages[index];
         const isStartingTimer =
           showStarting &&
           neutral.text.trim().length === 0 &&
@@ -4710,16 +4805,12 @@ export function ChatTranscript({
           neutral.parts?.every((part) => part.kind === 'turn_timer') === true;
         return !isEmptyAssistantTurnPlaceholder && !isStartingTimer;
       }),
-    [messages, showStarting],
+    [messages, neutralMessages, showStarting],
   );
 
   const outputlessResumes = useMemo(
-    () =>
-      outputlessProjectedAutoResumes(
-        messages.map(viewToRemoteControlChatMessage),
-        turnInFlight,
-      ),
-    [messages, turnInFlight],
+    () => outputlessProjectedAutoResumes(neutralMessages, turnInFlight),
+    [neutralMessages, turnInFlight],
   );
   // One conversion and one turn grouping, read by the run-card slots and the
   // wake stamps this transcript hides.
@@ -4813,6 +4904,42 @@ export function ChatTranscript({
     }
     return slots;
   }, [neutralRendered, renderedTurns]);
+  // The rows this list draws now, in draw order, for agent-sent runs
+  // (`agentSentRuns`): a user message is its message, and anything else
+  // that draws is `null`. A turn's artifact and file slot draws only from
+  // assistant parts, so a slot over user messages alone is skipped.
+  const agentSentRows = useMemo(() => {
+    const neutralById = new Map(
+      neutralRendered.map((message) => [message.messageId, message]),
+    );
+    const rows: (ChatAgentSentRunMessage | null)[] = [];
+    const pushRows = (message: RemoteControlChatMessageView): void => {
+      const slot = artifactSlots.get(message.localMessageId);
+      const slotDraws =
+        slot !== undefined && slot.messages.some((m) => m.role !== 'user');
+      if (slotDraws && slot.before) rows.push(null);
+      if (!hiddenWakeStamps.has(message.localMessageId)) {
+        const neutral = neutralById.get(message.localMessageId);
+        rows.push(
+          neutral?.role === 'user' ? chatAgentSentRunMessage(neutral) : null,
+        );
+      }
+      if (slotDraws && !slot.before) rows.push(null);
+    };
+    for (const message of renderedMessages) {
+      if (wakeStampPlacement.deferred.has(message.localMessageId)) continue;
+      pushRows(message);
+      const wakeAfter = wakeStampPlacement.after.get(message.localMessageId);
+      if (wakeAfter !== undefined) pushRows(wakeAfter);
+    }
+    return rows;
+  }, [
+    neutralRendered,
+    renderedMessages,
+    artifactSlots,
+    hiddenWakeStamps,
+    wakeStampPlacement,
+  ]);
   const renderTranscriptRow = (
     message: RemoteControlChatMessageView,
   ): ReactNode => {
@@ -5021,20 +5148,25 @@ export function ChatTranscript({
         ) : (
           <Stack gap="inline" className="mx-auto">
             <AgentArtifactTileHostProvider host={LEGACY_ARTIFACT_HOST}>
-              {renderedMessages.flatMap((message) => {
-                if (wakeStampPlacement.deferred.has(message.localMessageId)) {
-                  return [];
-                }
-                const wakeAfter = wakeStampPlacement.after.get(
-                  message.localMessageId,
-                );
-                return wakeAfter === undefined
-                  ? [renderTranscriptRow(message)]
-                  : [
-                      renderTranscriptRow(message),
-                      renderTranscriptRow(wakeAfter),
-                    ];
-              })}
+              <AgentSentRunsProvider
+                rows={agentSentRows}
+                messageText={chatAgentSentRunText}
+              >
+                {renderedMessages.flatMap((message) => {
+                  if (wakeStampPlacement.deferred.has(message.localMessageId)) {
+                    return [];
+                  }
+                  const wakeAfter = wakeStampPlacement.after.get(
+                    message.localMessageId,
+                  );
+                  return wakeAfter === undefined
+                    ? [renderTranscriptRow(message)]
+                    : [
+                        renderTranscriptRow(message),
+                        renderTranscriptRow(wakeAfter),
+                      ];
+                })}
+              </AgentSentRunsProvider>
             </AgentArtifactTileHostProvider>
             {/* Fallback working indicator for the send→timer-frame gap; once
                 a live streaming timer row is in the transcript tail it owns
@@ -5072,7 +5204,9 @@ export function ChatTranscript({
       id={chatId ?? ''}
       hasContent={renderedMessages.length > 0}
     >
-      {transcript}
+      <InterruptedCreditRefusalsProvider ids={interruptedRefusals}>
+        {transcript}
+      </InterruptedCreditRefusalsProvider>
     </StreamingTranscript>
   );
 }

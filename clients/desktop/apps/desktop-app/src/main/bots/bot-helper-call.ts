@@ -4,28 +4,22 @@
 // `preferences.branchNamingModel`, its organization policy check,
 // report-only, no tools, no MCP, no project settings. Nothing here writes.
 //
-// Each task keeps its own prompt, schema and reply check; this module is the
-// one place that resolves the route and runs it through the helper worker.
+// Each task keeps its own prompt, schema and reply check. Both kinds are in
+// `HELPER_DAEMON_KINDS` (CAN-9909 H): core-daemon runs them, except on an
+// account proxy, model gateway or AI Credits route, which only main can run.
+// Main reads the inputs only it holds (preferences, work owner, policy,
+// whether a route can pay) and sends the rest as plain data; the reply's
+// answers are checked here.
 // ---------------------------------------------------------------------------
 
-import { app } from 'electron';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
-import { getExecutionHarnessForModel } from '@canopy/desktop-shared/types';
-import {
-  linkHelperAbort,
-  runHelperThroughWorker,
-} from '../helper-runs/helper-runs';
-import {
-  codexStructuredHelperRunner,
-  runStructuredHelper,
-  structuredHelperReportOnlyPermission,
-} from '../integration/structured-helper-dispatch';
 import {
   readLocalMemoryEnabledPreference,
   readPreferencesFile,
 } from '../lib/preferences-store';
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
+import { runPortableHelper } from '../lib/daemon-helper-request-route';
 import {
   resolveHelperInvocation,
   resolveHelperWorkOwner,
@@ -43,8 +37,6 @@ export interface BotHelperRequest<T> {
   readonly label: string;
   readonly systemPrompt: string;
   readonly userMessage: string;
-  /** The single prompt a Codex model gets. */
-  readonly codexPrompt: string;
   readonly schema: Record<string, JsonValue>;
   readonly isResult: (value: unknown) => value is T;
   readonly timeoutMs: number;
@@ -81,8 +73,9 @@ export async function checkBotHelperModel(
 }
 
 /**
- * The model call: the checked reply, `null` without one, or
- * `policy_blocked`. Throws on no billing source, abort or provider failure.
+ * The model call, on core-daemon or on main's own route: the checked reply,
+ * `null` without one, or `policy_blocked`. Throws on no billing source,
+ * abort, a daemon that cannot run it, or provider failure.
  */
 export async function runBotHelper<T>(
   request: BotHelperRequest<T>,
@@ -93,74 +86,23 @@ export async function runBotHelper<T>(
   const admitted = await admitModel(model);
   if (admitted === 'policy_blocked') return admitted;
   const { workOwner } = admitted;
-  const response = await runHelperThroughWorker({
-    kind: BOT_HELPER_KIND[request.task],
-    model,
-    scope: SCOPE,
-    origin: 'client',
-    ...(workOwner === undefined ? {} : { workOwner }),
-    signal: abortController.signal,
-    launch: async (workerSignal) => {
-      const unlink = linkHelperAbort(workerSignal, abortController);
-      let invocation:
-        | Awaited<ReturnType<typeof resolveHelperInvocation>>
-        | undefined;
-      try {
-        invocation = await resolveHelperInvocation(model, undefined, {
-          signal: abortController.signal,
-          ...SCOPE,
-          ...(workOwner === undefined ? {} : { workOwner }),
-        });
-        const localMemoryEnabled = await readLocalMemoryEnabledPreference();
-        return getExecutionHarnessForModel(model) === 'codex'
-          ? await codexStructuredHelperRunner.run<T>({
-              repoPath: app.getPath('userData'),
-              model: invocation.sdkModel ?? model,
-              systemPrompt: request.systemPrompt,
-              userMessage: request.userMessage,
-              combinedPrompt: request.codexPrompt,
-              schema: request.schema,
-              thinkingLevel: preferences.branchNamingThinkingLevel,
-              workspaceId: APP_ADVISOR_PROJECT_ID,
-              localMemoryEnabled,
-              permissionMode: 'report-only',
-              ...(invocation.codexConfig === undefined
-                ? {}
-                : { codexConfigOverride: invocation.codexConfig }),
-              waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-              abortController,
-              isResult: request.isResult,
-            })
-          : await runStructuredHelper<T>({
-              kind: BOT_HELPER_KIND[request.task],
-              label: request.label,
-              repoPath: app.getPath('userData'),
-              model: invocation.sdkModel ?? model,
-              provider:
-                invocation.providerType === 'ollama' ? 'ollama' : 'claude',
-              executionHarness: invocation.harness,
-              maxTurns: 2,
-              systemPrompt: request.systemPrompt,
-              userMessage: request.userMessage,
-              schema: request.schema,
-              thinkingLevel: preferences.branchNamingThinkingLevel,
-              localMemoryEnabled,
-              abortController,
-              timeoutMs: request.timeoutMs,
-              workspaceId: APP_ADVISOR_PROJECT_ID,
-              claudeEnvOverride: invocation.envOverride,
-              waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-              isResult: request.isResult,
-              permission: structuredHelperReportOnlyPermission(),
-              settingSources: [],
-              strictMcpConfig: true,
-            });
-      } finally {
-        invocation?.dispose?.();
-        unlink();
-      }
+  return runPortableHelper(
+    {
+      kind: BOT_HELPER_KIND[request.task],
+      label: request.label,
+      model,
+      thinkingLevel: preferences.branchNamingThinkingLevel,
+      ...SCOPE,
+      ...(workOwner && { workOwner }),
+      systemPrompt: request.systemPrompt,
+      userMessage: request.userMessage,
+      schema: request.schema,
+      maxTurns: 2,
+      timeoutMs: request.timeoutMs,
+      localMemoryEnabled: await readLocalMemoryEnabledPreference(),
+      routing: { onDeviceOnly: false },
     },
-    usageOf: (result) => result.usage,
-  });
-  return response.value;
+    request.isResult,
+    abortController.signal,
+  );
 }

@@ -153,3 +153,31 @@ export const sharedArtifactReportUserLimiter = createSharedArtifactRateLimiter({
   windowMs: MINUTE,
   maxKeys: 10_000,
 });
+
+/**
+ * Link preview card requests per client IP, before any lookup: their own
+ * budget, apart from content reads, since unfurlers fetch from a few shared
+ * addresses and a burst of previews mustn't spend an address's reads.
+ */
+export const sharedArtifactCardIpLimiter = createSharedArtifactRateLimiter({
+  limit: 600,
+  windowMs: MINUTE,
+  maxKeys: 10_000,
+});
+/**
+ * Card renders per artifact, keyed only after authorization. Low: unfurls
+ * of one artifact are few and cacheable, and the pod renders only four
+ * cards at once.
+ */
+export const sharedArtifactCardArtifactLimiter =
+  createSharedArtifactRateLimiter({
+    limit: 60,
+    windowMs: MINUTE,
+    maxKeys: 10_000,
+  });
+/**
+ * Card renders this pod runs at once, all under one key; past it, 503. A
+ * render is CPU-bound and holds a decoded poster and canvas, so few run.
+ */
+export const sharedArtifactCardRenderPodLimiter =
+  createSharedArtifactConcurrencyLimiter({ limit: 4 });

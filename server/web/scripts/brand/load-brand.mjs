@@ -763,11 +763,17 @@ export function loadBrand(brandId, options = {}) {
   if (!isRecord(manifest.assets)) throw new Error('assets is required');
   const assets = {
     logoSvg: manifest.assets.logoSvg,
+    ...(manifest.assets.loadingMaskSvg === undefined
+      ? {}
+      : { loadingMaskSvg: manifest.assets.loadingMaskSvg }),
     ...(manifest.assets.wordmarkSvg === undefined
       ? {}
       : { wordmarkSvg: manifest.assets.wordmarkSvg }),
     appIconPng: manifest.assets.appIconPng,
     macIconIcns: manifest.assets.macIconIcns,
+    ...(manifest.assets.macIconComposer === undefined
+      ? {}
+      : { macIconComposer: manifest.assets.macIconComposer }),
     windowsIconIco: manifest.assets.windowsIconIco,
     linuxIconDir: manifest.assets.linuxIconDir,
     webIconPng: manifest.assets.webIconPng ?? manifest.assets.appIconPng,
@@ -781,6 +787,11 @@ export function loadBrand(brandId, options = {}) {
   };
   const resolvedAssets = {
     logoSvg: resolveAssetPath(brandDir, assets.logoSvg, 'assets.logoSvg'),
+    loadingMaskSvg: resolveOptionalAssetPath(
+      brandDir,
+      assets.loadingMaskSvg,
+      'assets.loadingMaskSvg',
+    ),
     wordmarkSvg: resolveOptionalAssetPath(
       brandDir,
       assets.wordmarkSvg,
@@ -795,6 +806,11 @@ export function loadBrand(brandId, options = {}) {
       brandDir,
       assets.macIconIcns,
       'assets.macIconIcns',
+    ),
+    macIconComposer: resolveOptionalAssetPath(
+      brandDir,
+      assets.macIconComposer,
+      'assets.macIconComposer',
     ),
     windowsIconIco: resolveOptionalAssetPath(
       brandDir,
@@ -840,6 +856,14 @@ export function loadBrand(brandId, options = {}) {
       `assets.linuxIconDir must be a directory: ${resolvedAssets.linuxIconDir}`,
     );
   }
+  if (
+    resolvedAssets.macIconComposer !== undefined &&
+    !statSync(resolvedAssets.macIconComposer).isDirectory()
+  ) {
+    throw new Error(
+      `assets.macIconComposer must be an Icon Composer .icon directory: ${resolvedAssets.macIconComposer}`,
+    );
+  }
   validateLogoSvgSafety(manifest.id, resolvedAssets.logoSvg, 'assets.logoSvg');
   if (resolvedAssets.wordmarkSvg !== undefined) {
     validateLogoSvgSafety(
@@ -848,7 +872,7 @@ export function loadBrand(brandId, options = {}) {
       'assets.wordmarkSvg',
     );
   }
-  for (const key of ['faviconLightSvg', 'faviconDarkSvg']) {
+  for (const key of ['loadingMaskSvg', 'faviconLightSvg', 'faviconDarkSvg']) {
     if (resolvedAssets[key] !== undefined) {
       validateLogoSvgSafety(manifest.id, resolvedAssets[key], `assets.${key}`);
     }

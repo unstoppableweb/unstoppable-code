@@ -21,7 +21,7 @@ import {
   type DelegationApplyFailureReason,
   type DelegationApplyIssueReason,
 } from './limits';
-import { isThinkingLevel, type ThinkingLevel } from '../thinking';
+import { isThinkingLevel, type StandardThinkingLevel } from '../thinking';
 import type { ChatInputAdmission } from '../remote-control/shell/input-delivery';
 import {
   DELEGATION_IF_BUSY_VALUES,
@@ -137,7 +137,7 @@ export interface AgentDelegationSpawnRequest {
   readonly contextPolicy: 'task_only';
   readonly isolation: 'shared_worktree' | 'worktree';
   readonly permissions?: { readonly writePaths: readonly string[] };
-  readonly thinkingLevel?: ThinkingLevel;
+  readonly thinkingLevel?: StandardThinkingLevel;
   readonly fastMode?: boolean;
   /** Explicit per-child opt-in; omission never grants delegation authority. */
   readonly allowNestedDelegation?: boolean;
@@ -326,11 +326,11 @@ export interface PersistedAgentRouteSnapshot {
   readonly routeId?: string;
   readonly billingAuthority: string;
   readonly aiCreditsRouted: boolean;
-  readonly requestedThinkingLevel?: ThinkingLevel;
-  readonly effectiveThinkingLevel?: ThinkingLevel;
+  readonly requestedThinkingLevel?: StandardThinkingLevel;
+  readonly effectiveThinkingLevel?: StandardThinkingLevel;
   /** Unknown extensions may survive history but do not grant authority. */
   readonly capabilities: readonly string[];
-  readonly supportedThinkingLevels: readonly ThinkingLevel[];
+  readonly supportedThinkingLevels: readonly StandardThinkingLevel[];
   readonly capabilitySnapshotHash: string;
   readonly capabilityGeneration: number;
   readonly policyRevision: string;
@@ -1001,3 +1001,5 @@ export function parseRequestSteeringRequest(
 }
 
 export * from './user-operations';
+
+export const DELEGATION_NOTICE_KIND = 'Delegate finished';

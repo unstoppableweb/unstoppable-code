@@ -2438,7 +2438,8 @@ export async function disconnectConnectionRow(
  * ref to an added account (`acct-*`, CAN-6226): it names that account only
  * and would otherwise point at nothing. Any other curated ref names a catalog
  * server that stays attachable without a connection, and reaches the owner's
- * default account when they have another, so it is kept. A chat that kept
+ * default account when they have another, so it is kept, except in projects
+ * where "All projects" added it for this account (CAN-7661). A chat that kept
  * changing meanwhile refuses the removal with a retryable `connection_busy`.
  * With `unlessConnected`, a connected row is kept and the removal refused
  * with `connection_connected`.
@@ -2468,14 +2469,15 @@ export async function removeConnection(
           tx,
           removed.clientRegistrationId,
         );
-      if (
+      const namesOnlyThisAccount =
         removed.kind === 'CUSTOM' ||
-        isAccountMcpInstanceConfigId(removed.configId)
-      )
-        await removeMcpServerRefFromCloudSelections(tx, user.id, {
-          serverId: removed.serverKey,
-          configId: removed.configId,
-        });
+        isAccountMcpInstanceConfigId(removed.configId);
+      await removeMcpServerRefFromCloudSelections(
+        tx,
+        user.id,
+        { serverId: removed.serverKey, configId: removed.configId },
+        namesOnlyThisAccount ? undefined : removed.externalId,
+      );
     }, CLOUD_SELECTIONS_TRANSACTION_OPTIONS);
   } catch (error) {
     if (error instanceof CloudWorkspaceDefaultsConflictError)

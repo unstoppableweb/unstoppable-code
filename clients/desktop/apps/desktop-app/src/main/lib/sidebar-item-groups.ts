@@ -15,6 +15,7 @@ export {
   restoreSidebarItemGroupsEnvelope,
   onSidebarItemGroupsChanged,
   publishSidebarItemGroupsChanged,
+  publishSidebarItemGroupsChangedElsewhere,
   SidebarItemGroupsVersionError,
   readSidebarItemGroupsEnvelope,
   readSidebarItemGroups,

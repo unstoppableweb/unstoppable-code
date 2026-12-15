@@ -111,6 +111,8 @@ export async function dispatchAdvisorChatAction(
           {
             caller: { kind: 'app_advisor', source },
             watcherDestination: source,
+            // App Advisor's own chat (CAN-10162 C4).
+            watcherChatTurn: true,
             surfaces,
             ...(toolUseId ? { toolUseId } : {}),
           },
@@ -166,6 +168,8 @@ export async function dispatchAdvisorChatAction(
           {
             caller: { kind: 'app_advisor', source },
             watcherDestination: source,
+            // App Advisor's own chat (CAN-10162 C4).
+            watcherChatTurn: true,
             surfaces,
             ...(toolUseId ? { toolUseId } : {}),
           },

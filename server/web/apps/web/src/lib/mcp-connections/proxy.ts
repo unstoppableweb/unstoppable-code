@@ -802,7 +802,7 @@ async function forward(
     };
     if (connection.authMode !== 'NONE' && !token) {
       uploadAbort.abort();
-      return unavailableToken();
+      return await unavailableToken();
     }
     const send = async (): Promise<Response> => {
       if (token) headers.set('authorization', `Bearer ${token}`);
@@ -843,7 +843,7 @@ async function forward(
       token = await getValidUpstreamToken(connection.id);
       if (!token) {
         await response.body?.cancel();
-        return unavailableToken();
+        return await unavailableToken();
       }
       // Once body bytes may have reached upstream, never replay the operation.
       if (!streamed) {

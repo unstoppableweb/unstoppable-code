@@ -6,17 +6,17 @@
  *   tone is a 6px dot before the word (or the badge's icon, in the tone's
  *   ink); the word stays in the text ink. Six tones. Never a tinted fill,
  *   never bordered, never the accent, never uppercase or semibold.
- * - Count: plain `fg-quaternary` text next to a label, with proportional
- *   figures (DESIGN.md Typography: counts in a row are not tabular); a 16px
+ * - Count: plain `fg-quaternary` text next to a label, with tabular figures
+ *   so a list's trailing counts line up (typography.md, Figures); a 16px
  *   tabular capsule on an icon, neutral, blue for unread, or orange for
  *   waiting on you. On an icon it caps at 99+.
  * - Badge `compact`: a 16px square tag at 10px for dense views only
  *   (diagrams, code views, schema tags such as PK or added). Too small for
  *   a dot, so the word itself takes the tone's ink, on the same neutral fill.
- * - Dot: 6px (8px `large` in a leading icon slot), with six meanings only:
+ * - Dot: 6px (8px `large` in a leading icon slot), with seven meanings only:
  *   unread (blue), waiting on you (orange), filter on (grey), working (green,
- *   something is running), connected (green, a live connection), and offline
- *   or failed (red).
+ *   something is running), connected (green, a live connection), offline or
+ *   failed (red), and pending (faint grey, queued work not started yet).
  *
  * Every marker composes these builders so the app cannot drift back into a
  * mix of heights, radii, rings and weights.

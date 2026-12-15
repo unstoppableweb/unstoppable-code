@@ -4,7 +4,6 @@ import type {
 } from '@canopy/protocol/shared-containers';
 import {
   ciphertextLengthFor,
-  createArtifactDecryptStream,
   createArtifactEncryptStream,
 } from '@canopy/artifact-crypto';
 import { mapSharedContainerStorageOperations } from '@/lib/gcp/object-storage';
@@ -28,32 +27,6 @@ export class SharedContainerObjectVerificationError extends Error {
 }
 
 export { mapSharedContainerStorageOperations };
-
-export async function readSharedContainerArtifact(input: {
-  objectKey: string;
-  dataKey: Buffer;
-  aad: string;
-  maxPlaintextBytes: number;
-}): Promise<Buffer> {
-  if (!parseSharedContainerObjectKey(input.objectKey)) {
-    throw new Error('Invalid shared-container object key.');
-  }
-  const source = await (
-    await getObjectStore('shared-containers')
-  ).createReadStream(input.objectKey);
-  const plaintext: Buffer[] = [];
-  let plaintextBytes = 0;
-  const decryptStream = createArtifactDecryptStream(input.dataKey, input.aad);
-  for await (const chunk of source.pipe(decryptStream)) {
-    const bytes = Buffer.from(chunk);
-    plaintextBytes += bytes.byteLength;
-    if (plaintextBytes > input.maxPlaintextBytes) {
-      throw new SharedContainerObjectVerificationError();
-    }
-    plaintext.push(bytes);
-  }
-  return Buffer.concat(plaintext);
-}
 
 async function verifyStoredObject(input: {
   objectKey: string;

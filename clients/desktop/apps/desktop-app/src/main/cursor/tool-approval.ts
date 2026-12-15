@@ -1,7 +1,14 @@
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import { PIPELINE_EDITOR_TOOL_REGISTRY } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
 import { resolve } from 'node:path';
-import { APP_ADVISOR_TOOL_REGISTRY } from '@canopy/desktop-shared/lib/app-advisor-tools';
+import {
+  APP_ADVISOR_TOOL_ENTRIES,
+  APP_ADVISOR_TOOL_REGISTRY,
+} from '@canopy/desktop-shared/lib/app-advisor-tools';
+import {
+  withBotModeCheck,
+  type BotModeToolOp,
+} from '@canopy/desktop-shared/node/approvals/bot-mode-call';
 import {
   CANOPY_INJECTED_TOOL_REGISTRY,
   isLedgerInjectedToolKey,
@@ -34,7 +41,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Only inspected native operations enter shared policy. Unknown tools fail closed. */
+/**
+ * The tool names Canopy's App Advisor servers advertise, which Bot chats
+ * carry. The hook skips them: the ACP request and the tool route's own Bot
+ * mode gate decide them (CAN-10173 R11c).
+ */
+const CANOPY_APP_ADVISOR_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(
+  APP_ADVISOR_TOOL_ENTRIES.map((entry) => entry.displayName),
+);
+
+/**
+ * Only inspected native operations enter shared policy. Unknown tools fail
+ * closed. Every inspected call is one Claude-shaped op for the Bot mode gate.
+ */
 export async function authorizeCursorTool(
   payload: unknown,
   context: {
@@ -59,12 +78,24 @@ export async function authorizeCursorTool(
   // only the arguments and a hook-only id: the server is unknown here, and
   // the CLI sends the ACP permission request right after an allow. That
   // request (and the proxy gate) carry MCP policy; a deny here would fail
-  // every MCP call as permission denied before either ran.
-  if (typeof tool === 'string' && tool.startsWith('MCP:'))
-    return { decision: 'allow' };
+  // every MCP call as permission denied before either ran. Only a Bot's mode
+  // is checked here, keyed on the tool name alone as the MCP class is, since
+  // the CLI may skip the ACP request for a stdio server (CAN-10173 R11c).
+  if (typeof tool === 'string' && tool.startsWith('MCP:')) {
+    const name = tool.slice('MCP:'.length);
+    if (CANOPY_APP_ADVISOR_MCP_TOOL_NAMES.has(name))
+      return { decision: 'allow' };
+    return withBotModeCheck(
+      context.approval,
+      [{ tool: `mcp__cursor-hook__${name}`, input }],
+      () => Promise.resolve({ decision: 'allow' }),
+    );
+  }
   let normalized: ReturnType<typeof approvalCheckForClaudeTool>;
+  let op: BotModeToolOp;
   const read = cursorReadToolInput(tool, input);
   if (read) {
+    op = { tool: read.toolName, input: read.input };
     // The shared adapter names the target on the card, like a Claude read.
     normalized = approvalCheckForClaudeTool(
       read.toolName,
@@ -78,6 +109,7 @@ export async function authorizeCursorTool(
         decision: 'deny',
         message: 'Fetch requires an HTTP or HTTPS URL.',
       };
+    op = { tool: 'WebFetch', input: { url } };
     normalized = approvalCheckForClaudeTool('WebFetch', { url }, context.cwd);
   } else if (tool === 'WebSearch') {
     if (cursorWebSearchQuery(input) === undefined)
@@ -85,6 +117,7 @@ export async function authorizeCursorTool(
         decision: 'deny',
         message: 'WebSearch requires a search query.',
       };
+    op = { tool: 'WebSearch', input };
     // Cursor's pinned API has no enforceable domain filter. Use the same
     // broad-grant semantics as Codex: ANY narrower network deny must block
     // this request, even if the model supplies a made-up allowed_domains.
@@ -109,6 +142,12 @@ export async function authorizeCursorTool(
       (tool === 'Write' && !writeToolInput(input))
     )
       return { decision: 'deny' };
+    // The gate classifies a write by its absolute target only, so a
+    // relative path is `shell` there.
+    op = {
+      tool: tool === 'Delete' ? 'Write' : tool,
+      input: { file_path: filePath },
+    };
     normalized = approvalCheckForClaudeTool(
       tool === 'Delete' ? 'Write' : tool,
       // A Read keeps its raw path so the adapter sees any `..` segment, which
@@ -129,6 +168,7 @@ export async function authorizeCursorTool(
       typeof input.cwd === 'string'
         ? resolve(context.cwd, input.cwd)
         : context.cwd;
+    op = { tool: 'Bash', input: { command } };
     normalized = approvalCheckForClaudeTool('Bash', input, cwd);
     normalized.details = { kind: 'command', command, cwd };
   } else {
@@ -139,21 +179,24 @@ export async function authorizeCursorTool(
   }
   if (normalized.failClosedReason)
     return { decision: 'deny', message: normalized.failClosedReason };
-  for (const requirement of [
-    normalized,
-    ...(normalized.additionalRequirements ?? []),
-  ]) {
-    if (context.signal.aborted) return { decision: 'deny' };
-    const outcome = await context.approval.check(requirement.check, {
-      title: `Cursor wants to use ${String(tool)}`,
-      details: requirement.details,
-      suggestedTarget: requirement.suggestedTarget,
-      toolUseId: payload.tool_use_id,
-    });
-    if (context.signal.aborted) return { decision: 'deny' };
-    if (outcome.decision !== 'allow' || outcome.stopTurn) return outcome;
-  }
-  return { decision: 'allow' };
+  const toolUseId = payload.tool_use_id;
+  return withBotModeCheck(context.approval, [op], async () => {
+    for (const requirement of [
+      normalized,
+      ...(normalized.additionalRequirements ?? []),
+    ]) {
+      if (context.signal.aborted) return { decision: 'deny' };
+      const outcome = await context.approval.check(requirement.check, {
+        title: `Cursor wants to use ${String(tool)}`,
+        details: requirement.details,
+        suggestedTarget: requirement.suggestedTarget,
+        toolUseId,
+      });
+      if (context.signal.aborted) return { decision: 'deny' };
+      if (outcome.decision !== 'allow' || outcome.stopTurn) return outcome;
+    }
+    return { decision: 'allow' };
+  });
 }
 
 /**
@@ -175,25 +218,58 @@ export async function authorizeCursorTool(
  */
 export async function authorizeCursorMcpTool(
   call: Pick<CursorMcpToolCall, 'server' | 'tool' | 'args'>,
-  context: {
-    approval: ApprovalSessionHandle;
-    toolCallId: string;
-    cwd: string;
-    /** Read-only plan mode: only app tools that read state may run. */
-    planMode?: boolean;
-    /** Which app tool set this session carries. */
-    mode?: CursorCanopyServerMode;
-    providerLabel?: 'Cursor' | 'Copilot' | 'OpenCode' | 'Antigravity';
-    /**
-     * Which app tool set the default-mode main server advertises. Cowork
-     * routes carry `cursor-acp-standalone`; a tool outside it is denied here
-     * so the user is never prompted for a call the proxy would refuse.
-     */
-    toolSurface?: CursorCanopyToolSurface;
-    /** Host-advertised managed tools for this exact worktree turn. */
-    managedToolNames?: readonly string[];
-    signal: AbortSignal;
-  },
+  context: CursorMcpToolContext,
+): Promise<ApprovalOutcome> {
+  if (context.signal.aborted) return { decision: 'deny' };
+  return withBotModeCheck(
+    context.approval,
+    [{ tool: cursorMcpBotModeToolName(call, context.mode), input: call.args }],
+    () => authorizeCursorMcpToolPolicy(call, context),
+  );
+}
+
+/**
+ * The Claude name the Bot mode gate decides an MCP call under (CAN-10173):
+ * an App Advisor tool on Canopy's own servers keeps its Claude name, which
+ * the gate leaves to the tool route's own check; any other call is
+ * `mcp__<server>__<tool>`, classified by its tool name.
+ */
+function cursorMcpBotModeToolName(
+  call: Pick<CursorMcpToolCall, 'server' | 'tool'>,
+  mode: CursorCanopyServerMode | undefined,
+): string {
+  if (mode === 'app-advisor') {
+    const key = resolveCursorAppAdvisorToolKey(call);
+    if (key === 'ask_user_question')
+      return CANOPY_INJECTED_TOOL_REGISTRY.ask_user_question.claudeToolName;
+    if (key !== null) return APP_ADVISOR_TOOL_REGISTRY[key].claudeToolName;
+  }
+  return `mcp__${call.server}__${call.tool}`;
+}
+
+interface CursorMcpToolContext {
+  approval: ApprovalSessionHandle;
+  toolCallId: string;
+  cwd: string;
+  /** Read-only plan mode: only app tools that read state may run. */
+  planMode?: boolean;
+  /** Which app tool set this session carries. */
+  mode?: CursorCanopyServerMode;
+  providerLabel?: 'Cursor' | 'Copilot' | 'OpenCode' | 'Antigravity';
+  /**
+   * Which app tool set the default-mode main server advertises. Cowork
+   * routes carry `cursor-acp-standalone`; a tool outside it is denied here
+   * so the user is never prompted for a call the proxy would refuse.
+   */
+  toolSurface?: CursorCanopyToolSurface;
+  /** Host-advertised managed tools for this exact worktree turn. */
+  managedToolNames?: readonly string[];
+  signal: AbortSignal;
+}
+
+async function authorizeCursorMcpToolPolicy(
+  call: Pick<CursorMcpToolCall, 'server' | 'tool' | 'args'>,
+  context: CursorMcpToolContext,
 ): Promise<ApprovalOutcome> {
   if (context.signal.aborted) return { decision: 'deny' };
   const mode = context.mode ?? 'default';

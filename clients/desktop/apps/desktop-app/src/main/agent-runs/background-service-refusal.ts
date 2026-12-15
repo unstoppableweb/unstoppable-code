@@ -4,6 +4,41 @@ import { isOwnerConnectionLate } from '@canopy/core-runtime/node/operations/remo
 export const BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE =
   "The background service isn't running. Try again.";
 
+/**
+ * The composer's sentence while the computer's security policy blocks the
+ * background service: Try again can't help until IT allows the app.
+ */
+export const BACKGROUND_SERVICE_SECURITY_POLICY_MESSAGE =
+  "Your computer's security policy is blocking the app's background service. Ask your IT team to allow the app.";
+
+/**
+ * The composer's sentence while the only evidence is the background service
+ * being killed as it started and no security tool was found: a security
+ * policy is likely, but memory pressure can do the same, so Try again stays.
+ */
+export const BACKGROUND_SERVICE_SECURITY_POLICY_LIKELY_MESSAGE =
+  "Something stopped the app's background service, most likely your computer's security policy. Try again, or ask your IT team to allow the app.";
+
+/**
+ * What main's health says about a security policy: `blocked`, `likely`
+ * (killed before ready, no tool named), or `none`.
+ */
+export type SecurityPolicyRefusal = 'blocked' | 'likely' | 'none';
+
+/** The refusal sentence for main's current health. */
+export function backgroundServiceRefusalMessage(
+  securityPolicy: SecurityPolicyRefusal,
+): string {
+  switch (securityPolicy) {
+    case 'blocked':
+      return BACKGROUND_SERVICE_SECURITY_POLICY_MESSAGE;
+    case 'likely':
+      return BACKGROUND_SERVICE_SECURITY_POLICY_LIKELY_MESSAGE;
+    case 'none':
+      return BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE;
+  }
+}
+
 /** How deep a cause chain is read before giving up. */
 const CAUSE_DEPTH = 4;
 
@@ -39,8 +74,11 @@ export function isBackgroundServiceNotRunning(error: unknown): boolean {
 export class BackgroundServiceRefusedBeforeSaveError extends Error {
   declare readonly cause?: unknown;
 
-  constructor(cause: unknown) {
-    super(BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE);
+  constructor(
+    cause: unknown,
+    message: string = BACKGROUND_SERVICE_NOT_RUNNING_MESSAGE,
+  ) {
+    super(message);
     this.name = 'BackgroundServiceRefusedBeforeSaveError';
     this.cause = cause;
   }
@@ -63,6 +101,8 @@ export interface BackgroundServiceReach {
    * decides, not liveness), so then the session must also answer.
    */
   readonly degraded?: () => Promise<boolean>;
+  /** What main's health says about a security policy block. */
+  readonly securityPolicy?: () => Promise<SecurityPolicyRefusal>;
   /**
    * Waits as a turn's admission would for its session, refusing late as it
    * would; with `live`, the session must also answer a ledger read in the
@@ -71,11 +111,31 @@ export interface BackgroundServiceReach {
   readonly admitting: (options: { readonly live: boolean }) => Promise<void>;
 }
 
+/**
+ * What main's health currently says about a security policy block. Never
+ * throws: a refusal must reach the composer even when health can't be read.
+ */
+export async function currentSecurityPolicy(): Promise<SecurityPolicyRefusal> {
+  try {
+    const status = (await import('../canopy-runtime/electron-daemon-health'))
+      .getElectronDaemonHealth()
+      .getStatus();
+    if (status.reason !== 'security_policy_blocked') return 'none';
+    return status.securityPolicyLikely === true &&
+      status.securityTools === undefined
+      ? 'likely'
+      : 'blocked';
+  } catch {
+    return 'none';
+  }
+}
+
 const DEFAULT_REACH: BackgroundServiceReach = {
   degraded: async () =>
     (await import('../canopy-runtime/electron-daemon-health'))
       .getElectronDaemonHealth()
       .getStatus().state !== 'ok',
+  securityPolicy: currentSecurityPolicy,
   admitting: async (options) =>
     (
       await import('../canopy-runtime/core-operation-adapter')
@@ -97,6 +157,14 @@ export async function assertBackgroundServiceReachable(
     await reach.admitting({ live });
   } catch (error) {
     if (isOwnerConnectionLate(error))
-      throw new BackgroundServiceRefusedBeforeSaveError(error);
+      throw new BackgroundServiceRefusedBeforeSaveError(
+        error,
+        backgroundServiceRefusalMessage(
+          // The refusal holds whatever this read does.
+          (await reach
+            .securityPolicy?.()
+            .catch((): SecurityPolicyRefusal => 'none')) ?? 'none',
+        ),
+      );
   }
 }

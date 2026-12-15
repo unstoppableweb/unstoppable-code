@@ -1,3 +1,10 @@
+import {
+  ChatHistoryListParamsSchema,
+  ChatHistoryListResultSchema,
+  ChatArchiveListParamsSchema,
+  ChatArchiveListErrorSchema,
+  ChatArchiveListResultSchema,
+} from './archive-lists';
 // Nested core modules use ../../ for common canopy-core definitions.
 
 import {
@@ -82,7 +89,18 @@ import {
   CoreChatSendReceiptResultSchema,
   CoreChatSendReceiptErrorSchema,
 } from './send-receipt';
+import {
+  CoreChatArchiveGetErrorSchema,
+  CoreChatArchiveGetParamsSchema,
+  CoreChatArchiveGetResultSchema,
+} from './archive-get';
+import {
+  CoreChatQueueSnapshotGetErrorSchema,
+  CoreChatQueueSnapshotGetParamsSchema,
+  CoreChatQueueSnapshotGetResultSchema,
+} from './queue-snapshot';
 import { CORE_CHAT_TRANSFER_QUERY_DEFINITIONS } from './transfer';
+import { CORE_CHAT_SCOPE_GRANTS } from './scope';
 import { CoreCloudRecordSchema } from '../workspace/reads';
 import { z } from 'zod';
 
@@ -310,8 +328,69 @@ export const CORE_CHAT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
     result: CoreChatAttachmentPreviewReadResultSchema,
     error: CoreChatAttachmentPreviewReadErrorSchema,
   }),
+  // CAN-9199: the same read's unscreened bytes, served by the daemon chat
+  // host to the launching desktop's proven peer only (core.chat.host). The
+  // desktop screens them for stored secrets before it answers the public
+  // read above, which stays the only name a paired phone reaches.
+  'core.chat.attachmentPreview.bytes': defineCanopyQuery({
+    plane: 'core',
+    domain: 'chat',
+    version: 1,
+    placement: 'core-only',
+    idempotency: 'inherent',
+    requiredGrants: ['core.chat.read', CORE_CHAT_SCOPE_GRANTS.host],
+    params: CoreChatAttachmentPreviewReadParamsSchema,
+    result: CoreChatAttachmentPreviewReadResultSchema,
+    error: CoreChatAttachmentPreviewReadErrorSchema,
+  }),
   'core.chat.transfer.list':
     CORE_CHAT_TRANSFER_QUERY_DEFINITIONS['core.chat.transfer.list'],
+  'core.chat.history.list': defineCanopyQuery({
+    plane: 'core',
+    domain: 'chat',
+    version: 1,
+    placement: 'core-only',
+    idempotency: 'inherent',
+    requiredGrants: ['core.chat.read'],
+    params: ChatHistoryListParamsSchema,
+    result: ChatHistoryListResultSchema,
+    error: ChatArchiveListErrorSchema,
+  }),
+  'core.chat.archives.list': defineCanopyQuery({
+    plane: 'core',
+    domain: 'chat',
+    version: 1,
+    placement: 'core-only',
+    idempotency: 'inherent',
+    requiredGrants: ['core.chat.read'],
+    params: ChatArchiveListParamsSchema,
+    result: ChatArchiveListResultSchema,
+    error: ChatArchiveListErrorSchema,
+  }),
+  // CAN-9199 S39: one archived chat of a worktree chat scope.
+  'core.chat.archive.get': defineCanopyQuery({
+    plane: 'core',
+    domain: 'chat',
+    version: 1,
+    placement: 'core-only',
+    idempotency: 'inherent',
+    requiredGrants: ['core.chat.read'],
+    params: CoreChatArchiveGetParamsSchema,
+    result: CoreChatArchiveGetResultSchema,
+    error: CoreChatArchiveGetErrorSchema,
+  }),
+  // CAN-9199 B2-A: the queued messages of one worktree chat scope.
+  'core.chat.queue.snapshot.get': defineCanopyQuery({
+    plane: 'core',
+    domain: 'chat',
+    version: 1,
+    placement: 'core-only',
+    idempotency: 'inherent',
+    requiredGrants: ['core.chat.read'],
+    params: CoreChatQueueSnapshotGetParamsSchema,
+    result: CoreChatQueueSnapshotGetResultSchema,
+    error: CoreChatQueueSnapshotGetErrorSchema,
+  }),
 });
 
 export const CORE_CHAT_STREAM_DEFINITIONS = defineCanopyStreamRegistry('core', {

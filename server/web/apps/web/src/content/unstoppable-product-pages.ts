@@ -328,7 +328,7 @@ const agencyFeatures: ProductFeature[] = [
     label: 'Run autonomously',
     title: 'Work that runs on its own—and waits for you when it matters.',
     description:
-      'Start automations on a schedule or trigger, pause at approval steps, and keep a full record of what changed and who signed off.',
+      'Start workflows on a schedule or trigger, pause at approval steps, and keep a full record of what changed and who signed off.',
   },
   {
     label: 'Onboard faster',
@@ -340,7 +340,7 @@ const agencyFeatures: ProductFeature[] = [
     label: 'Empower clients',
     title: 'Empowered clients are long-term clients.',
     description:
-      'Invite clients into a workspace that already knows their brand, data, past work, and the automations you have approved for them.',
+      'Invite clients into a workspace that already knows their brand, data, past work, and the workflows you have approved for them.',
   },
   {
     label: 'Update once',
@@ -458,7 +458,7 @@ const agencyPages: ProductPageDefinition[] = [
           },
         },
         {
-          eyebrow: 'Automations',
+          eyebrow: 'Workflows',
           title: 'Let recurring work run, then pause for approval.',
           paragraphs: [
             'Kick off work on a schedule or in response to a trigger. The blueprint does the work, then stops at the steps you marked for approval before anything reaches a client.',
@@ -584,7 +584,7 @@ const TEAM_SPENDING_FEATURES: ProductFeature[] = [
   {
     title: 'Control team costs and permissions',
     description:
-      'Set access to models, agents, automations, plugins, and skills while monitoring usage, activity, and compliance in one place.',
+      'Set access to models, agents, workflows, plugins, and skills while monitoring usage, activity, and compliance in one place.',
   },
   {
     title: 'A live feed for your team, and context for your agents',
@@ -918,7 +918,7 @@ const customPages: ProductPageDefinition[] = [
     imageHeight: 2172,
     imageAlt:
       'Multi-agent code review in Unstoppable, with a conversation on the left and a connected review workflow and report on the right',
-    eyebrow: 'Automations',
+    eyebrow: 'Workflows',
     seoTitle: 'Multi-Agent Workflows | Unstoppable',
     seoDescription:
       'Turn one-off agent chats into reusable workflows with quality gates, scripts, approvals, schedules, and connected tools.',

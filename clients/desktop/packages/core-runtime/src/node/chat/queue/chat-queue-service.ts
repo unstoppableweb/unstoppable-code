@@ -351,6 +351,15 @@ export { QUEUE_ENTRY_REVISION_CONFLICT_REASON } from '../host/queue/receipt-reas
 export interface ChatQueueEntryGuard {
   /** The revision the caller read; absent skips the check. */
   readonly entryRevision?: number;
+  /** Check compatibility before the final save drain and synchronous row claim. */
+  readonly beforeSteer?: () => Promise<void>;
+  readonly legacyCodexEffort?: true;
+  /** Pins the compatibility admission through Run now's interrupt and handoff. */
+  readonly admitForce?: (
+    request: ChatSendMessageRequest,
+  ) => Promise<() => void>;
+  /** Runs at the provider interrupt boundary, with no intervening await. */
+  readonly beforeInterrupt?: () => void;
 }
 
 /** Ownership token for the queue side of an accepted provider-turn revival. */
@@ -2841,7 +2850,8 @@ export class ChatQueueService {
   /**
    * Apply a dispatcher's explicit outcome. Acceptance keeps D for its start;
    * a refusal (already committed by the dispatcher) or a hand-back retires it.
-   * Returns false when D must be released; rethrows an undispatched failure.
+   * Returns false when D must be released, 'held' when a durable launch
+   * keeps it unsettled (D3); rethrows an undispatched failure.
    */
   private async applyDispatchOutcome(
     target: ChatQueueTarget,
@@ -2849,8 +2859,8 @@ export class ChatQueueService {
     dispatchOwner: symbol,
     outcome: ChatDispatchOutcome,
     authorization: AuthorizedChatDispatch | undefined,
-    handBack: () => Promise<void>,
-  ): Promise<boolean> {
+    handBack: (committedRowId?: string) => Promise<void>,
+  ): Promise<boolean | 'held'> {
     const owner = entry.dispatchOwners?.find(
       (candidate) => candidate.token === dispatchOwner,
     );
@@ -2859,7 +2869,11 @@ export class ChatQueueService {
       owner && { token: owner.token, operationEpoch: owner.operationEpoch },
     );
     if (action.kind === 'ignore-stale') return true;
-    if (action.kind !== 'retain-accepted-start' && authorization)
+    if (
+      action.kind !== 'retain-accepted-start' &&
+      action.kind !== 'retain-held' &&
+      authorization
+    )
       (
         this.#dependencies.authorization ?? getChatDispatchAuthorization()
       ).revoke(authorization);
@@ -2868,12 +2882,14 @@ export class ChatQueueService {
       case 'retain-for-reconciliation':
       case 'settle-captured-turn':
         return true;
+      case 'retain-held':
+        return 'held';
       case 'recover-undispatched':
         throw action.error;
       case 'durable-hand-back':
         // FIFO hand-back: the row returns first, durably, before D releases.
         this.releaseTurnGate(entry);
-        await handBack();
+        await handBack(action.committedRowId);
         return false;
       case 'retire-after-refusal-commit':
         this.releaseTurnGate(entry);
@@ -5694,7 +5710,12 @@ export class ChatQueueService {
     const epoch = entry.operationEpoch ?? 0;
     const recoveryGuard = this.acquireRecoveryGuard(entry, 'chat_queue.force');
     const wait = this.beginRecoveryWait(entry, 'chat_queue.force');
+    let releaseForceAdmission: (() => void) | undefined;
     try {
+      if (guard?.admitForce)
+        releaseForceAdmission = await guard.admitForce(message.request);
+      if (this.entries.get(key) !== entry || !entry.queue.includes(message))
+        return 'not_found';
       if (isStaleEntry(message, guard)) return 'conflict';
       // An accepted prompt that may still start keeps the chat, so this row
       // could not be sent. Answer before stopping or releasing anything.
@@ -5717,11 +5738,16 @@ export class ChatQueueService {
         const rowCheck = message.canCommit;
         await this.#dependencies.cancel(
           target,
-          canCommit || rowCheck
+          canCommit || rowCheck || guard?.beforeInterrupt
             ? {
                 beforeInterrupt: (): void => {
+                  guard?.beforeInterrupt?.();
                   assertChatPairingAuthorized(canCommit);
-                  if (rowCheck && !rowCheck())
+                  if (
+                    rowCheck?.() === false ||
+                    !entry.queue.includes(message) ||
+                    isStaleEntry(message, guard)
+                  )
                     throw classifyError(
                       new Error(
                         'The queued message changed. Refresh and try again.',
@@ -5803,7 +5829,9 @@ export class ChatQueueService {
       const liveSessionSettingsAtStart = message.liveSessionSettings;
       const fallbackRetriesAtStart =
         this.committedMessageFallbackRetries.get(rowKey);
+      const requestBeforeForce = message.request;
       const undo = (): void => {
+        message.request = requestBeforeForce;
         if (liveSessionSettingsAtStart === undefined)
           delete message.liveSessionSettings;
         else message.liveSessionSettings = liveSessionSettingsAtStart;
@@ -5829,6 +5857,9 @@ export class ChatQueueService {
       const prePress =
         earlierGrant?.prePress ??
         (entry.externalRetryParked === message.id ? 'parked' : 'queued');
+      if (guard?.legacyCodexEffort) {
+        message.request = { ...message.request, legacyCodexEffort: true };
+      }
       entry.queue.splice(index, 1);
       // A remote Run now clears its row's explicit-retry park only once its
       // dispatch returns, so a refusal leaves the park as a newer send left
@@ -5848,6 +5879,7 @@ export class ChatQueueService {
           entry,
           (): void => {
             restoredByDispatch = true;
+            if (guard?.legacyCodexEffort) message.request = requestBeforeForce;
             if (releasesHold) message.heldRemote = true;
             if (this.dropClosedHold(message))
               this.scheduleDrain(target, entry, 0);
@@ -5900,6 +5932,7 @@ export class ChatQueueService {
       // retired the row without sending it.
       return dispatched === 'handed-off' ? 'applied' : 'not_found';
     } finally {
+      releaseForceAdmission?.();
       if (releasesHold && entry.queue.includes(message))
         message.heldRemote = true;
       this.releaseRecoveryGuard(entry, recoveryGuard);
@@ -6167,7 +6200,6 @@ export class ChatQueueService {
       )
     )
       return 'busy';
-    this.clearExternalRetryPark(entry, message.id);
     const operationEpoch = entry.operationEpoch ?? 0;
     if (
       message.request.agentSendSetup &&
@@ -6182,6 +6214,7 @@ export class ChatQueueService {
         target.projectId,
         message.request.agentSenderProvenance,
       );
+    if (guard?.beforeSteer) await guard.beforeSteer();
     // An edit whose save started during the awaits above lands first, as for
     // Run now: the row is then claimed with no await in between (CAN-8532).
     for (
@@ -6232,7 +6265,9 @@ export class ChatQueueService {
       // packaged Electron main build exercises this local import path.
       wait.phase('steer_queued_input');
       const steered = await this.#dependencies.steerQueued?.(
-        message.request,
+        guard?.legacyCodexEffort
+          ? { ...message.request, legacyCodexEffort: true }
+          : message.request,
         () => entry.queue.map((r) => r.id),
         {
           ...receipt,
@@ -6250,6 +6285,7 @@ export class ChatQueueService {
         },
         () => {
           claimed = true;
+          this.clearExternalRetryPark(entry, message.id);
           delete entry.steerPreclaimRow;
           // Durable ownership has moved to input delivery. Release the queue
           // operation before provider submission so a proven rejection can
@@ -6319,14 +6355,10 @@ export class ChatQueueService {
             suppressDrain = true;
             return 'busy';
           }
-          // The row is back in the durable queue and the preclaim refusal is
-          // proven non-delivery. Release only this recovery operation: the
-          // row is sent now if no turn holds the gate, or at that turn's
-          // terminal.
-          suppressDrain = false;
-          // Not reported as applied to a controller unpaired meanwhile: the
-          // row stays queued under its own sender's check (CAN-7947).
+          // Only an authorized fallback is an explicit retry. A controller
+          // unpaired during the restore must leave the row parked (CAN-7947).
           assertChatPairingAuthorized(canCommit);
+          this.clearExternalRetryPark(entry, message.id);
           return 'applied';
         }
         if (hasOrdinarySteerFallback(error)) {
@@ -8169,7 +8201,7 @@ export class ChatQueueService {
               this.#dependencies.revalidateAgentSenderRequest,
             )
           : await dispatchNow();
-      handedOff =
+      const applied =
         !outcome ||
         (await this.applyDispatchOutcome(
           message.request,
@@ -8177,14 +8209,19 @@ export class ChatQueueService {
           dispatchOwner,
           outcome,
           authorization,
-          async (): Promise<void> => {
+          async (committedRowId): Promise<void> => {
             delete entry.dispatching;
             restore();
+            // D3: a parker's row is durable already; nothing to write.
+            if (committedRowId !== undefined) return;
             const persistence = this.broadcast(message.request, entry);
             if (persistence) await persistence;
           },
         ));
+      handedOff = applied !== false;
       if (handedOff) this.markDispatchHandedOff(entry, dispatchOwner);
+      // D3: held keeps D for the durable launch; no restore, no success.
+      if (applied === 'held') return 'restored';
       // A refusal can follow a prompt this dispatch already committed: a
       // Stop invalidated the capability mid-preparation. Settle it as below.
       const refused = Boolean(outcome && outcome.kind === 'refused');
@@ -9222,7 +9259,7 @@ export class ChatQueueService {
               this.#dependencies.revalidateAgentSenderRequest,
             )
           : await dispatchNow();
-      handedOff =
+      const applied =
         !outcome ||
         (await this.applyDispatchOutcome(
           request,
@@ -9230,11 +9267,11 @@ export class ChatQueueService {
           dispatchOwner,
           outcome,
           authorization,
-          async (): Promise<void> => {
+          async (committedRowId): Promise<void> => {
             this.insertQueuedMessage(
               entry,
               {
-                id: this.#dependencies.createId(),
+                id: committedRowId ?? this.#dependencies.createId(),
                 request,
                 origin,
                 enqueuedAtMs: this.#dependencies.now(),
@@ -9242,11 +9279,16 @@ export class ChatQueueService {
               },
               0,
             );
+            // D3: a parker's row is durable already; nothing to write.
+            if (committedRowId !== undefined) return;
             const persistence = this.broadcast(request, entry);
             if (persistence) await persistence;
           },
         ));
+      handedOff = applied !== false;
       if (handedOff) this.markDispatchHandedOff(entry, dispatchOwner);
+      // D3: held keeps D for the durable launch; no restore, no success.
+      if (applied === 'held') return;
       // As in a dequeued dispatch: settle a prompt committed before refusal.
       const refused = Boolean(outcome && outcome.kind === 'refused');
       if (!handedOff && !refused) return;

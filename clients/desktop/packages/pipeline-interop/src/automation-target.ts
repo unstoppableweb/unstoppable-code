@@ -30,7 +30,7 @@ export type AutomationDestinationProjectKind =
 export const PIPELINE_TARGET_NO_PROJECT_SCOPE_ERROR =
   "This workflow can't run without a project. Choose a workflow that runs with no project, or choose a project.";
 export const PIPELINE_TARGET_REQUIREMENT_GLOBAL_ERROR =
-  "A workflow automation with no project can't limit where it runs. Remove the run restriction or choose a project.";
+  "A workflow schedule with no project can't limit where it runs. Remove the run restriction or choose a project.";
 
 /**
  * The execution scope a pipeline automation run needs. `undefined` is a
@@ -178,7 +178,7 @@ export function resolveAutomationTargetRequirement(
           status: 'error',
           contexts: [],
           error:
-            'This workflow has no compatible automation target. Choose another workflow or edit its target requirement.',
+            'This workflow has no compatible schedule target. Choose another workflow or edit its target requirement.',
         };
   } catch (error) {
     return {

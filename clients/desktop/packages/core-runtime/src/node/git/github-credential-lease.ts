@@ -62,6 +62,7 @@ export interface GitHubCredentialAudience {
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
+    | 'core.pullRequest.referencePreview.read'
     | 'core.pullRequest.create'
     | 'core.pullRequest.update'
     | 'core.pullRequest.merge'
@@ -72,8 +73,8 @@ export interface GitHubCredentialAudience {
   /** One dispatch, matching ExecutionSecretAudience.key. */
   readonly key: string;
   /**
-   * CAN-9912: set only on a pull request read dispatch the launching
-   * desktop's proven peer started while the desktop held no PAT. The daemon's
+   * CAN-9912: set only on a pull request dispatch (read or write) that
+   * started while the desktop held no PAT, whoever the caller. The daemon's
    * `gh` sign-in fallback serves no audience without it.
    */
   readonly githubCliFallback?: true;
@@ -118,25 +119,26 @@ export interface GitHubCredentialLeasePort {
   mint(request: GitHubCredentialLeaseRequest): Promise<GitHubCredentialMint>;
 }
 
+/**
+ * Git purposes stay bound to their worker Git operations. The GitHub API
+ * purposes serve any GitHub operation but no Git one (CAN-9912, Ruling 13:12
+ * Dec 15: no per-operation list for the daemon's GitHub calls).
+ */
 function validPurpose(request: GitHubCredentialLeaseRequest): boolean {
-  return request.purpose === 'git-push'
-    ? request.audience.operation === 'worker.git.push'
-    : request.purpose === 'git-fetch'
-      ? request.audience.operation === 'worker.git.fetch' ||
-        request.audience.operation === 'worker.git.pull'
-      : request.purpose === 'github-api'
-        ? request.audience.operation === 'core.pullRequest.get' ||
-          request.audience.operation === 'core.pullRequest.list' ||
-          request.audience.operation === 'core.pullRequest.mergeQueue.get'
-        : request.purpose === 'github-api-write' &&
-          (request.audience.operation === 'core.pullRequest.create' ||
-            request.audience.operation === 'core.pullRequest.update' ||
-            request.audience.operation === 'core.pullRequest.merge' ||
-            request.audience.operation === 'core.pullRequest.close' ||
-            request.audience.operation === 'core.pullRequest.reopen' ||
-            request.audience.operation === 'core.pullRequest.labels.replace' ||
-            request.audience.operation ===
-              'core.pullRequest.reviewers.request');
+  const { operation } = request.audience;
+  switch (request.purpose) {
+    case 'git-push':
+      return operation === 'worker.git.push';
+    case 'git-fetch':
+      return (
+        operation === 'worker.git.fetch' || operation === 'worker.git.pull'
+      );
+    case 'github-api':
+    case 'github-api-write':
+      return !operation.startsWith('worker.git.');
+    default:
+      return false;
+  }
 }
 
 export function createGitHubCredentialLeasePort(options: {

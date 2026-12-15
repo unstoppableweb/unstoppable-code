@@ -60,15 +60,18 @@ export async function loadSettingsNavModel(
       providerApiKeys,
       billingEnabled,
       digestsEnabled,
-      // GitHub for cloud work, Slack (CAN-7606), Telegram (CAN-9005), the
-      // webhook (CAN-9006) or Discord (CAN-9007); the page shows each one only
-      // where it is offered.
+      // Slack (CAN-7606), Telegram (CAN-9005), the webhook (CAN-9006) or
+      // Discord (CAN-9007); the page shows each one only where it is
+      // offered. GitHub for cloud work moved to Git, but still counts here:
+      // shipped desktops show its card on this page.
       integrationsEnabled:
         isCloudGitConnectOffered() ||
         slackEnabled ||
         telegramEnabled ||
         webhookEnabled ||
         discordEnabled,
+      // GitHub for cloud work (`/account/git`).
+      gitEnabled: isCloudGitConnectOffered(),
       externalAgentsEnabled: true,
       // compat: names the Billing item "AI Credits" on shipped hosts.
       freeAccess: LEGACY_FREE_ACCESS,

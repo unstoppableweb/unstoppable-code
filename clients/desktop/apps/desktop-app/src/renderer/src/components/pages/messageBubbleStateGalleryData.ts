@@ -384,9 +384,9 @@ function recurringAutomation(
 export const RECURRING_NOTICE_STATES: RecurringNoticeGalleryState[] = [
   {
     id: 'scheduled-recurring-notice',
-    title: 'Recurring automation',
+    title: 'Recurring workflow',
     description:
-      'A recurring automation targeting the chat: cadence, name, and next run on one line above the composer, with Run now and an options menu.',
+      'A recurring workflow targeting the chat: cadence, name, and next run on one line above the composer, with Run now and an options menu.',
     automations: [
       recurringAutomation(
         'demo-recurring',
@@ -398,9 +398,9 @@ export const RECURRING_NOTICE_STATES: RecurringNoticeGalleryState[] = [
   },
   {
     id: 'scheduled-recurring-notice-several',
-    title: 'Several recurring automations',
+    title: 'Several recurring workflows',
     description:
-      'More than one recurring automation in the same chat collapses to a count, the soonest next run, and Manage.',
+      'More than one recurring workflow in the same chat collapses to a count, the soonest next run, and Manage.',
     automations: [
       recurringAutomation(
         'demo-recurring',

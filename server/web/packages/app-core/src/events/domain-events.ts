@@ -15,6 +15,14 @@ import type {
 } from '@canopy/protocol/terminal';
 import type { ManagedDelegationLifetimeChangedEvent } from '@canopy/protocol/delegation';
 import type { ClaudeModSurfacePushEvent } from '@canopy/protocol/extension-ui';
+import type { GatewayTurnFailure } from '@canopy/protocol/llm-gateway';
+
+export type ChatGatewayTurnFailedEvent = DomainEventBase &
+  GatewayTurnFailure & {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly chatId: string;
+  };
 
 /**
  * Canonical streaming contract for the shared UI.
@@ -200,6 +208,7 @@ export interface DomainEventMap {
   'onboardingTips.changed': DomainEventBase;
   'chat.message': ChatMessageEvent;
   'chat.transientRetry': ChatTransientRetryEvent;
+  'chat.gatewayTurnFailed': ChatGatewayTurnFailedEvent;
   'workspace-context.changed': WorkspaceContextChangedEvent;
   'org-projects.changed': OrgProjectsChangedEvent;
   'org-projects.setup-progress': OrgProjectSetupProgressEvent;

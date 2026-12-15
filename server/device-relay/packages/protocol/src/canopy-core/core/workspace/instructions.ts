@@ -19,6 +19,11 @@ export const CORE_WORKSPACE_INSTRUCTIONS_GRANTS = {
 export const CORE_WORKSPACE_INSTRUCTIONS_ERROR_CODES = [
   'core.workspace.instructions.invalidWorkspaceId',
   'core.workspace.instructions.unsupportedLayout',
+  // Daemon host pre-write checks: definite refusals with no write attempted.
+  // Code-less not_found/failed_precondition is reserved for lease fences, so
+  // host refusals carry codes to stay distinguishable on the client side.
+  'core.workspace.instructions.workspaceNotFound',
+  'core.workspace.instructions.preconditionFailed',
 ] as const;
 
 // Identifier rules stay with the host validator so a rejected id keeps its

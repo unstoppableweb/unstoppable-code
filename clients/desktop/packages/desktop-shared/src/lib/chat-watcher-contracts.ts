@@ -422,6 +422,11 @@ export type CanonicalChatWatcherSetupInput = TrustedChatWatcherRecipient & {
   >;
   /** The creating tool call, so scoped DeleteWatchers can cancel these rows. */
   createdByToolUseId?: string;
+  /**
+   * The arming runtime's declaration (CAN-10162 C4): rows carry a Bot mode
+   * stamp only for a declared chat turn or a Bot's chat. Never stored.
+   */
+  chatTurn: boolean;
 };
 /** Never include target-derived information on an unavailable projection. */
 export type CanonicalChatWatcherProjection = {

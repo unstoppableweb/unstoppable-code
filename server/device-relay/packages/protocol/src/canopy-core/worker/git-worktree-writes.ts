@@ -14,10 +14,11 @@ import {
  * The minor schema revision `worker.git.worktree.add` serves (protocol rule 5,
  * CAN-4097 L5-1): revision 2 adds worktree create's modes, `startPoint` (with
  * an optional `trackingRef`) and `existingBranch`. A client sends `revision`
- * and a mode only when the runtime advertises it; the daemon refuses both
- * until L8 (CAN-4737). Without a mode the add is revision 1's.
+ * and a mode only when the runtime advertises it. Revision 3 (CAN-9221) adds
+ * `expectedCheckoutName`, a checkout name the host compares with the one its
+ * records give. The daemon serves both. Without a mode the add is revision 1's.
  */
-export const WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION = 2;
+export const WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION = 3;
 
 const WorktreeAddRefSchema = z.string().min(1).max(4096);
 
@@ -26,7 +27,7 @@ export const WorkerGitWorktreeAddParamsSchema = z.strictObject({
   scope: WorkerGitCheckoutScopeSchema,
   branch: z.string(),
   backgroundPriority: z.boolean().optional(),
-  revision: z.literal(WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION).optional(),
+  revision: z.union([z.literal(2), z.literal(3)]).optional(),
   /** Revision 2: create a new branch from this revision. */
   startPoint: WorktreeAddRefSchema.optional(),
   /** Revision 2, with `startPoint` pinned to a commit: the ref Git creates from. */
@@ -34,6 +35,16 @@ export const WorkerGitWorktreeAddParamsSchema = z.strictObject({
   /** Revision 2: check out the existing `branch`, from one namespace or either. */
   existingBranch: z
     .strictObject({ namespace: z.enum(['local', 'origin']).optional() })
+    .optional(),
+  /**
+   * Revision 3 (CAN-9221): the checkout folder name the caller computed, one
+   * path segment under the checkout-name rule (no separator, no `..`). The
+   * host refuses an add whose recorded checkout name differs. It names no
+   * host path.
+   */
+  expectedCheckoutName: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9-]{0,255}$/)
     .optional(),
 });
 export const WorkerGitWorktreeRemoveParamsSchema = z.strictObject({

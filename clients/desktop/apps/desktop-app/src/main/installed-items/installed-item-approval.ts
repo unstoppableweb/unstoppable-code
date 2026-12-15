@@ -91,7 +91,9 @@ export function installedItemUninstallApproval(
 }
 
 export async function authorizeInstalledItemUninstall(
-  approval: ApprovalSessionHandle | undefined,
+  approval:
+    | Pick<ApprovalSessionHandle, 'check' | 'invalidatePending'>
+    | undefined,
   request: InstalledItemUninstallApprovalRequest,
   context?: { toolUseId?: string; signal?: AbortSignal },
 ): Promise<boolean> {

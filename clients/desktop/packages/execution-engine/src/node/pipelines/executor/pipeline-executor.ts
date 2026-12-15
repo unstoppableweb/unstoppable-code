@@ -1,3 +1,4 @@
+import { unionStoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import { resolveReplayLocation } from './replay-location';
 import {
   APP_SHUTDOWN,
@@ -1420,6 +1421,9 @@ export function createInitialState(
     ...(options.agentOrigin === undefined
       ? {}
       : { agent_origin: options.agentOrigin }),
+    ...(options.botModeOrigins === undefined
+      ? {}
+      : { bot_mode_origins: options.botModeOrigins }),
     ...(options.executionContext === undefined
       ? {}
       : { execution_context: options.executionContext }),
@@ -1853,6 +1857,7 @@ function executeState(
       initiationSource: currentState.initiation_source,
       initiator: currentState.initiator,
       agentOrigin: currentState.agent_origin,
+      botModeOrigins: currentState.bot_mode_origins,
       ...((options.childPipelineAuthorizations ??
         currentState.child_pipeline_authorizations) === undefined
         ? {}
@@ -3514,6 +3519,13 @@ export async function resumePipeline(
     options.initiationSource ?? loadedState.initiation_source;
   recoveredState.initiator = options.initiator ?? loadedState.initiator;
   recoveredState.agent_origin = options.agentOrigin ?? loadedState.agent_origin;
+  // A replay keeps every Bot that started the run and adds its own (CAN-10162).
+  recoveredState.bot_mode_origins = unionStoredBotModeOrigins(
+    loadedState.bot_mode_origins,
+    options.botModeOrigins,
+  );
+  if (recoveredState.bot_mode_origins === undefined)
+    delete recoveredState.bot_mode_origins;
   findResumePoint(recoveredState);
   const pipelinePackageOverlay = await loadPipelinePackageExecutionOverlay(
     recoveredState.pipeline_package_snapshot,
@@ -3653,6 +3665,12 @@ export async function retryPipelineExecution(
   if (options.initiator !== undefined) retryState.initiator = options.initiator;
   if (options.agentOrigin !== undefined)
     retryState.agent_origin = options.agentOrigin;
+  retryState.bot_mode_origins = unionStoredBotModeOrigins(
+    loadedState.bot_mode_origins,
+    options.botModeOrigins,
+  );
+  if (retryState.bot_mode_origins === undefined)
+    delete retryState.bot_mode_origins;
   if (options.childPipelineAuthorizations !== undefined)
     retryState.child_pipeline_authorizations =
       options.childPipelineAuthorizations;
@@ -3727,6 +3745,12 @@ export async function retryMatrixJobExecution(
   if (options.initiator !== undefined) retryState.initiator = options.initiator;
   if (options.agentOrigin !== undefined)
     retryState.agent_origin = options.agentOrigin;
+  retryState.bot_mode_origins = unionStoredBotModeOrigins(
+    loadedState.bot_mode_origins,
+    options.botModeOrigins,
+  );
+  if (retryState.bot_mode_origins === undefined)
+    delete retryState.bot_mode_origins;
   if (options.childPipelineAuthorizations !== undefined)
     retryState.child_pipeline_authorizations =
       options.childPipelineAuthorizations;
@@ -3996,6 +4020,10 @@ export async function rerunPipelineExecution(
         options.initiationSource ?? sourceState.initiation_source,
       initiator: options.initiator ?? sourceState.initiator,
       agentOrigin: options.agentOrigin ?? sourceState.agent_origin,
+      botModeOrigins: unionStoredBotModeOrigins(
+        sourceState.bot_mode_origins,
+        options.botModeOrigins,
+      ),
       planId: sourceState.planId,
       runtime: options.runtime,
       sharedPipelineSource,

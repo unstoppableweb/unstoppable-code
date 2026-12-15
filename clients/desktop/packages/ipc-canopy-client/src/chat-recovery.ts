@@ -8,6 +8,7 @@
  * order the desktop renderer makes them. The checks here are for correctness
  * and UX, not authorization: the host enforces every rule a send relies on.
  */
+import { FAILED_TURN_RETRY_PREFIX } from '@canopy/protocol/remote-control';
 import {
   computeUsageLimitResumePrompt,
   isCurrentFailureNotice,
@@ -477,7 +478,7 @@ export function createChatRecoveryHandlers(
     // One id per failure notice: a second failure of the retried turn writes
     // a new notice row, and so gets a new id.
     const userMessageId = await deterministicMessageId(
-      'failed-turn-retry',
+      FAILED_TURN_RETRY_PREFIX,
       plan.noticeMessageId === undefined
         ? [args.chatId, args.turnUserMessageId, args.noticeText]
         : [args.chatId, plan.noticeMessageId],

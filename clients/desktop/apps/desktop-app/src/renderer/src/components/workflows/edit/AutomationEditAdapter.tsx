@@ -342,7 +342,7 @@ function AutomationEditor({
   const handleRunNow = useCallback(async (): Promise<void> => {
     if (activity === null) return;
     const activityId = activity.id;
-    const runName = activity.name.trim() || 'this automation';
+    const runName = activity.name.trim() || 'this workflow';
     runAttemptRef.current += 1;
     const attempt = runAttemptRef.current;
     // A new press retires the last press's error, not a save's.
@@ -422,7 +422,7 @@ function AutomationEditor({
     draft,
   });
 
-  const name = state.name.trim() || (draft ? 'New automation' : 'Automation');
+  const name = state.name.trim() || (draft ? 'New workflow' : 'Workflow');
   // A save from the unsaved-changes prompt that failed shows here too.
   const shownError: ScheduleDraftError | null =
     error ?? (guard.error ? { message: guard.error, section: null } : null);
@@ -611,7 +611,7 @@ function AutomationEditor({
       onToggleEnabled={handleToggle}
       actionLabels={{
         run: 'Run now',
-        save: draft ? 'Create automation' : 'Save',
+        save: draft ? 'Create workflow' : 'Save',
       }}
       actionTestIds={{
         save: 'automations-form-submit',

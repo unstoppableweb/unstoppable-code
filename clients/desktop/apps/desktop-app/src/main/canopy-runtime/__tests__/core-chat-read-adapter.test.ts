@@ -2939,7 +2939,7 @@ describe('chat state reads on the agent host route', () => {
       message: 'This daemon does not host chats.',
       retry: { kind: 'never' },
     });
-    daemon.snapshot.mockRejectedValueOnce(unreachable);
+    daemon.snapshot.mockRejectedValue(unreachable);
     daemon.list.mockImplementation(
       (_params, attempt: { markReached: () => void }) => {
         attempt.markReached();
@@ -2961,11 +2961,12 @@ describe('chat state reads on the agent host route', () => {
       await expect(
         dispatcher.query('core.chat.list', { scope: listScope }, { caller }),
       ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
-      // The legacy IPC projection refuses typed: nothing in process captured it.
+      // The legacy IPC projection takes the same daemon route and fails the
+      // same typed way: nothing in process captured it.
       await expect(
         dispatcher.queryChatStateForLegacyIpc({ scope: listScope }, { caller }),
-      ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
-      expect(daemon.snapshot).toHaveBeenCalledTimes(1);
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(daemon.snapshot).toHaveBeenCalledTimes(2);
       expect(getState).not.toHaveBeenCalled();
     } finally {
       await dispatcher.shutdown();
@@ -3108,7 +3109,7 @@ describe('chat state reads on the agent host route', () => {
       message: 'This daemon does not serve transcripts.',
       retry: { kind: 'never' },
     });
-    daemon.transcriptPage.mockRejectedValueOnce(unreachable);
+    daemon.transcriptPage.mockRejectedValue(unreachable);
     daemon.transcriptBlocksPage.mockImplementation(
       (_params, attempt: { markReached: () => void }) => {
         attempt.markReached();
@@ -3134,14 +3135,14 @@ describe('chat state reads on the agent host route', () => {
           { caller },
         ),
       ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
-      // The legacy IPC wrappers also refuse typed: nothing in process can
-      // project the page when the daemon route is selected.
+      // The legacy IPC wrappers take the same daemon route and fail the same
+      // typed way: nothing in process can project the page.
       await expect(
         dispatcher.queryChatTranscriptPageForLegacyIpc(
           { scope: transcriptScope },
           { caller },
         ),
-      ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
       await expect(
         dispatcher.queryChatTranscriptBlocksForLegacyIpc(
           { scope: transcriptScope, messageId: 'message-1', limit: 10 },
@@ -3407,6 +3408,171 @@ describe('chat state reads on the agent host route', () => {
         { caller, metadata: { deadlineAt } },
       );
       expect(capturedBlocksMetadata?.deadlineAt).toBe(deadlineAt);
+    } finally {
+      await dispatcher.shutdown();
+    }
+  });
+
+  // CAN-9913 S6: the legacy wrappers App Advisor's readTabs/readMessages call
+  // (app-advisor/advisor-chat-read-host.ts, `advisorReadCaller`) take the
+  // chat reader rule, not the window-only guard; search too (Mike Q4).
+  it('serves App Advisor legacy chat reads and search on the daemon route and still refuses Remote Control', async () => {
+    const appAdvisor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'agent-action:advisor-chat',
+      authorityId: 'local-desktop',
+      interfaceKind: 'mcp' as const,
+      grants: ['core.chat.read' as const],
+    };
+    const windowCaller = {
+      ...appAdvisor,
+      clientInstanceId: 'electron-web-contents:7',
+      interfaceKind: 'desktop' as const,
+    };
+    const remoteControl = {
+      ...windowCaller,
+      principalId: 'remote-device:phone-3',
+      clientInstanceId: 'remote-bridge:3',
+    };
+    const writingAdvisor = {
+      ...appAdvisor,
+      grants: ['core.chat.read' as const, 'core.chat.write' as const],
+    };
+    const port = portFixture();
+    const getState = jest.fn();
+    port.getState = getState;
+    const pageRead = jest.spyOn(port, 'getTranscriptPage');
+    const daemon = {
+      ...daemonFixture(),
+      transcriptSearch: jest.fn(),
+    };
+    const page = {
+      messages: [],
+      totalMessages: 0,
+      transcriptRevision: 3,
+      turns: [],
+    };
+    const blocks = {
+      messageId: 'message-1',
+      firstBlockOrdinal: 0,
+      blocks: [],
+      blockCount: 0,
+      transcriptRevision: 3,
+    };
+    const found = { matches: [], totalCount: 0 };
+    daemon.transcriptSearch.mockImplementation(
+      (_params, attempt: { markReached: () => void }) => {
+        attempt.markReached();
+        return Promise.resolve(found);
+      },
+    );
+    // The snapshot reaching the daemon is the proof; its typed outage is
+    // distinct from the guard's capability_unavailable.
+    daemon.snapshot.mockImplementation(
+      (_params, attempt: { markReached: () => void }) => {
+        attempt.markReached();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'unavailable',
+            message: 'The background service is not running.',
+            retry: { kind: 'never' },
+          }),
+        );
+      },
+    );
+    daemon.transcriptPage.mockImplementation(
+      (_params, attempt: { markReached: () => void }) => {
+        attempt.markReached();
+        return Promise.resolve(page);
+      },
+    );
+    daemon.transcriptBlocksPage.mockImplementation(
+      (_params, attempt: { markReached: () => void }) => {
+        attempt.markReached();
+        return Promise.resolve(blocks);
+      },
+    );
+    const dispatcher = createDesktopRuntime({
+      getChatStatePort: () => port,
+      chatServices: { getPort: () => port },
+      chatStateReadRoute: { route: () => 'daemon', daemon },
+    });
+    const blocksParams = {
+      scope: transcriptScope,
+      messageId: 'message-1',
+      limit: 10,
+    };
+    const searchParams = { scope: transcriptScope, query: 'needle' };
+    try {
+      for (const admitted of [appAdvisor, windowCaller]) {
+        await expect(
+          dispatcher.queryChatStateForLegacyIpc(
+            { scope: listScope },
+            { caller: admitted },
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+        await expect(
+          dispatcher.queryChatTranscriptPageForLegacyIpc(
+            { scope: transcriptScope },
+            { caller: admitted },
+          ),
+        ).resolves.toMatchObject({ canonicalResult: page });
+        await expect(
+          dispatcher.queryChatTranscriptBlocksForLegacyIpc(blocksParams, {
+            caller: admitted,
+          }),
+        ).resolves.toMatchObject({ canonicalResult: blocks });
+        await expect(
+          dispatcher.queryChatTranscriptSearchForLegacyIpc(searchParams, {
+            caller: admitted,
+          }),
+        ).resolves.toEqual({ canonicalResult: found, legacyResult: found });
+      }
+      expect(daemon.snapshot).toHaveBeenCalledTimes(2);
+      expect(daemon.transcriptPage).toHaveBeenCalledTimes(2);
+      expect(daemon.transcriptBlocksPage).toHaveBeenCalledTimes(2);
+      expect(daemon.transcriptSearch).toHaveBeenCalledTimes(2);
+
+      // Remote Control and an advisor holding a write grant stay refused,
+      // typed, before the daemon.
+      for (const refused of [remoteControl, writingAdvisor]) {
+        await expect(
+          dispatcher.queryChatStateForLegacyIpc(
+            { scope: listScope },
+            { caller: refused },
+          ),
+        ).rejects.toMatchObject({
+          payload: { kind: 'capability_unavailable' },
+        });
+        await expect(
+          dispatcher.queryChatTranscriptPageForLegacyIpc(
+            { scope: transcriptScope },
+            { caller: refused },
+          ),
+        ).rejects.toMatchObject({
+          payload: { kind: 'capability_unavailable' },
+        });
+        await expect(
+          dispatcher.queryChatTranscriptBlocksForLegacyIpc(blocksParams, {
+            caller: refused,
+          }),
+        ).rejects.toMatchObject({
+          payload: { kind: 'capability_unavailable' },
+        });
+        await expect(
+          dispatcher.queryChatTranscriptSearchForLegacyIpc(searchParams, {
+            caller: refused,
+          }),
+        ).rejects.toMatchObject({
+          payload: { kind: 'capability_unavailable' },
+        });
+      }
+      expect(daemon.snapshot).toHaveBeenCalledTimes(2);
+      expect(daemon.transcriptPage).toHaveBeenCalledTimes(2);
+      expect(daemon.transcriptBlocksPage).toHaveBeenCalledTimes(2);
+      expect(daemon.transcriptSearch).toHaveBeenCalledTimes(2);
+      expect(getState).not.toHaveBeenCalled();
+      expect(pageRead).not.toHaveBeenCalled();
     } finally {
       await dispatcher.shutdown();
     }
@@ -5797,6 +5963,7 @@ describe('CAN-9199 routed chat reads admit only callers main vouches for', () =>
   const STATE = [
     'core.chat.snapshot.get',
     'core.chat.list',
+    'core.chat.transcript.search',
     'core.chat.transcript.page',
     'core.chat.transcript.blocks.page',
   ] as const;
@@ -5812,6 +5979,7 @@ describe('CAN-9199 routed chat reads admit only callers main vouches for', () =>
   const MAIN_TOOL_READS: readonly Read[] = [
     'core.chat.snapshot.get',
     'core.chat.list',
+    'core.chat.transcript.search',
     'core.chat.transcript.page',
     'core.chat.transcript.blocks.page',
     'core.chat.content.read',
@@ -5826,6 +5994,7 @@ describe('CAN-9199 routed chat reads admit only callers main vouches for', () =>
   const chatScope = { ...workspace, chatId: 'chat-1' };
   const PARAMS: Readonly<Record<Read, unknown>> = {
     'core.chat.snapshot.get': { scope: workspace },
+    'core.chat.transcript.search': { scope: chatScope, query: 'needle' },
     'core.chat.list': { scope: workspace },
     'core.chat.transcript.page': { scope: chatScope },
     'core.chat.transcript.blocks.page': {
@@ -5973,6 +6142,7 @@ describe('CAN-9199 routed chat reads admit only callers main vouches for', () =>
         daemon: {
           snapshot: spies['core.chat.snapshot.get'],
           list: spies['core.chat.list'],
+          transcriptSearch: spies['core.chat.transcript.search'],
           transcriptPage: spies['core.chat.transcript.page'],
           transcriptBlocksPage: spies['core.chat.transcript.blocks.page'],
         },
@@ -6097,17 +6267,10 @@ describe('CAN-9199 routed chat reads admit only callers main vouches for', () =>
       string,
       (params: unknown, context: never) => Promise<unknown>
     >;
-    expect(Object.keys(routed).sort()).toEqual(
-      [...READS, 'core.chat.transcript.search'].sort(),
-    );
+    expect(Object.keys(routed).sort()).toEqual([...READS].sort());
     for (const [name, handler] of Object.entries(routed))
       await expect(
-        handler(
-          name === 'core.chat.transcript.search'
-            ? { scope: chatScope, query: 'needle' }
-            : PARAMS[name as Read],
-          handlerContext(caller),
-        ),
+        handler(PARAMS[name as Read], handlerContext(caller)),
       ).rejects.toMatchObject(UNSERVED);
     expect(miss).not.toHaveBeenCalled();
     expect(inProcess).not.toHaveBeenCalled();

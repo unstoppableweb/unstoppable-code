@@ -162,12 +162,17 @@ export const WORKER_CODE_GRAPH_BUILD_MODES = [
   'incremental',
   'verified',
   'full',
+  // Installs a first graph from a published base or another worktree's
+  // graph and builds nothing (CAN-9905).
+  'seed',
 ] as const;
 
 /** Why a scheduler started a background build. */
 export const WORKER_CODE_GRAPH_BACKGROUND_TRIGGERS = [
   'worktree-created',
   'refresh',
+  // Rewrites a retained summary that is pending; builds no source (CAN-9905).
+  'summary-repair',
 ] as const;
 
 export const WorkerCodeGraphBackgroundBuildSchema = z.strictObject({
@@ -220,6 +225,8 @@ export const WorkerCodeGraphBuildParamsSchema = z.strictObject({
          * has no completed graph) instead of the agent class.
          */
         background: WorkerCodeGraphBackgroundBuildSchema.optional(),
+        /** A `seed` falls back to this worktree's graph when no base fits. */
+        seedFrom: id.optional(),
       })
       .refine(
         (scope) =>
@@ -436,6 +443,14 @@ export const WorkerCodeGraphBuildResultSchema = z.discriminatedUnion('kind', [
     /** How the generation went, for the requester's telemetry (CAN-5627). */
     generation: WorkerCodeGraphGenerationReportSchema.optional(),
   }),
+  /** A `seed` build: what it installed, as the eager seed answers. */
+  z.strictObject({
+    kind: z.literal('worktree_seed'),
+    status: z.enum(['seeded', 'existing', 'no-compatible-source']),
+    source: z.enum(['base-worktree', 'workspace-shadow']).optional(),
+  }),
+  /** A `summary-repair` build: whether a repair now works on the summary. */
+  z.strictObject({ kind: z.literal('worktree_repair'), active: z.boolean() }),
   z.strictObject({
     kind: z.literal('workspace_base'),
     repositories: z
@@ -446,6 +461,16 @@ export const WorkerCodeGraphBuildResultSchema = z.discriminatedUnion('kind', [
         }),
       )
       .max(WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS),
+    /** The bases' realistic-startup events, for the requester (CAN-9905). */
+    startupEvents: z
+      .array(
+        z.strictObject({
+          event: z.enum(['repo-started', 'worker-started']),
+          mode: z.enum(['cold', 'incremental']).optional(),
+        }),
+      )
+      .max(WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS)
+      .optional(),
   }),
 ]);
 
@@ -565,7 +590,7 @@ export const WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS =
     'worker.codeGraph.build': defineCanopyInstruction({
       plane: 'worker',
       domain: 'codeGraph',
-      version: 1,
+      version: 3,
       placement: 'target-selectable',
       params: WorkerCodeGraphBuildParamsSchema,
       result: WorkerCodeGraphBuildResultSchema,

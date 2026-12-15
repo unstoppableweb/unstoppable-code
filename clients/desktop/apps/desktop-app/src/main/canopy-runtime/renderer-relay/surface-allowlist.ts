@@ -28,13 +28,15 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.catalog.mcpAccount.',
   // Electron main's own desktop invocable inventory cache and resolver (CAN-9911).
   'core.catalog.invocableInventory.',
-  // Electron main's own model harness overrides writer and read (CAN-9905).
-  'core.model.harnessOverrides.',
+  // Scheduler records and unprojected run history require the verified desktop peer.
+  'core.automation.',
   // Electron main's own harness assignments and catalog facts (CAN-5092).
   'core.model.harnessAssignments.',
   'core.model.catalog.',
   // Electron main's own local Ollama server (CAN-9909 P1).
   'core.ollama.',
+  // Electron main's own native provider auth state owner (CAN-9909 A3).
+  'core.providerAuth.',
   // Electron main's own Cursor connection (CAN-9909).
   'core.cursor.connection.',
   // Electron main's own managed OpenCode connection (CAN-9909).
@@ -47,6 +49,8 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.agent.deferredTools.',
   // Electron main's own Claude CLI and Codex app-server PID records (CAN-9909).
   'core.agent.processPids.',
+  // Electron main's own PR watcher refresh ledger (CAN-9912).
+  'core.pullRequest.watchLedger.',
   // Electron main's own plugin catalog and cache publication (CAN-9911 T03).
   'worker.catalog.cache.',
   // Only the desktop adapter can bind a request to its initiating window.
@@ -56,6 +60,15 @@ const ADMIN_PREFIXES: readonly string[] = [
   // viewer attestation (CAN-10120).
   'core.liveShareHost.',
   'core.liveShareTranscript.',
+  // A viewer's comments and the owner's quote: only main's relay transport
+  // and send path call them (CAN-10119).
+  'core.liveShareComment.',
+  // A code project's sidebar group writes go to the daemon from Electron main
+  // only, after its own window and pairing checks (CAN-9912 B-1).
+  'core.sidebar.group.',
+  // The organization project catalog acts under the daemon's Cloud account
+  // and serves Electron main's catalog client only (CAN-9912 L6 A1).
+  'core.orgProject.',
 ];
 
 export function isAdminMethod(method: string): boolean {

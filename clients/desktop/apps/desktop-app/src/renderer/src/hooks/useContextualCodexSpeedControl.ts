@@ -35,6 +35,7 @@ export function useContextualCodexSpeedControl({
   const control = useCodexSpeedControl({
     enabled,
     route: { ...route, routeProfile: host.route?.routeProfile },
+    chatRoute: context?.kind === 'chat' ? host.route : null,
   });
   const loading = enabled && host.status === 'loading';
   const status = loading ? 'loading' : control.status;
@@ -55,6 +56,7 @@ export function useContextualCodexSpeedControl({
   return useMemo(
     () => ({
       states,
+      persistentAvailable: enabled && !loading && control.persistentAvailable,
       status,
       refreshing: loading || control.refreshing || host.refreshing,
       // A ready negative catalog can change when access is granted. Keep the

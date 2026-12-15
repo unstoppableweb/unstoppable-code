@@ -145,17 +145,6 @@ export interface LocalMemorySnapshotSummary {
   topicCount: number;
 }
 
-export type LocalMemorySnapshotRestoreRequest = LocalMemoryScopeRequest & {
-  snapshotId: string;
-};
-
-export interface LocalMemorySnapshotRestoreResponse {
-  status: 'restored' | 'skipped';
-  reason?: string;
-  /** Snapshot of the state the restore replaced, when one was taken. */
-  previousSnapshotId: string | null;
-}
-
 export {
   LOCAL_MEMORY_FULL_SENTENCE_REASONS,
   LOCAL_MEMORY_MODEL_BLOCKED_MESSAGE,

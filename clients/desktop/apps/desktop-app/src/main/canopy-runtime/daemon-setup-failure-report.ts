@@ -10,8 +10,8 @@ import type { ElectronDaemonSetupPhase } from './electron-daemon-connection';
 
 /**
  * The allowlisted app-error source for a failed daemon setup:
- * `daemon.<reason>[.<refusal | claim cause | privacy cause | native stage |
- * root cause>][.holder_<guard holder>][.exit_<n>][.<SIGNAL>][.<ERRNO>]
+ * `daemon.<reason>[.<refusal | claim cause | privacy cause | endpoint recovery
+ * refusal | native stage | root cause | pre_spawn>][.holder_<guard holder>][.exit_<n>][.<SIGNAL>][.<ERRNO>]
  * [.setup_<timeout phase>]`. Every token is a closed value, so no message,
  * path, SID or native diagnostic can reach telemetry.
  */
@@ -20,14 +20,30 @@ export function daemonSetupFailureSource(
   reason: BackgroundServiceUnreachableReason,
   timeoutPhase?: ElectronDaemonSetupPhase,
 ): string {
-  const { errno, exitCode, signal, nativeStage, cause, guardHolder, privacy } =
-    canopyLaunchDetails(error);
+  const {
+    errno,
+    exitCode,
+    signal,
+    nativeStage,
+    cause,
+    guardHolder,
+    privacy,
+    recovery,
+    operation,
+  } = canopyLaunchDetails(error);
   const rootCause =
     error instanceof LocalAuthorityIdentityError ? error.rootCause : undefined;
   return [
     'daemon',
     reason,
-    canopyDaemonRefusal(error) ?? cause ?? privacy ?? nativeStage ?? rootCause,
+    canopyDaemonRefusal(error) ??
+      cause ??
+      privacy ??
+      recovery ??
+      nativeStage ??
+      rootCause ??
+      // Any other failed pre-spawn step, such as the W5 preparation.
+      (operation === 'pre_spawn' ? operation : undefined),
     // CAN-8679: separates a live or uninspectable holder from a legacy strand.
     guardHolder && `holder_${guardHolder}`,
     exitCode === undefined ? undefined : `exit_${exitCode}`,

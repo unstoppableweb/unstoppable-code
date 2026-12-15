@@ -160,6 +160,8 @@ export async function runCursorApprovalCheck(options: {
       projectId: CURSOR_APPROVAL_CHECK_PROJECT_ID,
       worktreeId: id,
       chatId: id,
+      // A capability probe, no chat tab (CAN-10162 C4).
+      chatTurn: false,
       provider: 'cursor',
       workspaceRoot: workspace,
       mode: 'ask',

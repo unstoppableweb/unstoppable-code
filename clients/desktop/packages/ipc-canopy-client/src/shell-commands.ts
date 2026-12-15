@@ -42,7 +42,7 @@ import {
   isSteerTurnId,
 } from '@canopy/protocol/remote-control/shell';
 import { REMOTE_IPC_CHANNELS as C } from '@canopy/protocol/remote-control/channels';
-import { isThinkingLevel } from '@canopy/protocol/thinking';
+import { isChatThinkingLevel } from '@canopy/protocol/thinking';
 import {
   UnsupportedOperationError,
   type ChannelClient,
@@ -1148,7 +1148,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
       });
     },
     'chat.setThinkingLevel': ({ payload }) => {
-      if (!isThinkingLevel(payload.thinkingLevel)) {
+      if (!isChatThinkingLevel(payload.thinkingLevel)) {
         // `default` clears a cloud chat's override; computers keep a level.
         return unsupported(
           'chat.setThinkingLevel',

@@ -1,6 +1,9 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { createContext, useEffect, useState } from 'react';
+
+/** Whether the enclosing delayed placeholders have revealed their content. */
+export const PlaceholderVisibilityContext = createContext(true);
 
 /**
  * How long a loading placeholder waits before it shows, so answers that

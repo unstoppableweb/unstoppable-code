@@ -188,6 +188,7 @@ import {
   captureTurnStart,
 } from '../lib/turn-diff-capture';
 import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
+import { claudeTerminalAuthRefusal } from './claude-terminal-auth';
 import { deferredToolsReloadCoordinator } from '../deferred-tools/reload-coordinator';
 import { scheduleCodeGraphBuild } from '../lib/code-graph-scheduler';
 import {
@@ -218,6 +219,12 @@ import {
 import { APP_ADVISOR_TOOL_REGISTRY } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import { assertUntrustedChatInput } from '../agent-messaging/untrusted-input';
 import { waitForWorktreeGitSetup } from '../lib/worktree-git-setup';
+
+/**
+ * Every terminal session serves a chat tab's turns (CAN-10162 C4): the one
+ * declaration its route, approval session and hook checks share.
+ */
+const TERMINAL_CHAT_TURN = true;
 
 type EventSender = (
   channel:
@@ -1527,13 +1534,8 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       'claude-terminal-launch',
       { forceRefresh: true },
     );
-    if (!authStatus.authenticated) {
-      const message =
-        authStatus.error === 'Claude CLI is not installed.'
-          ? authStatus.error
-          : 'Claude is not authenticated. Log in from Settings before using terminal mode.';
-      throw new ClaudeTerminalLaunchError('claude_not_authenticated', message);
-    }
+    const authRefusal = claudeTerminalAuthRefusal(authStatus);
+    if (authRefusal) throw authRefusal;
 
     // Interactive Claude Code supports only whole-session `--resume`; it
     // cannot honor the point-in-time anchor required by a truncated fork.
@@ -1895,6 +1897,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         projectId: request.projectId,
         worktreeId: request.worktreeId,
         chatId: request.chatId,
+        chatTurn: TERMINAL_CHAT_TURN,
         provider: 'claude',
         workspaceRoot: cwd,
         mode: effectiveApprovalMode,
@@ -1986,6 +1989,8 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         projectId: request.projectId,
         worktreeId: request.worktreeId,
         chatId: request.chatId,
+        // A chat tab's own turns: the Bot mode gate reads them (CAN-10162 C4).
+        chatTurn: TERMINAL_CHAT_TURN,
         assistantMode: appAdvisorMode ? 'app-advisor' : 'default',
         interfaceTools: resolveSessionInterfaceTools({
           assistantMode: appAdvisorMode ? 'app-advisor' : 'default',
@@ -4306,6 +4311,9 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     // Bot modes (CAN-10155): before the pass-through and any approval mode.
     const modeChat = {
       projectId: record.projectId,
+      worktreeId: record.worktreeId,
+      chatId: record.chatId,
+      chatTurn: TERMINAL_CHAT_TURN,
       cwd: record.cwd,
       terminal: true,
     };

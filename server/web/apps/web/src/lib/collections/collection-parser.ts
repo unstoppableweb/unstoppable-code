@@ -10,7 +10,12 @@ import {
   type SharedCollectionWriteDocument,
   validateSharedCollectionDocument,
 } from '@canopy/protocol/collections';
-import { normalizeShareablePluginRef } from '@canopy/protocol/plugins';
+import {
+  getShareablePluginRefKey,
+  normalizePinnedShareablePluginRef,
+  normalizeShareablePluginRef,
+  type PinnedShareablePluginRef,
+} from '@canopy/protocol/plugins';
 
 export interface ParsedSharedCollection {
   name: string;
@@ -176,6 +181,174 @@ export function hashRawCollection(rawCollection: string): string {
   return createHash('sha256')
     .update(serializeSharedCollectionForHash(rawCollection))
     .digest('hex');
+}
+
+// ---------------------------------------------------------------------------
+// CAN-10044: plugin pins beside the raw document. The raw bytes and their
+// hash never carry a pin; pins sit in their own column with the hash of the
+// raw they were reviewed for.
+// ---------------------------------------------------------------------------
+
+const MAX_COLLECTION_PLUGIN_PINS = 256;
+const PLUGIN_PINS_INVALID = 'pluginPins must be pinned plugin refs';
+
+type CollectionMember =
+  | SharedCollectionItem
+  | SharedCollectionWriteDocument['items'][number];
+
+/** The keys of a document's GitHub `claude_plugin` members: the only pinnable ones. */
+function pinnableMemberKeys(items: readonly CollectionMember[]): Set<string> {
+  const keys = new Set<string>();
+  for (const item of items)
+    if (item.type === 'claude_plugin' && item.marketplace.type === 'github')
+      keys.add(
+        getShareablePluginRefKey({
+          type: 'claude_plugin',
+          marketplace: item.marketplace,
+          plugin_name: item.plugin_name,
+        }),
+      );
+  return keys;
+}
+
+/** A GitHub `claude_plugin` ref with its commit, or undefined (never throws). */
+function readPluginPin(
+  value: unknown,
+): { key: string; ref: PinnedShareablePluginRef } | undefined {
+  let pinned: PinnedShareablePluginRef;
+  try {
+    pinned = normalizePinnedShareablePluginRef(value);
+  } catch {
+    return undefined;
+  }
+  if (pinned.type !== 'claude_plugin' || !pinned.revision) return undefined;
+  // The key never covers the revision: the member's own key.
+  return { key: getShareablePluginRefKey(pinned), ref: pinned };
+}
+
+/**
+ * CAN-10044 rule C3: a REST write's `pluginPins`. Absent → none. Any entry
+ * that is not a pinned GitHub `claude_plugin` ref refuses the write (the
+ * message never echoes it); entries for a plugin the document doesn't list
+ * are dropped.
+ */
+export function parseCollectionPluginPins(
+  value: unknown,
+  items: readonly CollectionMember[],
+): PinnedShareablePluginRef[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_COLLECTION_PLUGIN_PINS)
+    throw new CollectionParseError(PLUGIN_PINS_INVALID);
+  const keys = pinnableMemberKeys(items);
+  const pins: PinnedShareablePluginRef[] = [];
+  for (const entry of value) {
+    const pin = readPluginPin(entry);
+    if (pin === undefined) throw new CollectionParseError(PLUGIN_PINS_INVALID);
+    if (keys.has(pin.key)) pins.push(pin.ref);
+  }
+  return pins;
+}
+
+/**
+ * CAN-10044 rule C4: the pins valid for `items` right now, by member key. A
+ * stored envelope counts only when its hash is `contentHash` (so any write
+ * that changed the raw without writing pins unpins it), each entry must be a
+ * pinned GitHub `claude_plugin` ref the document lists, and entries that
+ * disagree on one key give no pin.
+ */
+export function collectionPluginPins(
+  stored: unknown,
+  contentHash: string,
+  items: readonly CollectionMember[],
+): Map<string, PinnedShareablePluginRef> {
+  const valid = new Map<string, PinnedShareablePluginRef>();
+  if (typeof stored !== 'object' || stored === null) return valid;
+  const pins: unknown = Reflect.get(stored, 'pins');
+  if (
+    Reflect.get(stored, 'contentHash') !== contentHash ||
+    !Array.isArray(pins)
+  )
+    return valid;
+  const keys = pinnableMemberKeys(items);
+  const conflicted = new Set<string>();
+  for (const entry of pins) {
+    const pin = readPluginPin(entry);
+    if (pin === undefined || !keys.has(pin.key)) continue;
+    const earlier = valid.get(pin.key);
+    if (
+      earlier !== undefined &&
+      'revision' in earlier &&
+      'revision' in pin.ref &&
+      earlier.revision !== pin.ref.revision
+    )
+      conflicted.add(pin.key);
+    valid.set(pin.key, pin.ref);
+  }
+  for (const key of conflicted) valid.delete(key);
+  return valid;
+}
+
+/** Rule C4 over a stored raw document; one that can't be read has none. */
+export function storedCollectionPluginPins(
+  stored: unknown,
+  rawCollection: string,
+  contentHash: string = hashRawCollection(rawCollection),
+): Map<string, PinnedShareablePluginRef> {
+  if (stored === null || stored === undefined) return new Map();
+  let items: SharedCollectionItem[];
+  try {
+    items = validateSharedCollectionDocument(JSON.parse(rawCollection)).items;
+  } catch {
+    return new Map();
+  }
+  return collectionPluginPins(stored, contentHash, items);
+}
+
+/** Whether two valid pin sets name the same commits. */
+export function sameCollectionPluginPins(
+  a: ReadonlyMap<string, PinnedShareablePluginRef>,
+  b: ReadonlyMap<string, PinnedShareablePluginRef>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, ref] of a) {
+    const other = b.get(key);
+    if (
+      other === undefined ||
+      !('revision' in ref) ||
+      !('revision' in other) ||
+      ref.revision !== other.revision
+    )
+      return false;
+  }
+  return true;
+}
+
+/**
+ * CAN-10044 rule C6: a reader-2 document. Each pinned GitHub `claude_plugin`
+ * member gains `revision`; everything else is the reader-1 document.
+ */
+export function withCollectionPluginPins(
+  document: SharedCollectionDocument,
+  pins: ReadonlyMap<string, PinnedShareablePluginRef>,
+): SharedCollectionDocument {
+  if (pins.size === 0) return document;
+  return {
+    ...document,
+    items: document.items.map((item) => {
+      if (item.type !== 'claude_plugin' || item.marketplace.type !== 'github')
+        return item;
+      const pin = pins.get(
+        getShareablePluginRefKey({
+          type: 'claude_plugin',
+          marketplace: item.marketplace,
+          plugin_name: item.plugin_name,
+        }),
+      );
+      return pin !== undefined && 'revision' in pin && pin.revision
+        ? { ...item, revision: pin.revision }
+        : item;
+    }),
+  };
 }
 
 export function parseSharedCollection(

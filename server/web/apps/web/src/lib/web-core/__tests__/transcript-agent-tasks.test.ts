@@ -8,6 +8,8 @@ import {
   CLOUD_HISTORY_TOOLS_UNAVAILABLE_NOTICE,
   CLOUD_HISTORY_TRUNCATED_NOTICE,
   CLOUD_WORKTREE_SESSION_REBUILT_NOTICE,
+  coreSessionEventToolActivity,
+  parseCoreAgentTask,
   parseCoreMessage,
 } from '@/lib/cloud/core-wire';
 import { coreArtifactToAttachmentPart } from '@/lib/cloud/core-artifact-part';
@@ -550,6 +552,102 @@ describe('web core transcript tool calls (CAN-6092)', () => {
         input: '{"questions":[{"question":"Color?"}]}',
       },
     ]);
+  });
+});
+
+describe('web core transcript tool call credentials (CAN-9881)', () => {
+  // A GitHub-shaped token and a bearer header in one Bash command line, as
+  // desktop's CAN-9834 golden sends them.
+  const token = `ghp_${'A1b2C3d4E5'.repeat(3)}xY9z8W`;
+  const command = `curl -sf -H "Authorization: Bearer ${token}" https://api.example.test && echo ${token}`;
+  const masked = 'curl -sf -H "Authorization: <redacted>';
+  const prompt = `Check the API with token=${token} and report.`;
+  const maskedPrompt = 'Check the API with token=<redacted> and report.';
+
+  /** A Core session row, read as the stored transcript reads it. */
+  function stored(type: string, payload: Record<string, unknown>) {
+    const activity = coreSessionEventToolActivity({ seq: '1', type, payload });
+    if (activity === undefined) throw new Error('Expected tool activity.');
+    return activity;
+  }
+
+  it('a stored Bash call is folded into a tool block without the token', () => {
+    const call = stored('tool.call', {
+      sourceKey: TURN_KEY,
+      toolCallId: 'toolu_bash',
+      toolName: 'Bash',
+      args: { command, description: 'Call the API' },
+    });
+    const byId = transcriptMessagesById({
+      messages: [
+        row({
+          id: 'm-bash',
+          seq: 1,
+          contentBlocks: [
+            { type: 'tool_call', toolCallId: 'toolu_bash', toolName: 'Bash' },
+          ],
+        }),
+      ],
+      hasMoreHistory: false,
+      historyCursor: null,
+      turns: [{ turnId: TURN, status: 'COMPLETED', queueOrder: '1' }],
+      toolActivity: [call],
+    });
+    expect(byId.get('m-bash')?.[0]?.blocks).toEqual([
+      {
+        type: 'tool_use',
+        toolUseId: 'toolu_bash',
+        toolName: 'Bash',
+        input: JSON.stringify({ command: masked, description: 'Call the API' }),
+      },
+    ]);
+  });
+
+  it("a spawn's prompt, from its call or a Codex result, is read without the token", () => {
+    const spawn = stored('tool.call', {
+      toolCallId: 'toolu_spawn',
+      toolName: 'Task',
+      args: { description: 'Check the API', prompt },
+    });
+    expect(spawn.kind === 'call' && spawn.call.agentSpawn?.prompt).toBe(
+      maskedPrompt,
+    );
+    expect(JSON.stringify(spawn)).not.toContain(token);
+
+    const codex = stored('tool.result', {
+      toolCallId: 'call_spawn',
+      toolName: 'spawnAgent',
+      result: { prompt, receiverThreadIds: ['thread-1'] },
+    });
+    expect(codex.kind === 'result' && codex.result.codexCollab?.prompt).toBe(
+      maskedPrompt,
+    );
+  });
+
+  it("a subagent task row's prompt, title and description parse without the token", () => {
+    const parsed = parseCoreAgentTask({
+      taskId: 'task-sub',
+      stateVersion: '1',
+      title: `Call with ${token}`,
+      description: `Call with ${token}`,
+      prompt,
+    });
+    if (!parsed.ok) throw new Error(parsed.issue);
+    expect(parsed.value).toMatchObject({
+      title: 'Call with <redacted>',
+      description: 'Call with <redacted>',
+      prompt: maskedPrompt,
+    });
+
+    // Masked before the 4,000-character clamp, which would otherwise cut the
+    // token to a prefix no pattern recognises.
+    const long = parseCoreAgentTask({
+      taskId: 'task-long',
+      stateVersion: '1',
+      prompt: `${'x'.repeat(3_990)} ${token}`,
+    });
+    if (!long.ok) throw new Error(long.issue);
+    expect(long.value.prompt).not.toContain('ghp_');
   });
 });
 

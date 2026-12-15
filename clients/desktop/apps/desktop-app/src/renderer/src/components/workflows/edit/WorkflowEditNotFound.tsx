@@ -8,7 +8,7 @@ import { BackIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { useNavigationStore } from '@/stores/navigationStore';
 
 const NOT_FOUND_COPY: Readonly<Record<'automation' | 'pipeline', string>> = {
-  automation: 'This automation no longer exists.',
+  automation: 'This workflow no longer exists.',
   pipeline: 'This workflow no longer exists.',
 };
 

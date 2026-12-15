@@ -107,7 +107,7 @@ export const CONTENT_AUTHORS: Readonly<Record<string, ContentAuthor>> = {
   'mike-sotnichek': {
     name: 'Mike Sotnichek',
     title: 'Software Engineer',
-    bio: 'Mike is an engineer at Unstoppable who works on watchers, automations and cloud chats.',
+    bio: 'Mike is an engineer at Unstoppable who works on watchers, workflows and cloud chats.',
     avatar: '/blog/authors/mike-sotnichek.webp',
     url: 'https://github.com/DancingAxolotl',
     sameAs: ['https://github.com/DancingAxolotl'],

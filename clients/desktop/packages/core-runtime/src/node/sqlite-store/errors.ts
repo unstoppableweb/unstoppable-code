@@ -216,7 +216,14 @@ const DETAIL_STEPS: ReadonlySet<string> = new Set([
   'authorizer',
   'commit',
   'context_revoked',
+  'copy_disk_reserve',
+  'copy_folder_changed',
+  'copy_image_mismatch',
+  'copy_limit',
   'copy_route_refused',
+  'copy_size_limit',
+  'copy_source_changed',
+  'copy_write_failed',
   'create_check',
   'directory_acl',
   'file_acl',
@@ -239,6 +246,7 @@ const DETAIL_STEPS: ReadonlySet<string> = new Set([
   'result_clone',
   'rollback',
   'schema_version',
+  'super_journal',
   'thenable',
   'timeout',
   'transaction_context',
@@ -330,15 +338,25 @@ const SQLITE_AUTH = 23;
 const SQLITE_NOTADB = 26;
 
 /**
+ * The SQLite extended result code of a thrown error, read as an OWN DATA
+ * property `errcode` that is a non-negative safe integer: no getter and no
+ * prototype is read, or undefined.
+ */
+export function ownSqliteExtendedCode(error: unknown): number | undefined {
+  const value = ownData(error, 'errcode');
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+/**
  * The SQLite primary code of a thrown error, read as an OWN DATA property
  * `errcode` that is a number: no getter and no prototype is read, or
  * undefined (P1).
  */
 export function ownSqlitePrimaryCode(error: unknown): number | undefined {
-  const value = ownData(error, 'errcode');
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-    ? value & 0xff
-    : undefined;
+  const extended = ownSqliteExtendedCode(error);
+  return extended === undefined ? undefined : extended & 0xff;
 }
 
 export { ownSqlitePrimaryCode as sqlitePrimaryCode };

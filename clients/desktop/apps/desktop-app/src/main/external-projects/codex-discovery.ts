@@ -3,8 +3,13 @@ import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import { mapWithConcurrency, normalizeLimit } from '../lib/concurrency';
 import { isRecord } from '../lib/type-guards';
-import { compareText, mapValues } from './file-head';
-import { summarizeTitle } from './claude-discovery';
+import { mapValues } from './file-head';
+import {
+  listCodexDayDirectoriesNewestFirst,
+  readCodexRolloutHeadMetadata,
+} from '@canopy/core-runtime/node/external-projects/provider-transcript-heads';
+
+export { listCodexDayDirectoriesNewestFirst };
 import {
   createReadPool,
   isoFromMs,
@@ -64,71 +69,6 @@ export interface CodexDiscoveryOptions {
    * legacy product name). Those threads are evidence, never importable chats.
    */
   ownOriginators?: readonly string[];
-}
-
-interface RolloutHeadMetadata {
-  threadId: string;
-  cwd: string;
-  originator: string;
-  startedAt: string | null;
-  title: string | null;
-}
-
-export function readCodexRolloutHeadMetadata(
-  records: Record<string, unknown>[],
-): RolloutHeadMetadata | null {
-  const meta = records.find((record) => record.type === 'session_meta');
-  if (!meta || !isRecord(meta.payload)) return null;
-  const payload = meta.payload;
-  if (
-    typeof payload.id !== 'string' ||
-    typeof payload.cwd !== 'string' ||
-    !path.isAbsolute(payload.cwd)
-  ) {
-    return null;
-  }
-  let title: string | null = null;
-  for (const record of records) {
-    if (record.type !== 'event_msg' || !isRecord(record.payload)) continue;
-    if (record.payload.type !== 'user_message') continue;
-    if (typeof record.payload.message !== 'string') continue;
-    title = summarizeTitle(record.payload.message);
-    if (title) break;
-  }
-  return {
-    threadId: payload.id,
-    cwd: payload.cwd,
-    originator:
-      typeof payload.originator === 'string' ? payload.originator : '',
-    startedAt: isoFromValue(payload.timestamp) ?? isoFromValue(meta.timestamp),
-    title,
-  };
-}
-
-export async function listCodexDayDirectoriesNewestFirst(
-  root: string,
-): Promise<string[]> {
-  // sessions/YYYY/MM/DD — lexical descending order is chronological descending.
-  const out: string[] = [];
-  const walk = async (dir: string, depth: number): Promise<void> => {
-    let entries: Dirent[];
-    try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    const dirs = entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .sort((a, b) => compareText(b, a));
-    for (const name of dirs) {
-      const next = path.join(dir, name);
-      if (depth === 2) out.push(next);
-      else await walk(next, depth + 1);
-    }
-  };
-  await walk(root, 0);
-  return out;
 }
 
 /** A turn someone took: a user or agent message, not session bookkeeping. */

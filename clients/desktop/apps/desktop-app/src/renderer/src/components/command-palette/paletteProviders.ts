@@ -623,7 +623,7 @@ function describeSchedule(activity: ScheduledActivity): string {
   if (activity.schedule.kind === 'cron') {
     return `Scheduled • ${activity.schedule.expression}`;
   }
-  return 'One-time automation';
+  return 'One-time schedule';
 }
 
 export function buildAutomationItems(

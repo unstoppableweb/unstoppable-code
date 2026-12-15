@@ -550,7 +550,7 @@ describe('createGitReadHost requests', () => {
     const discovered = 'C:\\Found\\cmd\\git.exe';
     const world = createWorld('win32', {
       filesystem: {
-        [saved]: version('2.35.1.windows.1'),
+        [saved]: version('2.43.0.windows.1'),
         [discovered]: version('2.47.1.windows.2'),
       },
       whereExe: { git: `${discovered}\r\n` },
@@ -570,7 +570,7 @@ describe('createGitReadHost requests', () => {
       world.checks.map((check) => [check.executable, check.version]),
     ).toEqual([
       // prettier-ignore
-      [saved, 'git version 2.35.1.windows.1'],
+      [saved, 'git version 2.43.0.windows.1'],
       [discovered, 'git version 2.47.1.windows.2'],
       [discovered, 'git version 2.47.1.windows.2'],
       [discovered, undefined],
@@ -618,7 +618,7 @@ describe('createGitReadHost selections (Git receipt)', () => {
     const discovered = 'C:\\Found\\cmd\\git.exe';
     const world = createWorld('win32', {
       filesystem: {
-        [saved]: version('2.35.1.windows.1'),
+        [saved]: version('2.43.0.windows.1'),
         [discovered]: version('2.47.1.windows.2'),
       },
       whereExe: { git: `${discovered}\r\n` },
@@ -632,7 +632,7 @@ describe('createGitReadHost selections (Git receipt)', () => {
     world.filesystem[discovered] = version('2.57.0.windows.1');
     await resolve('');
     expect(pairs(host)).toEqual([
-      [saved, 'git version 2.35.1.windows.1'],
+      [saved, 'git version 2.43.0.windows.1'],
       [discovered, 'git version 2.47.1.windows.2'],
       [discovered, null],
     ]);
@@ -641,7 +641,7 @@ describe('createGitReadHost selections (Git receipt)', () => {
     ).toEqual(
       // prettier-ignore
       [
-        [saved, 'git version 2.35.1.windows.1'],
+        [saved, 'git version 2.43.0.windows.1'],
         [discovered, 'git version 2.47.1.windows.2'],
         [discovered, 'git version 2.47.1.windows.2'],
         [discovered, null],

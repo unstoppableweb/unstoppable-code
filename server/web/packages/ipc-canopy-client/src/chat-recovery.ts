@@ -8,6 +8,7 @@
  * order the desktop renderer makes them. The checks here are for correctness
  * and UX, not authorization: the host enforces every rule a send relies on.
  */
+import { FAILED_TURN_RETRY_PREFIX } from '@canopy/protocol/remote-control';
 import {
   computeUsageLimitResumePrompt,
   isCurrentFailureNotice,
@@ -20,6 +21,7 @@ import type {
   ChatFailedTurnRetryCheckResult,
   ChatFailedTurnRetryResult,
   ChatFailedTurnRetryUnavailableReason,
+  ChatGatewayTurnFailedEvent,
   ChatResolvePlanExitArgs,
   ChatResolvePlanExitResult,
   ChatTransientRetryEvent,
@@ -30,9 +32,14 @@ import {
   isPlanProposal,
   PLAN_EXIT_APPROVAL_MESSAGE,
   PLAN_PROPOSAL_APPROVAL_MESSAGE,
-} from '@canopy/protocol/canopy-core';
+} from '@canopy/protocol/canopy-core/chat-plan-review';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core/core';
+import {
+  GATEWAY_TURN_FAILED_EVENT_TYPE,
+  type GatewayTurnDelivery,
+  type GatewayTurnFailure,
+} from '@canopy/protocol/llm-gateway';
+import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core/core/plan/operations';
 import { readRemoteOperationFailure } from '@canopy/protocol/remote-control';
 import { REMOTE_IPC_CHANNELS as C } from '@canopy/protocol/remote-control/channels';
 import { isRemoteControlPlanReviewSource } from '@canopy/protocol/remote-control/shell';
@@ -471,7 +478,7 @@ export function createChatRecoveryHandlers(
     // One id per failure notice: a second failure of the retried turn writes
     // a new notice row, and so gets a new id.
     const userMessageId = await deterministicMessageId(
-      'failed-turn-retry',
+      FAILED_TURN_RETRY_PREFIX,
       plan.noticeMessageId === undefined
         ? [args.chatId, args.turnUserMessageId, args.noticeText]
         : [args.chatId, plan.noticeMessageId],
@@ -564,19 +571,7 @@ export function subscribeTransientRetry(
   filter?: SubscriptionFilter,
 ): Unsubscribe {
   return subscribeChatEvents((event) => {
-    if (
-      (filter?.projectId !== undefined &&
-        filter.projectId !== event.projectId) ||
-      (filter?.worktreeId !== undefined &&
-        filter.worktreeId !== event.worktreeId) ||
-      (filter?.workspaceLocalId !== undefined &&
-        filter.workspaceLocalId !== event.projectId) ||
-      (filter?.worktreeLocalId !== undefined &&
-        filter.worktreeLocalId !== event.worktreeId) ||
-      (filter?.chatLocalId !== undefined && filter.chatLocalId !== event.chatId)
-    ) {
-      return;
-    }
+    if (!matchesRecoveryScope(event, filter)) return;
     const state = decodeTransientRetryState(event.data);
     if (state === null) return;
     handler({
@@ -586,6 +581,121 @@ export function subscribeTransientRetry(
       worktreeId: event.worktreeId,
       chatId: event.chatId,
       ...state,
+    });
+  });
+}
+
+function matchesRecoveryScope(
+  event: ChatEvent,
+  filter?: SubscriptionFilter,
+): boolean {
+  return (
+    (filter?.projectId === undefined || filter.projectId === event.projectId) &&
+    (filter?.worktreeId === undefined ||
+      filter.worktreeId === event.worktreeId) &&
+    (filter?.workspaceLocalId === undefined ||
+      filter.workspaceLocalId === event.projectId) &&
+    (filter?.worktreeLocalId === undefined ||
+      filter.worktreeLocalId === event.worktreeId) &&
+    (filter?.chatLocalId === undefined || filter.chatLocalId === event.chatId)
+  );
+}
+
+function isEventId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
+}
+
+/**
+ * `canopy_gateway_turn_failed` from a chat event, or `null` when malformed or
+ * contradictory, so no caller ever renders a delivery claim it can't back.
+ */
+export function decodeGatewayTurnFailure(
+  data: unknown,
+): GatewayTurnFailure | null {
+  if (
+    !isRecord(data) ||
+    data.type !== GATEWAY_TURN_FAILED_EVENT_TYPE ||
+    data.parent_tool_use_id != null ||
+    data.thread_id != null ||
+    data.threadId != null
+  )
+    return null;
+  const {
+    turnUserMessageId,
+    gatewayOrganizationId,
+    gatewayName,
+    stage,
+    nothingSent,
+    status,
+    providerErrorDetail,
+  } = data;
+  if (
+    !isEventId(turnUserMessageId) ||
+    !isEventId(gatewayOrganizationId) ||
+    (data.canopy_turn_user_message_id !== undefined &&
+      data.canopy_turn_user_message_id !== turnUserMessageId) ||
+    typeof gatewayName !== 'string' ||
+    !gatewayName.trim() ||
+    gatewayName.length > 256 ||
+    /[\r\n]/.test(gatewayName) ||
+    typeof nothingSent !== 'boolean' ||
+    (status !== undefined &&
+      (typeof status !== 'number' ||
+        !Number.isInteger(status) ||
+        status < 400 ||
+        status > 599)) ||
+    (providerErrorDetail !== undefined &&
+      (typeof providerErrorDetail !== 'string' ||
+        providerErrorDetail.length > 1024))
+  )
+    return null;
+  let delivery: GatewayTurnDelivery;
+  if (stage === 'before-dispatch') {
+    delivery = {
+      stage,
+      nothingSent,
+      ...(status === undefined ? {} : { status }),
+    };
+  } else if (
+    stage === 'gateway-response' &&
+    !nothingSent &&
+    status !== undefined
+  ) {
+    delivery = { stage, nothingSent, status };
+  } else if (
+    (stage === 'transport' || stage === 'unknown') &&
+    !nothingSent &&
+    status === undefined
+  ) {
+    delivery = { stage, nothingSent };
+  } else return null;
+  return {
+    ...delivery,
+    turnUserMessageId,
+    gatewayOrganizationId,
+    gatewayName,
+    ...(providerErrorDetail === undefined ? {} : { providerErrorDetail }),
+  };
+}
+
+export function subscribeGatewayTurnFailed(
+  subscribeChatEvents: (listener: (event: ChatEvent) => void) => Unsubscribe,
+  now: () => string,
+  handler: (event: ChatGatewayTurnFailedEvent) => void,
+  filter?: SubscriptionFilter,
+): Unsubscribe {
+  return subscribeChatEvents((event) => {
+    if (!matchesRecoveryScope(event, filter)) return;
+    const failure = decodeGatewayTurnFailure(event.data);
+    if (!failure) return;
+    const occurredAt = now();
+    handler({
+      ...failure,
+      eventId: `${event.projectId}:${event.worktreeId}:${event.chatId}:gateway-turn-failed:${failure.turnUserMessageId}:${occurredAt}`,
+      occurredAt,
+      projectId: event.projectId,
+      worktreeId: event.worktreeId,
+      chatId: event.chatId,
     });
   });
 }

@@ -23,7 +23,13 @@ import { isConfinedRequest, parseW5ConfinedRead } from './w5-confined-read';
  * component relative to its parent's handle, refusing every reparse point,
  * and run on a libuv pool thread, so the daemon's JS thread never blocks on
  * the walk. A listing reads its directory through that handle, so a name
- * swapped for a junction mid-listing cannot redirect it. Every component is
+ * swapped for a junction mid-listing cannot redirect it, and it is `listed`
+ * only while that name still binds to the handle it enumerated: the addon
+ * reports the handle's identity, taken before enumeration, and the identity
+ * the name binds to afterwards, and any difference (a directory swapped,
+ * removed or replaced mid-listing, such as the empty directory Node makes
+ * before turning it into a junction) is `unsafe-path`, or `root-changed` for
+ * the root itself. A listing without both identities is `io`. Every component is
  * on the root's volume, and a read takes bytes only from a one-link file
  * whose identity is unchanged across the read, so a hard link to a file
  * outside the root is `unsafe-path`. A request the addon would refuse
@@ -130,19 +136,39 @@ function parseEntry(value: unknown): ConfinedDirectoryEntry | null {
   return { name, kind, size };
 }
 
-/** The addon's listing as a typed one; anything unexpected reads as `io`. */
-function parseListing(value: unknown, limit: number): ConfinedDirectoryListing {
+const isIdentity = (value: unknown): value is Buffer =>
+  Buffer.isBuffer(value) && value.length > 0;
+
+/**
+ * The addon's listing as a typed one; anything unexpected reads as `io`. A
+ * listing whose handle no longer matches what its name binds to was taken
+ * while the directory was swapped: refused, never `listed` (`root` says the
+ * root itself was listed).
+ */
+function parseListing(
+  value: unknown,
+  limit: number,
+  root: boolean,
+): ConfinedDirectoryListing {
   const state = field(value, 'state');
   switch (state) {
     case 'listed': {
       const raw = field(value, 'entries');
       const truncated = field(value, 'truncated');
+      const identity = field(value, 'identity');
+      const bound = field(value, 'boundIdentity');
       if (
         !Array.isArray(raw) ||
         raw.length > limit ||
-        typeof truncated !== 'boolean'
+        typeof truncated !== 'boolean' ||
+        !isIdentity(identity) ||
+        !isIdentity(bound)
       )
         return LIST_IO;
+      if (!identity.equals(bound))
+        return root
+          ? { state: 'root-changed' }
+          : { state: 'unreadable', reason: 'unsafe-path' };
       const entries: ConfinedDirectoryEntry[] = [];
       const items: readonly unknown[] = raw;
       for (const item of items) {
@@ -236,7 +262,9 @@ export function createWindowsConfinedFs(
           valid
             ? calls
                 .list(root, [...components], limit)
-                .then((value) => parseListing(value, limit))
+                .then((value) =>
+                  parseListing(value, limit, components.length === 0),
+                )
             : LIST_IO,
         )
         .catch(() => LIST_IO),

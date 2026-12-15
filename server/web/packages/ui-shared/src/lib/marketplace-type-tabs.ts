@@ -23,11 +23,20 @@ export type MarketplaceTypeTabId =
   | Exclude<MarketplaceKindFilter, 'pipeline' | 'automation'>;
 export type MarketplaceCatalogTabId = Exclude<MarketplaceTypeTabId, 'sources'>;
 
+/**
+ * A section Customize scrolls to on arrival. `recommended` is All's
+ * "Recommended by" section, which the sidebar's Customize dot opens (CAN-9875).
+ */
+export type MarketplaceFocusSection =
+  | 'installed'
+  | 'shared-by-me'
+  | 'recommended';
+
 export interface MarketplaceBrowseNavigation {
   readonly tab: MarketplaceTypeTabId;
   readonly query: string;
   readonly category?: string;
-  readonly focusSection?: 'installed' | 'shared-by-me';
+  readonly focusSection?: MarketplaceFocusSection;
   readonly installedStatusFilter?: InstalledStatusFilterValue;
   readonly installedExpanded?: boolean;
 }
@@ -174,7 +183,7 @@ export function normalizeMarketplaceNavigation(
   ownership?: unknown,
 ): {
   tab: MarketplaceTypeTabId;
-  focusSection?: 'installed' | 'shared-by-me';
+  focusSection?: MarketplaceFocusSection;
 } {
   const normalized =
     tab === 'pipeline' || tab === 'automation' ? 'workflow' : tab;
@@ -188,6 +197,9 @@ export function normalizeMarketplaceNavigation(
       : {}),
     ...(ownership === 'shared-by-me' && target === 'workflow'
       ? { focusSection: 'shared-by-me' as const }
+      : {}),
+    ...(ownership === 'recommended' && target === 'all'
+      ? { focusSection: 'recommended' as const }
       : {}),
   };
 }

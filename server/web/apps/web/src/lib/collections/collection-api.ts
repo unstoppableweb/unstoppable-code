@@ -13,6 +13,8 @@ import {
 import {
   hashRawCollection,
   rawCollectionWithCurrentSkills,
+  sameCollectionPluginPins,
+  storedCollectionPluginPins,
 } from '@/lib/collections/collection-parser';
 import type {
   CollectionShareOwner,
@@ -77,6 +79,8 @@ export const SKILL_COLLECTION_INCLUDE = {
     select: {
       externalId: true,
       pinnedContentHash: true,
+      // CAN-10044 rule C5: a refreshed pin reads as a stale link.
+      pinnedReviewedPins: true,
       createdAt: true,
       updatedAt: true,
     },
@@ -198,12 +202,25 @@ export function toSharedCollectionSummary(
           // skill edited since the last publish reads as a stale link.
           upToDate:
             collection.publicShare.pinnedContentHash ===
-            hashRawCollection(
-              rawCollectionWithCurrentSkills(
-                collection.rawCollection,
-                (collection.customSkillLinks ?? []).map(
-                  (link) => link.customSkill,
+              hashRawCollection(
+                rawCollectionWithCurrentSkills(
+                  collection.rawCollection,
+                  (collection.customSkillLinks ?? []).map(
+                    (link) => link.customSkill,
+                  ),
                 ),
+              ) &&
+            // CAN-10044 rule C5: same content, so the row's members check
+            // both pin sets; the link's are keyed to its own hash.
+            sameCollectionPluginPins(
+              storedCollectionPluginPins(
+                collection.reviewedPins,
+                collection.rawCollection,
+              ),
+              storedCollectionPluginPins(
+                collection.publicShare.pinnedReviewedPins,
+                collection.rawCollection,
+                collection.publicShare.pinnedContentHash,
               ),
             ),
           sharePath: collectionSharePath(collection.externalId),

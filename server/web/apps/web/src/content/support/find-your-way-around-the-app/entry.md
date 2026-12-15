@@ -52,7 +52,6 @@ Some extra pages are off until you turn them on in **Settings** under **Labs**. 
 
 - **Chats** lists chats that don't belong to a project.
 - **Projects** lists your projects. Expand one to see its worktrees or tasks. A worktree is a separate copy of a repository where one task's changes stay apart from another's. To add a project, select **Add project**, the plus button next to **Projects**. See [Start your first project](/support/getting-started/start-your-first-project).
-- **Shared with you** lists worktrees, and tasks from Work in Unstoppable Code, that other people shared with you.
 
 ## The account row
 

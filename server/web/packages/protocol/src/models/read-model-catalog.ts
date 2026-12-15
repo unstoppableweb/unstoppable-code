@@ -262,6 +262,8 @@ export function readModelCatalogPayload(
       option.supportedThinkingLevels =
         Array.isArray(levels) && levels.every(isThinkingLevel) ? levels : [];
     }
+    if (optionPayload.codexPersistentAvailable === true)
+      option.codexPersistentAvailable = true;
     const contextWindow = readNumber(optionPayload, 'contextWindow');
     if (contextWindow !== undefined) option.contextWindow = contextWindow;
     const family = readString(optionPayload, 'family');
@@ -272,6 +274,10 @@ export function readModelCatalogPayload(
     if (vendor !== undefined) option.vendor = vendor;
     const gatewayPresetId = readString(optionPayload, 'gatewayPresetId');
     if (gatewayPresetId !== undefined) option.gatewayPresetId = gatewayPresetId;
+    const aiGatewayId = readString(optionPayload, 'aiGatewayId');
+    if (aiGatewayId !== undefined) option.aiGatewayId = aiGatewayId;
+    if (optionPayload.defaultAiGateway === false)
+      option.defaultAiGateway = false;
     const sortOrder = readNumber(optionPayload, 'sortOrder');
     if (sortOrder !== undefined) option.sortOrder = sortOrder;
     const description = readString(optionPayload, 'description');

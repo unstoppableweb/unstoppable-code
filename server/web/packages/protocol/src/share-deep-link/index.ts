@@ -6,7 +6,7 @@ import {
   isSharedAutomationContentHash,
   type SharedAutomationDocument,
 } from '../automations';
-import type { ShareablePluginRef } from '../plugins';
+import type { PinnedShareablePluginRef } from '../plugins';
 import type { ResourceOwner } from '../resource-owner';
 import type {
   SharedCollectionDocument,
@@ -187,7 +187,8 @@ export interface PublicPluginShareSnapshot {
   externalId: string;
   name: string;
   description: string | null;
-  ref: ShareablePluginRef;
+  /** CAN-10044: pins a commit only for a reader of version 2. */
+  ref: PinnedShareablePluginRef;
   refKey: string;
   marketplaceOrigin: string;
   authorUsername: string | null;
@@ -223,6 +224,12 @@ export interface PublicWorkspaceTemplateShareSnapshot {
   externalId: string;
   template: SharedWorkspaceTemplateDocument;
   contentHash: string;
+  /**
+   * CAN-10044 rule U1: set to 2 only by a web that served `template` to a
+   * reader of plugin pins. Absent from every reader-1 response, and from any
+   * web older than this field, so a reader may compare pins only when it is 2.
+   */
+  readerVersion?: number;
   distributionMode?: PipelineDistributionMode;
   package?: PipelinePackageSummary;
   /** Pinned packages for custom skills embedded by a web-built Blueprint. */
@@ -258,6 +265,8 @@ export interface PublicAutomationShareSnapshot {
   /** Present when this snapshot came from the curated catalog, not a share. */
   sourceKind?: 'curated';
   automation: SharedAutomationDocument;
+  /** CAN-10044 rule B1: a workflow share's plugin pins, reader 2 only. */
+  pipelinePluginPins?: PinnedShareablePluginRef[];
   contentHash: string;
   distributionMode?: PipelineDistributionMode;
   package?: PipelinePackageSummary;
@@ -291,6 +300,8 @@ export type DeepLinkResolveShareResponse =
        * build cannot install; `share-changed` mirrors `409`
        * (`pipeline_share_changed`) when the pinned review no longer matches.
        * Neither may be downgraded to a definition-only install.
+       * `unsupported-kind` is a well-formed link to a share kind this protocol
+       * names but this build cannot open (CAN-9636); it asks for an update.
        */
       reason:
         | 'not-found'
@@ -298,7 +309,19 @@ export type DeepLinkResolveShareResponse =
         | 'not-a-member'
         | 'cloud-unreachable'
         | 'client-upgrade-required'
-        | 'share-changed';
+        | 'share-changed'
+        | 'unsupported-kind';
+    }
+  | {
+      ok: false;
+      /**
+       * A scoped share owned by one of the reader's own organizations, read
+       * while another workspace context is active (CAN-10112). `organization`
+       * comes from the reader's on-device organization list, never from the
+       * share; a share of any other organization stays `not-found`.
+       */
+      reason: 'context-mismatch';
+      organization: { id: string; name: string };
     };
 
 /**
@@ -411,6 +434,7 @@ export interface DesktopSettingsDeepLink {
 /** Every custom-scheme payload the desktop app accepts from the OS. */
 export type DesktopDeepLink =
   | DesktopShareDeepLink
+  | DesktopShareUpdateRequiredDeepLink
   | DesktopRemoteControlDeepLink
   | DesktopSettingsDeepLink
   | DesktopOrgProjectDeepLink;
@@ -539,10 +563,38 @@ export function parseDesktopSettingsDeepLink(
   }
 }
 
+// Every share path kind this build knows. The path pattern below is built
+// from it, and an unknown-kind link (CAN-10074) is any well-formed kind NOT
+// in it, so the two can never overlap.
+const UUID_SHARE_PATH_KINDS = [
+  'skills',
+  'pipelines',
+  'plugins',
+  'agents',
+  'bots',
+  'project-templates',
+  'blueprints',
+  'workspaces',
+  'collections',
+  'automations',
+] as const;
+const SHARE_PATH_KINDS: ReadonlySet<string> = new Set<string>([
+  ...UUID_SHARE_PATH_KINDS,
+  'shared-container',
+]);
+const SHARE_UUID_SOURCE =
+  '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
+
 // Entity segments are matched case-sensitively (machine-built links are
 // lowercase); only the UUID hex digits tolerate case, normalized on output.
-const SHARE_DEEP_LINK_PATH_PATTERN =
-  /^\/(?:(skills|pipelines|plugins|agents|bots|project-templates|blueprints|workspaces|collections|automations)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})|(shared-container)\/([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]))$/;
+const SHARE_DEEP_LINK_PATH_PATTERN = new RegExp(
+  `^/(?:(${UUID_SHARE_PATH_KINDS.join('|')})/(${SHARE_UUID_SOURCE})|(shared-container)/([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]))$`,
+);
+// CAN-10074: the shape a share kind newer than this build would use. Only
+// the kind is unknown; it is never kept, shown or logged.
+const UNKNOWN_KIND_SHARE_PATH_PATTERN = new RegExp(
+  `^/([a-z][a-z-]{0,31})/${SHARE_UUID_SOURCE}$`,
+);
 const CURATED_AUTOMATION_DEEP_LINK_PATH_PATTERN =
   /^\/automations\/([^/]{1,64})$/;
 
@@ -609,7 +661,7 @@ export function buildDesktopShareDeepLink(input: {
       !curatedAutomation ||
       !isCuratedCatalogKey(input.externalId))
   ) {
-    throw new Error('Invalid curated automation deep link');
+    throw new Error('Invalid curated workflow deep link');
   }
   const externalId =
     input.entity === 'shared-container' || curatedAutomation
@@ -672,7 +724,7 @@ export function buildDesktopShareDeepLink(input: {
       input.entity !== 'automation' ||
       !isSharedAutomationContentHash(input.expectedAutomationContentHash)
     ) {
-      throw new Error('Invalid automation share install pin');
+      throw new Error('Invalid workflow share install pin');
     }
     query.set(
       'expectedAutomationContentHash',
@@ -683,29 +735,29 @@ export function buildDesktopShareDeepLink(input: {
   return `${input.scheme}://${DESKTOP_SHARE_DEEP_LINK_HOST}${path}${suffix}`;
 }
 
+/** True when `value` has a space, U+0000..U+001F or U+007F. */
+function hasSpaceOrControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 /**
- * Parses and validates an untrusted deep-link URL for the given brand scheme.
- *
- * Returns `null` — never throws — unless ALL of the following hold:
- * bounded length; exact scheme match; host exactly `share` (lowercase; these
- * links are machine-built by {@link buildDesktopShareDeepLink}, so a cased
- * host is treated as hostile input rather than normalized); no userinfo, no
- * port, no fragment; path is exactly one known entity segment plus one
- * canonical-UUID id, except for an Automation path explicitly narrowed to a
- * validated curated catalog key. Query params use closed enums; everything
- * else is dropped unread for forward compatibility.
- *
- * The returned object is the only thing allowed to cross process boundaries;
- * the raw URL string stays with the caller and must never be logged, sent
- * over IPC, or navigated.
+ * The screen every share link passes before its path is read: bounded
+ * length, exact scheme, host exactly `share`, no userinfo, port or fragment,
+ * and nothing the WHATWG parser would silently rewrite. Returns the parsed
+ * URL, or `null`.
  */
-export function parseDesktopShareDeepLink(
-  rawUrl: string,
-  scheme: string,
-): DesktopShareDeepLink | null {
+function parseShareDeepLinkUrl(rawUrl: string, scheme: string): URL | null {
   if (!SCHEME_PATTERN.test(scheme)) return null;
   if (rawUrl.length === 0 || rawUrl.length > DESKTOP_SHARE_DEEP_LINK_MAX_LENGTH)
     return null;
+  // The WHATWG parser drops tabs and newlines anywhere and trims spaces and
+  // control characters at the ends, so `.\t./` would become a dot segment
+  // after the check below. Machine-built links contain none of them.
+  if (hasSpaceOrControlCharacter(rawUrl)) return null;
 
   // The WHATWG parser normalizes dot-segments (`share/skills/../pipelines/x`
   // parses to `/pipelines/x`) and decodes percent-escapes before the path
@@ -729,6 +781,58 @@ export function parseDesktopShareDeepLink(
   if (url.username !== '' || url.password !== '') return null;
   if (url.port !== '') return null;
   if (url.hash !== '') return null;
+  return url;
+}
+
+/**
+ * A share link whose kind this build doesn't know (CAN-10074): the app asks
+ * the person to update instead of doing nothing. Closed on purpose: it
+ * carries nothing from the link, not the kind, the id or the query.
+ */
+export interface DesktopShareUpdateRequiredDeepLink {
+  destination: 'share-update-required';
+}
+
+/**
+ * Admits a well-formed share link of a kind this build doesn't know:
+ * the same screen as {@link parseDesktopShareDeepLink}, then exactly
+ * `/<kind>/<UUID>` where `<kind>` is 1 to 32 lowercase letters or hyphens,
+ * starting with a letter, and is not a kind this build knows. A known kind
+ * that fails its own validation stays `null`. The query is ignored.
+ */
+export function parseDesktopShareUpdateRequiredDeepLink(
+  rawUrl: string,
+  scheme: string,
+): DesktopShareUpdateRequiredDeepLink | null {
+  const url = parseShareDeepLinkUrl(rawUrl, scheme);
+  if (url === null) return null;
+  const kind = UNKNOWN_KIND_SHARE_PATH_PATTERN.exec(url.pathname)?.[1];
+  if (kind === undefined || SHARE_PATH_KINDS.has(kind)) return null;
+  return { destination: 'share-update-required' };
+}
+
+/**
+ * Parses and validates an untrusted deep-link URL for the given brand scheme.
+ *
+ * Returns `null` — never throws — unless ALL of the following hold:
+ * bounded length; exact scheme match; host exactly `share` (lowercase; these
+ * links are machine-built by {@link buildDesktopShareDeepLink}, so a cased
+ * host is treated as hostile input rather than normalized); no userinfo, no
+ * port, no fragment; path is exactly one known entity segment plus one
+ * canonical-UUID id, except for an Automation path explicitly narrowed to a
+ * validated curated catalog key. Query params use closed enums; everything
+ * else is dropped unread for forward compatibility.
+ *
+ * The returned object is the only thing allowed to cross process boundaries;
+ * the raw URL string stays with the caller and must never be logged, sent
+ * over IPC, or navigated.
+ */
+export function parseDesktopShareDeepLink(
+  rawUrl: string,
+  scheme: string,
+): DesktopShareDeepLink | null {
+  const url = parseShareDeepLinkUrl(rawUrl, scheme);
+  if (url === null) return null;
 
   const automationSourceParams = url.searchParams.getAll('automationSource');
   if (automationSourceParams.length > 1) return null;

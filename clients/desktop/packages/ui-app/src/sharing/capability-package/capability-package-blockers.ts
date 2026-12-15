@@ -188,7 +188,7 @@ function titleFor(
         ? `Two pipelines share the name ${subject}`
         : 'Two pipelines share a name';
     case 'ASSETS_REQUIRE_AUTOMATION_SHARE':
-      return 'This pipeline uses files that travel only with an automation';
+      return 'This pipeline uses files that travel only with a schedule';
     case 'ASSETS_ON_PACKAGED_CHILD':
       return subject
         ? `The child pipeline ${subject} declares its own files`
@@ -267,11 +267,11 @@ function detailFor(
         ? `Reference it by ID, or ${DISMISS_REFERENCE_PHRASES.AMBIGUOUS_PIPELINE_REFERENCE} if the prompt only mentions it.`
         : 'Rename one of the pipelines, or reference it by ID.';
     case 'DEPENDENCY_HAS_INSTALLED_PACKAGE':
-      return 'Share the original automation, or remove this pipeline from the dependencies.';
+      return 'Share the original schedule, or remove this pipeline from the dependencies.';
     case 'DUPLICATE_PIPELINE_KEY':
       return 'Rename one of the project pipeline files.';
     case 'ASSETS_REQUIRE_AUTOMATION_SHARE':
-      return 'Share the automation that runs this pipeline.';
+      return 'Share the schedule that runs this pipeline.';
     case 'ASSETS_ON_PACKAGED_CHILD':
       return 'Declare the files on the entry pipeline instead.';
     case 'ASSETS_NOT_ALLOWED_FOR_PUBLIC':

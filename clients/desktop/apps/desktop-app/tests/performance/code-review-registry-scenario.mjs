@@ -1,6 +1,6 @@
-// Whole-app Code Review registry workload (CAN-4495): the retained register
-// IPC and the real worktree removal routes that read or rewrite the legacy
-// review-chat registry, driven through the sidebar and archive UI.
+// Whole-app Code Review registry workload (CAN-4495). The sidebar and
+// archive UI drive the removal routes that read or rewrite the legacy
+// review-chat registry.
 //
 // Routes, as wired at the time of writing:
 // - Delete with the checkout present archives a retained "Deleted" container;
@@ -41,7 +41,6 @@ const TIMER_GLOBAL = '__canopyCodeReviewRegistryTimers';
 const PING_GLOBAL = '__canopyCodeReviewRegistryPing';
 
 export const PROBED_IPC_CHANNELS = Object.freeze({
-  register: 'code-review:register',
   archive: 'worktree:archive',
   purge: 'archived-containers:delete',
 });
@@ -196,10 +195,6 @@ export function prepareCodeReviewRegistry(userDataDir, config) {
   const missingDeletes = positiveInteger(
     config.codeReviewRegistryMissingDeletes,
     'codeReviewRegistryMissingDeletes',
-  );
-  positiveInteger(
-    config.codeReviewRegistryRegisterIterations,
-    'codeReviewRegistryRegisterIterations',
   );
   const seeded = seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
   seedPreferences(userDataDir);
@@ -1227,12 +1222,11 @@ function createRun({ page, app, electronApp, tasks, fixture }, trace) {
     trace,
     expected: { ...fixture.registry.file.targets },
     handlerMs: {
-      register: [],
       delete_retained: [],
       purge: [],
       missing_delete: [],
     },
-    traceAttributions: { register: [], purge: [], missing_delete: [] },
+    traceAttributions: { purge: [], missing_delete: [] },
     pings: { purge: [], missing_delete: [] },
     // Which click committed each sidebar removal; the bypass depends on
     // diff stats having loaded, so both arms report the paths they took.
@@ -1288,78 +1282,6 @@ function assertRegistryNow(run, label) {
 
 function handlerDuration(entry) {
   return round(entry.endedAt - entry.startedAt);
-}
-
-/** Retained register IPC: sequential awaited calls, as its handler awaits. */
-async function measureRegister(run, iterations) {
-  const { page, fixture, tasks } = run;
-  const requests = Array.from({ length: iterations }, (_, index) => ({
-    projectId: fixture.workspace.id,
-    worktreeId: `crr-register-${index + 1}`,
-  }));
-  const roundTrips = await page.evaluate(async (list) => {
-    if (typeof window.api?.codeReview?.registerTarget !== 'function')
-      throw new Error('window.api.codeReview.registerTarget is unavailable');
-    const durations = [];
-    for (const request of list) {
-      const startedAt = performance.now();
-      await window.api.codeReview.registerTarget(request);
-      durations.push(performance.now() - startedAt);
-    }
-    return durations;
-  }, requests);
-  for (const [index, request] of requests.entries()) {
-    const entry = await waitForHandler(
-      run.electronApp,
-      PROBED_IPC_CHANNELS.register,
-      request.worktreeId,
-      HANDLER_TIMEOUT_MS,
-    );
-    const handlerMs = handlerDuration(entry);
-    const traced = await attributeHandler(run, 'register', entry, 1);
-    pushMeasuredTask(
-      tasks,
-      'register_ipc_round_trip',
-      round(roundTrips[index]),
-      {
-        iteration: index + 1,
-        clock: 'renderer',
-        mainHandlerMs: handlerMs,
-        ...traced,
-      },
-    );
-    pushMeasuredTask(tasks, 'register_main_handler', handlerMs, {
-      iteration: index + 1,
-      clock: 'main',
-    });
-    run.handlerMs.register.push(handlerMs);
-    // Main builds the versioned scope key; find the row by its owner.
-    const targets = readRegistry(fixture.registryPath).file.targets;
-    const added = Object.keys(targets).filter(
-      (key) =>
-        !Object.hasOwn(run.expected, key) &&
-        targets[key]?.projectId === request.projectId &&
-        targets[key]?.worktreeId === request.worktreeId,
-    );
-    if (added.length !== 1)
-      throw new Error(
-        `Register ${request.worktreeId}: expected one new registry row, found ${added.length}`,
-      );
-    // Registration also writes a fresh incarnation and the active state.
-    const row = targets[added[0]];
-    if (
-      Object.keys(row).join() !== 'projectId,worktreeId,incarnation,state' ||
-      typeof row.incarnation !== 'string' ||
-      row.state !== 'active'
-    )
-      throw new Error(
-        `Register ${request.worktreeId}: unexpected registry row ${JSON.stringify(row)}`,
-      );
-    run.expected[added[0]] = { ...row };
-  }
-  assertRegistryNow(run, 'After register');
-  assertNoRegistryTemps(fixture.registryDir, 'Register');
-  return requests.length;
 }
 
 /** Control: Delete with the checkout present retains a container. */
@@ -1641,10 +1563,6 @@ export async function runCodeReviewRegistryCleanup(context, { trace }) {
   for (const id of [...fixture.deleteIds, ...fixture.missingIds])
     await expect(sidebarRow(run.page, id)).toBeVisible({ timeout: 30_000 });
 
-  const registered = await measureRegister(
-    run,
-    config.codeReviewRegistryRegisterIterations,
-  );
   for (const [index, id] of fixture.deleteIds.entries()) {
     await measureRetainedDelete(run, id, index + 1);
     await measurePurge(run, id, index + 1);
@@ -1667,8 +1585,7 @@ export async function runCodeReviewRegistryCleanup(context, { trace }) {
       seededRows,
       matchingRowsPerRemovedWorktree: config.codeReviewRegistryMatchingRows,
       unrelatedRows: fixture.registry.unrelatedKeys.length,
-      registered,
-      removedRows: seededRows + registered - finalRows,
+      removedRows: seededRows - finalRows,
       finalRows,
     },
     routes: Object.fromEntries(

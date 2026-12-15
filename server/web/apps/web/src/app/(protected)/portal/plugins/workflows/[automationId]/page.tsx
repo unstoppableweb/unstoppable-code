@@ -130,7 +130,7 @@ export default async function PortalSharedAutomationDetailRoutePage({
         detail.createdBy.name ?? detail.createdBy.email,
         ownerName ?? null,
       )}
-      visibilityNote={`Only members of ${ownerName ?? 'this project'} can view this automation.`}
+      visibilityNote={`Only members of ${ownerName ?? 'this project'} can view this workflow.`}
       automation={detail.automation}
       install={{
         kind: 'share',

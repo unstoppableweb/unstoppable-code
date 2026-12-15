@@ -4,6 +4,7 @@
  * person-only Bot settings route and the desktop plugin picker. Plugins save
  * as soon as they change, as the Orchestrator's do; the rest saves with Save.
  */
+import { BRAND } from '@canopy/brand/current';
 import {
   useCallback,
   useEffect,
@@ -27,6 +28,7 @@ import {
   BotPluginsSaveFailure,
   BotSettingsDialog,
   BotResumeAfterUsageLimitsSetting,
+  BotTriggersPanel,
   BotWorkAtOnceSetting,
   type BotDeleteStopSharing,
   type BotWorkAtOnceValue,
@@ -50,6 +52,10 @@ import {
   saveDesktopBotResumeAfterUsageLimits,
   saveDesktopBotWorkAtOnce,
 } from '@/lib/bots/desktop-bots-client';
+import {
+  useDesktopBotTriggers,
+  useDesktopBotTriggersEnabled,
+} from '@/lib/bots/desktop-bot-triggers';
 
 export interface DesktopBotSettingsModalProps {
   readonly botId: string;
@@ -242,6 +248,40 @@ function BotResumeAfterUsageLimitsPicker({
 }
 
 /**
+ * CAN-10216: a custom Bot's Triggers tab, read from and saved to its
+ * settings at once. GitHub events come from the pinned projects. Mounted
+ * keyed by the Bot, so nothing carries over to another Bot.
+ */
+function BotTriggersTab({
+  botId,
+  botName,
+  hasPinnedProjects,
+  repositories,
+}: {
+  readonly botId: string;
+  readonly botName: string;
+  readonly hasPinnedProjects: boolean;
+  readonly repositories: readonly string[];
+}): JSX.Element {
+  const state = useDesktopBotTriggers(botId);
+  return (
+    <BotTriggersPanel
+      botId={botId}
+      botName={botName}
+      triggers={state.triggers}
+      loadFailed={state.loadFailed}
+      failure={state.failure}
+      onRetry={state.retry}
+      onChange={state.change}
+      hasPinnedProjects={hasPinnedProjects}
+      repositories={repositories}
+      linearAppUser={BRAND.shortName}
+      testIdPrefix="bot-settings"
+    />
+  );
+}
+
+/**
  * CAN-9594: main stops a shared Bot's share itself before it deletes the
  * Bot, and refuses when it can't; this only says so. The confirm waits while
  * the share record is read, and a failed read says Delete also stops any
@@ -367,8 +407,22 @@ export function DesktopBotSettingsModal({
     [bots, botId],
   );
   // The Bot window and the docked Bot page never load the sidebar list.
-  const projects = useBotPinProjects();
+  const { offered: projects, all: allProjects } = useBotPinProjects();
   const close = useCallback((): void => onClose(), [onClose]);
+  const triggersEnabled = useDesktopBotTriggersEnabled();
+  const bot = dialog.bot;
+  // The Bot's saved pins, whichever context the sidebar shows. Their names
+  // only when every pin has one, so a partial list never reads as complete.
+  const repositories = useMemo(() => {
+    if (bot === null) return [];
+    const names = bot.pins.flatMap((pin) => {
+      const name = allProjects.find(
+        (project) => project.id === pin.projectId,
+      )?.name;
+      return name === undefined ? [] : [name];
+    });
+    return names.length === bot.pins.length ? names : [];
+  }, [bot, allProjects]);
   return (
     <BotSettingsDialog
       dialog={dialog}
@@ -383,6 +437,19 @@ export function DesktopBotSettingsModal({
           </>
         ) : null
       }
+      {...(triggersEnabled && dialog.editable && bot !== null
+        ? {
+            triggers: (
+              <BotTriggersTab
+                key={botId}
+                botId={botId}
+                botName={bot.name}
+                hasPinnedProjects={bot.pins.length > 0}
+                repositories={repositories}
+              />
+            ),
+          }
+        : {})}
       deleteStopSharing={stopSharing}
       generateAvatar={generateDesktopBotAvatar}
       onClose={close}

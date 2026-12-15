@@ -13,15 +13,14 @@ import type {
 import { createGitHubCredentialLeasePort } from '@canopy/core-runtime/node/git/github-credential-lease';
 
 /*
- * CAN-9912 (Executive Ruling 11:17Z Dec 13): the GitHub CLI's own sign-in as
- * the daemon's fallback for pull request reads, for users signed in to GitHub
- * only through `gh`. The vault PAT always comes first; this source is asked
- * only for a `github-api` read the launching desktop's proven peer started,
- * and only while the desktop holds no PAT at all, which is when Electron main
- * itself reads GitHub as `gh` (github-auth.ts resolveGitHubCredential).
- *
- * Nothing runs `gh` while the vault is not unlocked and available: a locked,
- * unprobed or failing vault fails closed, whatever the PAT family holds.
+ * CAN-9912 (Executive Ruling 11:17Z Dec 13; Rulings 13:12 and 13:51 Dec 15,
+ * Mike 13:01:40Z and 13:39:53Z): the GitHub CLI's own sign-in as the daemon's
+ * fallback for its GitHub calls, reads and writes, for users signed in to
+ * GitHub only through `gh`, as Electron main's resolveGitHubCredential
+ * (github-auth.ts) does. One path for every caller: the stored PAT always
+ * comes first, and this source is asked only while the desktop holds no PAT
+ * at all. A locked or unavailable vault does not stop it: main falls
+ * back to `gh` when its secure store cannot be read, and so does the daemon.
  *
  * The token is read with `gh auth token`, never through a shell, under a short
  * timeout, and held only as bytes: a lease gets its own copy (zeroed by the
@@ -177,23 +176,16 @@ export function createGitHubCliTokenRun(options: {
 }
 
 /**
- * The `gh` sign-in as a `GitHubCredentialSource` for `github-api` reads only.
- * It refuses `locked` or `unavailable` unless the vault is unlocked and
- * available, answers `absent` while the desktop holds a PAT
- * (`legacyGeneration` is not `null`: Electron main reads as the PAT then, and
- * so must the daemon), and `unavailable` when that cannot be read. Every
- * admission checks all of them again.
+ * The `gh` sign-in as a `GitHubCredentialSource` for the GitHub API purposes
+ * (`github-api`, `github-api-write`); the Git purposes are denied. It answers
+ * `absent` while the desktop holds a PAT (`legacyGeneration` is not `null`:
+ * Electron main uses the PAT then, and so must the daemon), and `unavailable`
+ * when that cannot be read. Every admission checks it again.
  */
 export function createGitHubCliCredentialSource(options: {
   readonly run: GitHubCliTokenRun;
   /** The desktop PAT's generation; `null` when the desktop holds no PAT. */
   readonly legacyGeneration: () => Promise<string | null>;
-  /**
-   * The vault's key protection state (`available`, `locked`, `unknown`, ...),
-   * read from the opened vault. Only `available` lets `gh` run or a token be
-   * used; a throw is `unavailable`.
-   */
-  readonly vaultProtection: () => Promise<string>;
   /** The daemon's lifetime: once aborted, nothing is read or admitted. */
   readonly signal?: AbortSignal;
   readonly now?: () => number;
@@ -243,17 +235,6 @@ export function createGitHubCliCredentialSource(options: {
       });
     return running;
   };
-  /** Why the vault refuses `gh` now, or `null` when it is unlocked. */
-  const vaultRefusal = async (): Promise<'locked' | 'unavailable' | null> => {
-    let state: string;
-    try {
-      state = await options.vaultProtection();
-    } catch {
-      return 'unavailable';
-    }
-    if (state === 'available') return null;
-    return state === 'locked' ? 'locked' : 'unavailable';
-  };
   /** Whether the desktop holds no PAT now; `null` when that is unknown. */
   const withoutDesktopPat = async (): Promise<boolean | null> => {
     try {
@@ -264,13 +245,10 @@ export function createGitHubCliCredentialSource(options: {
   };
   return {
     async resolve(purpose): Promise<GitHubCredentialResolution> {
-      if (purpose !== 'github-api')
+      if (purpose !== 'github-api' && purpose !== 'github-api-write')
         return { kind: 'blocked', reason: 'denied' };
       if (options.signal?.aborted)
         return { kind: 'blocked', reason: 'unavailable' };
-      // A locked vault fails closed: `gh` never runs, no cached token is used.
-      const vault = await vaultRefusal();
-      if (vault !== null) return { kind: 'blocked', reason: vault };
       const unbound = await withoutDesktopPat();
       if (unbound === null) return { kind: 'blocked', reason: 'unavailable' };
       if (!unbound) return { kind: 'absent', reason: 'absent' };
@@ -293,8 +271,6 @@ export function createGitHubCliCredentialSource(options: {
         admit: async (use) => {
           if (options.signal?.aborted)
             return { kind: 'refused', reason: 'unavailable' };
-          const vault = await vaultRefusal();
-          if (vault !== null) return { kind: 'refused', reason: vault };
           const still = await withoutDesktopPat();
           if (still === null) return { kind: 'refused', reason: 'unavailable' };
           // A PAT saved since: the PAT answers from now on, never `gh`.
@@ -306,23 +282,26 @@ export function createGitHubCliCredentialSource(options: {
   };
 }
 
-/** The only operations whose dispatch the `gh` sign-in may serve. */
-export const GITHUB_CLI_READ_OPERATIONS: ReadonlySet<string> = new Set([
-  'core.pullRequest.get',
-  'core.pullRequest.list',
-  'core.pullRequest.mergeQueue.get',
+/** Why the stored PAT has no credential to give, rather than refusing. */
+const PAT_UNAVAILABLE: ReadonlySet<string> = new Set([
+  'absent',
+  'locked',
+  'unavailable',
+  'key_missing',
+  'unconfirmed',
+  'source_failed',
 ]);
 
 /**
- * The pull request reads' lease port (CAN-9912). An audience without
- * `githubCliFallback` gets the vault PAT's leases only. A marked audience
- * (one of the three reads the launching desktop's proven peer started with no
- * desktop PAT) is served by the `gh` sign-in only, so the broker quota scope
- * it was dispatched under is always the credential's own: the vault is still
- * asked first, and any credential it has (a PAT saved since the dispatch
- * started) refuses `stale` rather than being sent under `gh`'s scope; a
- * locked, damaged or unconfirmed vault refuses as it is. Writes, Git and
- * every other purpose or operation never reach `gh`.
+ * The pull request dispatches' lease port (CAN-9912). An audience without
+ * `githubCliFallback` gets the vault PAT's leases only. A marked audience (a
+ * read or write any caller started with no desktop PAT) is served by the `gh` sign-in only, so the broker quota scope it was
+ * dispatched under is always the credential's own: the vault is still asked
+ * first, and any credential it has (a PAT saved since the dispatch started)
+ * refuses `stale` rather than being sent under `gh`'s scope. A vault with no
+ * PAT, a locked one or one that cannot be read falls back to `gh` (Ruling
+ * 13:12 Dec 15); when `gh` has no token either, the vault's own refusal is
+ * the answer. The Git purposes never reach `gh`.
  */
 export function createGitHubCliFallbackLeasePort(options: {
   readonly primary: GitHubCredentialLeasePort;
@@ -333,8 +312,8 @@ export function createGitHubCliFallbackLeasePort(options: {
       if (request.audience.githubCliFallback !== true)
         return options.primary.mint(request);
       if (
-        request.purpose !== 'github-api' ||
-        !GITHUB_CLI_READ_OPERATIONS.has(request.audience.operation)
+        request.purpose !== 'github-api' &&
+        request.purpose !== 'github-api-write'
       )
         return { kind: 'refused', reason: 'purpose' };
       const first = await options.primary.mint(request);
@@ -342,8 +321,10 @@ export function createGitHubCliFallbackLeasePort(options: {
         first.lease.revoke();
         return { kind: 'refused', reason: 'stale' };
       }
-      if (first.reason !== 'absent') return first;
-      return options.fallback.mint(request);
+      if (!PAT_UNAVAILABLE.has(first.reason)) return first;
+      const second = await options.fallback.mint(request);
+      if (second.kind === 'minted' || first.reason === 'absent') return second;
+      return first;
     },
   };
 }
@@ -357,8 +338,6 @@ export function createDaemonGitHubCliLeases(options: {
   /** The daemon's environment snapshot; `gh` gets only allowlisted keys. */
   readonly environment: Readonly<Record<string, string | undefined>>;
   readonly legacyGeneration: () => Promise<string | null>;
-  /** See {@link createGitHubCliCredentialSource}'s `vaultProtection`. */
-  readonly vaultProtection: () => Promise<string>;
   readonly signal?: AbortSignal;
 }): GitHubCredentialLeasePort {
   let located: { readonly path: string | null } | undefined;
@@ -378,7 +357,6 @@ export function createDaemonGitHubCliLeases(options: {
       platform: process.platform,
     }),
     legacyGeneration: options.legacyGeneration,
-    vaultProtection: options.vaultProtection,
     ...(options.signal && { signal: options.signal }),
   });
   return createGitHubCredentialLeasePort({

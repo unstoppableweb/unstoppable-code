@@ -68,6 +68,8 @@ export function OrgSharingRequirementNotice({
       maxWidth="md"
       onClose={onDismiss}
       dataTestId={NOTICE_ID}
+      // Opens on its own after sign-in, maybe while someone is typing.
+      initialFocus="dialog"
       footer={
         <Button
           variant="primary"

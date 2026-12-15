@@ -2384,7 +2384,7 @@ export function usePublicShareLanding(
           workflow: true,
         });
         if (!result.ok)
-          return fail(result.error || 'Failed to remove the automation.');
+          return fail(result.error || 'Failed to remove the workflow.');
       } else if (installed.entity === 'agent') {
         if (snapshot?.entity !== 'agent') return false;
         if (snapshot.sourceRemoteId) {

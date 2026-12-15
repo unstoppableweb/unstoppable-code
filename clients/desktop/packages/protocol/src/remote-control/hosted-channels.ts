@@ -1369,6 +1369,9 @@ function firstPartyCallAllowed(
       );
     case 'webhook-workflow':
       return workflowWebhookCallAllowed(channel, args);
+    // A Linear account link's connection (CAN-10227) never opens a session.
+    case 'linear':
+      return false;
     default: {
       // A new client fails to compile here until it has a reviewed profile,
       // and makes no calls if one ever arrives unchecked.

@@ -5,9 +5,9 @@
 // unaffected.
 
 import { realpath } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import {
-  getPipelineDefinitionReplaySidecarFilePath,
+  getDataDir,
   getPipelineUpsertIntentsDir,
   getWorkflowAssistantAttachmentsDir,
   getWorkflowAssistantChatsDir,
@@ -446,6 +446,15 @@ async function canonicalRoot(path: string): Promise<string> {
 }
 
 /**
+ * The sealed receipts sidecar earlier builds of Electron main wrote beside
+ * `pipeline-definition-replays.json` (CAN-8244). The daemon keeps the
+ * receipts with no sidecar (CAN-9910) and main writes none, but an older
+ * build's file may remain, so it stays unreadable to these previews.
+ */
+const LEGACY_REPLAY_SIDECAR_FILENAME =
+  'pipeline-definition-replay-sidecar-v1.cwfenc';
+
+/**
  * Refuses a host path inside workflow assistant storage: the sealed chats
  * and attachments, the registry and the vault keys. A scope's provider home
  * is readable only while the scope's pinned owner is selected. Previews,
@@ -462,7 +471,7 @@ export async function assertWorkflowDataPathReadable(
       getWorkflowAssistantAttachmentsDir(),
       getWorkflowChatRegistryFilePath(),
       getWorkflowVaultKeysFilePath(),
-      getPipelineDefinitionReplaySidecarFilePath(),
+      join(getDataDir(), LEGACY_REPLAY_SIDECAR_FILENAME),
       getPipelineUpsertIntentsDir(),
     ].map(canonicalRoot),
   );

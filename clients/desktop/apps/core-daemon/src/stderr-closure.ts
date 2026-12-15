@@ -1,11 +1,11 @@
 import type { EventEmitter } from 'node:events';
 
-/** The Linux daemon may outlive the Electron reader of its captured stderr. */
+/** The daemon may outlive the Electron reader of its captured stderr (Linux, and macOS since CAN-10181). */
 export function absorbClosedStderr(
   stream: Pick<EventEmitter, 'on'>,
   os: string,
 ): void {
-  if (os !== 'linux') return;
+  if (os !== 'linux' && os !== 'darwin') return;
 
   let closedPipe = false;
   stream.on('error', (error: unknown) => {

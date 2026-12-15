@@ -18,8 +18,8 @@ import type {
 import {
   CoreChatContentReadResultSchema,
   CoreChatTranscriptBoundedBlocksPageResultSchema,
-  parseCoreChatChildPage,
-} from '@canopy/protocol/canopy-core';
+} from '@canopy/protocol/canopy-core/core/chat/content';
+import { parseCoreChatChildPage } from '@canopy/protocol/canopy-core/core/chat/child-page';
 import { CHANNEL_UNAVAILABLE_CODE } from '@canopy/protocol/remote-control';
 import { RemoteControlTranscriptReadReplySchema } from '@canopy/protocol/remote-control/delegation-reads';
 import type { RemoteIpcChannel } from '@canopy/protocol/remote-control/channels';

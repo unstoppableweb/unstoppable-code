@@ -17,7 +17,10 @@ export const RETIRED_LAUNCH_TEMPLATES = [
 
 export type RetiredLaunchTemplate = (typeof RETIRED_LAUNCH_TEMPLATES)[number];
 
-/** Generic-template keys retired with subscription tiers. */
+/**
+ * Generic-template keys retired with subscription tiers, and the
+ * whole-workspace share invitation retired with that feature (CAN-10121).
+ */
 export const RETIRED_GENERIC_TEMPLATE_KEYS: ReadonlySet<string> = new Set([
   'downgrade-scheduled',
   'abandoned',
@@ -25,6 +28,7 @@ export const RETIRED_GENERIC_TEMPLATE_KEYS: ReadonlySet<string> = new Set([
   'subscription-plan-changed',
   'subscription-refund-canceled',
   'seat-refund-released',
+  'shared-container-invite',
 ]);
 
 /** Whether a launch template name is one of the retired subscription templates. */

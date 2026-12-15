@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { TaskMonitoringReceipt } from '@canopy/agent-actions/families/projects/receipts';
 import { BRAND } from '@canopy/brand/current';
@@ -8,28 +8,22 @@ import {
   type CanopyClientStreamHandle,
 } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { localLabsChoicesPath } from '@canopy/core-platform/local-sandbox/labs-choice';
 import {
   CanopyOperationError,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
-import { withBotRegistryFileLock } from '@canopy/core-runtime/node/bots/registry-store';
 import {
   boundBotMonitorTitle,
   BotMonitorError,
-  createBotMonitorStore,
 } from '@canopy/core-runtime/node/bots/monitor-store';
 import {
   BOT_MONITOR_LIMIT_MESSAGE,
-  botMonitorBatchMessage,
-  createBotMonitorService,
   type BotMonitorChatTerminalInput,
-  type BotMonitorDestination,
-  type BotMonitorService,
 } from '@canopy/core-runtime/node/bots/monitors';
 import type {
   BotProposalBrief,
   BotProposalBriefPort,
-  BotProposalNoticeDelivery,
 } from '@canopy/core-runtime/node/bots/proposal-notices';
 import {
   BotProposalError,
@@ -38,27 +32,18 @@ import {
   type BotProposalFailure,
   type BotProposalStore,
 } from '@canopy/core-runtime/node/bots/proposal-store';
+import type { BotProposalProposeResult } from '@canopy/core-runtime/node/bots/proposals';
 import type {
-  BotProposalProposeResult,
-  BotProposalRuntime,
-  BotProposalService,
-} from '@canopy/core-runtime/node/bots/proposals';
-import {
-  createBotTaskResultDelivery,
-  type AppendOutcome,
-  type BotTaskResultDelivery,
-  type ChatStorage,
-  type TaskChatRef,
-  type TaskResultChatMessage,
+  AppendOutcome,
+  ChatStorage,
+  TaskChatRef,
 } from '@canopy/core-runtime/node/bots/task-result-delivery';
 import type { BotActivityStop } from '@canopy/core-runtime/node/bots/archive';
-import type { BotWakeCheckIo } from '@canopy/core-runtime/node/bots/wake-check';
 import type {
   PersistedChatMessage,
   TaskCreator,
 } from '@canopy/desktop-shared/types';
 import { chatDisplayLabel } from '@canopy/protocol';
-import { isBotLive } from '@canopy/protocol/bot-liveness';
 import {
   BOT_GRANTS,
   type BotArchiveParams,
@@ -67,9 +52,6 @@ import {
   type BotArchiveResult,
   type BotCreateParams,
   type BotDeleteParams,
-  BotCreateParamsSchema,
-  BotSetPinsParamsSchema,
-  BotUpdateParamsSchema,
   CORE_BOTS_PROPOSALS_SCHEMA_REVISION,
   BOT_APPROVAL_LIMITS,
   botApprovalCallBytes,
@@ -150,10 +132,7 @@ import {
 } from '../bots/bot-home';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { readBotPrimary } from '../bots/primary-chat';
-import {
-  notifyBotMonitorsWritten,
-  onBotMonitorsWritten,
-} from '../bots/registry-change-events';
+import { onBotMonitorsWritten } from '../bots/registry-change-events';
 import {
   botArchiveLifecycle,
   BotRegistryError,
@@ -181,7 +160,6 @@ import {
 } from '../canopy-runtime/electron-daemon-owner';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { writeFileAtomically } from './atomic-file';
-import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 import { botProposalsLogic } from './bot-proposals-lazy';
 import { isErrnoException } from './type-guards';
@@ -190,9 +168,7 @@ import type { BotApprovalStore } from '@canopy/core-runtime/node/bots/approval-s
 import {
   getBotApprovalsFilePath,
   getBotModeExceptionsFilePath,
-  getBotMonitorsFilePath,
   getBotProposalsFilePath,
-  getBotTaskResultsFilePath,
   getDataDir,
 } from './paths';
 import {
@@ -225,6 +201,13 @@ import { getLabsExperimentsService } from '../services/labs-experiments-runtime'
  *   computer's own window with `unavailable` (CAN-9913); other B1 readers,
  *   such as Remote Control, still read in process then.
  *   Writes never fall back after they are sent.
+ * - Bot monitors, task results, proposals and their notices are
+ *   core-daemon's alone (CAN-9910 S-A, S-B): main has no writer for them, so
+ *   an outage, an older build or a latched daemon refuses every caller:
+ *   reads answer `unavailable`, monitor start and proposal create refuse
+ *   with `storage_failed` (retry never), and a proposal answer returns
+ *   `try_again`. Main keeps only the Always allow switch and routine undo
+ *   (CAN-9953).
  */
 
 /**
@@ -257,8 +240,9 @@ function isDaemonBotsHost(): boolean {
 
 /**
  * A live daemon offered no owner claim (a desktop that only attached). It is
- * no outage, so shared health never latches on it (CAN-9913): B2 stays on
- * main's fallback and the window answers in process, as when latched before,
+ * no outage, so shared health never latches on it (CAN-9913): only Bot-mode
+ * approvals stay on main's fallback (CAN-10157 D0 R1 residual); the rest of
+ * B2 refuses, and the window answers in process as when latched before,
  * without re-running owner settlement on each call. Cleared when the service
  * is reached again or offers the claim; a re-probe sets it again while still
  * unsupported.
@@ -274,12 +258,6 @@ function selectDaemonBotsRoute(): boolean {
 }
 
 let routeLifetime = new AbortController();
-/**
- * Latched once `core-daemon` has served a B2 operation in this process so
- * transient daemon disconnects never open a second local writer on the B2
- * JSON files (`bot-monitors.json`, `bot-proposals.json`, `bot-task-results.json`).
- */
-let daemonB2Owned = false;
 /**
  * Active per-call Bot-effect admission assertions keyed by opaque UUID token,
  * verified synchronously by `core-daemon` via `owner.bots.proposal.checkAdmission`
@@ -304,14 +282,6 @@ export function getBotInstructionsChatChanges(): BotInstructionsChatChanges {
         (bot) => bot.botId === botId,
       ),
   }));
-}
-
-function canUseFallbackB2(): boolean {
-  const platform = hostPlatform();
-  if (platform === null || DAEMON_BOTS_PLATFORMS[platform] !== true) {
-    return true;
-  }
-  return !daemonB2Owned && daemonBotsUnserved();
 }
 
 function daemonB2UnavailableError(message: string): CanopyOperationError {
@@ -382,10 +352,6 @@ async function markBotSessionsChangedInMain(botId: BotId): Promise<void> {
 const BOTS_EFFECTIVE_GATE_RELATIVE_PATH = [
   'labs-experiments',
   'bots-effective.json',
-] as const;
-const LABS_CHOICES_RELATIVE_PATH = [
-  'labs-experiments',
-  'choices.json',
 ] as const;
 
 let queuedBotsGate: {
@@ -496,7 +462,8 @@ async function syncBotsGateDisabledIfFileExists(): Promise<void> {
   // core-daemon when main has Bots disabled.
   await botsGateSyncQueue.catch(() => false);
   const effectivePath = join(dataDir, ...BOTS_EFFECTIVE_GATE_RELATIVE_PATH);
-  const choicesPath = join(dataDir, ...LABS_CHOICES_RELATIVE_PATH);
+  // Read only: core-runtime's Labs store writes choices.json (CAN-9905).
+  const choicesPath = localLabsChoicesPath(dataDir);
   const [hasEffective, hasChoices] = await Promise.all([
     fileExists(effectivePath),
     fileExists(choicesPath),
@@ -725,27 +692,6 @@ async function readMainChatArchived(
   );
 }
 
-async function readLivePrimaryInMain(
-  botId: BotId,
-): Promise<BotMonitorDestination | null> {
-  const { ensureBotRegistryLoaded } =
-    await import('../project-discovery/bots/registry');
-  await ensureBotRegistryLoaded();
-  const record = getBotRegistryStore()
-    .snapshot()
-    .find((candidate) => candidate.botId === botId);
-  if (record === undefined || botArchiveLifecycle(record) !== 'active')
-    return null;
-  const primary = readBotPrimary(botId);
-  return primary === null
-    ? null
-    : {
-        projectId: primary.projectId,
-        worktreeId: primary.scopeId,
-        chatId: primary.chatId,
-      };
-}
-
 function messageTextOf(message: PersistedChatMessage): string {
   return message.blocks
     .map((block) => (block.type === 'text' ? block.text : ''))
@@ -873,37 +819,21 @@ const PERSON_WAKE_CHECK_CALLER: CanopyCallerDescriptor = {
   grants: [BOT_GRANTS.read, BOT_GRANTS.write],
 };
 
-// ---------------------------------------------------------------------------
-// In-process fallback context (an unreachable or latched daemon, mocked unit
-// tests); every OS routes to core-daemon (`DAEMON_BOTS_PLATFORMS`)
-// ---------------------------------------------------------------------------
-
-interface FallbackB2Context {
-  readonly monitorService: BotMonitorService;
-  readonly proposalService: BotProposalService;
-  readonly proposalNotices: BotProposalNoticeDelivery;
-  readonly taskResultDelivery: BotTaskResultDelivery;
-}
-
-let fallbackB2: FallbackB2Context | null = null;
 let fallbackProposalStore: BotProposalStore | null = null;
-let fallbackDisposeInFlight: Promise<void> | null = null;
-let fallbackDeliveriesResumed = false;
-let fallbackResumeInFlight = false;
 let botDeliveriesStartupUnlocked = false;
 let stopBotHealthListener: (() => void) | null = null;
 
+let fallbackDisposeInFlight: Promise<void> | null = null;
+
+/**
+ * Route reset and the daemonB2Owned latch drop main's CAN-10157 approvals
+ * cache (a reset or takeover never reuses its file path) and drain its queued
+ * notice flushes within 1.5 s, so the daemon re-sends none of them (CAN-9913).
+ */
 function disposeFallbackB2(): Promise<void> {
-  const active = fallbackB2;
-  fallbackB2 = null;
-  fallbackDeliveriesResumed = false;
-  fallbackResumeInFlight = false;
-  // CAN-10157 approvals are cached apart from the B2 context. Drop the cache
-  // (a reset or takeover never reuses its file path) and drain its queued
-  // notice flushes in the same bound, so the daemon re-sends none of them.
   const approvals = fallbackApprovals;
   fallbackApprovals = null;
-  if (active === null && approvals === null) {
+  if (approvals === null) {
     return fallbackDisposeInFlight ?? Promise.resolve();
   }
   const previous = fallbackDisposeInFlight ?? Promise.resolve();
@@ -912,9 +842,7 @@ function disposeFallbackB2(): Promise<void> {
     try {
       await Promise.race([
         Promise.allSettled([
-          active?.monitorService.flushAll(),
-          active?.proposalNotices.flush(),
-          approvals?.then((fallback) => fallback.notices.flush()),
+          approvals.then((fallback) => fallback.notices.flush()),
         ]),
         new Promise<void>((resolve) => {
           flushTimer = setTimeout(resolve, 1500);
@@ -924,9 +852,6 @@ function disposeFallbackB2(): Promise<void> {
     } finally {
       if (flushTimer !== undefined) clearTimeout(flushTimer);
     }
-    if (active === null) return;
-    active.monitorService.dispose();
-    await active.taskResultDelivery.handoffDispose().catch(() => undefined);
   });
   const tracked = drain.finally(() => {
     if (fallbackDisposeInFlight === tracked) {
@@ -935,6 +860,11 @@ function disposeFallbackB2(): Promise<void> {
   });
   fallbackDisposeInFlight = tracked;
   return tracked;
+}
+
+async function latchDaemonB2Owned(): Promise<void> {
+  daemonB2Owned = true;
+  await disposeFallbackB2();
 }
 
 /**
@@ -1024,301 +954,13 @@ const BOT_PROPOSAL_BRIEFS: BotProposalBriefPort = {
   },
 };
 
-const ACCEPT_BRIEF_FLUSH_WAIT_MS = 10_000;
-
-function resumeFallbackBotDeliveriesOnce(): void {
-  if (
-    !botDeliveriesStartupUnlocked ||
-    fallbackDeliveriesResumed ||
-    fallbackResumeInFlight ||
-    selectDaemonBotsRoute()
-  ) {
-    return;
-  }
-  let ctx: FallbackB2Context;
-  try {
-    ctx = getFallbackB2Context();
-  } catch (error) {
-    // CAN-10058: the context loads the proposals file first. If that fails,
-    // the rest of startup unlock still runs and the next trigger tries again.
-    logBotsWarn('Owed Bot deliveries could not be resumed.', error);
-    return;
-  }
-  fallbackResumeInFlight = true;
-  void flushFallbackBotApprovalNotices();
-  void Promise.all([
-    ctx.proposalNotices.flush().catch((error: unknown) => {
-      logBotsWarn('Owed proposal notices could not be flushed.', error);
-    }),
-    ctx.taskResultDelivery.resume().catch((error: unknown) => {
-      logBotsWarn('Owed task results could not be resumed.', error);
-      throw error;
-    }),
-  ])
-    .then(() => {
-      if (fallbackB2 === ctx && !daemonB2Owned) {
-        fallbackDeliveriesResumed = true;
-      }
-    })
-    .catch(() => undefined)
-    .finally(() => {
-      fallbackResumeInFlight = false;
-    });
-}
-
-function getFallbackB2Context(): FallbackB2Context {
-  if (fallbackB2 !== null) return fallbackB2;
-  // Load the proposals file before building anything, so a failed load
-  // leaves nothing half-built (CAN-10058).
-  const {
-    createBotProposalNoticeDelivery,
-    createBotProposalService,
-    newBotProposalId,
-  } = botProposalsLogic();
-  const monitorStore = createBotMonitorStore({
-    filePath: getBotMonitorsFilePath(),
-    now: (): Date => new Date(),
-    isEnabled: isBotsExperimentEnabled,
-    log: logBotsWarn,
-    onWritten: notifyBotMonitorsWritten,
-  });
-  const monitorService = createBotMonitorService({
-    store: monitorStore,
-    isEnabled: isBotsExperimentEnabled,
-    readLivePrimary: readLivePrimaryInMain,
-    sameProject: (monitorProjectId, scopeProjectId) =>
-      monitorProjectId === scopeProjectId ||
-      resolveCoworkWorkspaceId(monitorProjectId) === scopeProjectId,
-    deliver: async (batch) => {
-      const { deliverGeneratedWatcherMessageToChat } =
-        await import('../services/watcher-chat-delivery');
-      await deliverGeneratedWatcherMessageToChat(
-        botMonitorBatchMessage(
-          batch,
-          {
-            displayName: BRAND.displayName,
-            toolNamespace: BRAND.tools.namespace,
-          },
-          `bot-monitor-${randomUUID()}`,
-        ),
-      );
-    },
-    schedule: (run, ms) => {
-      const timer = setTimeout(run, ms);
-      timer.unref?.();
-      return {
-        cancel: (): void => {
-          clearTimeout(timer);
-        },
-      };
-    },
-    log: logBotsWarn,
-  });
-
-  const proposalStore = getFallbackBotProposalStore();
-  const wakeChecks: BotWakeCheckIo = {
-    read: async (automationId, botId) => {
-      const { getAutomationsService } = await import('../automations/service');
-      return getAutomationsService().readBotWakeCheckRoutine(
-        automationId,
-        botId,
-      );
-    },
-    write: async (change, admit) => {
-      const { getAutomationsService } = await import('../automations/service');
-      return getAutomationsService().writeBotWakeCheck(change, admit);
-    },
-  };
-  const proposalService = createBotProposalService({
-    store: proposalStore,
-    isEnabled: isBotsExperimentEnabled,
-    newProposalId: newBotProposalId,
-    readVisibleBots: () => getBotVisibility().readVisibleBots(),
-    proposerProjectIds: async (proposer) =>
-      new Set(
-        (await readProposerAuthorizedProjects(proposer)).map(
-          (project) => project.projectId,
-        ),
-      ),
-    readChatArchived: readMainChatArchived,
-    runtime: (): BotProposalRuntime => ({
-      query: async (method, params, options) => {
-        const { getDesktopCanopyRuntime } =
-          await import('../canopy-runtime/desktop-runtime-access');
-        return getDesktopCanopyRuntime().query(method, params, options);
-      },
-      instruction: async (method, params, options) => {
-        const { getDesktopCanopyRuntime } =
-          await import('../canopy-runtime/desktop-runtime-access');
-        const key = options.metadata?.idempotencyKey ?? randomUUID();
-        if (method === 'core.bots.create') {
-          return getDesktopCanopyRuntime().instruction(
-            'core.bots.create',
-            {
-              ...BotCreateParamsSchema.parse(params),
-              _meta: { idempotencyKey: key },
-            },
-            options,
-          );
-        }
-        if (method === 'core.bots.update') {
-          return getDesktopCanopyRuntime().instruction(
-            'core.bots.update',
-            {
-              ...BotUpdateParamsSchema.parse(params),
-              _meta: { idempotencyKey: key },
-            },
-            options,
-          );
-        }
-        return getDesktopCanopyRuntime().instruction(
-          'core.bots.pins.set',
-          {
-            ...BotSetPinsParamsSchema.parse(params),
-            _meta: { idempotencyKey: key },
-          },
-          options,
-        );
-      },
-    }),
-    instructions: {
-      read: (botId) => readBotInstructions(botId),
-      save: (botId, request) => saveBotInstructions(botId, request),
-    },
-    onInstructionsChanged: (botId) => markBotSessionsChangedInMain(botId),
-    wakeChecks,
-    isUnattendedTurn: async (proposer) => {
-      const { isRunningAutomationTurn } =
-        await import('../automations/schedule-mutation-policy');
-      return isRunningAutomationTurn(proposer);
-    },
-    botRunsElevatedRoutine: async (botId) => {
-      const { getAutomationsService } = await import('../automations/service');
-      return getAutomationsService().botRunsElevatedRoutine(botId);
-    },
-    whileNoElevatedRoutine: async (botId, save) => {
-      const { getAutomationsService } = await import('../automations/service');
-      return getAutomationsService().whileNoElevatedRoutine(botId, save);
-    },
-  });
-
-  const proposalNotices = createBotProposalNoticeDelivery({
-    store: proposalStore,
-    deliver: async (message) => {
-      const { deliverGeneratedWatcherMessageToChat } =
-        await import('../services/watcher-chat-delivery');
-      return deliverGeneratedWatcherMessageToChat(message, {
-        canDeliver: isBotsExperimentEnabled,
-      });
-    },
-    briefs: BOT_PROPOSAL_BRIEFS,
-    brand: {
-      displayName: BRAND.displayName,
-      toolNamespace: BRAND.tools.namespace,
-    },
-    log: logBotsWarn,
-  });
-
-  const taskResultDelivery = createBotTaskResultDelivery({
-    readTurn: async (source, userMessageId) => {
-      const chatState = await loadChatStateService();
-      return chatState.turnOpeningAndReplies({
-        projectId: source.projectId,
-        worktreeId: source.worktreeId,
-        chatId: source.chatId,
-        userMessageId,
-      });
-    },
-    readReplyText: async (source, reply: TaskResultChatMessage) => {
-      const inline = reply.blocks
-        .map((block) =>
-          block.type === 'text' && typeof block.text === 'string'
-            ? block.text
-            : '',
-        )
-        .filter((value) => value.length > 0)
-        .join('\n\n')
-        .trim();
-      const restored = await readFullTaskResultReplyText(source, reply.id);
-      return restored.length > 0 ? restored : inline;
-    },
-    botAvailable: async (botProjectId) => {
-      try {
-        const { assertBotTurnHomeAvailable } = await import('../bots/bot-home');
-        await assertBotTurnHomeAvailable(botProjectId);
-        return true;
-      } catch (error) {
-        const { BotHomeUnavailableError } = await import('../bots/bot-home');
-        if (error instanceof BotHomeUnavailableError) return false;
-        throw error;
-      }
-    },
-    appendPayload: appendTaskResultMessageInMain,
-    loadLedger: async () => {
-      try {
-        return await readFile(getBotTaskResultsFilePath(), 'utf8');
-      } catch (error) {
-        if (
-          typeof error === 'object' &&
-          error !== null &&
-          'code' in error &&
-          error.code === 'ENOENT'
-        )
-          return null;
-        throw error;
-      }
-    },
-    saveLedger: async (contents) => {
-      await writeFileAtomically(getBotTaskResultsFilePath(), contents, {
-        mode: 0o600,
-        durable: true,
-      });
-    },
-    withLedgerLock: (work) =>
-      withBotRegistryFileLock(getBotTaskResultsFilePath(), work),
-    now: () => Date.now(),
-    setTimer: (callback, ms) => {
-      const timer = setTimeout(callback, ms);
-      timer.unref?.();
-      return {
-        cancel: (): void => {
-          clearTimeout(timer);
-        },
-      };
-    },
-    log: logBotsWarn,
-  });
-
-  fallbackB2 = {
-    monitorService,
-    proposalService,
-    proposalNotices,
-    taskResultDelivery,
-  };
-  return fallbackB2;
-}
-
-/** Exposes fallback monitor service for tests (e.g. `worktree-create-capture`). */
-export function getFallbackBotMonitorService(): BotMonitorService {
-  return getFallbackB2Context().monitorService;
-}
-
-/** Exposes fallback proposal notice delivery for tests (CAN-9952). */
-export function getFallbackBotProposalNoticeDelivery(): BotProposalNoticeDelivery {
-  return getFallbackB2Context().proposalNotices;
-}
-
-/** Exposes fallback proposal service for tests (CAN-9953). */
-export function getFallbackBotProposalService(): BotProposalService {
-  return getFallbackB2Context().proposalService;
-}
-
 /**
  * CAN-9953: this process's handle on the proposal store's files, for the
  * Always allow switch and the undo of routine changes: routines live in
  * Electron main. The daemon's store and this one take the same file lock.
- * Kept apart from the fallback services, so using it starts and hands over
- * none of them while a daemon owns Bots.
+ * CAN-9910 S-B: main writes only the switch and the routine undo through it
+ * (bot-always-allow.json, bot-change-undo.json); bot-proposals.json is the
+ * daemon's alone.
  */
 export function getFallbackBotProposalStore(): BotProposalStore {
   return (fallbackProposalStore ??= createBotProposalStore({
@@ -2210,18 +1852,12 @@ const botOwnerHandler = async (
   }
 };
 
-async function latchDaemonB2Owned(): Promise<void> {
-  daemonB2Owned = true;
-  await disposeFallbackB2();
-}
-
 async function openOwnerSettlementAndLatchB2(): Promise<void> {
   try {
     const client = await getOwnerClient();
     if (client.manifest.has('operations', 'core.bots.monitors.notify')) {
-      // Flush and dispose any pre-latch fallback before opening owner
-      // settlement so core-daemon's onOwnerSubscribed resume sees every
-      // handed-off task result with no dual-writer overlap.
+      // Latch before owner settlement so a later outage never opens main's
+      // bot-approvals.json writer (CAN-10157 D0 R1 residual).
       await latchDaemonB2Owned();
     }
   } catch {
@@ -2233,22 +1869,25 @@ async function openOwnerSettlementAndLatchB2(): Promise<void> {
 /**
  * Opens owner settlement. An outage before the send is noted: an owner claim
  * the live daemon doesn't offer sets the Bots flag, never shared health; an
- * unreachable owner latches it. Owed deliveries then resume on fallback while
- * the daemon doesn't own B2.
+ * unreachable owner latches it. Owed approval notices then flush on main's
+ * fallback (CAN-10157 D0 R1 residual) while the daemon doesn't own B2.
  */
 function settleOwnerOrResumeFallback(): void {
   void openOwnerSettlementAndLatchB2().catch((error: unknown) => {
     if (isPreSendDaemonUnavailable(error)) notePreSendFallback(error);
-    if (canUseFallbackB2()) resumeFallbackBotDeliveriesOnce();
+    if (canUseFallbackB2()) void flushFallbackBotApprovalNotices();
   });
 }
 
 function startBotOwnerDeliveryConnection(): void {
   if (!isBotsExperimentEnabled() || !botDeliveriesStartupUnlocked) return;
   if (selectDaemonBotsRoute()) {
+    // CAN-9910 S-B: owed notices and task results are core-daemon's alone;
+    // the owner settlement lets it resume them.
     settleOwnerOrResumeFallback();
   } else if (canUseFallbackB2()) {
-    resumeFallbackBotDeliveriesOnce();
+    // Named residual (CAN-10157 D0 R1): owed approval notices only.
+    void flushFallbackBotApprovalNotices();
   }
 }
 
@@ -2291,7 +1930,7 @@ export function registerDaemonBotOwnerHandler(): void {
         // an older daemon without B2 operations does not disable fallback.
         settleOwnerOrResumeFallback();
       } else if (canUseFallbackB2()) {
-        resumeFallbackBotDeliveriesOnce();
+        void flushFallbackBotApprovalNotices();
       }
     },
   );
@@ -2303,8 +1942,8 @@ export function registerDaemonBotOwnerHandler(): void {
 /**
  * Tears down the daemon Bots route during app shutdown: aborts route lifetime,
  * closes the shared `core.bots.events` stream and reconnect timer, detaches the
- * Labs snapshot and health listeners, disposes fallback timers, and unregisters
- * the `core:bots` owner handler.
+ * Labs snapshot and health listeners, and unregisters the `core:bots` owner
+ * handler.
  */
 export function disposeDaemonBotsRoute(): Promise<void> {
   routeLifetime.abort();
@@ -2677,11 +2316,12 @@ export function saveBotSettingsInDaemon(
         signal: client.signal,
       }),
     inProcess,
-    // Recording the Autopilot card (CAN-10161) or Resume after usage limits
-    // (CAN-10174) changes nothing a Bot session reads, so it never marks the
-    // Bot's sessions for rebuilding.
+    // Recording the Autopilot card (CAN-10161), Resume after usage limits
+    // (CAN-10174) or a trigger change (CAN-10216) changes nothing a Bot
+    // session reads, so it never marks the Bot's sessions for rebuilding.
     params.kind === 'botModeIntroSeen' ||
-      params.kind === 'resumeAfterUsageLimits'
+      params.kind === 'resumeAfterUsageLimits' ||
+      params.kind === 'triggers'
       ? null
       : { kind: 'settings_changed', botId: params.botId },
   );
@@ -3065,28 +2705,6 @@ function extractProposalFailure(error: unknown): BotProposalError | null {
   });
 }
 
-async function listBotMonitorsFallback(): Promise<BotMonitorsListResult> {
-  if (!isBotsExperimentEnabled()) {
-    throw new BotRegistryError('experiment_off');
-  }
-  const service = getFallbackB2Context().monitorService;
-  const bots = (await getBotVisibility().readVisibleBots()).filter(isBotLive);
-  const monitors: BotMonitorsListResult['monitors'] = [];
-  for (const bot of bots) {
-    for (const record of await service.list(bot.botId)) {
-      monitors.push({
-        botId: record.botId,
-        projectId: record.projectId,
-        taskId: record.taskId,
-        title: record.title,
-        startedBy: record.startedBy,
-        startedAt: record.startedAt,
-      });
-    }
-  }
-  return { monitors };
-}
-
 /**
  * Whether this daemon serves `operation` by this build's rules. Another
  * build's daemon has the same operation names, but an older one applies Bot
@@ -3104,17 +2722,19 @@ function servesOperation(
   );
 }
 
-async function runDaemonB2Read<Client extends DaemonBotsClientShape, Result>(
+/**
+ * CAN-9910 S-A/S-B: Bot monitors, task results and proposals are core-daemon
+ * only. An unreachable, older-build or latched daemon refuses every caller
+ * through `onUnavailable`; nothing runs in process.
+ */
+async function runDaemonBotsRead<Client extends DaemonBotsClientShape, Result>(
   acquireClient: () => Promise<Client>,
   operation: string,
   invoke: (client: Client) => Promise<Result>,
-  inProcess: () => Promise<Result>,
   onUnavailable: () => Result | Promise<Result>,
   onError: (error: unknown) => Result | Promise<Result>,
 ): Promise<Result> {
-  if (!selectDaemonBotsRoute()) {
-    return canUseFallbackB2() ? inProcess() : onUnavailable();
-  }
+  if (!selectDaemonBotsRoute()) return onUnavailable();
   ensureLabsGateSyncSubscribed();
   let client: Client;
   try {
@@ -3122,39 +2742,31 @@ async function runDaemonB2Read<Client extends DaemonBotsClientShape, Result>(
   } catch (error) {
     if (isPreSendDaemonUnavailable(error)) {
       notePreSendFallback(error);
-      return !daemonB2Owned ? inProcess() : onUnavailable();
+      return onUnavailable();
     }
     return onError(error);
   }
-  if (!servesOperation(client, operation)) {
-    return !daemonB2Owned ? inProcess() : onUnavailable();
-  }
-  const botsEnabled = isBotsExperimentEnabled();
-  const gateSynced = await syncBotsGateForDaemon(botsEnabled);
+  if (!servesOperation(client, operation)) return onUnavailable();
   await latchDaemonB2Owned();
-  if (!gateSynced) {
+  if (!(await syncBotsGateForDaemon(isBotsExperimentEnabled()))) {
     return onUnavailable();
   }
   try {
     return await invoke(client);
   } catch (error) {
-    if (lostConnection(client)) {
-      if (canUseFallbackB2()) return inProcess();
-      return onError(error);
-    }
+    if (lostConnection(client)) return onError(error);
     if (isPreSendDaemonUnavailable(error)) {
       notePreSendFallback(error);
-      return canUseFallbackB2() ? inProcess() : onUnavailable();
+      return onUnavailable();
     }
     return onError(error);
   }
 }
 
-async function runDaemonB2Write<Client extends DaemonBotsClientShape, Result>(
+async function runDaemonBotsWrite<Client extends DaemonBotsClientShape, Result>(
   acquireClient: () => Promise<Client>,
   operation: string,
   invoke: (client: Client) => Promise<Result>,
-  inProcess: () => Promise<Result>,
   onUnavailable: () => Result | Promise<Result>,
   onPreSendError: (error: unknown) => Result | Promise<Result>,
   onPostSendError: (
@@ -3163,9 +2775,7 @@ async function runDaemonB2Write<Client extends DaemonBotsClientShape, Result>(
   ) => Result | Promise<Result>,
   onSuccessEvent?: BotEventsItem,
 ): Promise<Result> {
-  if (!selectDaemonBotsRoute()) {
-    return canUseFallbackB2() ? inProcess() : onUnavailable();
-  }
+  if (!selectDaemonBotsRoute()) return onUnavailable();
   ensureLabsGateSyncSubscribed();
   let client: Client;
   try {
@@ -3173,17 +2783,13 @@ async function runDaemonB2Write<Client extends DaemonBotsClientShape, Result>(
   } catch (error) {
     if (isPreSendDaemonUnavailable(error)) {
       notePreSendFallback(error);
-      return !daemonB2Owned ? inProcess() : onUnavailable();
+      return onUnavailable();
     }
     return onPreSendError(error);
   }
-  if (!servesOperation(client, operation)) {
-    return !daemonB2Owned ? inProcess() : onUnavailable();
-  }
-  const botsEnabled = isBotsExperimentEnabled();
-  const gateSynced = await syncBotsGateForDaemon(botsEnabled);
+  if (!servesOperation(client, operation)) return onUnavailable();
   await latchDaemonB2Owned();
-  if (!gateSynced) {
+  if (!(await syncBotsGateForDaemon(isBotsExperimentEnabled()))) {
     return onUnavailable();
   }
   let result: Result;
@@ -3209,17 +2815,14 @@ const throwPostSendWriteError = (
   throw toPostSendWriteError(error, clientAborted, false);
 };
 
-export async function listBotMonitorsInDaemon(
-  inProcess: () => Promise<BotMonitorsListResult> = listBotMonitorsFallback,
-): Promise<BotMonitorsListResult> {
+export async function listBotMonitorsInDaemon(): Promise<BotMonitorsListResult> {
   if (!isBotsExperimentEnabled()) {
     throw new BotRegistryError('experiment_off');
   }
-  const { monitors } = await runDaemonB2Read(
+  const { monitors } = await runDaemonBotsRead(
     getPeerClient,
     'core.bots.monitors.list',
     (client) => client.query('core.bots.monitors.list', {}),
-    inProcess,
     () => {
       throw daemonB2UnavailableError(
         'Bot monitors are temporarily unavailable.',
@@ -3255,38 +2858,19 @@ export async function listBotMonitorsForBotInDaemon(
   }
 }
 
-async function stopBotMonitorFallback(
-  params: BotMonitorStopParams,
-): Promise<BotMonitorStopResult> {
-  if (!isBotsExperimentEnabled()) {
-    throw new BotRegistryError('experiment_off');
-  }
-  const ctx = getFallbackB2Context();
-  const bot = await getBotVisibility().readVisibleBot(params.botId);
-  if (!isBotLive(bot)) throw new BotRegistryError('unknown_bot');
-  return ctx.monitorService.stop({
-    botId: bot.botId,
-    projectId: params.projectId,
-    taskId: params.taskId,
-  });
-}
-
 export async function stopBotMonitorInDaemon(
   params: BotMonitorStopParams,
-  inProcess: () => Promise<BotMonitorStopResult> = () =>
-    stopBotMonitorFallback(params),
 ): Promise<BotMonitorStopResult> {
   if (!isBotsExperimentEnabled()) {
     throw new BotRegistryError('experiment_off');
   }
-  return runDaemonB2Write(
+  return runDaemonBotsWrite(
     getPeerClient,
     'core.bots.monitors.stop',
     (client) =>
       client.instruction('core.bots.monitors.stop', params, {
         signal: client.signal,
       }),
-    inProcess,
     () => {
       throw daemonB2UnavailableError(
         'Bot monitors are temporarily unavailable.',
@@ -3302,9 +2886,7 @@ export async function stopBotMonitorActionInDaemon(
   params: BotMonitorStopParams,
 ): Promise<BotMonitorStopResult> {
   try {
-    return await stopBotMonitorInDaemon(params, () =>
-      getFallbackB2Context().monitorService.stop(params),
-    );
+    return await stopBotMonitorInDaemon(params);
   } catch (error) {
     const monitorError = extractMonitorFailure(error);
     if (monitorError instanceof BotMonitorError) throw monitorError;
@@ -3326,14 +2908,13 @@ export async function startBotMonitorInDaemon(
   const throwMonitorError = (error: unknown): never => {
     throw extractMonitorFailure(error) ?? new BotMonitorError('storage_failed');
   };
-  return runDaemonB2Write(
+  return runDaemonBotsWrite(
     getReadyOwnerClient,
     'core.bots.monitors.start',
     (client) =>
       client.instruction('core.bots.monitors.start', boundedParams, {
         signal: client.signal,
       }),
-    () => getFallbackB2Context().monitorService.start(boundedParams),
     () => {
       throw new BotMonitorError('storage_failed');
     },
@@ -3625,39 +3206,10 @@ export async function startCreationMonitorInDaemon(
   }
 }
 
-async function notifyBotMonitorsFallback(
-  params: BotMonitorNotifyParams,
-): Promise<void> {
-  const ctx = getFallbackB2Context();
-  switch (params.kind) {
-    case 'chat_terminal':
-      ctx.taskResultDelivery.noteTerminal(params.event);
-      if (isBotsExperimentEnabled()) {
-        await ctx.monitorService.noteChatTerminal(params.event);
-      }
-      return;
-    case 'scope_ended':
-      await ctx.monitorService.noteScopeEnded(
-        params.scopeProjectId,
-        params.worktreeId,
-      );
-      return;
-    case 'project_ended':
-      await ctx.monitorService.noteProjectEnded(params.scopeProjectId);
-      return;
-    case 'bot_ended':
-      await ctx.monitorService.endForBot(params.botId);
-      return;
-    case 'flush_notices':
-      await ctx.proposalNotices.flush();
-      return;
-  }
-}
-
 export async function notifyBotMonitorsInDaemon(
   params: BotMonitorNotifyParams,
 ): Promise<void> {
-  await runDaemonB2Write(
+  await runDaemonBotsWrite(
     getReadyOwnerClient,
     'core.bots.monitors.notify',
     async (client) => {
@@ -3665,7 +3217,6 @@ export async function notifyBotMonitorsInDaemon(
         signal: client.signal,
       });
     },
-    () => notifyBotMonitorsFallback(params),
     () => {
       throw daemonB2UnavailableError(
         'Bot monitors are temporarily unavailable.',
@@ -3757,19 +3308,7 @@ export async function createBotProposalInDaemon(
   if (!isBotsExperimentEnabled()) {
     throw new BotProposalError('experiment_off');
   }
-  const inProcess = (): Promise<BotProposalProposeResult> =>
-    getFallbackB2Context().proposalService.propose({
-      proposer: params.proposer,
-      change: params.change,
-      ...(params.requestKey !== undefined
-        ? { requestKey: params.requestKey }
-        : {}),
-      ...(options?.assertCurrent !== undefined
-        ? { assertCurrent: options.assertCurrent }
-        : {}),
-      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
-    });
-  return runDaemonB2Write(
+  return runDaemonBotsWrite(
     getReadyOwnerClient,
     'core.bots.proposals.create',
     async (client) => {
@@ -3802,7 +3341,6 @@ export async function createBotProposalInDaemon(
         }
       }
     },
-    inProcess,
     () => {
       throw new BotProposalError('storage_failed');
     },
@@ -3829,53 +3367,12 @@ export async function createBotProposalInDaemon(
   );
 }
 
-async function getBotProposalViewFallback(
-  chatId: string,
-  proposalId: string,
-  existingCtx?: FallbackB2Context,
-): Promise<BotProposalView | null> {
-  if (!isBotsExperimentEnabled()) return null;
-  const ctx = existingCtx ?? getFallbackB2Context();
-  let record: Awaited<ReturnType<BotProposalService['get']>>;
-  try {
-    record = await ctx.proposalService.get(proposalId);
-  } catch {
-    return null;
-  }
-  if (record?.proposer.chatId !== chatId) return null;
-  return botProposalsLogic().buildBotProposalView(record, {
-    readVisibleBots: () => getBotVisibility().readVisibleBots(),
-    projectNames: async (proposer) =>
-      new Map(
-        (await readProposerAuthorizedProjects(proposer)).map((project) => [
-          project.projectId,
-          project.displayName,
-        ]),
-      ),
-    wakeCheckRoutine: async (automationId) => {
-      const { getAutomationsService } = await import('../automations/service');
-      const activity =
-        await getAutomationsService().findActivityForBackgroundAuthorization(
-          automationId,
-        );
-      return activity === undefined
-        ? null
-        : {
-            name: activity.name,
-            ifCommand: activity.ifCommand?.trim() ? activity.ifCommand : null,
-          };
-    },
-    undoState: (id) => ctx.proposalService.undoState(id),
-    offersAlwaysAllow: (id) => ctx.proposalService.offersAlwaysAllow(id),
-  });
-}
-
 export async function getBotProposalViewInDaemon(
   chatId: string,
   proposalId: string,
 ): Promise<BotProposalView | null> {
   if (!isBotsExperimentEnabled()) return null;
-  return runDaemonB2Read(
+  return runDaemonBotsRead(
     getReadyOwnerClient,
     'core.bots.proposals.get',
     async (client) => {
@@ -3886,59 +3383,9 @@ export async function getBotProposalViewInDaemon(
       });
       return result.kind === 'view' ? result.view : null;
     },
-    () => getBotProposalViewFallback(chatId, proposalId),
     () => null,
     () => null,
   );
-}
-
-async function answerBotProposalFallback(
-  params: Exclude<BotProposalAnswerParams, { answer: 'set_always_allow' }>,
-): Promise<BotProposalAnswerResult> {
-  const { chatId, proposalId } = params;
-  const ctx = getFallbackB2Context();
-  if (!isBotsExperimentEnabled()) {
-    return { view: null, error: 'unavailable' };
-  }
-  const existing = await ctx.proposalService
-    .get(proposalId)
-    .catch(() => undefined);
-  if (existing?.proposer.chatId !== chatId) {
-    return { view: null, error: 'unavailable' };
-  }
-  // CAN-9913: every accept needs the Bot registry, which refuses this
-  // computer's callers during a daemon outage; refuse before anything saves.
-  const answerError =
-    params.answer === 'accept' &&
-    (await openDaemonBotsClient(getPeerClient, 'core.bots.get')) === false
-      ? 'try_again'
-      : await botProposalsLogic().runBotProposalAnswer(
-          ctx.proposalService,
-          params,
-        );
-  const flushed = ctx.proposalNotices.flush();
-  if (
-    params.answer === 'accept' &&
-    answerError === null &&
-    existing.change.kind === 'create' &&
-    existing.change.draft.brief !== undefined
-  ) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        flushed,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, ACCEPT_BRIEF_FLUSH_WAIT_MS);
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  return {
-    view: await getBotProposalViewFallback(chatId, proposalId, ctx),
-    error: answerError,
-  };
 }
 
 export async function answerBotProposalInDaemon(
@@ -3947,14 +3394,13 @@ export async function answerBotProposalInDaemon(
   if (!isBotsExperimentEnabled()) {
     return { view: null, error: 'unavailable' };
   }
-  return runDaemonB2Write(
+  return runDaemonBotsWrite(
     getReadyOwnerClient,
     'core.bots.proposals.answer',
     (client) =>
       client.instruction('core.bots.proposals.answer', params, {
         signal: client.signal,
       }),
-    () => answerBotProposalFallback(params),
     () => ({ view: null, error: 'try_again' }),
     () => ({ view: null, error: 'try_again' }),
     (error, clientAborted) => {
@@ -3978,6 +3424,65 @@ export async function answerBotProposalInDaemon(
 }
 
 // ---------------------------------------------------------------------------
+/**
+ * NAMED RESIDUAL (transitional, CAN-10157 D0 R1, pending owner agreement):
+ * the only B2 main fallback CAN-9910 S-B keeps. Bot-mode approvals
+ * (`bot-approvals.json`) still run in process while core-daemon can't serve
+ * them, until the approvals owner agrees they fail closed like proposals.
+ * Everything else in this file is core-daemon only. `daemonB2Owned` latches
+ * once core-daemon has served any Bots operation, connected Bots events or
+ * opened owner settlement with B2 in its manifest, so a transient disconnect
+ * never opens a second local writer.
+ */
+let daemonB2Owned = false;
+
+function canUseFallbackB2(): boolean {
+  const platform = hostPlatform();
+  if (platform === null || DAEMON_BOTS_PLATFORMS[platform] !== true) {
+    return true;
+  }
+  return !daemonB2Owned && daemonBotsUnserved();
+}
+
+function runDaemonB2Read<Client extends DaemonBotsClientShape, Result>(
+  acquireClient: () => Promise<Client>,
+  operation: string,
+  invoke: (client: Client) => Promise<Result>,
+  inProcess: () => Promise<Result>,
+  onUnavailable: () => Result | Promise<Result>,
+  onError: (error: unknown) => Result | Promise<Result>,
+): Promise<Result> {
+  return runDaemonBotsRead(
+    acquireClient,
+    operation,
+    invoke,
+    () => (daemonB2Owned ? onUnavailable() : inProcess()),
+    onError,
+  );
+}
+
+function runDaemonB2Write<Client extends DaemonBotsClientShape, Result>(
+  acquireClient: () => Promise<Client>,
+  operation: string,
+  invoke: (client: Client) => Promise<Result>,
+  inProcess: () => Promise<Result>,
+  onUnavailable: () => Result | Promise<Result>,
+  onPreSendError: (error: unknown) => Result | Promise<Result>,
+  onPostSendError: (
+    error: unknown,
+    clientAborted: boolean,
+  ) => Result | Promise<Result>,
+): Promise<Result> {
+  return runDaemonBotsWrite(
+    acquireClient,
+    operation,
+    invoke,
+    () => (daemonB2Owned ? onUnavailable() : inProcess()),
+    onPreSendError,
+    onPostSendError,
+  );
+}
+
 // CAN-10157 (Bot modes S6b): Bot-mode approvals. The daemon serves them; while
 // it can't (the B2 rules above), main runs the same store on the same file
 // under the same file lock, so the lock is the one writer (D0 R1). Every
@@ -4097,6 +3602,71 @@ function runBotApprovalWrite<Result>(
   );
 }
 
+/** A Bot chat whose approval rows a write may have changed (CAN-10159 U2). */
+export interface BotApprovalsChangedChat {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+}
+
+const botApprovalChangeListeners = new Set<
+  (chat: BotApprovalsChangedChat) => void
+>();
+const pendingBotApprovalChanges = new Map<string, BotApprovalsChangedChat>();
+
+/**
+ * CAN-10159 U2: called after every approval write main makes (resolve, claim
+ * and answer), whatever its result: a failed or lost reply may still have
+ * written. Notices for one chat queued in one microtask turn go once. The notice
+ * names the chat only; listeners read the rows again.
+ */
+export function onBotApprovalsChanged(
+  listener: (chat: BotApprovalsChangedChat) => void,
+): () => void {
+  botApprovalChangeListeners.add(listener);
+  return (): void => {
+    botApprovalChangeListeners.delete(listener);
+  };
+}
+
+function emitBotApprovalsChanged(chat: BotApprovalsChangedChat): void {
+  // Nobody listens outside the desktop app's registered handlers.
+  if (botApprovalChangeListeners.size === 0) return;
+  const key = JSON.stringify([chat.projectId, chat.worktreeId, chat.chatId]);
+  if (pendingBotApprovalChanges.has(key)) return;
+  pendingBotApprovalChanges.set(key, {
+    projectId: chat.projectId,
+    worktreeId: chat.worktreeId,
+    chatId: chat.chatId,
+  });
+  if (pendingBotApprovalChanges.size > 1) return;
+  queueMicrotask(() => {
+    const chats = Array.from(pendingBotApprovalChanges.values());
+    pendingBotApprovalChanges.clear();
+    for (const changed of chats) {
+      for (const listener of Array.from(botApprovalChangeListeners)) {
+        try {
+          listener(changed);
+        } catch {
+          // One failing listener must not keep the others from re-reading.
+        }
+      }
+    }
+  });
+}
+
+/** Runs one approval write and then tells listeners its chat may have changed. */
+async function notifyingBotApprovalWrite<Result>(
+  chat: BotApprovalsChangedChat,
+  write: Promise<Result>,
+): Promise<Result> {
+  try {
+    return await write;
+  } finally {
+    emitBotApprovalsChanged(chat);
+  }
+}
+
 /** The gate's one write for a held call (D0 §4). */
 export function resolveBotApprovalInDaemon(
   request: BotApprovalResolveParams['request'],
@@ -4110,13 +3680,16 @@ export function resolveBotApprovalInDaemon(
     request,
     toolUseId: toolUseId === '' ? null : toolUseId,
   };
-  return runBotApprovalWrite(
-    'core.bots.approvals.resolve',
-    (client) =>
-      client.instruction('core.bots.approvals.resolve', params, {
-        signal: client.signal,
-      }),
-    (fallback) => fallback.store.resolve(params.request, params.toolUseId),
+  return notifyingBotApprovalWrite(
+    request.chat,
+    runBotApprovalWrite(
+      'core.bots.approvals.resolve',
+      (client) =>
+        client.instruction('core.bots.approvals.resolve', params, {
+          signal: client.signal,
+        }),
+      (fallback) => fallback.store.resolve(params.request, params.toolUseId),
+    ),
   );
 }
 
@@ -4124,31 +3697,41 @@ export function resolveBotApprovalInDaemon(
 export function claimBotApprovalInDaemon(
   params: BotApprovalClaimParams,
 ): Promise<BotApprovalClaimResult | BotApprovalRouteFailure> {
-  return runBotApprovalWrite(
-    'core.bots.approvals.claim',
-    (client) =>
-      client.instruction('core.bots.approvals.claim', params, {
-        signal: client.signal,
-      }),
-    (fallback) => fallback.store.claim(params),
+  return notifyingBotApprovalWrite(
+    params.chat,
+    runBotApprovalWrite(
+      'core.bots.approvals.claim',
+      (client) =>
+        client.instruction('core.bots.approvals.claim', params, {
+          signal: client.signal,
+        }),
+      (fallback) => fallback.store.claim(params),
+    ),
   );
 }
 
-/** The person's Approve or Decline (R6); its notice is sent after (R8). */
+/**
+ * The person's Approve or Decline (R6); its notice is sent after (R8).
+ * `chat` is the row's chat, which hears that its rows changed (CAN-10159 U2).
+ */
 export function answerBotApprovalInDaemon(
   params: BotApprovalAnswerParams,
+  chat: BotApprovalsChangedChat,
 ): Promise<BotApprovalAnswerResult | BotApprovalRouteFailure> {
-  return runBotApprovalWrite(
-    'core.bots.approvals.answer',
-    (client) =>
-      client.instruction('core.bots.approvals.answer', params, {
-        signal: client.signal,
-      }),
-    async (fallback) => {
-      const result = await fallback.store.answer(params);
-      if (result.kind === 'ok') void fallback.notices.flush();
-      return result;
-    },
+  return notifyingBotApprovalWrite(
+    chat,
+    runBotApprovalWrite(
+      'core.bots.approvals.answer',
+      (client) =>
+        client.instruction('core.bots.approvals.answer', params, {
+          signal: client.signal,
+        }),
+      async (fallback) => {
+        const result = await fallback.store.answer(params);
+        if (result.kind === 'ok') void fallback.notices.flush();
+        return result;
+      },
+    ),
   );
 }
 
@@ -4407,8 +3990,6 @@ export function resetDaemonBotsRouteForTesting(): void {
   resetMainBotStoreContextForTesting();
   fallbackProposalStore = null;
   fallbackDisposeInFlight = null;
-  fallbackDeliveriesResumed = false;
-  fallbackResumeInFlight = false;
   botDeliveriesStartupUnlocked = false;
   daemonB2Owned = false;
   ownerClaimUnsupported = false;

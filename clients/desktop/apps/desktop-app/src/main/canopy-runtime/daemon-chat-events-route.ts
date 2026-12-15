@@ -31,6 +31,7 @@ import {
 } from '../lib/web-contents-send';
 import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { readDaemonChatQueueSnapshot } from './daemon-chat-live-turns-route';
+import { staleCoworkChatQueue } from '../services/cowork-chat-queue-stale';
 import { refuseUnservedChatReader } from './daemon-routable-caller';
 import { daemonLegacyChatEvent } from './daemon-chat-view';
 import {
@@ -116,6 +117,8 @@ export interface ChatQueueRefreshOptions {
     scope: QueueScope,
   ) => Promise<readonly ChatQueueUpdatedEvent[] | null>;
   readonly send: (event: ChatQueueUpdatedEvent) => void;
+  /** A batch changed this scope's queue, before it is read (CAN-9939). */
+  readonly changed?: (scope: QueueScope) => void;
   readonly delayMs?: number;
 }
 
@@ -156,6 +159,9 @@ const electronQueueRefresh: ChatQueueRefreshOptions = {
   read: (scope) => readDaemonChatQueueSnapshot(scope),
   send: (event) => {
     deliverLocalChatQueueUpdate(BrowserWindow.getAllWindows(), event);
+  },
+  changed: (scope) => {
+    staleCoworkChatQueue(scope.projectId);
   },
 };
 
@@ -228,6 +234,7 @@ export function createChatQueueRefresh(
     );
     if (chatIds.length === 0) return;
     const scope = { projectId: event.projectId, worktreeId: event.worktreeId };
+    options.changed?.(scope);
     const key = JSON.stringify([scope.projectId, scope.worktreeId]);
     const entry = scopes.get(key) ?? { scope, chats: new Set<string>() };
     for (const chatId of chatIds) entry.chats.add(chatId);

@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 33,
+  "protocolVersion": 34,
   "channels": {
     "account-proxy:changed": "2e8db8fcd60cb113370e6cb7f0f1c87a",
     "account-proxy:status": "a8b33fb1d3df772b5182cbcb77e4b2fc",
@@ -15,16 +15,16 @@
     "antigravity-runtime:progress": "83271de81c9adf9797e3558d9b8a3252",
     "antigravity-runtime:status": "abbc1c9a67e49e573813e3ba4b5ca6f2",
     "app-advisor:settings-changed": "a6acea2f56761e521c52e486926c4ddf",
-    "app-advisor:settings-patch": "8cdb3e4dad2b6167f689eee6bf754508",
-    "app-advisor:settings-view": "3adbe79badf7dc0fc70bee8e37a68ceb",
-    "app-advisor:tool-request": "2c786739e24325eb10fafc1871116ba2",
+    "app-advisor:settings-patch": "7271db55f1f50774aff0aadb032ae7e4",
+    "app-advisor:settings-view": "9abc4bb946286695c65cb22e2b6cc816",
+    "app-advisor:tool-request": "db6dbcac4e243e2ab373232c1bbc8a4f",
     "app-advisor:tool-request-cancelled": "eb6d99c177f13dd318ab7d48daf81ee3",
-    "app-advisor:tool-response": "f6ec9f2188c5dda5c42bb00d84bebc84",
+    "app-advisor:tool-response": "1a26185f96c1ecb34d71d74b6f1a736a",
     "app-advisor:watcher-delete": "0bd4c99f5b87e1d0543266030099b9d9",
     "app-advisor:watchers-changed": "f4de95736f68b3d9c700c84a46a500a9",
     "app-advisor:watchers-completed-list": "c3bd64889e0ba2e278bb589cad32f9cd",
     "app-advisor:watchers-list": "506f956c6ed68c13cb823fa1fa937f5f",
-    "app-advisor:window-command": "feee8f36f218d7eb320e9bae2fa85279",
+    "app-advisor:window-command": "3c3bbf94dde323461d6e4458287e31dc",
     "app-advisor:window-renderer-ready": "4f3727966cdac8641dc78766fe792406",
     "auth-terminal:exit": "a8196bc040e9874844d1bad4d78be2e1",
     "auth-terminal:output": "a6f9d05589e59ac51c45692494bef440",
@@ -41,9 +41,9 @@
     "chat-search:updated": "3279b2989130ee7aeea331eebc0201da",
     "chat:cancel": "c58fe62e00cb82b567c81d8028dcd164",
     "chat:command": "1219db8a63b79a48348a03d64897ba54",
-    "chat:event": "cba29668ed5e60bde6c4723b1ac1510c",
-    "chat:get-state": "9fe42f4b018546704947f3b11d02d589",
-    "chat:get-transcript-page": "ac4fd617cd8ff698eb0abd7241e942d6",
+    "chat:event": "0ed9f44783fbcf0296b56bdff68d3e4b",
+    "chat:get-state": "b8058d73ce03911bd2a4c33bd1d763d2",
+    "chat:get-transcript-page": "9848b2999ad5a97141423b90a283e9a6",
     "chat:queue-cancel": "3dc9775b61a06dccfe4782a505486c54",
     "chat:queue-edit": "c22c0e2847bb9448733246e541f23071",
     "chat:queue-force": "9dcb651e368e01763ebb937a18e2c612",
@@ -55,10 +55,10 @@
     "chat:read-delegation-content": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-delegation-page": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-visual": "23e58d7a12b51ce12639d64678c68028",
-    "chat:send-message": "cf371a2f11032f6030b14b49bce29d51",
+    "chat:send-message": "feaa096f23bd397675c77a967ef05c0d",
     "chat:set-interest": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:set-state-scopes": "ed3f4e9c7ceaefb2d01241be6f7c614a",
-    "chat:state-changed": "242d96099e196a66cad6405d49e44b69",
+    "chat:state-changed": "defea92e27e0c75273cc54f777c906ba",
     "claude-mods:get": "b9dfb904b13996cec92989e4333b66ac",
     "claude-mods:surface-command": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "claude-mods:surface-push": "801db58eccad7202170dea67a4822b4c",
@@ -88,7 +88,7 @@
     "cursor-connection:disconnect": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "cursor-connection:progress": "fea4faaef296c25c063ef98f61b09bc6",
     "cursor-connection:status": "29ab33360bcf7cd35dce445ec11a9dd5",
-    "desktop:session-snapshot": "1feb0686f4499d6d27e745f233f11662",
+    "desktop:session-snapshot": "7a3a2fba7452211bcd4dab684629f39d",
     "desktop:session-snapshot-invalidate": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "desktop:session-snapshot-stale": "3279b2989130ee7aeea331eebc0201da",
     "editor:list-invocables": "278f49d0a9a1e4f4f105824923cbe6e3",
@@ -112,11 +112,11 @@
     "github:request-refresh": "b15d988f3300d684a06f4a348b296673",
     "home:list-branch-targets": "136038dd9105deb1c45db4c6573e04c0",
     "hook:change-pause": "9a72b20b350baab595a5a68a6b39cc23",
-    "hook:complete": "e987dbd4118eb97b307e5c97ccb58d46",
-    "hook:load-worktree-runs": "6962294ead1aae9ab63c079496e0c680",
+    "hook:complete": "82719573b2a79cbe993e83fee25be13d",
+    "hook:load-worktree-runs": "fd94cbd55ce30054d42ddd65c8947191",
     "hook:run": "753d4baa02e90ff45ad96bc2bd4a65fa",
-    "hook:source-info": "810c0f73bf76e9923390e38ec1d64a10",
-    "hook:started": "847660aa50869d9d2eedefb8b0897f8e",
+    "hook:source-info": "daa800f8ed258a39024fb8c6fdfc6b7b",
+    "hook:started": "8c940c90fa38ced461f2c5ff3496ff07",
     "hook:stop": "d3a9f5f5db731e123d6cffaa3b43d3b4",
     "installed-items:changed": "8f0f26d74a558bce12ba4dda8594fa91",
     "installed-items:list-status": "1cbfc0b022ec28bb9b562a9d68c8b3a8",
@@ -132,7 +132,7 @@
     "managed-delegation:stop-all": "44df5e80b489eafbc5fe38ed43e9b630",
     "managed-delegation:tree": "a464b43777c56182e7a3ac1d0b028573",
     "mcp-servers:load-index": "c23ec8d0dc1e23225f6a8ae60f7248df",
-    "model-registry:get": "85178598710e31736c89c4adbaffb1fb",
+    "model-registry:get": "f6c4e4d8d3478946844e54aac69a2088",
     "observability:event": "f290ab553268ea476b8a1e0e8aa775dc",
     "observability:load-snapshot": "f66c831e6dfdb5921ddc58a84f7c84b6",
     "observability:refresh-usage": "8cd0f769a2469e434525d20c16cce597",
@@ -148,13 +148,13 @@
     "personal-organization-upgrade:convert": "01a9d7372d0a75773188f99621735106",
     "personal-organization-upgrade:list": "6101ed85b980baafd88363a17b99a4d0",
     "personal-organization-upgrade:status": "e30de21f6e2fab099e44c120c67c8313",
-    "pipelines:cancel-execution": "50191bd42250a12e8d8ab41ebd26e046",
+    "pipelines:cancel-execution": "01e5575821cb0f4d58b0ea5ed9657016",
     "pipelines:curated-import": "4ca9360919d43197aa48f14e58eca3de",
     "pipelines:discover-project": "81a7f3ecb5ea5882e431fdf151eb5914",
-    "pipelines:execute": "2469186fa592703436cc7a672d9baf31",
-    "pipelines:execution-event": "ebb9bb7d82464e6a9f99f32e6543ab0b",
+    "pipelines:execute": "6e0a2e6e5a0688206f1ac286f143a1c6",
+    "pipelines:execution-event": "15920fdb61e7283a1c21ef0433004abd",
     "pipelines:get": "88fb7ccb21c248dd305a5185b911f35e",
-    "pipelines:get-execution": "593505339f1213e61850bbf2b6f561b6",
+    "pipelines:get-execution": "b561d2965f436d7c4c2e280b55731f73",
     "pipelines:get-for-worktree": "3e21e4c9d2533be8aa87cd91a9f02ba0",
     "pipelines:get-worktree-execution": "6ca33bedd588e6760f70033b10722e94",
     "pipelines:list": "f1ccd1249276b8ae503170cebe2aca17",
@@ -164,23 +164,23 @@
     "pipelines:queue-event": "4ab9f786ec59e4a8ef8301f7f2f74ee6",
     "pipelines:read-report-file": "7c2940292a5f293d78281c491dea9425",
     "pipelines:read-step-log": "f765d57d4fc0d67b1c7ca99ba08e4a34",
-    "pipelines:rerun-execution": "34559b48792fa3470f554d31a995c20c",
-    "pipelines:resume": "cfb395788e0cbcfa4ccd4596c2a15b6f",
-    "pipelines:retry-execution": "34559b48792fa3470f554d31a995c20c",
+    "pipelines:rerun-execution": "fdd05f081fec5f3f875beb3647f855de",
+    "pipelines:resume": "8874d84cbc6ea677b239eee1915d844a",
+    "pipelines:retry-execution": "fdd05f081fec5f3f875beb3647f855de",
     "pipelines:step-output-event": "b189b6d662881260d02fa9712d7719aa",
     "plugin-catalog:list": "7c4b93036038f30ff93220271a6c9c9f",
     "plugins:install-built-in-plugin": "58d1f5b0b4fbfca87b642fa18fde8b17",
     "plugins:install-plugin": "418d65808d0d9508b6cb635f8e33ae1b",
     "plugins:loadCacheOnly": "2df1da7221fb06b78c37be3ae74af26e",
     "preferences:changed": "3279b2989130ee7aeea331eebc0201da",
-    "preferences:load": "e25cd9cd43cc9830876d5e564ebb5dfa",
+    "preferences:load": "4af587032ff5449ca6b9fcc8fa3af90e",
     "preferences:load-onboarding-tips": "090205308dde0d3d44e0dfef7200dcc8",
     "preferences:load-suggestions": "b79fb61e074398e58b9c7f92631abead",
     "preferences:update-onboarding-tips": "a7c8004eeaa46ec3edf4e418a46f4895",
     "preferences:update-suggestions": "a72446e5dce78c4b57af50fd7d3115ab",
     "project:delete": "7d41c3d171258b68a385f911507b600a",
-    "projects:load": "4aa2c2841550377b68dd29ddd8b06c96",
-    "projects:save": "eab4f0ce8e8da3fc521f436561dfd9fe",
+    "projects:load": "65dda55578865a433abc7e86afd41993",
+    "projects:save": "c13304fb1f9f29b4385cdc276cd0a15d",
     "provider-usage:limits-get": "33a348975c21ac8d5aa6712303530adb",
     "provider-usage:load": "cf1de7fb939dc53201aa34b0793f267f",
     "provider-usage:refresh": "cf1de7fb939dc53201aa34b0793f267f",
@@ -223,7 +223,7 @@
     "work-entries:update": "efb54952985e28537c14d8717221b086",
     "workspace-items:delete-attachment": "f8299aa8625cadb22944f0548cf52d99",
     "workspace-items:import-attachments": "5ff4a616f492ae7d9b2dc205ea0747e4",
-    "workspace:add-from-remote": "ba578443dacc8aad8b89978ef631f178",
+    "workspace:add-from-remote": "c8988e1a28255eb9bae31721296d78b7",
     "workspace:archive-worktree": "7dc314172862ef5481a0382404e3e86c",
     "workspace:create-worktree": "7a9ce8bf7ea1f18b93b7ed7e0d709e04",
     "workspace:delete": "de0b53515eed4ec4f73a3c91b8742f9a",
@@ -243,12 +243,12 @@
     "worktree:activity-entities": "ad2908c90e429ba345cda8bde0b8ad36",
     "worktree:archive": "6dc592d431af014b03cf6d428d2277a4",
     "worktree:branch-changed": "a8b20017c87f6a94efa2c1e230c88353",
-    "worktree:create": "078e417800cd5eb1b0ff2412f426b828",
+    "worktree:create": "34f3941080e516ba594ed8711e940840",
     "worktree:discard": "fda92517d78a294893fa2317048a03c7",
     "worktree:discard-describe": "ecab621b58287935fd7f3d4d801bf1a5",
     "worktree:get-path": "a81177d1ca0e66c46fd12f1dc1821963",
     "worktree:git-failed": "622a20c95e79d7d754e314cda2696058",
-    "worktree:git-ready": "48bb9e0db1777681dcfdcff13a0170b7",
+    "worktree:git-ready": "321c3a3e79d9c75a12b1b6bf29606de7",
     "worktree:list-repo-entries": "4beacccc2cc6a863986ab5aed7325432",
     "worktree:recovery-finish": "1864dd7c27b117343ae985400d33da09",
     "worktree:recovery-list": "e8f384e71d6a1976acf570707b2a6db0",
@@ -315,8 +315,8 @@
       },
       "approval:auto-resolved": {
         "capability": "approvals",
-        "shape": "1dcffe0696a05d6b9a8985f861e8c34e",
-        "fingerprint": "699a7b7998e3619cc080bf6f43607329"
+        "shape": "ce31f8389bf70a006b42291be0b09774",
+        "fingerprint": "646c931c4cd50f667e4fa1f3dae43e98"
       },
       "approval:cancelled": {
         "capability": "approvals",
@@ -364,8 +364,8 @@
       },
       "chat:active-sessions": {
         "capability": "chats",
-        "shape": "e05a75a0a3be932a9ba529ea16576e19",
-        "fingerprint": "6da2dae2a6b971100fa366290e27e556"
+        "shape": "da8022cb433243da7bd5810e7543ecf7",
+        "fingerprint": "34f60affd753903461e906b0f54b8911"
       },
       "chat:cancel": {
         "capability": "send",
@@ -386,23 +386,23 @@
       },
       "chat:event": {
         "capability": "chats",
-        "shape": "cba29668ed5e60bde6c4723b1ac1510c",
-        "fingerprint": "22f9a04e9bb6283d2542dc0ea9781293"
+        "shape": "0ed9f44783fbcf0296b56bdff68d3e4b",
+        "fingerprint": "7084c28a9da68350dfaeaafb9feaaa97"
       },
       "chat:get-state": {
         "capability": "chats",
-        "shape": "9fe42f4b018546704947f3b11d02d589",
-        "fingerprint": "504d5c554afb0ab32f4c69438bdfa2d7"
+        "shape": "b8058d73ce03911bd2a4c33bd1d763d2",
+        "fingerprint": "1f0493f8ebc7a16289703f913f437f74"
       },
       "chat:get-transcript-page": {
         "capability": "chats",
-        "shape": "ac4fd617cd8ff698eb0abd7241e942d6",
-        "fingerprint": "49e7fdc78e75676da865e5f99bfbae9f"
+        "shape": "9848b2999ad5a97141423b90a283e9a6",
+        "fingerprint": "3e64f90de618cf99ae015d64da9a9bc3"
       },
       "chat:load-tabs": {
         "capability": "chats",
-        "shape": "65509bfcb4fe66df8a49491d01ecc10c",
-        "fingerprint": "bdfb567a70678cc668f2d2451c24d656"
+        "shape": "3918e053e484d2b87a574843ac18515a",
+        "fingerprint": "793ebc2f4107f29ab621e85a03b4c673"
       },
       "chat:model-change": {
         "capability": "settings",
@@ -477,13 +477,13 @@
       },
       "chat:state-changed": {
         "capability": "chats",
-        "shape": "242d96099e196a66cad6405d49e44b69",
-        "fingerprint": "22624bbd1fdfddd5b46c4cee8131d9ff"
+        "shape": "defea92e27e0c75273cc54f777c906ba",
+        "fingerprint": "5e3a6359c7faf90a7a03c50472ce36fe"
       },
       "desktop:session-snapshot": {
         "capability": "sidebar",
-        "shape": "1feb0686f4499d6d27e745f233f11662",
-        "fingerprint": "e5ed2efc0d99c5eee5b3c8a23f3bc1ea"
+        "shape": "7a3a2fba7452211bcd4dab684629f39d",
+        "fingerprint": "146c664024da6844e8bbe730635cd8d3"
       },
       "desktop:session-snapshot-stale": {
         "capability": "sidebar",
@@ -522,8 +522,8 @@
       },
       "model-registry:get": {
         "capability": "composer",
-        "shape": "85178598710e31736c89c4adbaffb1fb",
-        "fingerprint": "ce24afe18a6adefb468c13ffa516ee53"
+        "shape": "f6c4e4d8d3478946844e54aac69a2088",
+        "fingerprint": "cc4c964970e2950afeef8e85b2e5c5fe"
       },
       "plugin-catalog:list": {
         "capability": "pluginCatalog",
@@ -671,8 +671,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "a2e4e5ab6b84e8ea5e9849fbeb22cdb7",
-        "fingerprint": "e9b7141aa2a3e606e6b74e997aa5cbc6"
+        "shape": "bca61ac657dfde6ac7545148bd484c86",
+        "fingerprint": "ecc120e1b7922ee3b53a685f5a1a8fb2"
       },
       "chat:command#chat.dismiss_attention": {
         "capability": "readState",
@@ -802,8 +802,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "022a928a447a7cbd6a1509e489b35fd9",
-        "fingerprint": "6f324dbda55db0e397cf55d822439a56"
+        "shape": "54b2e43bc71c06a04c0ea9e97c8e3709",
+        "fingerprint": "67ce2400238ee93a23ff8d37aeba42cd"
       },
       "chat:command#chat.send_message": {
         "capability": "send",
@@ -819,8 +819,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "cceae2b860e4b49e9a3a6d908dbf93c3",
-        "fingerprint": "ef2bc487c93d555cc194554cbd1035bf"
+        "shape": "b24a7d406e99eead6a23499a58f60548",
+        "fingerprint": "674eb0639e8437d46398a5b5379b236a"
       },
       "chat:command#chat.set_queued_message_edit_lock": {
         "capability": "queueEdit",
@@ -942,11 +942,6 @@
         "reason": "Additive (CAN-7735, chat transient retry): the shared chat command types gain two optional fields, turnDispatch on the command result (set only for chat.send_message) and transientRetry on a chat's runtime summary. Older desktops ignore both. Requests and required fields are unchanged."
       },
       {
-        "channel": "chat:command#chat.patch_tab_settings",
-        "fingerprint": "6f324dbda55db0e397cf55d822439a56",
-        "reason": "Both additive changes together (merge of CAN-7735 and CAN-9448). Additive (CAN-7735, chat transient retry): the shared chat command types gain two optional fields, turnDispatch on the command result (set only for chat.send_message) and transientRetry on a chat's runtime summary. Older desktops ignore both. Requests and required fields are unchanged. CAN-9448 adds an optional expectedTrackedPlanRevision guard that only this computer's own windows send to their own main. A one-window controller never sends it (the one-window key allowlist refuses it), so no older host receives it; CAN-9483 adds it for browsers behind a host capability."
-      },
-      {
         "channel": "chat:command#chat.set_queued_message_edit_lock",
         "fingerprint": "0e55f2c9e4a03a07b942dcda13c6f318",
         "reason": "Additive (CAN-7735, chat transient retry): the shared chat command types gain two optional fields, turnDispatch on the command result (set only for chat.send_message) and transientRetry on a chat's runtime summary. Older desktops ignore both. Requests and required fields are unchanged."
@@ -972,54 +967,64 @@
         "reason": "Additive (CAN-9953): an answer's decision gains the optional flag botAlwaysAllow, which no computer sends to another: only a window at this computer showing its own chat offers it, a paired chat's answer is rebuilt without it, and it is not on this channel's field list. A host on this release refuses a remote answer that carries it. Every answer another computer sends is unchanged."
       },
       {
-        "channel": "desktop:session-snapshot",
-        "fingerprint": "e5ed2efc0d99c5eee5b3c8a23f3bc1ea",
-        "reason": "Additive: an optional compactChats request argument leaves each chat row's model catalog and capability details (availableModels, providerAvailability, pluginSelectionsDetail, claudeConnectorAvailability, inputDelivery), all optional reply fields, out of chatSummaries and standaloneChats. Only mobile Recent sends it; older hosts drop the unknown argument and send full rows. Requests without it and every reply field are unchanged."
+        "channel": "chat:active-sessions",
+        "fingerprint": "34f60affd753903461e906b0f54b8911",
+        "reason": "Legacy session rows project Persistent turn settings to ordinary High; controller capabilities and session identifiers keep the same shape."
       },
       {
-        "channel": "model-registry:get",
-        "fingerprint": "ce24afe18a6adefb468c13ffa516ee53",
-        "reason": "CAN-10155 adds the optional canopy-desktop-bot-modes-shell key to the client feature flag values in the reply. Additive: older computers ignore unknown flag keys."
-      },
-      {
-        "channel": "approval:auto-resolved",
-        "fingerprint": "699a7b7998e3619cc080bf6f43607329",
-        "reason": "CAN-10156 adds the optional botDecisionOverride field (toolUseId and kind) to a transcript text block; only the system message that records a person's Override of a Bot decision carries it. Additive: no existing field changes, and older computers ignore the unknown key and show the message as a plain system line with its text, the Override label (for example \"Undo requested\")."
-      },
-      {
-        "channel": "chat:event",
-        "fingerprint": "22f9a04e9bb6283d2542dc0ea9781293",
-        "reason": "CAN-10156 adds the optional botDecisionOverride field (toolUseId and kind) to a transcript text block; only the system message that records a person's Override of a Bot decision carries it. Additive: no existing field changes, and older computers ignore the unknown key and show the message as a plain system line with its text, the Override label (for example \"Undo requested\")."
-      },
-      {
-        "channel": "chat:get-transcript-page",
-        "fingerprint": "49e7fdc78e75676da865e5f99bfbae9f",
-        "reason": "CAN-10156 adds the optional botDecisionOverride field (toolUseId and kind) to a transcript text block; only the system message that records a person's Override of a Bot decision carries it. Additive: no existing field changes, and older computers ignore the unknown key and show the message as a plain system line with its text, the Override label (for example \"Undo requested\")."
-      },
-      {
-        "channel": "chat:get-state",
-        "fingerprint": "504d5c554afb0ab32f4c69438bdfa2d7",
-        "reason": "CAN-10162 adds the optional botModeOrigins field (a sorted list of Bot IDs) to the main-owned agentSenderProvenance of an accepted agent input. Additive: no existing field changes. Main writes it only on sends it builds; a controller can't supply provenance, since main refuses it on any send it did not build. Older computers ignore the unknown key, and a newer host reads a provenance without it as written before the field existed."
-      },
-      {
-        "channel": "chat:load-tabs",
-        "fingerprint": "bdfb567a70678cc668f2d2451c24d656",
-        "reason": "CAN-10162 adds the optional botModeOrigins field (a sorted list of Bot IDs) to the main-owned agentSenderProvenance of an accepted agent input. Additive: no existing field changes. Main writes it only on sends it builds; a controller can't supply provenance, since main refuses it on any send it did not build. Older computers ignore the unknown key, and a newer host reads a provenance without it as written before the field existed."
-      },
-      {
-        "channel": "chat:state-changed",
-        "fingerprint": "22624bbd1fdfddd5b46c4cee8131d9ff",
-        "reason": "CAN-10162 adds the optional botModeOrigins field (a sorted list of Bot IDs) to the main-owned agentSenderProvenance of an accepted agent input. Additive: no existing field changes. Main writes it only on sends it builds; a controller can't supply provenance, since main refuses it on any send it did not build. Older computers ignore the unknown key, and a newer host reads a provenance without it as written before the field existed."
-      },
-      {
-        "channel": "chat:command#chat.create_tab",
-        "fingerprint": "e9b7141aa2a3e606e6b74e997aa5cbc6",
-        "reason": "CAN-10162 adds the optional botModeOrigins field (a sorted list of Bot IDs) to the main-owned agentSenderProvenance of an accepted agent input. Additive: no existing field changes. Main writes it only on sends it builds; a controller can't supply provenance, since main refuses it on any send it did not build. Older computers ignore the unknown key, and a newer host reads a provenance without it as written before the field existed."
+        "channel": "chat:command#chat.patch_tab_settings",
+        "fingerprint": "67ce2400238ee93a23ff8d37aeba42cd",
+        "reason": "Neither peer sends Persistent. The canonical host refuses effort changes that would replace a hidden Persistent choice and merges speed independently."
       },
       {
         "channel": "chat:command#chat.send_message",
-        "fingerprint": "ef2bc487c93d555cc194554cbd1035bf",
-        "reason": "CAN-10162 adds the optional botModeOrigins field (a sorted list of Bot IDs) to the main-owned agentSenderProvenance of an accepted agent input. Additive: no existing field changes. Main writes it only on sends it builds; a controller can't supply provenance, since main refuses it on any send it did not build. Older computers ignore the unknown key, and a newer host reads a provenance without it as written before the field existed."
+        "fingerprint": "674eb0639e8437d46398a5b5379b236a",
+        "reason": "CAN-10119 adds the main-only live-share-quote hiddenContext kind. Every untrusted ingress refuses it (assertUntrustedChatInput), so no controller sends it and an older host never receives one; main adds it only at the provider chokepoint, after the send."
+      },
+      {
+        "channel": "desktop:session-snapshot",
+        "fingerprint": "146c664024da6844e8bbe730635cd8d3",
+        "reason": "The first hello opts in to an optional native Codex hint on scoped models and compact chat rows. Older controllers get the ordinary projection and older hosts omit the hint."
+      },
+      {
+        "channel": "approval:auto-resolved",
+        "fingerprint": "646c931c4cd50f667e4fa1f3dae43e98",
+        "reason": "CAN-9910 A1 adds the host_unavailable skip reason to automation_run artifact receipts (a due run skipped while no desktop was attached to core-daemon). An older reader's receipt normalizer refuses an unknown skipReason and drops only that receipt; the rest of the payload is unchanged."
+      },
+      {
+        "channel": "chat:event",
+        "fingerprint": "7084c28a9da68350dfaeaafb9feaaa97",
+        "reason": "CAN-9910 A1 adds the host_unavailable skip reason to automation_run artifact receipts (a due run skipped while no desktop was attached to core-daemon). An older reader's receipt normalizer refuses an unknown skipReason and drops only that receipt; the rest of the payload is unchanged."
+      },
+      {
+        "channel": "chat:get-transcript-page",
+        "fingerprint": "3e64f90de618cf99ae015d64da9a9bc3",
+        "reason": "CAN-9910 A1 adds the host_unavailable skip reason to automation_run artifact receipts (a due run skipped while no desktop was attached to core-daemon). An older reader's receipt normalizer refuses an unknown skipReason and drops only that receipt; the rest of the payload is unchanged."
+      },
+      {
+        "channel": "chat:get-state",
+        "fingerprint": "1f0493f8ebc7a16289703f913f437f74",
+        "reason": "CAN-10162 C2a adds the optional host-only botModeOrigins field to a persisted user message: the Bot mode origins an agent's request carried, kept for an input with no input-delivery row (a scheduled send fired natively). Additive: no existing field changes. projectControllerHostOnly drops it from every push and invoke result a controller receives, so no controller reads it, and an older computer never receives it. CAN-10162 C1c adds the optional routedBotModeOrigins field (a sorted list of Bot IDs) to the chat send request type: the set main put on a Bot's tool call, which this computer's own renderer passes into the send it makes for that call. Additive: no existing field changes. The chat:send-message handler takes it off every request before its untrusted-input check and keeps it only on an app_advisor send from this computer's own app window, where dispatch stores it as the main-owned botModeOrigins above; a controller's, another frame's or a headless caller's value is dropped, so no stored row or chat state carries it, and the one-window command allow-list never takes it. Older computers ignore the unknown key."
+      },
+      {
+        "channel": "chat:load-tabs",
+        "fingerprint": "793ebc2f4107f29ab621e85a03b4c673",
+        "reason": "CAN-10162 C2a adds the optional host-only botModeOrigins field to a persisted user message: the Bot mode origins an agent's request carried, kept for an input with no input-delivery row (a scheduled send fired natively). Additive: no existing field changes. projectControllerHostOnly drops it from every push and invoke result a controller receives, so no controller reads it, and an older computer never receives it. CAN-10162 C1c adds the optional routedBotModeOrigins field (a sorted list of Bot IDs) to the chat send request type: the set main put on a Bot's tool call, which this computer's own renderer passes into the send it makes for that call. Additive: no existing field changes. The chat:send-message handler takes it off every request before its untrusted-input check and keeps it only on an app_advisor send from this computer's own app window, where dispatch stores it as the main-owned botModeOrigins above; a controller's, another frame's or a headless caller's value is dropped, so no stored row or chat state carries it, and the one-window command allow-list never takes it. Older computers ignore the unknown key."
+      },
+      {
+        "channel": "chat:state-changed",
+        "fingerprint": "5e3a6359c7faf90a7a03c50472ce36fe",
+        "reason": "CAN-10162 C2a adds the optional host-only botModeOrigins field to a persisted user message: the Bot mode origins an agent's request carried, kept for an input with no input-delivery row (a scheduled send fired natively). Additive: no existing field changes. projectControllerHostOnly drops it from every push and invoke result a controller receives, so no controller reads it, and an older computer never receives it. CAN-10162 C1c adds the optional routedBotModeOrigins field (a sorted list of Bot IDs) to the chat send request type: the set main put on a Bot's tool call, which this computer's own renderer passes into the send it makes for that call. Additive: no existing field changes. The chat:send-message handler takes it off every request before its untrusted-input check and keeps it only on an app_advisor send from this computer's own app window, where dispatch stores it as the main-owned botModeOrigins above; a controller's, another frame's or a headless caller's value is dropped, so no stored row or chat state carries it, and the one-window command allow-list never takes it. Older computers ignore the unknown key."
+      },
+      {
+        "channel": "chat:command#chat.create_tab",
+        "fingerprint": "ecc120e1b7922ee3b53a685f5a1a8fb2",
+        "reason": "CAN-10162 C2a adds the optional host-only botModeOrigins field to a persisted user message: the Bot mode origins an agent's request carried, kept for an input with no input-delivery row (a scheduled send fired natively). Additive: no existing field changes. projectControllerHostOnly drops it from every push and invoke result a controller receives, so no controller reads it, and an older computer never receives it. CAN-10162 C1c adds the optional routedBotModeOrigins field (a sorted list of Bot IDs) to the chat send request type: the set main put on a Bot's tool call, which this computer's own renderer passes into the send it makes for that call. Additive: no existing field changes. The chat:send-message handler takes it off every request before its untrusted-input check and keeps it only on an app_advisor send from this computer's own app window, where dispatch stores it as the main-owned botModeOrigins above; a controller's, another frame's or a headless caller's value is dropped, so no stored row or chat state carries it, and the one-window command allow-list never takes it. Older computers ignore the unknown key."
+      },
+      {
+        "channel": "model-registry:get",
+        "fingerprint": "cc4c964970e2950afeef8e85b2e5c5fe",
+        "reason": "CAN-10216 adds canopy-desktop-bot-triggers to ClientFeatureFlagKey, used by the optional model featureFlag annotation. No model uses this key; existing model values, requests and required reply fields are unchanged, so older controllers receive the same model data."
       }
     ]
   },

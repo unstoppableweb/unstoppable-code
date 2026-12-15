@@ -45,6 +45,8 @@ export interface DaemonPipelineRuntimeOptions {
   readonly worktree?: DaemonPipelineWorktree;
   /** Owner-bound launches only (CAN-5771). */
   readonly pipelineHostActions?: PipelineHostActions;
+  /** A desktop-owned launch's Bot mode step port (CAN-10162 R5). */
+  readonly pipelineBotModeSteps?: ExecutionRuntime['pipelineBotModeSteps'];
   /** An owner-bound launch's model ports (CAN-5095): its core answers each call. */
   readonly owner?: DaemonPipelineOwnerPorts;
   /** An owner-bound launch's plan port (CAN-6327): its core keeps the run's plan. */
@@ -81,7 +83,7 @@ export interface DaemonPipelineRuntimeOptions {
   readonly isolatedJobs?: ExecutionRuntime['isolatedJobs'];
   readonly isolatedVariant?: ExecutionRuntime['isolatedVariant'];
   /**
-   * A cloud runner's launch admits same-target child workflows and checks
+   * A launch admitting same-target child workflows checks
    * each as it starts (CAN-6868); absent, the launch admitted none.
    */
   readonly admitChildPipeline?: ExecutionRuntime['admitChildPipeline'];
@@ -150,6 +152,9 @@ export function createDaemonPipelineRuntime(
     }),
     ...(options.pipelineHostActions && {
       pipelineHostActions: options.pipelineHostActions,
+    }),
+    ...(options.pipelineBotModeSteps && {
+      pipelineBotModeSteps: options.pipelineBotModeSteps,
     }),
     ...(options.plans && { runPlanPersistence: options.plans }),
     ...((options.onStepNotifications || options.reportPrecommitFailures) && {

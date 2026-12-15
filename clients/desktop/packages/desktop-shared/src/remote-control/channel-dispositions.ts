@@ -32,7 +32,6 @@ import { PLUGINS_CHANNELS } from '../constants/plugin-channels';
 import { COLLECTIONS_CHANNELS } from '../constants/collection-channels';
 import { INVOCABLE_INVENTORY_CHANNELS } from '../constants/invocable-inventory-channels';
 import { INSTALLED_ITEM_CHANNELS } from '../types/installed-items';
-import { BUNDLES_CHANNELS } from '../constants/bundle-channels';
 import { SKILL_SHARE_NUDGE_CHANNELS } from '../lib/skill-share-nudge';
 import { SKILL_SUGGESTION_CHANNELS } from '../lib/skill-suggestions';
 
@@ -164,6 +163,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     w5RecoveryPrepare: 'blocked',
     backgroundServiceStatus: 'blocked',
     backgroundServiceRetry: 'blocked',
+    // This computer's paths and signing identity, for its own IT.
+    backgroundServiceItDetails: 'blocked',
     backgroundServiceStatusChanged: 'blocked',
     codexSpeedRead: 'tunnel',
     codexSpeedReadRoute: 'tunnel',
@@ -197,7 +198,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     preferencesCreatePrimaryDataDir: 'blocked',
     // shell.openPath on B (preferences.ts:511)
     preferencesOpenMemoryDir: 'blocked',
-    preferencesImportClaudeMemory: 'tunnel',
     localMemoryList: 'tunnel',
     localMemoryRead: 'tunnel',
     localMemoryUpdateItem: 'tunnel',
@@ -209,7 +209,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     localMemoryUnwatch: 'tunnel',
     localMemoryConsolidationStatus: 'tunnel',
     localMemoryConsolidate: 'tunnel',
-    copilotConnectionUsage: 'tunnel',
     copilotConnectionModels: 'tunnel',
     copilotConnectionStatus: 'tunnel',
     copilotConnectionConnect: 'tunnel',
@@ -294,7 +293,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     repoInitLocal: 'tunnel',
     repoGetRemoteUrl: 'tunnel',
     repoLinkRemote: 'tunnel',
-    canopyJsonRead: 'tunnel',
     repoBrowseDir: 'tunnel',
     worktreeCreate: 'tunnel',
     worktreeArchive: 'tunnel',
@@ -406,7 +404,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     workspaceRemoveRepoFromWorktree: 'tunnel',
     workspaceReferenceRepoStatusEvent: 'tunnel',
     workspaceSourceChangesApplied: 'tunnel',
-    workspaceResolveReferenceRepoWarning: 'tunnel',
     workspaceRequestReferenceRepoRefresh: 'tunnel',
     workspaceApplySourceChanges: 'tunnel',
     projectSourceChangesApplied: 'tunnel',
@@ -507,7 +504,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     chatQueueGetSnapshot: 'tunnel',
     chatCancel: 'tunnel',
     chatResumeStoppedTurn: 'tunnel',
-    chatDestroySession: 'tunnel',
     chatResetToPoint: 'tunnel',
     chatTransientRetryCancel: 'tunnel',
     chatTransientRetryGetSnapshot: 'tunnel',
@@ -542,15 +538,12 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     chatForceQueuedHookChat: 'tunnel',
     chatSetQueuedHookChatInterfaceMode: 'tunnel',
     chatPreparePlanFileSystemInstruction: 'tunnel',
-    chatDeferredToolsReloadBegin: 'tunnel',
-    chatDeferredToolsReloadFinish: 'tunnel',
     chatDeferredToolsReloadCancel: 'tunnel',
     chatDeferredToolsReloadEvent: 'tunnel',
     codeReviewGet: 'tunnel',
     codeReviewArm: 'tunnel',
     codeReviewGenerate: 'tunnel',
     codeReviewSaveComments: 'tunnel',
-    codeReviewRegister: 'tunnel',
     codeReviewModalOpen: 'tunnel',
     codeReviewUpdated: 'tunnel',
     fileAnnotationsGet: 'tunnel',
@@ -633,12 +626,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     chatSearchUpdated: 'tunnel',
     standaloneChatInit: 'tunnel',
     standaloneChatList: 'tunnel',
-    standaloneChatReadSummary: 'tunnel',
     standaloneChatReadArchive: 'tunnel',
     standaloneChatResumeArchive: 'tunnel',
-    standaloneChatLoadWorkspace: 'tunnel',
-    standaloneChatExportProject: 'tunnel',
-    standaloneChatImportProject: 'tunnel',
     standaloneChatMetaUpdated: 'tunnel',
     // Agent Ledger: the controlled computer's entries.
     ledgerSearchEntries: 'tunnel',
@@ -1238,6 +1227,11 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     botProposalAnswer: 'blocked',
     // CAN-10156: an Override is the person's own click on this computer.
     botDecisionOverride: 'blocked',
+    // CAN-10159: answering an approval acts as this computer's person, and
+    // the rows hold the Bot's stored calls.
+    botApprovalsList: 'blocked',
+    botApprovalsAnswer: 'blocked',
+    botApprovalsChanged: 'blocked',
     // CAN-7400: the visible Bots, read as the controller's own principal
     // with only the Bots read grant.
     botsList: 'tunnel',
@@ -1292,7 +1286,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     featureFlagsSnapshotChanged: 'tunnel',
     foreignActivityGet: 'tunnel',
     foreignActivityChanged: 'tunnel',
-    foreignActivityStop: 'tunnel',
     managedDelegationActivityChanged: 'tunnel',
     managedDelegationActivityList: 'tunnel',
     managedDelegationStop: 'tunnel',
@@ -1316,7 +1309,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     orgProjectsCheckRepositories: 'tunnel',
     orgProjectsSetupCancel: 'tunnel',
     orgProjectsSetupProgress: 'tunnel',
-    orgProjectsConvertWorkspace: 'tunnel',
     orgProjectsMoveWorkspace: 'tunnel',
     // Linking a workspace to its cloud project (CAN-5190) stays on the
     // computer whose checkout it is, until a controlled link is designed.
@@ -1364,7 +1356,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // file pick (CAN-7008).
     cloudChatsUploadWorkspaceFile: 'blocked',
     cloudCopyAnalyze: 'blocked',
-    orgProjectsMoveBackToPersonal: 'tunnel',
     orgProjectsOwnershipChanged: 'tunnel',
     orgProjectsList: 'tunnel',
     orgProjectLinksList: 'tunnel',
@@ -1401,9 +1392,8 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     appAdvisorWindowRendererReady: 'tunnel',
     appAdvisorWindowCommand: 'tunnel',
     appAdvisorOpenAgentArtifact: 'tunnel',
-    appAdvisorOpenApprovalsSettings: 'blocked',
     // CAN-7371: a local Orchestrator window opens a draft in this
-    // computer's own main window, as Approvals does.
+    // computer's own main window.
     appAdvisorOpenWorkflowDraft: 'blocked',
     appAdvisorWorkflowDraftOpen: 'local',
     appAdvisorOpenTurnFile: 'tunnel',
@@ -1501,7 +1491,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     codeGraphGenerationQueueChanged: 'tunnel',
     localMemoryRebuild: 'tunnel',
     localMemoryListSnapshots: 'tunnel',
-    localMemoryRestoreSnapshot: 'tunnel',
     // Memory sync is the account's consent and a computer's own cloud
     // binding: it is turned on, merged and deleted on that computer, not
     // from another one controlling it (CAN-5188).
@@ -1832,15 +1821,6 @@ export const INSTALLED_ITEM_REMOTE_DISPOSITIONS: RemoteDispositions<
   CHANGED: 'tunnel',
 };
 
-export const BUNDLES_REMOTE_DISPOSITIONS: RemoteDispositions<
-  typeof BUNDLES_CHANNELS
-> = {
-  LOAD_INDEX: 'tunnel',
-  LOAD_BUNDLE: 'tunnel',
-  SAVE_BUNDLE: 'tunnel',
-  DELETE_BUNDLE: 'tunnel',
-};
-
 export const SKILL_SHARE_NUDGE_REMOTE_DISPOSITIONS: RemoteDispositions<
   typeof SKILL_SHARE_NUDGE_CHANNELS
 > = {
@@ -1890,7 +1870,6 @@ function buildChannelDispositions(): ReadonlyMap<
     INVOCABLE_INVENTORY_CHANNELS,
     INVOCABLE_INVENTORY_REMOTE_DISPOSITIONS,
   );
-  addCatalog(map, BUNDLES_CHANNELS, BUNDLES_REMOTE_DISPOSITIONS);
   addCatalog(map, INSTALLED_ITEM_CHANNELS, INSTALLED_ITEM_REMOTE_DISPOSITIONS);
   addCatalog(
     map,

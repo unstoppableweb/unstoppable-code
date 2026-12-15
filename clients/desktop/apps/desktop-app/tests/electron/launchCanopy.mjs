@@ -221,7 +221,6 @@ function launchMeasurementDetails(options) {
       viewportSize: options.viewportSize ?? defaultViewportSize,
       reusesUserDataDir: options.userDataDir !== undefined,
       freshOnboarding: options.freshOnboarding === true,
-      freshApprovalsUpgradeNotice: options.freshApprovalsUpgradeNotice === true,
       freshOnboardingTips: options.freshOnboardingTips === true,
       preserveProviderState: options.preserveProviderState === true,
       seedDemoWorkspaces: options.seedDemoWorkspaces === true,
@@ -2290,52 +2289,11 @@ function seedOnboardingCompleted(userDataDir) {
 }
 
 /**
- * Seed the one-time "Agents can act without asking" approvals notice as
- * already dismissed. Full Access is the product default (CAN-3055), so a fresh
- * profile shows that notice in every composer's banner stack; left in place it
- * pads the notice column in specs that assert the stack's contents. Only fills
- * a missing field, so a value the app wrote (a dismissal, or the upgrade
- * migration re-arming the notice) survives a relaunch. Specs that assert the
- * notice itself opt out with `freshApprovalsUpgradeNotice: true`. Only patches
- * an existing preferences file, so `freshOnboarding: true` launches (which
- * write none) still show the notice, as a brand-new install would.
- */
-function seedDismissedApprovalsUpgradeNotice(userDataDir) {
-  const preferencesPath = path.join(userDataDir, 'preferences.json');
-  if (!existsSync(preferencesPath)) return;
-  let persisted;
-  try {
-    persisted = JSON.parse(readFileSync(preferencesPath, 'utf8'));
-  } catch {
-    // Recovery specs intentionally launch with invalid preferences.
-    return;
-  }
-  if (!persisted || typeof persisted !== 'object') return;
-  const preferences =
-    persisted.preferences && typeof persisted.preferences === 'object'
-      ? persisted.preferences
-      : {};
-  if (preferences.approvalsUpgradeNoticeDismissed !== undefined) return;
-  writeFileSync(
-    preferencesPath,
-    JSON.stringify(
-      {
-        ...persisted,
-        preferences: { ...preferences, approvalsUpgradeNoticeDismissed: true },
-      },
-      null,
-      2,
-    ),
-    'utf8',
-  );
-}
-
-/**
  * Seed every one-time onboarding tip (CAN-4904) as dismissed. A fresh profile
  * shows one on Workflows and above every worktree chat composer, which would
- * shift the layouts and banner stacks other specs measure. Like the approvals
- * notice above, it only fills a missing field and only patches an existing
- * preferences file. Specs about the tips opt out with
+ * shift the layouts and banner stacks other specs measure. It only fills a
+ * missing field, so a value the app wrote survives a relaunch, and only patches
+ * an existing preferences file. Specs about the tips opt out with
  * `freshOnboardingTips: true`.
  */
 function seedDismissedOnboardingTips(userDataDir) {
@@ -2801,9 +2759,6 @@ async function launchCanopyUnmeasured(options) {
     // never overwrite their state.
     if (!options.freshOnboarding) {
       seedOnboardingCompleted(userDataDir);
-    }
-    if (!options.freshApprovalsUpgradeNotice) {
-      seedDismissedApprovalsUpgradeNotice(userDataDir);
     }
     if (!options.freshOnboardingTips) {
       seedDismissedOnboardingTips(userDataDir);

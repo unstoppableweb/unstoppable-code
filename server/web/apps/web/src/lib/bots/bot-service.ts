@@ -10,7 +10,7 @@
  * recipient couldn't install nor a secret reaches the database or a public
  * link.
  */
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
 import { prisma } from '@/lib/prisma';
 import { isUuid } from '@/lib/uuid';
@@ -39,14 +39,16 @@ import { RequestBodyTooLargeError } from '@/lib/read-bounded-request-text';
 import type { PublicBotShareSnapshot } from '@canopy/protocol';
 import {
   botSharePath,
+  hasPinnedPlugin,
+  readSharedBotDocumentFor,
   screenSharedBotContent,
   serializeSharedBotForHash,
   sharedBotIdForCreateKey,
   sharedBotSecretMessage,
   SHARED_BOT_MAX_BYTES,
   SHARED_BOT_CREATE_STOPPED_CODE,
+  SHARED_BOT_READER_VERSION,
   SHARED_BOT_SECRET_DETECTED_CODE,
-  validateSharedBotDocument,
   type BotShareOwner,
   type BotShareScope,
   type ListSharedBotsResponse,
@@ -244,13 +246,25 @@ async function acceptSharedBot(value: unknown): Promise<SharedBotDocument> {
   });
 }
 
-/** A stored document, read back through the same validator. */
-function readStoredBot(raw: unknown): SharedBotDocument {
-  const result = validateSharedBotDocument(raw);
-  if (!result.ok) {
-    throw new BotServiceError(500, 'Stored Bot document is invalid');
-  }
-  return result.document;
+/**
+ * A stored document as its reader may read it, with the hash of exactly what
+ * is served (CAN-9947): the stored hash, unless the reader's version
+ * replaced an image glyph, when a client's own hash of the served document
+ * would no longer match it. Null when the stored document is invalid.
+ */
+function servedBot(
+  raw: unknown,
+  storedHash: string,
+  readerVersion: number,
+): { bot: SharedBotDocument; contentHash: string } | null {
+  const result = readSharedBotDocumentFor(raw, readerVersion);
+  if (!result.ok) return null;
+  const contentHash = result.projected
+    ? createHash('sha256')
+        .update(serializeSharedBotForHash(result.document))
+        .digest('hex')
+    : storedHash;
+  return { bot: result.document, contentHash };
 }
 
 function parseShareScope(value: unknown): SharedResourceShareScope {
@@ -335,13 +349,49 @@ function parseExpectedVersion(
 }
 
 /**
+ * Whether `expected` names the current row's content (CAN-9947): its stored
+ * hash, or, with the revision pinned too, the hash a reader version's read
+ * of this row serves (`servedBot`), which a client sends back as the version
+ * it reviewed. Without the revision a served hash could equal an older
+ * version's (an image changed to the default mark), so it isn't accepted.
+ * `orServed` says whether the served hashes count.
+ */
+function isServedContentHash(
+  current: { contentHash: string; rawBot: unknown },
+  hash: string,
+  orServed: boolean,
+): boolean {
+  if (hash === current.contentHash) return true;
+  const raw = current.rawBot;
+  // Only an image glyph or a pinned plugin (CAN-9546) is ever served
+  // differently.
+  if (
+    !orServed ||
+    !isRecord(raw) ||
+    !(
+      (isRecord(raw.glyph) && raw.glyph.kind === 'image') ||
+      hasPinnedPlugin(raw)
+    )
+  ) {
+    return false;
+  }
+  for (let reader = 1; reader <= SHARED_BOT_READER_VERSION; reader += 1) {
+    const served = servedBot(current.rawBot, current.contentHash, reader);
+    if (served?.contentHash === hash) return true;
+  }
+  return false;
+}
+
+/**
  * Rule V, the one compare for an update and a public-link publish: called
  * under the row lock, it refuses a write whose reviewed version (content,
- * revision or public link) is no longer the stored one.
+ * revision or public link) is no longer the stored one. An update that only
+ * repeats a saved one isn't compared (`isReplayedContentUpdate`).
  */
 function assertExpectedVersion(
   current: {
     contentHash: string;
+    rawBot: unknown;
     updatedAt: Date;
     publicShare: { externalId: string } | null;
   },
@@ -349,7 +399,11 @@ function assertExpectedVersion(
 ): void {
   if (
     (expected.contentHash !== undefined &&
-      expected.contentHash !== current.contentHash) ||
+      !isServedContentHash(
+        current,
+        expected.contentHash,
+        expected.updatedAt !== undefined,
+      )) ||
     (expected.updatedAt !== undefined &&
       expected.updatedAt.getTime() !== current.updatedAt.getTime()) ||
     (expected.publicShareId !== undefined &&
@@ -358,6 +412,33 @@ function assertExpectedVersion(
   ) {
     throw new BotServiceError(409, CHANGED);
   }
+}
+
+/**
+ * CAN-9583: whether an update only repeats a content change the locked row
+ * already holds, for example a retry after the first reply was lost. It then
+ * writes nothing and is answered with the stored Bot instead of a 409.
+ *
+ * A request that names an audience or revokes a link is never one. Neither
+ * is one whose reviewed content is the stored content: it changed no
+ * content, so a revision or link that differs is someone else's change. The
+ * hash a reader was served only counts as the stored content when no
+ * revision came with it, since it is also the hash of an older version that
+ * the saved update may have changed (the default mark, then an image). A
+ * request without a reviewed hash is judged by its content alone.
+ */
+function isReplayedContentUpdate(
+  current: { contentHash: string; rawBot: unknown },
+  request: ParsedWriteRequest,
+): boolean {
+  const { contentHash: reviewedHash, updatedAt } = request.expected;
+  return (
+    request.shareScope === undefined &&
+    request.revokePublicShare === undefined &&
+    request.bot.contentHash === current.contentHash &&
+    (reviewedHash === undefined ||
+      !isServedContentHash(current, reviewedHash, updatedAt === undefined))
+  );
 }
 
 /**
@@ -564,7 +645,8 @@ function toPublicShareInfo(
     externalId: bot.publicShare.externalId,
     pinnedContentHash: bot.publicShare.pinnedContentHash,
     upToDate: bot.publicShare.pinnedContentHash === bot.contentHash,
-    sharePath: botSharePath(bot.externalId),
+    // Rule T (CAN-9780): the link is the share row's id, never the Bot's.
+    sharePath: botSharePath(bot.publicShare.externalId),
     createdAt: bot.publicShare.createdAt.toISOString(),
     updatedAt: bot.publicShare.updatedAt.toISOString(),
   };
@@ -596,14 +678,19 @@ function toSummary(
   };
 }
 
+/** `readerVersion`: the version the caller reads (CAN-9947). */
 function toDetail(
   bot: CustomBotRecord,
   user: CurrentCanopyApiUser,
   accessMode: ResourceAccessMode,
+  readerVersion: number,
 ): SharedBotDetail {
+  const served = servedBot(bot.rawBot, bot.contentHash, readerVersion);
+  if (!served) throw new BotServiceError(500, 'Stored Bot document is invalid');
   return {
     ...toSummary(bot, user, accessMode),
-    bot: readStoredBot(bot.rawBot),
+    contentHash: served.contentHash,
+    bot: served.bot,
   };
 }
 
@@ -779,11 +866,12 @@ export async function listSharedBots(
 export async function createSharedBot(
   user: CurrentCanopyApiUser,
   bodyText: string,
+  readerVersion: number,
 ): Promise<SharedBotDetail> {
   const request = await parseWriteRequest(bodyText, 'create');
   const created = await insertSharedBot(user, request);
   recordScopedShareEvent('PUBLISHED', created, user.id);
-  return toDetail(created, user, 'standard');
+  return toDetail(created, user, 'standard', readerVersion);
 }
 
 /** The create key of a keyed create's body; 400 when absent or not a UUID. */
@@ -835,10 +923,16 @@ async function claimCreateKey(
 function existingKeyedBot(
   user: CurrentCanopyApiUser,
   bot: CustomBotRecord,
+  readerVersion: number,
 ): SharedBotDetail {
   if (bot.createdByUserId !== user.id)
     throw new BotServiceError(409, 'This create key is already in use');
-  return toDetail(requireReadable(user, bot, 'standard'), user, 'standard');
+  return toDetail(
+    requireReadable(user, bot, 'standard'),
+    user,
+    'standard',
+    readerVersion,
+  );
 }
 
 const SHARE_STOPPED_MESSAGE = 'This share was stopped.';
@@ -860,6 +954,7 @@ const SHARE_STOPPED_MESSAGE = 'This share was stopped.';
 export async function createKeyedSharedBot(
   user: CurrentCanopyApiUser,
   bodyText: string,
+  readerVersion: number,
 ): Promise<{ readonly bot: SharedBotDetail; readonly created: boolean }> {
   const createKey = parseCreateKey(bodyText);
   const externalId = keyedBotId(user, createKey);
@@ -881,7 +976,10 @@ export async function createKeyedSharedBot(
       // memberships read now, after the claim resolved (a concurrent
       // repeat may have waited on it), as the fence does.
       const actor = await withCurrentMemberships(user, tx);
-      return { bot: existingKeyedBot(actor, existing), created: null };
+      return {
+        bot: existingKeyedBot(actor, existing, readerVersion),
+        created: null,
+      };
     }
     if (!request.ok) throw request.error;
     return {
@@ -892,7 +990,7 @@ export async function createKeyedSharedBot(
   if (result.created === null) return { bot: result.bot, created: false };
   recordScopedShareEvent('PUBLISHED', result.created, user.id);
   return {
-    bot: toDetail(result.created, user, 'standard'),
+    bot: toDetail(result.created, user, 'standard', readerVersion),
     created: true,
   };
 }
@@ -989,13 +1087,15 @@ async function insertSharedBotIn(
   });
 }
 
+/** `readerVersion`: the version the caller reads (CAN-9947). */
 export async function getSharedBot(
   user: CurrentCanopyApiUser,
   botId: string,
+  readerVersion: number,
   accessMode: ResourceAccessMode = 'standard',
 ): Promise<SharedBotDetail> {
   const bot = requireReadable(user, await loadBot(botId), accessMode);
-  return toDetail(bot, user, accessMode);
+  return toDetail(bot, user, accessMode, readerVersion);
 }
 
 /**
@@ -1009,7 +1109,9 @@ async function writeUpdate(
   request: ParsedWriteRequest,
   accessMode: ResourceAccessMode,
 ): Promise<{ updated: CustomBotRecord; contentChanged: boolean }> {
-  assertExpectedVersion(current, request.expected);
+  if (!isReplayedContentUpdate(current, request)) {
+    assertExpectedVersion(current, request.expected);
+  }
   // A body without `shareScope` keeps the stored owner; a team- or
   // org-owned row whose organization is gone fails closed.
   if (
@@ -1108,6 +1210,7 @@ export async function updateSharedBot(
   user: CurrentCanopyApiUser,
   botId: string,
   bodyText: string,
+  readerVersion: number,
   accessMode: ResourceAccessMode = 'standard',
   reviewed: ReviewedVersionRule = 'optional',
 ): Promise<SharedBotDetail> {
@@ -1133,7 +1236,7 @@ export async function updateSharedBot(
     recordScopedShareEvent('REVOKED', loaded, user.id);
     recordScopedShareEvent('PUBLISHED', updated, user.id);
   }
-  return toDetail(updated, user, accessMode);
+  return toDetail(updated, user, accessMode, readerVersion);
 }
 
 export async function deleteSharedBot(
@@ -1207,9 +1310,12 @@ export async function publishBotPublicShare(
       pinnedName: bot.name,
       publishedByUserId: user.id,
     };
+    // Rule T (CAN-9780), the one place a link id is made: a new link gets a
+    // fresh random id, an update of a live link keeps its id, and a revoke
+    // deletes the row, so a revoked link never serves again.
     const row = await tx.customBotPublicShare.upsert({
       where: { botId: bot.id },
-      create: { botId: bot.id, ...pinned },
+      create: { externalId: randomUUID(), botId: bot.id, ...pinned },
       update: pinned,
     });
     // Rule R1: a public link is a new revision, so a request reviewed
@@ -1224,7 +1330,7 @@ export async function publishBotPublicShare(
       externalId: share.externalId,
       pinnedContentHash: share.pinnedContentHash,
       upToDate: true,
-      sharePath: botSharePath(itemExternalId),
+      sharePath: botSharePath(share.externalId),
       createdAt: share.createdAt.toISOString(),
       updatedAt: share.updatedAt.toISOString(),
     },
@@ -1253,52 +1359,49 @@ export async function revokeBotPublicShare(
 }
 
 /**
- * The pinned public snapshot, found by its share id or by the Bot's id (the
- * share path), or null. Owners whose organization is deleted go dark.
+ * The pinned public snapshot, found only by its link id (the public share
+ * row's id), or null. Rule T (CAN-9780): the Bot's own id never opens it, and
+ * a revoked link's id is gone with its row. Owners whose organization is
+ * deleted go dark.
  *
- * Its `externalId` is always the Bot's id, whichever id found it: the page's
- * view count, the Add deep link and the share counters key on the Bot's id,
- * the same id Team and Organization links carry.
+ * Its `externalId` is the Bot's id: the page's view count and the share
+ * counters key on the Bot's id, the same id Team and Organization links carry.
  */
 export async function getPublicBotShare(
-  externalId: string,
+  linkId: string,
+  readerVersion: number,
 ): Promise<PublicBotShareSnapshot | null> {
-  if (!isUuid(externalId)) return null;
-  const id = externalId.toLowerCase();
-  const select = {
-    bot: { select: { externalId: true } },
-    pinnedBot: true,
-    pinnedContentHash: true,
-    updatedAt: true,
-    publishedByUser: {
-      select: { publicProfile: { select: { username: true, enabled: true } } },
+  if (!isUuid(linkId)) return null;
+  const share = await prisma.customBotPublicShare.findFirst({
+    where: {
+      externalId: linkId.toLowerCase(),
+      bot: LIVE_OWNER_ORGANIZATION_FILTER,
     },
-  } as const;
-  const [byShare, byBot] = await Promise.all([
-    prisma.customBotPublicShare.findFirst({
-      where: { externalId: id, bot: LIVE_OWNER_ORGANIZATION_FILTER },
-      select,
-    }),
-    prisma.customBotPublicShare.findFirst({
-      where: { bot: { ...LIVE_OWNER_ORGANIZATION_FILTER, externalId: id } },
-      select,
-    }),
-  ]);
-  // UUIDs are unique per table, not across the Bot and share tables; refuse
-  // an id that would select two different Bots.
-  if (byShare && byBot && byShare.bot.externalId !== byBot.bot.externalId) {
-    return null;
-  }
-  const share = byShare ?? byBot;
+    select: {
+      bot: { select: { externalId: true } },
+      pinnedBot: true,
+      pinnedContentHash: true,
+      updatedAt: true,
+      publishedByUser: {
+        select: {
+          publicProfile: { select: { username: true, enabled: true } },
+        },
+      },
+    },
+  });
   if (!share) return null;
-  const parsed = validateSharedBotDocument(share.pinnedBot);
-  if (!parsed.ok) return null;
+  const served = servedBot(
+    share.pinnedBot,
+    share.pinnedContentHash,
+    readerVersion,
+  );
+  if (!served) return null;
   const profile = share.publishedByUser?.publicProfile;
   return {
     entity: 'bot',
     externalId: share.bot.externalId,
-    bot: parsed.document,
-    contentHash: share.pinnedContentHash,
+    bot: served.bot,
+    contentHash: served.contentHash,
     authorUsername: profile?.enabled ? profile.username : null,
     updatedAt: share.updatedAt.toISOString(),
   };

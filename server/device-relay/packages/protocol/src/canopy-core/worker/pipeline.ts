@@ -67,9 +67,8 @@ export const WORKER_PIPELINE_GRANTS = {
   read: 'worker.pipeline.read',
   write: 'worker.pipeline.write',
   /**
-   * Settles host-step requests. Only the owning core holds it: no interface
-   * surface lists the host request operations, so the renderer relay never
-   * passes it on.
+   * Only the owning core settles host steps and invokes startup and
+   * shutdown recovery. The renderer relay never passes this grant on.
    */
   host: 'worker.pipeline.host',
 } as const;
@@ -315,9 +314,8 @@ export const WorkerPipelineExecutionEventsItemSchema = z.discriminatedUnion(
      * A child workflow a `run-pipeline` step of this run started on its own
      * host, at any depth (CAN-6868): each lifecycle change of the child, as
      * the run's own items report the run. Its `parentExecutionId` names the
-     * execution that started it. Never dropped. Only a cloud runner's host
-     * runs children and reports them; every other worker's runs keep their
-     * children in process and report none.
+     * execution that started it. Never dropped. A cloud runner's host and
+     * a local host with desktop-authorized children report these events.
      */
     z.strictObject({
       kind: z.literal('child'),
@@ -1442,6 +1440,12 @@ export const WorkerPipelineHostRequestsParamsSchema = z.strictObject({
     )
     .max(64)
     .optional(),
+  /**
+   * The client instances whose keyed definition writes this owner registers
+   * (CAN-7524): only their writes are marked as the owner's own. Fixed for
+   * the subscription; absent, every keyed write is marked, as before.
+   */
+  writerClients: z.array(z.string().min(1).max(256)).min(1).max(8).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
@@ -1713,7 +1717,7 @@ export const WORKER_PIPELINE_INSTRUCTION_DEFINITIONS =
       result: WorkerPipelineRecoverySweepResultSchema,
       error: WorkerPipelineRecoveryErrorSchema,
       idempotency: 'keyed',
-      requiredGrants: [WORKER_PIPELINE_GRANTS.write],
+      requiredGrants: [WORKER_PIPELINE_GRANTS.host],
     }),
     'worker.pipeline.recovery.checkpoint': defineCanopyInstruction({
       plane: 'worker',
@@ -1724,7 +1728,7 @@ export const WORKER_PIPELINE_INSTRUCTION_DEFINITIONS =
       result: WorkerPipelineRecoveryCheckpointResultSchema,
       error: WorkerPipelineRecoveryErrorSchema,
       idempotency: 'keyed',
-      requiredGrants: [WORKER_PIPELINE_GRANTS.write],
+      requiredGrants: [WORKER_PIPELINE_GRANTS.host],
     }),
     'worker.pipeline.execution.cancel': defineCanopyInstruction({
       plane: 'worker',
@@ -1852,7 +1856,14 @@ export const WORKER_PIPELINE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
     'worker.pipeline.hostRequests': defineCanopyStream({
       plane: 'worker',
       domain: 'pipeline',
-      version: 1,
+      // 11: `owner.bots.delete.host` share calls (CAN-9594).
+      // 12: live Bot memory admission at commit and reply (CAN-9910).
+      // 13: Bot targets for memory consolidation owner requests (CAN-9910 PR2).
+      // 14: `owner.catalog.mainFacts` interim catalog facts (CAN-9911 T05).
+      // 15: `owner.automation.run.execute` due-run hand-off (CAN-9910 A1).
+      // 16: `owner.pipeline.botModeStep` Bot mode step checks (CAN-10162).
+      // 17: the owner's definition sources and visibility (CAN-9910).
+      version: 17,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_PIPELINE_GRANTS.host],

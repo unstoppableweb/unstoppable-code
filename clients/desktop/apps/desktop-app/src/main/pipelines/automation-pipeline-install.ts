@@ -58,6 +58,7 @@ import {
   recordInstalledPipelineOwner,
 } from './pipeline-package-service';
 import * as localPipelineService from './pipeline-service';
+import { writeInstalledDefinition } from './installed-definition-writes';
 
 /**
  * Stage A of an automation install: materialize the package's
@@ -151,7 +152,7 @@ type PipelineInstallPlan =
 
 function invalidPackage(detail: string): Error {
   return new Error(
-    `The automation package is invalid (${detail}). Ask the author to share it again.`,
+    `The workflow package is invalid (${detail}). Ask the author to share it again.`,
   );
 }
 
@@ -524,7 +525,7 @@ export async function readPackagedPipelineRemote(
   if (!ref) return null;
   const session = automationPipelineInstalls.getStore();
   if (!session || session.packageDigest !== ref.packageDigest)
-    throw new Error('A packaged workflow installs with its automation.');
+    throw new Error('A packaged workflow installs with its schedule.');
   const resource = session.resources.get(ref.pipelineKey);
   if (!resource) return null;
   const document = await readPackagedPipeline(session.packagePath, resource);
@@ -705,7 +706,8 @@ async function materializePipeline(
       contentHash: document.pipelineContentHash,
     });
     await installFiles(localPipelineId);
-    const saved = localPipelineService.savePipeline({
+    const saved = await writeInstalledDefinition({
+      expectedRevision: existing.data.info.revision,
       id: localPipelineId,
       name: existing.data.info.name,
       description: existing.data.info.description,
@@ -728,7 +730,7 @@ async function materializePipeline(
     assets: true,
   });
   await installFiles(localPipelineId);
-  const saved = localPipelineService.savePipeline(
+  const saved = await writeInstalledDefinition(
     {
       name: write.name,
       description: write.description,

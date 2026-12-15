@@ -222,12 +222,12 @@ Rules:
 
 - `model_aliases` is an array of named objects aligned with `plugin_collections`: each entry has `id`, `name`, optional `description`, and optional `defaults`.
 - `defaults` has exactly one mode. Inline defaults use `base`, optional `instructions`, and optional `plugin_collection_id`. Agent-backed defaults use `agent_id: agent_model_*`.
-- Omit `defaults` when the alias must be supplied by the app UI, automation setup, or CLI preferences before execution.
+- Omit `defaults` when the alias must be supplied by the app UI, schedule setup, or CLI preferences before execution.
 - `with.model` may be a provider model or a model alias id. Raw `agent_model_*` IDs are not resolved directly in pipeline steps; define a `model_aliases` entry with `defaults.agent_id` and use the alias id.
 - If an alias contributes `plugin_collection_id` and the step also sets `with.plugin_collection_id`, the runtime unions both plugin collections.
 - For builtin action processes, alias resolution rewrites `INPUT_MODEL` to the true provider/base model and appends alias or Agent instructions into `INPUT_SYSTEM_PROMPT`.
 - Alias-backed action processes also receive `{{BRAND_ENV_PREFIX}}_PIPELINE_SELECTED_MODEL`, `{{BRAND_ENV_PREFIX}}_PIPELINE_RUNTIME_MODEL`, `{{BRAND_ENV_PREFIX}}_PIPELINE_MODEL_ALIAS`, and, when applicable, comma-separated `{{BRAND_ENV_PREFIX}}_PIPELINE_MODEL_ALIAS_PLUGIN_COLLECTION_IDS`.
-- The app exposes model aliases as first-class run configuration, like plugin collections, so users can customize each alias before dispatch or automation setup.
+- The app exposes model aliases as first-class run configuration, like plugin collections, so users can customize each alias before dispatch or schedule setup.
 - CLI runs can provide alias preferences with `--model-alias-prefs-json <json>` or `--model-alias-prefs-file <path>`. Use `--save-model-alias-defaults` to save those preferences for a file-backed pipeline.
 - CLI preference entries are keyed by alias id and use `mode: inline`, `mode: agent`, or `mode: reset`. `reset` removes a saved override and falls back to YAML defaults.
 
@@ -261,8 +261,8 @@ Rules:
 - `path` is the folder on the author's machine: an absolute path, or one starting with `~`. It must be inside the home folder to be shared.
 - `required` defaults to `true`. `install` defaults to `seed`, which adds only files the recipient doesn't have; `replace` overwrites them on every install.
 - `local_state` entries are paths that must never be shared. An asset folder can't overlap a `local_state` entry.
-- Declare assets on the entry pipeline, the one an automation or the user starts. Child pipelines started with `builtin/run-pipeline` read the root run's assets and data folder; a child's own `assets` are not resolved, and sharing blocks them.
-- Assets travel only when the automation that runs the pipeline is shared, and only with a team or organization. Sharing the pipeline by itself is blocked while it declares `assets`.
+- Declare assets on the entry pipeline, the one a schedule or the user starts. Child pipelines started with `builtin/run-pipeline` read the root run's assets and data folder; a child's own `assets` are not resolved, and sharing blocks them.
+- Assets travel only when the schedule that runs the pipeline is shared, and only with a team or organization. Sharing the pipeline by itself is blocked while it declares `assets`.
 
 What a run sees:
 
@@ -326,10 +326,10 @@ Dispatch inputs are declared under `on.dispatch.inputs`. Workflow inputs are dec
 
 - A pipeline that declares `dispatch` runs its schedules as `dispatch`, even when it also declares `workflow`. Its schedules' inputs resolve from `on.dispatch.inputs`, and `{{BRAND_EXPRESSION_ROOT}}.event_name` is `dispatch`.
 - A pipeline that declares `workflow` without `dispatch` runs its schedules as `workflow`, resolving `on.workflow.inputs`. It runs on a schedule only after a **person** saves or approves its current content on its page. A write through the `pipeline.create` or `pipeline.update` action clears that approval, and agents can't approve. A workflow assistant edit saved in the editor counts as the person's save and approves the saved content.
-- **A schedule an agent creates, and an agent's Run now, run only as `dispatch`.** When an agent creates a workflow it will schedule, declare `dispatch`. The refusal otherwise reads "This workflow has no Manual trigger, which an agent's schedules and runs need.", which means the pipeline lacks a Manual (`dispatch`) trigger. Don't add `dispatch` to an existing workflow to get past it unless the person asks: its existing schedules would then run as `dispatch`, without the approval they needed. Check the `on` block (`pipeline.get` with `includeYaml: true`). For a saved workflow that declares `workflow` but not `dispatch`, the person selects **Approve for schedules** on its page, then adds the schedule with Add schedule. Before approval a schedule can only be saved paused; approval is needed to save it enabled, to enable it, and for each timed run on this computer. A workflow from a package installed with an automation can't be approved: ask its publisher for a version with a Manual trigger, then reinstall it. A repository or shared workflow that declares `workflow` but not `dispatch` can't run on a schedule for anyone (install a shared one and schedule the copy).
+- **A schedule an agent creates, and an agent's Run now, run only as `dispatch`.** When an agent creates a workflow it will schedule, declare `dispatch`. The refusal otherwise reads "This workflow has no Manual trigger, which an agent's schedules and runs need.", which means the pipeline lacks a Manual (`dispatch`) trigger. Don't add `dispatch` to an existing workflow to get past it unless the person asks: its existing schedules would then run as `dispatch`, without the approval they needed. Check the `on` block (`pipeline.get` with `includeYaml: true`). For a saved workflow that declares `workflow` but not `dispatch`, the person selects **Approve for schedules** on its page, then adds the schedule with Add schedule. Before approval a schedule can only be saved paused; approval is needed to save it enabled, to enable it, and for each timed run on this computer. A workflow from a package installed with a schedule can't be approved: ask its publisher for a version with a Manual trigger, then reinstall it. A repository or shared workflow that declares `workflow` but not `dispatch` can't run on a schedule for anyone (install a shared one and schedule the copy).
 - A pipeline that declares neither can't be scheduled.
 
-When creating a pipeline that will run on schedules, declare both triggers with the same inputs, as a converted chat automation does. Leave an existing pipeline's triggers as they are unless the person asks:
+When creating a pipeline that will run on schedules, declare both triggers with the same inputs, as a converted chat schedule does. Leave an existing pipeline's triggers as they are unless the person asks:
 
 ```yaml
 on:
@@ -901,7 +901,7 @@ assets.<id>.path                  # Resolved folder of a declared asset ('' when
 {{BRAND_EXPRESSION_ROOT}}.task_id                    # The run's task (worktree), or '' in a run with no task
 {{BRAND_EXPRESSION_ROOT}}.owner                      # The run's owner: personal or org:<uuid>
 {{BRAND_EXPRESSION_ROOT}}.initiator.kind             # user, hook, portal, automation, app_advisor or agent
-{{BRAND_EXPRESSION_ROOT}}.initiator.automation_id    # The automation that started the run (automation only)
+{{BRAND_EXPRESSION_ROOT}}.initiator.automation_id    # The schedule that started the run (automation only)
 {{BRAND_EXPRESSION_ROOT}}.initiator.chat_id          # The starting chat (agent, and app_advisor when known)
 ```
 
@@ -1064,7 +1064,7 @@ Rules:
 
 #### Runs with no project
 
-A pipeline with `scope: global` can run with no project or task (an automation's **No project** destination, `target: { kind: 'global' }`). It runs in a scratch folder that is deleted with the execution, can't use project actions or project pipelines, and runs as its owner (`{{BRAND_EXPRESSION_ROOT}}.owner`). Its steps name every project, task and chat with explicit IDs, usually through `inputs`, since there is no current project to default to.
+A pipeline with `scope: global` can run with no project or task (a schedule's **No project** destination, `target: { kind: 'global' }`). It runs in a scratch folder that is deleted with the execution, can't use project actions or project pipelines, and runs as its owner (`{{BRAND_EXPRESSION_ROOT}}.owner`). Its steps name every project, task and chat with explicit IDs, usually through `inputs`, since there is no current project to default to.
 
 ## Workflows and schedules
 
@@ -1093,9 +1093,9 @@ pipeline:
           run: echo "Hello from {{BRAND_DISPLAY_NAME}}!"
 ```
 
-### Chat automation as a global pipeline
+### Chat schedule as a global pipeline
 
-This is the workflow an automation owns when it starts a chat in a cowork project each run: create a task, send the prompt, wait for the reply. The project is an input, so the steps hold no local IDs; each schedule sets `project_id`. `replace_empty_chat` keeps the new task to one chat in runs an automation starts.
+This is the workflow a schedule owns when it starts a chat in a cowork project each run: create a task, send the prompt, wait for the reply. The project is an input, so the steps hold no local IDs; each schedule sets `project_id`. `replace_empty_chat` keeps the new task to one chat in runs a schedule starts.
 
 ```yaml
 name: Morning check

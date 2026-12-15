@@ -5,35 +5,39 @@ import {
   type VoiceCallPeerEvents,
 } from './voice-call-peer';
 
+/** How much of the meter ordinary speech fills, as on desktop. */
+const LEVEL_SCALE = 6;
+
 /**
- * Reads the microphone's loudness for the composer's level meter, as the
- * desktop's meter does: the RMS of its waveform, scaled so ordinary speech
- * fills most of the meter. Its own small audio graph, closed with the call.
+ * Reads a stream's loudness for the voice meters, as the desktop's meter
+ * does: the RMS of its waveform, scaled so ordinary speech fills most of the
+ * meter. Its analyser is never connected to the context's destination, so
+ * metering the computer's voice never plays it a second time.
  */
 class LevelMeter {
-  private readonly context: AudioContext;
+  private readonly source: MediaStreamAudioSourceNode;
   private readonly analyser: AnalyserNode;
   private readonly samples: Float32Array<ArrayBuffer>;
 
-  constructor(stream: MediaStream) {
-    this.context = new AudioContext();
-    this.analyser = this.context.createAnalyser();
+  constructor(context: AudioContext, stream: MediaStream) {
+    this.analyser = context.createAnalyser();
     this.analyser.fftSize = 512;
-    this.context.createMediaStreamSource(stream).connect(this.analyser);
+    this.source = context.createMediaStreamSource(stream);
+    this.source.connect(this.analyser);
     this.samples = new Float32Array(this.analyser.fftSize);
-    // Started after the click's awaits; resuming keeps it reading.
-    void this.context.resume().catch(() => undefined);
   }
 
-  level(): number {
+  /** The level now, or null when the stream reads as pure silence. */
+  level(): number | null {
     this.analyser.getFloatTimeDomainData(this.samples);
     let sum = 0;
     for (const sample of this.samples) sum += sample * sample;
-    return Math.min(1, Math.sqrt(sum / this.samples.length) * 6);
+    if (sum === 0) return null;
+    return Math.min(1, Math.sqrt(sum / this.samples.length) * LEVEL_SCALE);
   }
 
   close(): void {
-    void this.context.close().catch(() => undefined);
+    this.source.disconnect();
   }
 }
 
@@ -51,8 +55,35 @@ export function createWebRtcVoicePeer(
   let connection: RTCPeerConnection | null = null;
   let microphone: MediaStream | null = null;
   let meter: LevelMeter | null = null;
+  /** The computer's voice, metered from the stream the speaker plays. */
+  let outputMeter: LevelMeter | null = null;
+  /** One audio graph for both meters, closed with the call. */
+  let audio: AudioContext | null = null;
   let speaker: HTMLAudioElement | null = null;
   let closed = false;
+
+  const audioContext = (): AudioContext => {
+    if (audio === null) {
+      audio = new AudioContext();
+      // Started after the click's awaits; resuming keeps it reading.
+      void audio.resume().catch(() => undefined);
+    }
+    return audio;
+  };
+
+  /**
+   * The computer's voice level as its receiver reports it, for a browser
+   * whose Web Audio reads a remote stream as silence (Safari).
+   */
+  const receiverLevel = (): number => {
+    for (const receiver of connection?.getReceivers() ?? []) {
+      if (receiver.track.kind !== 'audio') continue;
+      const [source] = receiver.getSynchronizationSources();
+      if (source?.audioLevel !== undefined)
+        return Math.min(1, source.audioLevel * LEVEL_SCALE);
+    }
+    return 0;
+  };
 
   let retryPlayback: (() => void) | null = null;
   const stopRetrying = (): void => {
@@ -65,7 +96,11 @@ export function createWebRtcVoicePeer(
     if (closed) return;
     const element = (speaker ??= new Audio());
     element.autoplay = true;
+    // The stream stays on the element, which plays it: Chrome only feeds a
+    // remote stream to Web Audio while an element holds it.
     element.srcObject = stream;
+    outputMeter?.close();
+    outputMeter = new LevelMeter(audioContext(), stream);
     // The person's click started voice mode, so the page may play sound. A
     // browser that still refuses (Safari after the call's awaits) plays on
     // the person's next click or key instead of staying silent.
@@ -101,7 +136,7 @@ export function createWebRtcVoicePeer(
         throw new VoiceMicrophoneUnavailableError();
       }
       microphone = stream;
-      meter = new LevelMeter(stream);
+      meter = new LevelMeter(audioContext(), stream);
       const peer = new RTCPeerConnection({
         iceServers: iceServers.map((server) => ({
           urls: [...server.urls],
@@ -171,6 +206,10 @@ export function createWebRtcVoicePeer(
         track.enabled = enabled;
     },
     level: (): number => meter?.level() ?? 0,
+    outputLevel: (): number => {
+      if (outputMeter === null) return 0;
+      return outputMeter.level() ?? receiverLevel();
+    },
     close(): void {
       if (closed) return;
       closed = true;
@@ -179,6 +218,10 @@ export function createWebRtcVoicePeer(
       microphone = null;
       meter?.close();
       meter = null;
+      outputMeter?.close();
+      outputMeter = null;
+      void audio?.close().catch(() => undefined);
+      audio = null;
       connection?.close();
       connection = null;
       if (speaker) {

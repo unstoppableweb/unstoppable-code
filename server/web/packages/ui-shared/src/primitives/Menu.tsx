@@ -128,6 +128,12 @@ export interface MenuProps extends Omit<MenuSurfaceProps, 'children'> {
    */
   readonly interaction?: 'menu' | 'listbox' | 'manual' | 'passive';
   /**
+   * The scroller a `manual` owner puts all of its content in (a `Popover`).
+   * The surface is then measured at that content's full height, as a managed
+   * menu is, so content that outgrows its side of the anchor still flips.
+   */
+  readonly contentViewportRef?: RefObject<HTMLElement | null>;
+  /**
    * Keep keyboard focus inside the surface while it is open, as a modeless
    * `role="dialog"` requires.
    *
@@ -475,6 +481,7 @@ export const Menu = forwardRef<HTMLDivElement, MenuProps>(
       keepTouchKeyboardClosed = false,
       focusOnOpen = true,
       interaction = 'menu',
+      contentViewportRef,
       trapFocus = false,
       outsidePressBoundaryRef,
       openOnArrowKeys = true,
@@ -554,7 +561,8 @@ export const Menu = forwardRef<HTMLDivElement, MenuProps>(
       ) {
         menu.style.setProperty('--floating-menu-anchor-width', anchorWidth);
       }
-      const scrollViewport = scrollViewportRef.current;
+      const scrollViewport =
+        scrollViewportRef.current ?? contentViewportRef?.current;
       // offsetWidth rounds fractional menu rows; transformed bounds include
       // the entry animation's scale. Resolved CSS width keeps layout precision.
       const menuStyle = view.getComputedStyle(menu);
@@ -624,6 +632,7 @@ export const Menu = forwardRef<HTMLDivElement, MenuProps>(
       alignRef,
       alignOffset,
       allowFlip,
+      contentViewportRef,
       gap,
       heightLimit,
       placement,
@@ -688,9 +697,9 @@ export const Menu = forwardRef<HTMLDivElement, MenuProps>(
           : null;
       observer?.observe(anchor);
       observer?.observe(menu);
-      if (scrollViewportRef.current) {
-        observer?.observe(scrollViewportRef.current);
-      }
+      const scrollViewport =
+        scrollViewportRef.current ?? contentViewportRef?.current;
+      if (scrollViewport) observer?.observe(scrollViewport);
       // Only a scroller around the anchor can move it. Rows scrolling inside
       // the surface, or a transcript beside it, must not cost a layout read
       // every frame.
@@ -715,7 +724,7 @@ export const Menu = forwardRef<HTMLDivElement, MenuProps>(
           capture: true,
         });
       };
-    }, [alignRef, anchorRef, open, updatePosition]);
+    }, [alignRef, anchorRef, contentViewportRef, open, updatePosition]);
 
     useEffect((): (() => void) | void => {
       if (!open || !closeOnWindowChange) return;
@@ -820,8 +829,10 @@ export const Menu = forwardRef<HTMLDivElement, MenuProps>(
               return;
             }
             event.preventDefault();
-            // `activeElement` may sit inside a stop rather than being it.
-            const currentIndex = items.findIndex((item) =>
+            // `activeElement` may sit inside a stop rather than being it, and
+            // stops nest: an overflowing popover's scroller is one around its
+            // controls. The last match in document order is the innermost.
+            const currentIndex = items.findLastIndex((item) =>
               item.contains(doc.activeElement),
             );
             const step = event.shiftKey ? -1 : 1;

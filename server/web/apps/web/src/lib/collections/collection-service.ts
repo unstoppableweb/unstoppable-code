@@ -45,9 +45,13 @@ import {
 } from '@/lib/collections/collection-api';
 import {
   CollectionParseError,
+  collectionPluginPins,
   hashRawCollection,
+  storedCollectionPluginPins,
+  withCollectionPluginPins,
   isDraftCustomSkillItem,
   isStoredCustomSkillItem,
+  parseCollectionPluginPins,
   parseSharedCollection,
   rawCollectionWithCurrentSkills,
   serializeCanonicalCollection,
@@ -68,7 +72,8 @@ import type {
 import { collectionSharePath } from '@canopy/protocol/collections';
 import { validateSharedCollectionDocument } from '@canopy/protocol/collections';
 import type { PublicCollectionShareSnapshot } from '@canopy/protocol/share-deep-link';
-import type { Prisma } from '../../../generated/client';
+import type { PinnedShareablePluginRef } from '@canopy/protocol/plugins';
+import { Prisma } from '../../../generated/client';
 import { isPipelinePackageDigest } from '@canopy/protocol/pipelines';
 import {
   applyCapabilityPackageAttachment,
@@ -92,6 +97,8 @@ interface ParsedCreateRequest {
   expectedPackageDigest?: string;
   committedPackageUploadId?: string;
   detachPackage?: boolean;
+  /** CAN-10044 rule C3: unparsed; only a REST write reads it. */
+  pluginPins?: unknown;
 }
 
 interface ParsedUpdateRequest {
@@ -104,6 +111,8 @@ interface ParsedUpdateRequest {
   expectedPackageDigest?: string;
   committedPackageUploadId?: string;
   detachPackage?: boolean;
+  /** CAN-10044 rule C3: unparsed; only a REST write reads it. */
+  pluginPins?: unknown;
 }
 
 interface ParsedListQuery {
@@ -441,6 +450,7 @@ function parseCreateRequestBody(bodyText: string): ParsedCreateRequest {
     teamId: shareScope === 'team' ? teamId : undefined,
     organizationId: shareScope === 'organization' ? organizationId : undefined,
     ...parseCapabilityPackageFields(parsedBody),
+    pluginPins: parsedBody.pluginPins,
   };
 }
 
@@ -481,7 +491,26 @@ function parseUpdateRequestBody(bodyText: string): ParsedUpdateRequest {
     teamId: shareScope === 'team' ? teamId : undefined,
     organizationId: shareScope === 'organization' ? organizationId : undefined,
     ...parseCapabilityPackageFields(parsedBody),
+    pluginPins: parsedBody.pluginPins,
   };
+}
+
+/**
+ * CAN-10044 rules C3/C5: the stored pins, `{ contentHash, pins }`, with the
+ * hash of the raw they were reviewed for; none → undefined.
+ */
+function reviewedPinsJson(
+  pins: Iterable<PinnedShareablePluginRef>,
+  contentHash: string,
+): Prisma.InputJsonValue | undefined {
+  const json: Prisma.InputJsonValue[] = [];
+  for (const pin of pins)
+    json.push(
+      pin.type === 'skill'
+        ? { ...pin, source: { ...pin.source } }
+        : { ...pin, marketplace: { ...pin.marketplace } },
+    );
+  return json.length === 0 ? undefined : { contentHash, pins: json };
 }
 
 function attachCollectionCapabilityPackage(
@@ -913,11 +942,18 @@ function assertCustomSkillsHoldNoSecrets(
 export async function createSharedCollection(
   user: CurrentCanopyApiUser,
   bodyText: string,
-  options: { clientPackageVersion?: number | null } & LibraryCreateOptions = {},
+  options: {
+    clientPackageVersion?: number | null;
+    /** CAN-10044 rule C3: only the REST POST stores the request's pins. */
+    keepPluginPins?: boolean;
+  } & LibraryCreateOptions = {},
 ) {
   const createRequest = parseCreateRequestBody(bodyText);
   assertCustomSkillsHoldNoSecrets(createRequest.customSkills);
   const parsed = parseSharedCollection(createRequest.rawCollection);
+  const pluginPins = options.keepPluginPins
+    ? parseCollectionPluginPins(createRequest.pluginPins, parsed.document.items)
+    : [];
   const ownerData = await resolveSharedResourceOwnerForCreate(
     user,
     createRequest,
@@ -932,11 +968,16 @@ export async function createSharedCollection(
       ownerRecord,
       tx,
     });
+    const reviewedPins = reviewedPinsJson(
+      pluginPins,
+      hashRawCollection(canonical.rawCollection),
+    );
     const created = await tx.skillCollection.create({
       data: {
         name: parsed.name,
         description: parsed.description,
         rawCollection: canonical.rawCollection,
+        ...(reviewedPins ? { reviewedPins } : {}),
         skillCount: canonical.skillCount,
         pluginCount: canonical.pluginCount,
         customSkillCount: canonical.customSkillCount,
@@ -1022,7 +1063,11 @@ export async function updateSharedCollection(
   collectionId: string,
   bodyText: string,
   accessMode: ResourceAccessMode = 'standard',
-  detailOptions: { clientPackageVersion?: number | null } = {},
+  detailOptions: {
+    clientPackageVersion?: number | null;
+    /** CAN-10044 rule C3: only the REST PUT writes (or clears) pins. */
+    keepPluginPins?: boolean;
+  } = {},
   options: LibraryUpdateOptions = {},
 ) {
   const collection = await loadCollection(collectionId, true);
@@ -1071,6 +1116,9 @@ export async function updateSharedCollection(
       ? collection
       : await enrichOwnerForVisibility(ownerData);
   const parsed = parseSharedCollection(updateRequest.rawCollection);
+  const pluginPins = detailOptions.keepPluginPins
+    ? parseCollectionPluginPins(updateRequest.pluginPins, parsed.document.items)
+    : undefined;
 
   const saved = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`
@@ -1132,6 +1180,18 @@ export async function updateSharedCollection(
       tx,
     });
     const contentChanged = canonical.rawCollection !== current.rawCollection;
+    // CAN-10044 rule C3: a REST write replaces the pins, keyed to the raw it
+    // stores; other writers leave them, and rule C4 then reads none.
+    const pinsWrite =
+      pluginPins === undefined
+        ? {}
+        : {
+            reviewedPins:
+              reviewedPinsJson(
+                pluginPins,
+                hashRawCollection(canonical.rawCollection),
+              ) ?? Prisma.DbNull,
+          };
     // An unchanged legacy package remains attached unless explicitly replaced or detached.
     if (
       ownerData !== undefined &&
@@ -1154,7 +1214,7 @@ export async function updateSharedCollection(
     if (!contentChanged && ownerData === undefined) {
       const written = await tx.skillCollection.updateMany({
         where: { id: current.id, rawCollection: current.rawCollection },
-        data: { rawCollection: current.rawCollection },
+        data: { rawCollection: current.rawCollection, ...pinsWrite },
       });
       if (written.count === 0) {
         throw new CollectionServiceError(
@@ -1185,6 +1245,7 @@ export async function updateSharedCollection(
             }
           : {}),
         ...(ownerData ?? {}),
+        ...pinsWrite,
       },
     });
     if (written.count === 0) {
@@ -1434,9 +1495,20 @@ export async function publishSharedCollectionPublicShare(
         'A skill in this collection changed. Update the collection before publishing a public link.',
       );
     }
+    const pinnedContentHash = hashRawCollection(pinnedRawCollection);
+    // CAN-10044 rule C5: the row's valid pins (C4), keyed to the link's hash.
+    const pinnedReviewedPins =
+      reviewedPinsJson(
+        storedCollectionPluginPins(
+          collection.reviewedPins,
+          collection.rawCollection,
+        ).values(),
+        pinnedContentHash,
+      ) ?? Prisma.DbNull;
     const pinned = {
       pinnedRawCollection,
-      pinnedContentHash: hashRawCollection(pinnedRawCollection),
+      pinnedContentHash,
+      pinnedReviewedPins,
       pinnedName: collection.name,
       pinnedDescription: collection.description,
       pinnedSkillCount: collection.skillCount,
@@ -1725,7 +1797,11 @@ function readPinnedCollectionSkills(value: Prisma.JsonValue): Array<{
 
 export async function getPublicCollectionShare(
   externalId: string,
-  options: { clientPackageVersion?: number | null } = {},
+  options: {
+    clientPackageVersion?: number | null;
+    /** CAN-10044 rule C6: plugin reader 2 gets the members' pins. */
+    pluginReaderVersion?: number;
+  } = {},
 ): Promise<PublicCollectionShareSnapshot | null> {
   if (!isUuid(externalId)) return null;
   const row = await prisma.skillCollection.findFirst({
@@ -1740,6 +1816,7 @@ export async function getPublicCollectionShare(
           pinnedPluginCount: true,
           pinnedCustomSkillCount: true,
           pinnedCustomSkills: true,
+          pinnedReviewedPins: true,
           updatedAt: true,
           packageLink: {
             select: {
@@ -1780,7 +1857,17 @@ export async function getPublicCollectionShare(
   return {
     entity: 'collection',
     externalId: row.externalId,
-    collection: collectionDocument,
+    collection:
+      (options.pluginReaderVersion ?? 1) >= 2
+        ? withCollectionPluginPins(
+            collectionDocument,
+            collectionPluginPins(
+              share.pinnedReviewedPins,
+              share.pinnedContentHash,
+              collectionDocument.items,
+            ),
+          )
+        : collectionDocument,
     contentHash: share.pinnedContentHash,
     itemCounts: {
       skills: share.pinnedSkillCount,

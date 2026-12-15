@@ -914,10 +914,25 @@ export function ChatPage({
       billingOn,
     ],
   );
+  // The direct owner detaches in an effect. Do not reuse the previous
+  // account's selection during that render, or drop it on a mere reconnect.
+  const coworkSelectionOwner = JSON.stringify([
+    account?.accountKey,
+    account?.authGeneration,
+    direct.selection?.deviceId,
+  ]);
+  const [coworkSelection, setCoworkSelection] = useState<{
+    readonly owner: string;
+    readonly chatId: string;
+  } | null>(null);
   const directRemote = useDirectRemoteSession({
     direct,
     computer:
       remoteControlMode.kind === 'direct' ? remoteControlMode.computer : null,
+    selectedCoworkChatId:
+      coworkSelection?.owner === coworkSelectionOwner
+        ? coworkSelection.chatId
+        : undefined,
     pairable:
       remoteControlMode.kind === 'pairing' ||
       (remoteControlMode.kind === 'notice' &&
@@ -2137,6 +2152,19 @@ export function ChatPage({
   const handleRemoteControlTargetChange = useCallback(
     (target: RemoteControlSidebarTarget): void => {
       mirrorChatSelectionSoon(accountKey, target);
+      const coworkChatId =
+        target.kind === 'standalone-chat' &&
+        !isCloudLocalId(target.standaloneChatId)
+          ? target.standaloneChatId
+          : undefined;
+      setCoworkSelection((current) =>
+        coworkChatId === undefined
+          ? null
+          : current?.owner === coworkSelectionOwner &&
+              current.chatId === coworkChatId
+            ? current
+            : { owner: coworkSelectionOwner, chatId: coworkChatId },
+      );
       const workspaceLocalId =
         target.kind === 'workspace' || target.kind === 'worktree'
           ? target.workspaceLocalId
@@ -2154,7 +2182,7 @@ export function ChatPage({
         isSameCloudModelCatalogOwner(current, next) ? current : next,
       );
     },
-    [accountKey, cloudRowsPending, sharedCloudRowOf],
+    [accountKey, cloudRowsPending, coworkSelectionOwner, sharedCloudRowOf],
   );
   // New Task's first-screen data region (CAN-3751): the reads' stage one,
   // and whether this surface's own catalog for a project has landed, by the
@@ -3535,6 +3563,9 @@ export function ChatPage({
                                   ])}
                                   recoveryScopeKey={recoveryScopeKey}
                                   remoteAuthorityId={remote.authorityId}
+                                  {...(viewerUserId === undefined
+                                    ? {}
+                                    : { viewerUserId })}
                                   providerUsageHost={remote.providerUsage}
                                   newTaskHeading={newTaskHeading}
                                   suggestedPrompts={suggestedPrompts}

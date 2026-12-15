@@ -53,9 +53,10 @@ import type {
 } from './ledger-store-client';
 import { callLedgerStore } from './host-ports';
 import { LedgerStorageHostError, type LedgerStorageHost } from './storage-host';
-import type {
-  LedgerStorageArguments,
-  LedgerStorageMethod,
+import {
+  ledgerStoreSizeError,
+  type LedgerStorageArguments,
+  type LedgerStorageMethod,
 } from './storage-worker-contract';
 
 /*
@@ -299,12 +300,27 @@ export function createWorkerLedgerStoreClient(
 
 let defaultClient: LedgerStorageClient | undefined;
 
+// Check the single positional argument before the desktop route maps a
+// protocol refusal to STORAGE_UNAVAILABLE. Zero-argument calls carry no value.
+const callDaemonStore: typeof callLedgerStore = async (method, args) => {
+  if (args.length > 0) {
+    const error = ledgerStoreSizeError('args', args[0]);
+    if (error !== null)
+      throw new LedgerStorageHostError(
+        error.reason,
+        error.message,
+        error.details,
+      );
+  }
+  return callLedgerStore(method, args);
+};
+
 /**
  * The app's Ledger store client, over the host's store (core-daemon's since
  * LG-2a). Getting it starts nothing: the store opens, and creates the
  * database, on the first call.
  */
 export function getLedgerStoreClient(): LedgerStorageClient {
-  defaultClient ??= createWorkerLedgerStoreClient({ call: callLedgerStore });
+  defaultClient ??= createWorkerLedgerStoreClient({ call: callDaemonStore });
   return defaultClient;
 }

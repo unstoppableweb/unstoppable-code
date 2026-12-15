@@ -22,6 +22,7 @@ import {
 import { getAgenticCoreConfig } from '@/lib/agentic-core/config';
 import { parseWorkspaceFileReferences } from '@/lib/cloud/cloud-chat-file-references';
 import { reconcileChatCapabilitiesBeforeTurn } from '@/lib/capabilities/capability-defaults-reconcile-service';
+import { filledDefaultRefs } from '@/lib/capabilities/capability-run-variant';
 import type { PrunedCapability } from '@/lib/capabilities/capability-hot-swap-service';
 import { resolveChatOwnerCapabilityProducerContext } from '@/lib/capabilities/cloud-chat-capability-request';
 import {
@@ -109,6 +110,11 @@ export interface SendCloudConversationTurnForActorInput {
    * calling cloud chat. Server callers alone derive it, never from input.
    */
   readonly agentSender?: CloudTurnSender;
+  /**
+   * A scheduled run's step sent this turn (CAN-10104): it runs without the
+   * accounts an "All projects" fill added. Server callers alone set it.
+   */
+  readonly unattended?: boolean;
 }
 
 export type SendCloudConversationTurnForActorResult = Awaited<
@@ -134,7 +140,8 @@ function assertTurnSettings(
       input.cloudAttachments !== undefined ||
       input.fileReferences !== undefined ||
       input.hiddenContext !== undefined ||
-      input.agentSender !== undefined)
+      input.agentSender !== undefined ||
+      input.unattended !== undefined)
   ) {
     throw new CloudChatActorInputError(400, SHARED_CHAT_OWNER_SETTINGS_ERROR);
   }
@@ -457,7 +464,10 @@ export async function sendCloudConversationTurnForActor(
         return reconcileChatCapabilitiesBeforeTurn(
           ownerChat,
           () => resolveCloudChatActorOwnChatProducerContext(ownerChat, actor),
-          { onPruned: (pruned) => capabilityPruned.push(...pruned) },
+          {
+            onPruned: (pruned) => capabilityPruned.push(...pruned),
+            ...(input.unattended === true ? { unattended: true } : {}),
+          },
         );
       },
     );
@@ -518,6 +528,10 @@ export async function sendCloudConversationTurnForActor(
               ? { keepChatSettings: true }
               : {}),
             ...(secretRequests ? { secretRequests: true } : {}),
+            ...(input.unattended === true &&
+            filledDefaultRefs(turnChat).length > 0
+              ? { holdCapabilityState: true }
+              : {}),
             user: routingUser,
           },
         ),

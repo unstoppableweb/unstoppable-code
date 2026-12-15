@@ -122,7 +122,7 @@ export async function ownedPipelineSendPackageOverlay(
   // Never a send without the package the automation was installed with.
   if (lineage === 'unreadable')
     throw new Error(
-      'This automation’s run could not be read to apply its capability package. Run it again.',
+      'This workflow’s run could not be read to apply its capability package. Run it again.',
     );
   const { resolveInstalledAutomationPackageOverlay } =
     await import('../pipelines/pipeline-package-service');

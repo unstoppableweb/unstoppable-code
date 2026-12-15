@@ -5,9 +5,10 @@ import {
 
 /*
  * The preference save rules (CAN-7935, slice K of CAN-5722): what a generic
- * preferences save may write. Electron's `savePreferencesPatch` runs them
- * today; the daemon's `core.config.document.update` is to reuse this module,
- * never a copy.
+ * preferences save may write. The daemon's `core.config.document.update`
+ * runs them as the owner (CAN-8422). Electron's `savePreferencesPatch` runs
+ * them first as a pre-check, so a refused or dropped key fails or leaves
+ * before a save can wait in the outbox. Both run this module, never a copy.
  * Generic over the patch type: the rules read keys and value kinds only.
  */
 

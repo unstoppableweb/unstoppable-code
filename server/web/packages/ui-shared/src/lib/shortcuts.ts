@@ -139,6 +139,8 @@ const SHORTCUT_REGISTRY = {
 
   // Keys a focused list, picker or composer reads.
   'send-message': { mac: ['↵'], other: ['Enter'] },
+  // While a turn runs: the way Enter doesn't send (steer or queue).
+  'send-message-other-way': primary('↵', 'Enter'),
   'list-move': { mac: ['↑', '↓'], other: ['↑', '↓'] },
   'list-open': { mac: ['↵'], other: ['Enter'] },
   dismiss: DISMISS_CHORD,
@@ -207,11 +209,13 @@ const MODIFIER_KEYS: ReadonlyMap<string, ShortcutModifier> = new Map([
   ['Shift', 'shiftKey'],
 ]);
 
+// Glyph caps and the `KeyboardEvent.key` they stand for.
 const ARROW_KEYS: ReadonlyMap<string, string> = new Map([
   ['←', 'ArrowLeft'],
   ['→', 'ArrowRight'],
   ['↑', 'ArrowUp'],
   ['↓', 'ArrowDown'],
+  ['↵', 'Enter'],
 ]);
 
 const SHORTCUT_MODIFIERS: readonly ShortcutModifier[] = [

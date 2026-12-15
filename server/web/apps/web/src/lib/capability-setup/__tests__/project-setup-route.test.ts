@@ -167,6 +167,8 @@ function memoryStore(): CapabilitySetupStore &
       revision: 3,
     }),
     organizationBots: async () => [],
+    suggestedBotHides: async () => [],
+    setSuggestedBotHide: async () => undefined,
     writeDefaults: async () => ({ ok: false }),
     readProjectSetup: async () => setup,
     writeProjectSetup: async (

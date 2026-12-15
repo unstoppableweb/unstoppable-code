@@ -11,7 +11,8 @@ interface BackgroundServiceIpc {
   invoke(
     channel:
       | typeof IPC_CHANNELS.backgroundServiceStatus
-      | typeof IPC_CHANNELS.backgroundServiceRetry,
+      | typeof IPC_CHANNELS.backgroundServiceRetry
+      | typeof IPC_CHANNELS.backgroundServiceItDetails,
   ): Promise<unknown>;
   on(
     channel: typeof IPC_CHANNELS.backgroundServiceStatusChanged,
@@ -40,6 +41,10 @@ export function createBackgroundServiceApi(
     getStatus: () =>
       readStatus(ipc.invoke(IPC_CHANNELS.backgroundServiceStatus)),
     retry: () => readStatus(ipc.invoke(IPC_CHANNELS.backgroundServiceRetry)),
+    getItDetails: async () => {
+      const details = await ipc.invoke(IPC_CHANNELS.backgroundServiceItDetails);
+      return typeof details === 'string' ? details : null;
+    },
     onStatusChanged: (callback) => {
       const listener: StatusListener = (_event, payload) => {
         const parsed = BackgroundServiceStatusSchema.safeParse(payload);

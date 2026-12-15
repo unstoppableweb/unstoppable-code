@@ -23,6 +23,10 @@ import { createW5RecordImageReaders } from '../w5/record-image-repositories';
 import { worktreeCheckoutName } from '../w5/worktree-storage-keys';
 import type { ReadOnlyDirectoryInputs } from '../filesystem/read-only-directory-inputs';
 import { createBaselineFileIndexHandler } from './baseline-file-index';
+import {
+  createCoworkFileIndexHandler,
+  createCoworkFolderReader,
+} from './cowork-file-index';
 import type { CoreWorkspaceDriftReadOptions } from './core-workspace-read-module';
 import {
   inspectReferenceRepo,
@@ -40,7 +44,7 @@ type ConfigFile = Extract<
 
 export interface CoreWorkspaceReferenceRepoModuleOptions extends CoreWorkspaceDriftReadOptions {
   readonly probe: ReferenceRepoProbePorts;
-  /** The Files module's walk inputs, for Home's baseline file index (G3). */
+  /** The Files module's walk inputs, for Home's baseline and Cowork file indexes. */
   readonly fileIndexInputs: Pick<ReadOnlyDirectoryInputs, 'searchOptions'>;
 }
 
@@ -123,6 +127,10 @@ export function createCoreWorkspaceReferenceRepoModule(
     },
     referenceRoot,
     ...probe.baseline,
+    inputs: (signal) => fileIndexInputs.searchOptions(signal, 'mentions'),
+  });
+  const coworkFileIndex = createCoworkFileIndexHandler({
+    folder: createCoworkFolderReader(options),
     inputs: (signal) => fileIndexInputs.searchOptions(signal, 'mentions'),
   });
   return defineRuntimeModule({
@@ -242,6 +250,12 @@ export function createCoreWorkspaceReferenceRepoModule(
           if (!isValidId(params.workspaceId))
             throw invalid('Invalid workspaceId');
           return baselineFileIndex(params, context);
+        },
+        // CAN-9912: the Cowork folder; the handler checks the Files read.
+        'core.workspace.coworkFileIndex.get': (params, context) => {
+          if (!isValidId(params.workspaceId))
+            throw invalid('Invalid workspaceId');
+          return coworkFileIndex(params, context);
         },
       },
       instructions: {

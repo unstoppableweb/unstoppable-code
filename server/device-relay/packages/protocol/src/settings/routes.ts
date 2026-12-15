@@ -16,6 +16,7 @@ export const ACCOUNT_SETTINGS_PAGES = [
   'digests',
   'notifications',
   'integrations',
+  'git',
   'plugins',
   'mcp',
   'delegation',
@@ -218,6 +219,7 @@ function parseAccountSegments(rest: string[]): SettingsRoute | null {
     case 'profile':
     case 'notifications':
     case 'integrations':
+    case 'git':
     case 'plugins':
     case 'mcp':
     case 'delegation':

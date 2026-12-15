@@ -1,12 +1,11 @@
-import { realpath, stat } from 'node:fs/promises';
-import * as path from 'node:path';
+import { stat } from 'node:fs/promises';
 import type { RuntimeModule } from '@canopy/core-runtime';
 import {
   filesystemSnapshotFailure,
   isFilesystemSnapshotUnavailable,
-  isUnreadablePathError,
   readFilesystemScope,
   type CanopyObligationRegistry,
+  type FilesystemScopeCatalog,
   type FilesystemScopeResolver,
 } from '@canopy/core-runtime/node';
 import { refusingExecutionSecretSource } from '@canopy/core-runtime/node/execution-secrets';
@@ -34,8 +33,15 @@ import type {
   WorkerPipelineExecutionStartParams,
   WorkerPipelineHostLaunch,
 } from '@canopy/protocol/canopy-core';
+import { COWORK_WORKSPACE_FILE_ROOT_ID } from '@canopy/protocol/ui-labels';
 import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
 import type { PipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline';
+import {
+  admitPipelinePath,
+  pipelineWorktreeRoot,
+  realOrRefuse,
+  verifiedPipelineRoot,
+} from './pipeline-launch-roots';
 import {
   accountExecutionHost,
   type DaemonExecutionAccounting,
@@ -101,33 +107,6 @@ export interface DaemonPipelineOptions {
   readonly managed?: ManagedPipelineOwnerPorts;
 }
 
-/** Whether `child` is `parent` or inside it. */
-function isWithin(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
-  return (
-    relative === '' ||
-    (!relative.startsWith('..') && !path.isAbsolute(relative))
-  );
-}
-
-/** The deepest directory every root lies in. */
-function commonAncestor(roots: readonly string[]): string {
-  let ancestor = roots[0] ?? path.sep;
-  for (const root of roots.slice(1))
-    while (!isWithin(ancestor, root)) ancestor = path.dirname(ancestor);
-  return ancestor;
-}
-
-async function realOrRefuse(value: string): Promise<string> {
-  try {
-    return await realpath(value);
-  } catch (error) {
-    // A path the system refused to resolve is not a missing one.
-    if (isUnreadablePathError(error)) throw error;
-    throw pipelineLaunchRefusedError();
-  }
-}
-
 /**
  * Verifies a start's host-local launch against the roots this daemon serves
  * (D17) and resolves it for the pipeline host.
@@ -138,49 +117,56 @@ async function resolveLaunch(
   execution: CanopyHostExecution & { pipelineLaunch: WorkerPipelineHostLaunch },
 ): Promise<PipelineHostLaunch> {
   const { workspaceId, worktreeId } = params;
-  if (params.runScope !== 'worktree' || !workspaceId || !worktreeId)
-    throw pipelineLaunchRefusedError();
-  const context = parseWorkspaceContext(params.owner);
-  const scope: CanopyWorkspaceScope = {
-    workspaceId,
-    worktreeId,
-    ...(context?.kind === 'organization' && {
-      organizationId: context.organizationId,
-    }),
-  };
-  let roots: string[];
-  try {
-    const catalog = await readFilesystemScope(
-      scope,
-      await options.resolveScope(scope, 'roots'),
-      'roots',
-    );
-    roots = catalog.roots
-      .filter((root) => root.kind !== 'attachments')
-      .map((root) => root.absolutePath);
-  } catch (error) {
-    // A catalog the system refused to read is not a refused launch.
-    if (isFilesystemSnapshotUnavailable(error))
-      throw filesystemSnapshotFailure(error);
-    throw pipelineLaunchRefusedError();
-  }
-  if (roots.length === 0) throw pipelineLaunchRefusedError();
-  const worktree = await realOrRefuse(
-    roots.length === 1 ? roots[0] : commonAncestor(roots),
-  );
-  const dataRoot = await realOrRefuse(options.dataRoot);
+  const dataRoot = await verifiedPipelineRoot(options.dataRoot);
   const launch = execution.pipelineLaunch;
-  const inWorktree = async (value: string): Promise<string> => {
-    const real = await realOrRefuse(value);
-    if (!isWithin(worktree, real)) throw pipelineLaunchRefusedError();
-    return real;
-  };
-  const inRoots = async (value: string): Promise<string> => {
-    const real = await realOrRefuse(value);
-    if (!isWithin(worktree, real) && !isWithin(dataRoot, real))
+  // A worktree run is admitted in its worktree, a directory run only in its
+  // cowork folder, a global run in the data root (CAN-9910 P1-G1).
+  let worktree = dataRoot;
+  if (params.runScope === 'global') {
+    // A global run has no checkout, and works in its own global workspace,
+    // which the executor puts in place of its cwd.
+    if (
+      launch.repoPath !== undefined ||
+      (await admitPipelinePath(launch.cwd, [dataRoot])) !== dataRoot
+    )
       throw pipelineLaunchRefusedError();
-    return real;
-  };
+  } else {
+    if (!workspaceId || (params.runScope === 'worktree' && !worktreeId))
+      throw pipelineLaunchRefusedError();
+    const context = parseWorkspaceContext(params.owner);
+    const scope: CanopyWorkspaceScope = {
+      workspaceId,
+      ...(worktreeId && { worktreeId }),
+      ...(context?.kind === 'organization' && {
+        organizationId: context.organizationId,
+      }),
+    };
+    let catalog: FilesystemScopeCatalog;
+    try {
+      catalog = await readFilesystemScope(
+        scope,
+        await options.resolveScope(scope, 'roots'),
+        'roots',
+      );
+    } catch (error) {
+      // A catalog the system refused to read is not a refused launch.
+      if (isFilesystemSnapshotUnavailable(error))
+        throw filesystemSnapshotFailure(error);
+      throw pipelineLaunchRefusedError();
+    }
+    const cowork = catalog.byId.get(COWORK_WORKSPACE_FILE_ROOT_ID);
+    if (params.runScope === 'worktree')
+      worktree = await pipelineWorktreeRoot(catalog);
+    else if (cowork?.kind === 'standalone')
+      worktree = await verifiedPipelineRoot(cowork.absolutePath);
+    else throw pipelineLaunchRefusedError();
+  }
+  if (launch.globalWorkspaceDir !== undefined)
+    throw pipelineLaunchRefusedError();
+  const inWorktree = (value: string): Promise<string> =>
+    admitPipelinePath(value, [worktree]);
+  const inRoots = (value: string): Promise<string> =>
+    admitPipelinePath(value, [worktree, dataRoot]);
   const optional = async (
     value: string | undefined,
     check: (value: string) => Promise<string>,
@@ -229,7 +215,12 @@ async function resolveLaunch(
   const { secrets: _secrets, ...rest } = params;
   void _secrets;
   return {
-    params: rest,
+    // A global run's workspace and worktree are unverified context: the
+    // executor never sees them (CAN-9910 P1-G1).
+    params:
+      params.runScope === 'global'
+        ? { ...rest, workspaceId: null, worktreeId: null }
+        : rest,
     launch: {
       ...launch,
       cwd: await inWorktree(launch.cwd),

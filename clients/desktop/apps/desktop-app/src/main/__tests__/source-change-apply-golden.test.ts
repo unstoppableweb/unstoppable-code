@@ -14,8 +14,16 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { writeLocalLabsChoices } from '@canopy/core-platform/local-sandbox/labs-choice';
 import { createLocalSandboxStore } from '@canopy/core-platform/local-sandbox/store';
+// Core-daemon writes choices.json (CAN-9905); seed the committed file.
+const writeLocalLabsChoices = (data: string, value: unknown): void => {
+  mkdirSync(join(data, 'labs-experiments'), { recursive: true });
+  writeFileSync(
+    join(data, 'labs-experiments', 'choices.json'),
+    JSON.stringify(value),
+    { mode: 0o600 },
+  );
+};
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
@@ -647,7 +655,7 @@ it.each(['single', 'multi'] as const)(
       observedBinding = true;
     };
     try {
-      await writeLocalLabsChoices(data, {
+      writeLocalLabsChoices(data, {
         version: 1,
         accounts: {},
         desktop: { 'local-sandbox': true, localSandboxAvailability: 'offered' },
@@ -723,7 +731,7 @@ it.each(['single', 'multi'] as const)(
       expect(observedBinding).toBe(true);
     } finally {
       observeNewTarget = undefined;
-      await writeLocalLabsChoices(data, { version: 1, accounts: {} });
+      writeLocalLabsChoices(data, { version: 1, accounts: {} });
       name.mockRestore();
     }
   },

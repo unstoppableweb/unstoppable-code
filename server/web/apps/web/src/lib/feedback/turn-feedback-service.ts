@@ -333,8 +333,28 @@ export async function recordTurnFeedback(
 export interface AttachTurnFeedbackDetailParams {
   userId: number;
   feedbackId: string;
+  /** When given, the row must rate this turn (the web core, CAN-4171). */
+  clientUserMessageId?: string;
   reason?: TurnFeedbackReason;
   comment?: string;
+}
+
+/** A 409 for a hosted id that rates another of the caller's turns. */
+const OTHER_TURN = {
+  ok: false,
+  status: 409,
+  error: 'Feedback belongs to another turn.',
+} as const;
+
+/** Whether a row the caller owns rates a turn other than the one named. */
+function ratesOtherTurn(
+  row: { clientUserMessageId: string },
+  clientUserMessageId: string | undefined,
+): boolean {
+  return (
+    clientUserMessageId !== undefined &&
+    row.clientUserMessageId !== clientUserMessageId
+  );
 }
 
 /**
@@ -358,12 +378,18 @@ export async function attachTurnFeedbackDetail(
     }
     const existing = await prisma.turnFeedback.findUnique({
       where: { externalId: params.feedbackId },
-      select: { id: true, userId: true, rating: true },
+      select: {
+        id: true,
+        userId: true,
+        rating: true,
+        clientUserMessageId: true,
+      },
     });
     // 404 rather than 403 so the endpoint is not an existence oracle.
     if (existing === null || existing.userId !== params.userId) {
       return { ok: false, status: 404, error: 'Feedback not found.' };
     }
+    if (ratesOtherTurn(existing, params.clientUserMessageId)) return OTHER_TURN;
 
     const wantsComment =
       params.comment !== undefined && params.comment.length > 0;
@@ -490,6 +516,8 @@ export async function listTurnFeedbackForChat(params: {
 export async function deleteTurnFeedback(params: {
   userId: number;
   feedbackId: string;
+  /** When given, the row must rate this turn (the web core, CAN-4171). */
+  clientUserMessageId?: string;
 }): Promise<FeedbackServiceResult<{ deleted: true }>> {
   try {
     if (!isUuid(params.feedbackId)) {
@@ -497,10 +525,13 @@ export async function deleteTurnFeedback(params: {
     }
     const existing = await prisma.turnFeedback.findUnique({
       where: { externalId: params.feedbackId },
-      select: { id: true, userId: true },
+      select: { id: true, userId: true, clientUserMessageId: true },
     });
     if (existing === null || existing.userId !== params.userId) {
       return { ok: false, status: 404, error: 'Feedback not found.' };
+    }
+    if (ratesOtherTurn(existing, params.clientUserMessageId)) {
+      return OTHER_TURN;
     }
     await prisma.turnFeedback.delete({ where: { id: existing.id } });
     return { ok: true, value: { deleted: true } };
@@ -509,6 +540,32 @@ export async function deleteTurnFeedback(params: {
       error: error instanceof Error ? error.message : String(error),
     });
     return { ok: false, status: 500, error: 'Failed to clear feedback.' };
+  }
+}
+
+/**
+ * Whether the caller has a rating of one turn by its client message id, in
+ * any chat, for a client that never learned the hosted id (the web core,
+ * CAN-4171). Scoped to the caller by the (user, message) key.
+ */
+export async function turnFeedbackStoredForMessage(params: {
+  userId: number;
+  clientUserMessageId: string;
+}): Promise<FeedbackServiceResult<{ stored: boolean }>> {
+  try {
+    const row = await prisma.turnFeedback.findFirst({
+      where: {
+        userId: params.userId,
+        clientUserMessageId: params.clientUserMessageId,
+      },
+      select: { id: true },
+    });
+    return { ok: true, value: { stored: row !== null } };
+  } catch (error) {
+    log.error('failed to read turn feedback', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { ok: false, status: 500, error: 'Failed to read feedback.' };
   }
 }
 

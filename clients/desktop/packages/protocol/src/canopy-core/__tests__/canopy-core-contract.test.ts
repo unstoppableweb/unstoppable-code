@@ -13,7 +13,10 @@ import {
   LINEAR_INTEGRATION_ID,
 } from '../core/integration/operations';
 import { CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS } from '../core/workEntry/lifecycle';
-import { CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS } from '../core/sidebar/groups';
+import {
+  CORE_SIDEBAR_GROUP_ERROR_CODES,
+  CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
+} from '../core/sidebar/groups';
 import {
   CoreWorkspaceRepoRulesComposeParamsSchema,
   CoreWorkspaceRepoRulesPresenceParamsSchema,
@@ -84,6 +87,7 @@ import {
   canopyOperationAcceptsHostExecution,
   WORKER_GIT_COMMAND_ONLY_GRANTS,
   CANOPY_QUERY_DEFINITIONS,
+  composeCanopyOperationEnvelopes,
   CANOPY_INSTRUCTION_DEFINITIONS,
   CANOPY_STREAM_DEFINITIONS,
   chatInitiatedIsLive,
@@ -333,6 +337,9 @@ type _QueryNamesAreExact = Expect<
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
+    | 'core.pullRequest.referencePreview.scope'
+    | 'core.pullRequest.referencePreview.origin'
+    | 'core.pullRequest.referencePreview.read'
     | 'core.terminal.settings.get'
   >
 >;
@@ -444,6 +451,9 @@ type _CoreNamesAreExact = Expect<
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
+    | 'core.pullRequest.referencePreview.scope'
+    | 'core.pullRequest.referencePreview.origin'
+    | 'core.pullRequest.referencePreview.read'
     | 'core.terminal.settings.get'
     | 'core.workspace.instructions.get'
     | 'core.workspace.item.get'
@@ -1985,6 +1995,9 @@ describe('universal Canopy query registry', () => {
       'core.pullRequest.get',
       'core.pullRequest.list',
       'core.pullRequest.mergeQueue.get',
+      'core.pullRequest.referencePreview.scope',
+      'core.pullRequest.referencePreview.origin',
+      'core.pullRequest.referencePreview.read',
       'core.terminal.settings.get',
     ]);
     expect(
@@ -3041,6 +3054,58 @@ describe('worker.agent.subagent.run portable launch and subagent events (CAN-911
 });
 
 describe('common request and error contracts', () => {
+  // CAN-9905 LG-3a: main forwards each core.ledger.* query to core-daemon
+  // with its caller binding in `_meta`, so a Ledger query's size-limited
+  // (preprocessed) params must still admit request metadata.
+  it('admits request metadata on every Ledger query envelope', () => {
+    const ledgerQueries = Object.keys(CANOPY_QUERY_DEFINITIONS).filter((name) =>
+      name.startsWith('core.ledger.'),
+    );
+    expect(ledgerQueries).toContain('core.ledger.entries.search');
+    const request = (
+      name: string,
+      _meta: Record<string, unknown>,
+    ): Record<string, unknown> => ({
+      jsonrpc: '2.0',
+      id: 0,
+      method: name,
+      params: { _meta },
+    });
+    for (const name of ledgerQueries) {
+      const envelopes = composeCanopyOperationEnvelopes(
+        name,
+        CANOPY_QUERY_DEFINITIONS[name as CanopyQueryName],
+      );
+      const parsed = envelopes.request.safeParse(
+        request(name, { ledgerCallerBinding: '{"binding":{}}' }),
+      );
+      const metaRefused = parsed.success
+        ? false
+        : parsed.error.issues.some(
+            (issue) =>
+              issue.code === 'unrecognized_keys' &&
+              issue.keys.includes('_meta'),
+          );
+      expect({ name, metaRefused }).toEqual({ name, metaRefused: false });
+    }
+    const search = composeCanopyOperationEnvelopes(
+      'core.ledger.entries.search',
+      CANOPY_QUERY_DEFINITIONS['core.ledger.entries.search'],
+    );
+    expect(
+      search.request.safeParse(
+        request('core.ledger.entries.search', {
+          ledgerCallerBinding: '{"binding":{}}',
+        }),
+      ).success,
+    ).toBe(true);
+    expect(
+      search.request.safeParse(
+        request('core.ledger.entries.search', { requestId: 'nope' }),
+      ).success,
+    ).toBe(false);
+  });
+
   it('keeps trusted caller data separate and strict', () => {
     const caller = {
       principalId: 'principal',
@@ -3075,6 +3140,7 @@ describe('common request and error contracts', () => {
       'repositorySelectionPath',
       'pluginDefaultsPreimage',
       'expectedCloudAccountId',
+      'ledgerCallerBinding',
     ]);
     expect(
       CanopyRequestMetadataSchema.safeParse({ dispatchId: 'tag' }).success,
@@ -3296,6 +3362,9 @@ describe('common request and error contracts', () => {
       'core.pullRequest.get',
       'core.pullRequest.list',
       'core.pullRequest.mergeQueue.get',
+      'core.pullRequest.referencePreview.origin',
+      'core.pullRequest.referencePreview.read',
+      'core.pullRequest.referencePreview.scope',
       'core.script.definition.get',
       'core.script.definition.list',
       'core.search.catalog',
@@ -3360,6 +3429,7 @@ describe('common request and error contracts', () => {
       'core.chat.session.destroy',
       'core.chat.transientRetry.cancel',
       'core.chat.turn.cancel',
+      'core.chat.turn.launch',
       'core.chat.turn.resume',
       'core.chat.update',
       'core.cost.index.refresh',
@@ -4889,6 +4959,30 @@ describe('core.chat.events revision 5 agent_work.changed (CAN-6746)', () => {
   });
 });
 
+it('takes chat effort from the transferred manifest, never an inspection or import override', () => {
+  const target = { transferId: 'export-1', workspaceId: 'project' };
+  const inspect =
+    CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS[
+      'core.chat.transfer.import.inspect'
+    ];
+  const apply =
+    CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS['core.chat.transfer.import'];
+  const request = { ...target, _meta: { idempotencyKey: 'import-1' } };
+  expect(inspect.params.parse(target)).toEqual(target);
+  expect(apply.params.parse(request)).toEqual(request);
+  for (const override of [
+    { thinkingLevel: 'persistent' },
+    { modelConfig: { thinkingLevel: 'persistent' } },
+  ]) {
+    expect(inspect.params.safeParse({ ...target, ...override }).success).toBe(
+      false,
+    );
+    expect(apply.params.safeParse({ ...request, ...override }).success).toBe(
+      false,
+    );
+  }
+});
+
 describe('read-only chat scopes (CAN-6995 S6c-1)', () => {
   const READ_ONLY_REASONS = [
     { reason: 'format_pending', retryable: true },
@@ -5739,6 +5833,45 @@ describe('Work Entry and sidebar-group writes, spec-first (CAN-4727 L7a)', () =>
         workEntry['core.workEntry.archive'].error.safeParse(payload).success,
       ).toBe(false);
     }
+  });
+
+  it('B-3 accepts named assignment and returns the full existing group', () => {
+    const assign = sidebar['core.sidebar.group.assign'];
+    expect(assign).toBeDefined();
+    const params = {
+      scope: { workspaceId: 'project-1' },
+      itemId: 'a',
+      name: 'Review',
+      color: 'neutral',
+    };
+    expect(assign.params.safeParse(params).success).toBe(true);
+    for (const extra of [
+      { color: 'invalid' },
+      { created: false },
+      { name: undefined },
+    ])
+      expect(assign.params.safeParse({ ...params, ...extra }).success).toBe(
+        false,
+      );
+    expect(
+      assign.result.safeParse({
+        created: false,
+        group: {
+          id: 'grp-review',
+          name: 'Review',
+          color: 'neutral',
+          collapsed: true,
+          keepWhenEmpty: true,
+          memberIds: ['b', 'a'],
+        },
+      }).success,
+    ).toBe(true);
+    expect(CORE_SIDEBAR_GROUP_ERROR_CODES['core.sidebar.group.assign']).toEqual(
+      [
+        ...CORE_SIDEBAR_GROUP_ERROR_CODES['core.sidebar.group.create'],
+        'core.sidebar.groupNameRequired',
+      ],
+    );
   });
 
   it('keeps group collapse out and admits at most one move anchor', () => {
@@ -7150,6 +7283,59 @@ describe('core.chat.history.archive.get is spec-first and closed (CAN-9199 S37)'
   });
 });
 
+describe('core.chat.turn.cancel attempt arm (CAN-9909 8-C D4-Stop)', () => {
+  const attempt = {
+    scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+    messageId: 'm-1',
+    eventNamespace: 'initial',
+    attemptRef: 'attempt-1',
+    admissionGeneration: 1,
+    turnRunId: 'run-1',
+    stopRequestId: 'stop-1',
+  };
+  const definition = CORE_INSTRUCTION_DEFINITIONS['core.chat.turn.cancel'];
+  const accepts = (params: Record<string, unknown>): boolean =>
+    definition.params.safeParse({ chatId: 'chat-1', reason: 'user', ...params })
+      .success;
+
+  it('names exactly one of turnId, firstMessage and attempt; the legacy arms are unchanged', () => {
+    expect(accepts({ attempt })).toBe(true);
+    expect(accepts({ turnId: 'm-1' })).toBe(true);
+    expect(accepts({ firstMessage: 'stop' })).toBe(true);
+    expect(accepts({})).toBe(false);
+    expect(accepts({ attempt, turnId: 'm-1' })).toBe(false);
+    expect(accepts({ attempt, firstMessage: 'dismiss' })).toBe(false);
+    expect(accepts({ turnId: 'm-1', firstMessage: 'stop' })).toBe(false);
+    expect(accepts({ attempt: { ...attempt, stopRequestId: undefined } })).toBe(
+      false,
+    );
+    expect(accepts({ attempt: { ...attempt, extra: 1 } })).toBe(false);
+    expect(definition.idempotency).toBe('inherent');
+  });
+
+  it('answers attemptStop only from its closed set', () => {
+    const summary = {
+      chatId: 'chat-1',
+      workspaceId: 'ws-1',
+      worktreeId: 'wt-1',
+      title: 'Chat',
+      state: 'idle',
+      revision: 3,
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+    };
+    for (const attemptStop of ['stopped', 'already_settled', 'not_found'])
+      expect(
+        definition.result.safeParse({ ...summary, attemptStop }).success,
+      ).toBe(true);
+    expect(definition.result.safeParse(summary).success).toBe(true);
+    expect(
+      definition.result.safeParse({ ...summary, attemptStop: 'cancelled' })
+        .success,
+    ).toBe(false);
+  });
+});
+
 describe('workspace settings and reference repository status on core-daemon (CAN-9912)', () => {
   const settings =
     CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS['core.workspace.settings.get'];
@@ -7289,5 +7475,72 @@ describe('Home baseline file index on core-daemon (CAN-9912 G3)', () => {
     expect(
       result?.safeParse(page([{ ...file, absolutePath: '' }])).success,
     ).toBe(false);
+  });
+});
+
+describe('Home Cowork file index on core-daemon (CAN-9912 Ruling 08:25)', () => {
+  // Read loosely: the red head has no such definition yet.
+  const cowork = Reflect.get(
+    CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS,
+    'core.workspace.coworkFileIndex.get',
+  ) as
+    | {
+        placement: string;
+        idempotency: string;
+        requiredGrants: readonly string[];
+        params: { safeParse(value: unknown): { success: boolean } };
+        result: { safeParse(value: unknown): { success: boolean } };
+      }
+    | undefined;
+  it('is a core-only query on the local repository read, ids only', () => {
+    expect(cowork?.placement).toBe('core-only');
+    expect(cowork?.idempotency).toBe('inherent');
+    expect(cowork?.requiredGrants).toEqual([
+      'core.workspace.localRepository.read',
+    ]);
+    for (const [value, accepted] of [
+      [{ workspaceId: 'ws-1' }, true],
+      [{ workspaceId: 'ws-1', cursor: 'c-1' }, true],
+      [{ workspaceId: 'ws-1', repoId: 'cowork' }, false],
+      [{ workspaceId: 'ws-1', path: '/x' }, false],
+      [{}, false],
+    ] as const)
+      expect(cowork?.params.safeParse(value).success).toBe(accepted);
+  });
+  it("pages main's one standalone root, at most 25,000 files a page", () => {
+    const file = {
+      relativePath: '.canopy/notes/a.md',
+      filename: 'a.md',
+      absolutePath: '/h/.canopy/notes/a.md',
+      isIgnored: false,
+    };
+    const repo = {
+      repoId: 'cowork',
+      repoName: 'home',
+      absolutePath: '/h',
+      rootKind: 'standalone',
+    };
+    const page = (repos: object[]): object => ({ repos, nextCursor: null });
+    const result = cowork?.result;
+    for (const [value, accepted] of [
+      [page([{ ...repo, files: [file] }]), true],
+      [page([{ ...repo, files: [] }]), true],
+      [page([]), false],
+      [
+        page([
+          { ...repo, files: [] },
+          { ...repo, files: [] },
+        ]),
+        false,
+      ],
+      [page([{ ...repo, repoId: 'workspace', files: [] }]), false],
+      [page([{ ...repo, rootKind: 'git-repo', files: [] }]), false],
+      [page([{ ...repo, files: [], truncated: false }]), false],
+      [
+        page([{ ...repo, files: Array.from({ length: 25_001 }, () => file) }]),
+        false,
+      ],
+    ] as const)
+      expect(result?.safeParse(value).success).toBe(accepted);
   });
 });

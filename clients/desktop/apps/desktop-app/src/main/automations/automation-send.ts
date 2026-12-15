@@ -22,13 +22,18 @@ import type { PipelineProjectBotOptions } from '../agent-actions/desktop-project
 import { backgroundExecutionContextEnabled } from '../services/background-execution-context';
 import { pipelineHostCallerOwner } from '../pipelines/pipeline-owner-policy';
 import { resolveProjectSavedOwner } from '../lib/project-owner';
-import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
+import {
+  authorBotModeOrigins,
+  unionStoredBotModeOrigins,
+  type StoredBotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
+import { scheduleRunAgentAuthor } from './workflow-schedules';
 
 type AutomationSendCaller = Extract<TrustedSendCaller, { kind: 'pipeline' }>;
 
 /** Run history text when the automation's owner cannot reach its target. */
 export const AUTOMATION_OWNER_MISMATCH_MESSAGE =
-  'This automation can no longer reach that chat. Edit this automation and pick another destination.';
+  'This workflow can no longer reach that chat. Edit this workflow and pick another destination.';
 
 /** A run refused for a known cause the Runs list can point to a fix for. */
 export class AutomationRunFailure extends Error {
@@ -47,18 +52,24 @@ export const AUTOMATION_WORK_ENTRY_UNAVAILABLE_MESSAGE =
 
 /** Run history text for a refusal no automation produced before the shared port. */
 export const AUTOMATION_SEND_REFUSED_MESSAGE =
-  'The automation could not send its message.';
+  'The workflow could not send its message.';
 
 /**
  * The trusted caller for an automation's own send (CAN-4549). Owner: the
  * automation's bound context when background contexts are on and it is set,
  * otherwise the target project's saved owner; Personal for an Orchestrator
  * target. An unknown owner refuses with the owner-mismatch text. Agent
- * admission (D11) is not applied yet, so `agentOrigin` stays unset.
+ * admission (D11) is not applied yet, so `agentOrigin` stays unset. The send
+ * carries the schedule author's Bot mode origins, as its run would, plus a
+ * Bot's Run now's (CAN-10162 R3 f).
  */
 export async function automationSendCaller(
-  activity: Pick<ScheduledActivity, 'id' | 'name' | 'executionContext'>,
+  activity: Pick<
+    ScheduledActivity,
+    'id' | 'name' | 'executionContext' | 'action' | 'agentAuthor'
+  >,
   target: { projectId: string; worktreeId?: string },
+  runNowBotModeOrigins?: StoredBotModeOrigins,
 ): Promise<AutomationSendCaller> {
   return {
     kind: 'pipeline',
@@ -67,8 +78,10 @@ export async function automationSendCaller(
       automationId: activity.id,
       automationName: activity.name,
       owner: await automationSendOwner(activity.executionContext, target),
-      // CAN-10162 C2a carries the schedule's stored set here.
-      botModeOrigins: NO_BOT_MODE_ORIGINS,
+      botModeOrigins: unionStoredBotModeOrigins(
+        authorBotModeOrigins(scheduleRunAgentAuthor(activity)),
+        runNowBotModeOrigins,
+      ),
     },
   };
 }
@@ -214,7 +227,7 @@ export async function dispatchAutomationAction(
   if ('steeredAt' in receipt)
     throw automationRefusalError(actionType, {
       code: 'unsupported_action',
-      message: `An automation cannot run ${action.type}.`,
+      message: `A workflow cannot run ${action.type}.`,
     });
   return receipt;
 }

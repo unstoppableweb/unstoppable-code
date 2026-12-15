@@ -112,7 +112,7 @@ const DEFINITION_KIND_LABEL: Readonly<
   Record<CapabilityPackageDefinitionKind, string>
 > = {
   pipeline_definition: 'A pipeline',
-  automation_definition: 'An automation',
+  automation_definition: 'A schedule',
   agent_definition: 'An agent',
   hook_definition: 'A hook',
 };

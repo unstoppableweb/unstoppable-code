@@ -24,6 +24,12 @@ import {
   type OwnedChat,
 } from '@/lib/cloud/cloud-service';
 import { curatedMcpServerTurnedOff } from './mcp-turned-off';
+import {
+  carriesExcluded,
+  filledDefaultRefs,
+  variantDiffers,
+  withoutRefs,
+} from './capability-run-variant';
 import { loggerFor } from '@/lib/logger';
 import {
   listConnectionStatuses,
@@ -94,6 +100,12 @@ export interface ReconcileChatCapabilitiesOptions {
    * it does not rebuild at all: its request may not choose the brand.
    */
   readonly recipientTurn?: boolean;
+  /**
+   * A scheduled run's step sent this turn (CAN-10104). Its bundle is built
+   * from the project defaults less what an "All projects" fill added there,
+   * and a bundle that carries such an account is not sent for it.
+   */
+  readonly unattended?: boolean;
 }
 
 /**
@@ -142,9 +154,10 @@ export interface ReconcileChatCapabilitiesOptions {
  * ones, and the chat is rebuilt without it.
  *
  * A chat without a bundle and with current defaults returns without any
- * read; otherwise the bundle's provenance is read, plus the owner's
- * connection statuses (one query) when the bundle carries an account MCP
- * server or it or the overrides select a custom one. A rebuild that
+ * read, unless the turn's view selects an account a fill added; otherwise
+ * the bundle's provenance is read, plus the owner's connection statuses (one
+ * query) when the bundle carries an account MCP server or it or the
+ * overrides select a custom one. A rebuild that
  * cannot run is logged and the turn proceeds on the bundle it has, unless
  * that bundle still carries a default the workspace has dropped, or reaches
  * a server the account turned off at its own URL (or it cannot be read to
@@ -188,7 +201,14 @@ async function reconcileAttempt(
   options: ReconcileChatCapabilitiesOptions,
 ): Promise<OwnedChat> {
   if (chat.capabilityDeliveryAcceptanceUnknown) return chat;
-  const defaults = chat.workspaceDefaultPluginSelections ?? null;
+  // The turn's view of the defaults (CAN-10104): a scheduled run's leaves
+  // out what a fill added; the bundle is checked against it below.
+  const filled = filledDefaultRefs(chat);
+  const excluded = runExcluded(chat, options);
+  const defaults = withoutRefs(
+    chat.workspaceDefaultPluginSelections ?? null,
+    excluded,
+  );
   const revision = chat.workspaceDefaultPluginSelectionsRevision ?? 0;
   const appliedRevision = chat.appliedDefaultsRevision ?? 0;
   // The owner organization's defaults count as defaults too (CAN-6237): a
@@ -202,7 +222,18 @@ async function reconcileAttempt(
   const knownOverrides = chat.pluginSelectionOverrides ?? null;
   const legacy = knownOverrides === null;
   const digest = nextBundleDigest(chat);
-  if (!defaultsStale && digest === null) return chat;
+  // A chat with no bundle selects nothing, and its recorded revision does not
+  // say which view recorded it: a view that selects a filled account still
+  // builds one (CAN-10104). A pre-override chat keeps what its bundle selects.
+  const unbuiltForView =
+    digest === null &&
+    !legacy &&
+    variantDiffers(
+      null,
+      effectivePluginSelections(defaults, knownOverrides),
+      filled,
+    );
+  if (!defaultsStale && digest === null && !unbuiltForView) return chat;
   // A recipient may not pick the catalog brand, and a chat that has none
   // yet has no other to rebuild against: a recipient's request host is
   // theirs to choose, and a bundle built under it would sign the owner's
@@ -330,6 +361,16 @@ async function reconcileAttempt(
     )
       hazards.add('dropped_default');
     if (organizationRefsWithdrawn) hazards.add('dropped_default');
+    // Built for the other view: a person's bundle carrying a filled account
+    // never runs a scheduled run's turn.
+    const built = digest === null ? null : bundleSelections;
+    const variantStale =
+      built !== undefined && variantDiffers(built, selections, filled);
+    if (
+      bundleSelections !== undefined &&
+      carriesExcluded(bundleSelections, excluded, overrides.added)
+    )
+      hazards.add('dropped_default');
     if (directOffKeys.size > 0) hazards.add('direct_mcp_left');
     if (removed || unusable) hazards.add('proxied_mcp_left');
     if (assessOnly) {
@@ -353,6 +394,7 @@ async function reconcileAttempt(
       unusable ||
       directOffKeys.size > 0 ||
       overrides !== baseOverrides ||
+      variantStale ||
       assessment?.stale === true;
     if (!stale && !legacy) {
       if (hazards.size > 0)
@@ -379,6 +421,7 @@ async function reconcileAttempt(
         {
           expectedVersion: chat.capabilityBundleStateVersion,
           ...(options.recipientTurn === true ? { recipientTurn: true } : {}),
+          ...(excluded.length === 0 ? {} : { excluded }),
         },
       ).catch(async (error: unknown) => {
         // A swap can throw after it staged: the turn would then send a
@@ -424,8 +467,15 @@ async function reconcileAttempt(
     if (
       fresh !== null &&
       isBehindDefaults(reconciled) &&
-      (await nextBundleDropsDefaults(reconciled))
+      (await nextBundleDropsDefaults(
+        reconciled,
+        runExcluded(reconciled, options),
+      ))
     )
+      hazards.add('dropped_default');
+    // What a scheduled run sends next may be a person's bundle that won the
+    // stage (CAN-10104): it is checked like any rebuild.
+    if (fresh !== null && runExcluded(reconciled, options).length > 0)
       hazards.add('dropped_default');
     // Nothing the previous bundle carried needs keeping out, so there is
     // nothing to check the rebuild for.
@@ -439,6 +489,7 @@ async function reconcileAttempt(
           connections,
           producerContext,
           directOffKeys,
+          runExcluded(reconciled, options),
         ),
         tooLarge,
         outcome,
@@ -819,6 +870,7 @@ async function rebuildOutcome(
   connections: ConnectionIndex | null,
   producerContext: () => Promise<ProducerContextResult>,
   directOffKeys: ReadonlySet<string>,
+  excluded: ReturnType<typeof filledDefaultRefs>,
 ): Promise<RebuildOutcome> {
   if (!staged) return { kind: 'not_staged' };
   const digest = nextBundleDigest(chat);
@@ -829,6 +881,7 @@ async function rebuildOutcome(
     connections,
     producerContext,
     directOffKeys,
+    excluded,
   ).catch((error: unknown): RebuildOutcome => {
     logger.warn('staged capability bundle not checked before turn', {
       chatExternalId: chat.chatId,
@@ -844,6 +897,7 @@ async function stagedHazards(
   connections: ConnectionIndex | null,
   producerContext: () => Promise<ProducerContextResult>,
   directOffKeys: ReadonlySet<string>,
+  excluded: ReturnType<typeof filledDefaultRefs>,
 ): Promise<RebuildOutcome> {
   const next = await getCapabilityBundleProvenanceByDigest(digest, prisma, {
     ownerUserId: chat.userId,
@@ -861,14 +915,24 @@ async function stagedHazards(
   const sent = new Set(hazards);
   if (legacyDirectMcpRefs(next).some((key) => directOffKeys.has(key)))
     sent.add('direct_mcp_left');
+  const nextSelections = capabilityDetailsFromProvenance(
+    next.provenance,
+    [],
+  ).selections;
   if (
     carriesWithdrawnOrganizationRefs(
-      capabilityDetailsFromProvenance(next.provenance, []).selections,
+      nextSelections,
       chat.organizationDefaults,
+    ) ||
+    // What won the stage may be a person's bundle (CAN-10104).
+    carriesExcluded(
+      nextSelections,
+      excluded,
+      chat.pluginSelectionOverrides?.added,
     )
   )
     sent.add('dropped_default');
-  if (isBehindDefaults(chat) && (await nextBundleDropsDefaults(chat)))
+  if (isBehindDefaults(chat) && (await nextBundleDropsDefaults(chat, excluded)))
     sent.add('dropped_default');
   return { kind: 'staged', hazards: sent };
 }
@@ -941,7 +1005,10 @@ function isBehindDefaults(chat: OwnedChat): boolean {
  * and overrides do not, or cannot be read to tell. A pre-override chat keeps
  * everything its bundle selects, so it never does.
  */
-async function nextBundleDropsDefaults(chat: OwnedChat): Promise<boolean> {
+async function nextBundleDropsDefaults(
+  chat: OwnedChat,
+  excluded: ReturnType<typeof filledDefaultRefs>,
+): Promise<boolean> {
   const overrides = chat.pluginSelectionOverrides ?? null;
   const digest = nextBundleDigest(chat);
   if (overrides === null || digest === null) return false;
@@ -953,10 +1020,18 @@ async function nextBundleDropsDefaults(chat: OwnedChat): Promise<boolean> {
   return dropsPluginSelections(
     capabilityDetailsFromProvenance(bundle.provenance, []).selections,
     effectivePluginSelections(
-      chat.workspaceDefaultPluginSelections ?? null,
+      withoutRefs(chat.workspaceDefaultPluginSelections ?? null, excluded),
       overrides,
     ),
   );
+}
+
+/** What a scheduled run's turn leaves out of the chat's defaults (CAN-10104). */
+function runExcluded(
+  chat: OwnedChat,
+  options: ReconcileChatCapabilitiesOptions,
+): ReturnType<typeof filledDefaultRefs> {
+  return options.unattended === true ? filledDefaultRefs(chat) : [];
 }
 
 /**
@@ -1218,6 +1293,8 @@ async function chatAfterSwap(
     case 'unchanged-empty':
       return (await getOwnedChat(chat.userId, chat.chatId)) ?? chat;
     case 'conflict':
+    // Never answered here: the reconcile names no defaults; read again.
+    case 'defaults-changed':
       // Another capability write landed since this chat was read. It owns
       // the state now: a fresh read still behind is reconciled again, and the
       // read keeps this send's lease claim on the current version.

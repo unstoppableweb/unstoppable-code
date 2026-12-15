@@ -81,6 +81,11 @@ export const HOSTED_SETTINGS_PAGES: HostedSettingsPageRegistry = {
       default: m.AccountIntegrationsPage,
     })),
   ),
+  'account.git': lazy(() =>
+    import('../github/AccountGitPage').then((m) => ({
+      default: m.AccountGitPage,
+    })),
+  ),
   'account.security': lazy(() =>
     import('../account/SecurityPage').then((m) => ({
       default: m.SecurityPage,

@@ -3345,6 +3345,132 @@ describe('Bot and App Advisor chat scopes under the daemon route (CAN-9909 8a-H 
   }, 60_000);
 });
 
+describe('CAN-9909 8-C D4-Stop: the attempt-bound Stop on the desktop turn cancel route', () => {
+  type RouteModule = typeof TurnCancelRoute;
+  type TurnCancelHandler = ReturnType<RouteModule['routeChatTurnCancel']>;
+  type TurnCancelContext = Parameters<TurnCancelHandler>[1];
+  const attempt = {
+    scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+    messageId: 'msg-1',
+    eventNamespace: 'initial',
+    attemptRef: 'attempt-1',
+    admissionGeneration: 1,
+    turnRunId: 'run-1',
+    stopRequestId: 'stop-1',
+  };
+  const stopped = {
+    chatId: 'chat-1',
+    workspaceId: 'project-1',
+    worktreeId: 'worktree-1',
+    title: 'First',
+    state: 'idle' as const,
+    revision: 8,
+    createdAt: '2026-12-14T00:00:00.000Z',
+    updatedAt: '2026-12-14T00:00:00.000Z',
+    attemptStop: 'stopped' as const,
+  };
+  const context: TurnCancelContext = {
+    requestId: 'req-d4stop',
+    caller: {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:7',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop',
+      grants: ['core.chat.write'],
+    },
+    metadata: { idempotencyKey: 'ignored-key' },
+    signal: new AbortController().signal,
+  };
+
+  it("refuses the attempt arm from every caller of main's runtime on either route, before the in-process Stop, the run check or the daemon", async () => {
+    const route = await import('../core-chat-turn-adapter');
+    for (const selected of ['daemon', 'in_process'] as const) {
+      const inProcess = jest.fn();
+      const daemon = jest.fn();
+      const runsInProcess = jest.fn();
+      const handler = route.routeChatTurnCancel(inProcess, {
+        route: () => selected,
+        platform: () => 'win32',
+        daemon,
+        runsInProcess,
+      });
+      await expect(
+        handler({ chatId: 'chat-1', reason: 'user', attempt }, context),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'permission_denied',
+          details: { reason: 'peer_required' },
+        },
+      });
+      expect(inProcess).not.toHaveBeenCalled();
+      expect(runsInProcess).not.toHaveBeenCalled();
+      expect(daemon).not.toHaveBeenCalled();
+    }
+  });
+
+  it('stopAdmittedTurn sends the attempt arm on the daemon route only (win32 too) and keeps a daemon refusal typed, with no in-process fallback', async () => {
+    const route = await import('../core-chat-turn-adapter');
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const stop = jest.fn(
+      (_params: unknown, sent: { markDispatched(): void }) => {
+        sent.markDispatched();
+        return Promise.resolve(stopped);
+      },
+    );
+    await expect(
+      route.stopAdmittedTurn(
+        { chatId: 'chat-1', attempt },
+        { stop, route: () => 'daemon', platform: () => 'win32' },
+      ),
+    ).resolves.toEqual(stopped);
+    expect(stop).toHaveBeenCalledWith(
+      { chatId: 'chat-1', reason: 'user', attempt },
+      expect.anything(),
+    );
+
+    const refused = jest.fn(
+      (_params: unknown, sent: { markDispatched(): void }) => {
+        sent.markDispatched();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'capability_unavailable',
+            message: 'The turn runs.',
+            details: { reason: 'action_unserved', requires: 'provider_stop' },
+            retry: { kind: 'never' },
+          }),
+        );
+      },
+    );
+    await expect(
+      route.stopAdmittedTurn(
+        { chatId: 'chat-1', attempt },
+        { stop: refused, route: () => 'daemon', platform: () => 'linux' },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'capability_unavailable',
+        details: { requires: 'provider_stop' },
+      },
+    });
+
+    const never = jest.fn();
+    for (const options of [
+      {
+        route: (): 'in_process' => 'in_process',
+        platform: (): 'darwin' => 'darwin',
+      },
+      { route: (): 'daemon' => 'daemon', platform: (): null => null },
+    ])
+      await expect(
+        route.stopAdmittedTurn(
+          { chatId: 'chat-1', attempt },
+          { ...options, stop: never },
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
+    expect(never).not.toHaveBeenCalled();
+  });
+});
+
 describe('cowork and standalone chat scopes under the daemon route (CAN-9909 8a-H SC-2)', () => {
   const COWORK = 'cowork-sc2';
   const LEGACY = 'legacy-standalone-sc2';

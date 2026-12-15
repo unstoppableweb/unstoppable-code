@@ -709,3 +709,4 @@ export const CORE_PULL_REQUEST_METADATA_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_PULL_REQUEST_GRANTS.write],
     }),
   });
+export * from './reference-preview';

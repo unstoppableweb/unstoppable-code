@@ -5,6 +5,8 @@ export const EXECUTION_SECRET_BINDINGS_MAX = 64;
 export const STORED_SECRET_REF_PATTERN = /^ssr1_[A-Za-z0-9_-]{43}$/;
 export const EXECUTION_SECRET_STORED_FAMILIES = [
   'environment',
+  // Retired with whole-workspace sharing (CAN-10121). Kept so a reader at
+  // version 1 still parses an older build's request; every host refuses it.
   'shared_container.run_env',
   'mcp.server',
   // Secrets a person gave an agent through RequestSecrets; `record` names the
@@ -18,7 +20,7 @@ export const ExecutionSecretSourceSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('stored-secret'),
     family: z.enum(EXECUTION_SECRET_STORED_FAMILIES),
-    /** `config` for `environment`; the container id for `shared_container.run_env`; the server id for `mcp.server`; the chat's record digest for `agent.chat`. */
+    /** `config` for `environment`; the server id for `mcp.server`; the chat's record digest for `agent.chat`. */
     record: id,
     ref: z.string().regex(STORED_SECRET_REF_PATTERN),
   }),

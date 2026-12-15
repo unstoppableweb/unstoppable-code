@@ -79,6 +79,12 @@ export {
   SidebarListMemoryContext,
   useProjectListPagination,
 } from './useProjectListPagination';
+export {
+  SIDEBAR_NAVIGATION_MASK_EDGE_PX,
+  applySidebarNavigationMask,
+  sidebarNavigationMaskStops,
+  type SidebarNavigationMaskStops,
+} from './navigation-scroll-mask';
 export { scheduleStickyCollapseScrollAdjust } from './sticky-collapse-scroll';
 export * from './sticky-selected-item';
 export * from './sticky-workspace-slot';

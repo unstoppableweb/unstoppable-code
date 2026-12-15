@@ -22,6 +22,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import {
   buildAgentSenderRequest,
+  sendingTurnBotModeOrigins,
   buildPipelineSenderRequest,
   changesAuthority,
   revalidateAgentSenderRequest,
@@ -87,7 +88,6 @@ import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
 import type { AgentSenderRuntimeSource } from './sender-context';
 import { BackgroundExecutionRefusedError } from '../services/background-execution-refusal';
 import { WatcherRegistrationRollbackError } from '../app-advisor/watcher-registration-errors';
-import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
 import {
   isBotPrimaryScopeTask,
   NO_PRIMARY_CHAT_MESSAGE,
@@ -276,6 +276,12 @@ export interface AgentChatSendContext {
    * A pipeline has none, so its sends cannot register watchers.
    */
   watcherDestination?: AppAdvisorWatcherDestination;
+  /**
+   * The caller runtime's declaration (CAN-10162 C4), required with
+   * `watcherDestination`: inline watchers carry a Bot mode stamp only for a
+   * declared chat turn or a Bot's chat.
+   */
+  watcherChatTurn?: boolean;
   /** Main-only per-turn settings (D2). Never set for agent actions. */
   turnOverride?: ChatSendTurnOverride;
   /**
@@ -621,8 +627,7 @@ async function send(
           source,
           userMessageId,
           target.scope.workspaceId,
-          // CAN-10162 C1b reads the sending turn's own set here (D0 R2).
-          NO_BOT_MODE_ORIGINS,
+          await sendingTurnBotModeOrigins(source),
         )
       : {});
   const composition = {
@@ -692,7 +697,8 @@ async function send(
   let reservation: InlineChatWatcherReservation | undefined;
   if (watchers) {
     const destination = context.watcherDestination;
-    if (!destination)
+    const chatTurn = context.watcherChatTurn;
+    if (!destination || chatTurn === undefined)
       throw new AgentChatSendError(
         'validation_failed',
         'Completion watchers need the calling chat.',
@@ -710,6 +716,7 @@ async function send(
           entries: action.watchers ?? [],
           acceptedInputId: userMessageId,
           commandId,
+          chatTurn,
         }),
       );
     } catch (error) {

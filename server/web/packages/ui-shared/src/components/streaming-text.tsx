@@ -2,10 +2,13 @@
 
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
+  useSyncExternalStore,
   type JSX,
   type ReactNode,
 } from 'react';
@@ -50,6 +53,108 @@ export function SmoothStreamingProvider({
  */
 export function useSmoothStreaming(): boolean {
   return useContext(SmoothStreamingContext) && !prefersReducedMotion();
+}
+
+/** The documents of one turn whose text is still typing or fading in. */
+interface TextDrawing {
+  /** One document started drawing; call the result when it has finished. */
+  readonly begin: () => () => void;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly pending: () => boolean;
+}
+
+function createTextDrawing(): TextDrawing {
+  let count = 0;
+  const listeners = new Set<() => void>();
+  const emit = (): void => {
+    for (const listener of listeners) listener();
+  };
+  return {
+    begin: () => {
+      count += 1;
+      if (count === 1) emit();
+      let ended = false;
+      return (): void => {
+        if (ended) return;
+        ended = true;
+        count -= 1;
+        if (count === 0) emit();
+      };
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return (): void => {
+        listeners.delete(listener);
+      };
+    },
+    pending: () => count > 0,
+  };
+}
+
+const TextDrawingContext = createContext<TextDrawing | null>(null);
+
+/**
+ * One turn, for its footer: a reply that types in under Smooth streaming is
+ * still being drawn for a moment after its turn is done (desktop text lands
+ * whole, with the turn's end right behind it), so the footer's Copy and time
+ * wait for the text instead of showing under half a reply
+ * (`useTurnTextDrawing`). Hosts wrap each turn once.
+ */
+export function TurnTextDrawingScope({
+  children,
+}: {
+  readonly children: ReactNode;
+}): JSX.Element {
+  const [drawing] = useState(createTextDrawing);
+  return (
+    <TextDrawingContext.Provider value={drawing}>
+      {children}
+    </TextDrawingContext.Provider>
+  );
+}
+
+/**
+ * For the smooth renderer: tells the turn whether this document's text is
+ * still being drawn. Call the result after each commit; unmounting ends it.
+ */
+export function useTextDrawingReport(): (drawing: boolean) => void {
+  const scope = useContext(TextDrawingContext);
+  const end = useRef<(() => void) | null>(null);
+  useEffect(
+    () => (): void => {
+      end.current?.();
+      end.current = null;
+    },
+    [scope],
+  );
+  return useCallback(
+    (drawing: boolean): void => {
+      if (scope === null) return;
+      if (drawing && end.current === null) {
+        end.current = scope.begin();
+      } else if (!drawing && end.current !== null) {
+        end.current();
+        end.current = null;
+      }
+    },
+    [scope],
+  );
+}
+
+const noDrawingToFollow = (): (() => void) => (): void => undefined;
+const notDrawing = (): boolean => false;
+
+/**
+ * Whether any reply text in this turn is still typing or fading in. False
+ * outside a `TurnTextDrawingScope`, and for text that was simply there.
+ */
+export function useTurnTextDrawing(): boolean {
+  const scope = useContext(TextDrawingContext);
+  return useSyncExternalStore(
+    scope?.subscribe ?? noDrawingToFollow,
+    scope?.pending ?? notDrawing,
+    notDrawing,
+  );
 }
 
 /**

@@ -163,7 +163,7 @@ export function useCuratedAutomations({
             continue;
           }
           if (seenCursors.has(nextPageCursor)) {
-            throw new Error('The curated automation catalog repeated a page.');
+            throw new Error('The curated workflow catalog repeated a page.');
           }
           seenCursors.add(nextPageCursor);
           requestCursor = nextPageCursor;

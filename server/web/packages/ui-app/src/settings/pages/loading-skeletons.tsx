@@ -25,6 +25,7 @@ import {
   organizationDigestsLoadingBody,
   organizationMemberDigestLoadingBody,
 } from '../digests/digests-skeleton';
+import { GitHubAccountsSectionSkeleton } from '../github/github-account-skeleton';
 import { accountIntegrationsLoadingBody } from '../github/integrations-skeleton';
 import { accountModelProvidersLoadingBody } from '../model-providers/model-providers-skeleton';
 import {
@@ -69,6 +70,7 @@ const HOSTED_SETTINGS_PAGE_LOADING_BODIES: {
   'account.notifications': () => <NotificationsPageSkeleton />,
   'account.delegation': () => <DelegationPageSkeleton />,
   'account.integrations': accountIntegrationsLoadingBody,
+  'account.git': () => <GitHubAccountsSectionSkeleton />,
   'account.model-providers': accountModelProvidersLoadingBody,
   'account.cloud-chats': accountCloudChatsLoadingBody,
   'account.ai-gateway': accountAiGatewayLoadingBody,

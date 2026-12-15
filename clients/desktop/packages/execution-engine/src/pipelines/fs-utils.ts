@@ -1,8 +1,11 @@
 import * as fs from 'node:fs';
 
-export function ensureDir(dirPath: string): boolean {
+export function ensureDir(dirPath: string, mode?: number): boolean {
   try {
-    fs.mkdirSync(dirPath, { recursive: true });
+    fs.mkdirSync(
+      dirPath,
+      mode === undefined ? { recursive: true } : { recursive: true, mode },
+    );
     return true;
   } catch (error) {
     // eslint-disable-next-line no-console

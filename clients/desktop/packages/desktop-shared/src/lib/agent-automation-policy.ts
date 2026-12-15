@@ -6,10 +6,10 @@ import type {
 import { resolveAutomationPipelineTarget } from './automation-pipeline-target';
 
 export const WORKTREE_SESSION_PROMPT_CREATE_POLICY_ERROR =
-  'Worktree session prompts cannot be created through agent automation actions. Use projects.schedule_message, the chat composer, or the usage-limit banner.';
+  'Worktree session prompts cannot be created through agent automation.* actions. Use projects.schedule_message, the chat composer, or the usage-limit banner.';
 
 export const AGENT_SCHEDULED_SEND_EDIT_POLICY_ERROR =
-  'Agent-scheduled messages keep their sender. Edit them on the Automations page, or cancel and schedule a new one.';
+  'Agent-scheduled messages keep their sender. Edit them in Workflows, or cancel and schedule a new one.';
 
 export const WORKTREE_SESSION_PROMPT_CONVERSION_POLICY_ERROR =
   'Converting an activity into a worktree session prompt is not allowed. Schedule these from the chat composer or usage-limit banner.';
@@ -21,19 +21,19 @@ export const WORKTREE_SESSION_PROMPT_RETARGET_POLICY_ERROR =
   'Retargeting or changing the purpose of a worktree session prompt is not allowed.';
 
 export const AGENT_AUTOMATION_SESSION_AUTHORITY_POLICY_ERROR =
-  "Agent automation actions cannot change an existing chat's model, plan mode, approval mode, or plugins.";
+  "Agent automation.* actions cannot change an existing chat's model, plan mode, approval mode, or plugins.";
 
 export const AGENT_AUTOMATION_IF_COMMAND_POLICY_ERROR =
-  'If Command gates cannot be configured or executed through agent automation actions.';
+  'If Command gates cannot be configured or executed through agent automation.* actions.';
 
 export const PIPELINE_EXECUTION_RESUME_POLICY_ERROR =
   'Pipeline resume activities can only be created, retargeted, or run through the trusted usage-limit recovery flow.';
 
 export const AGENT_AUTOMATION_OWNER_POLICY_ERROR =
-  "Agent automation actions can't choose an automation's owner. It takes the owner of where it runs.";
+  "Agent automation.* actions can't choose a schedule's owner. It takes the owner of where it runs.";
 
 export const AGENT_AUTOMATION_SHARED_PIPELINE_PIN_POLICY_ERROR =
-  'Shared pipeline approval must be completed explicitly in the Automations UI.';
+  'Shared pipeline approval must be completed explicitly in Workflows.';
 
 function sharedPipelineInstallPinChanged(
   currentAction: AutomationAction,

@@ -5,14 +5,13 @@
 // is captured, and one fs seam fails reads or the corrupt-file set-aside on
 // demand, so the failures are deterministic and need no file permissions.
 //
-// CAN-9905: the daemon is the overrides file's one writer. Main's route
-// reaches the daemon's own module (`core.model.harnessOverrides.*`) behind a
-// JSON wire, so every change above is the daemon's compare-and-swap write.
-//
-// CAN-9909: main's startup read and the load channel read through
-// `core.model.harnessOverrides.get` too. Only while the daemon cannot answer
-// does main read the file itself, read-only, so a fresh chat never pins a
-// default harness over a saved one.
+// CAN-9905: the daemon is the overrides file's one writer, so every change
+// above is the daemon's compare-and-swap write. Only while the daemon cannot
+// answer does main read the file itself, read-only (CAN-9909), so a fresh
+// chat never pins a default harness over a saved one. The raw
+// `core.model.harnessOverrides.{get,replace}` and
+// `core.model.harnessAssignments.get` operations had no client and are
+// retired (Ruling 20:38 UK Dec 14 Q4).
 //
 // CAN-9905 (model catalog, CAN-5092): the daemon runs the assignment policy.
 // Main publishes its live catalog (`core.model.catalog.hostFacts.publish`),
@@ -342,19 +341,12 @@ import {
 import { getCurrentModelHarnessCatalog } from '@canopy/execution-engine/model-catalog';
 import { createCanopyDispatcher } from '@canopy/core-runtime';
 import { createCoreModelHarnessAssignmentsModule } from '@canopy/core-runtime/node/model-harnesses/assignments';
-import {
-  createModelHarnessOverrideFileStore,
-  hashModelHarnessOverridesBytes,
-} from '@canopy/core-runtime/node/model-harnesses/overrides';
+import { createModelHarnessOverrideFileStore } from '@canopy/core-runtime/node/model-harnesses/overrides';
 import {
   CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
-  CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
   CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
   CORE_MODEL_HARNESS_OVERRIDES_GRANT,
-  CORE_MODEL_HARNESS_OVERRIDES_INSTRUCTION_DEFINITIONS,
-  CORE_MODEL_HARNESS_OVERRIDES_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
-import { createDaemonModelHarnessOverrides } from '../../../../core-daemon/src/model-harness-overrides';
 import { daemonModelHarnessPolicy } from '../../../../core-daemon/src/model-harness-assignments';
 import {
   AI_GATEWAY_MODEL_CATALOG_CACHE_VERSION,
@@ -483,10 +475,6 @@ function bootDaemon(): void {
       return store.replace(expectedHash, overrides);
     },
   };
-  const overrides = createDaemonModelHarnessOverrides({
-    dataRoot: root,
-    store: logged,
-  });
   const assignments = createCoreModelHarnessAssignmentsModule({
     store: logged,
     policy: daemonModelHarnessPolicy,
@@ -494,25 +482,13 @@ function bootDaemon(): void {
   mockDaemon.dispatcher = createCanopyDispatcher({
     profile: 'core',
     definitions: {
-      queries: {
-        ...CORE_MODEL_HARNESS_OVERRIDES_QUERY_DEFINITIONS,
-        ...CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
-      },
-      instructions: {
-        ...CORE_MODEL_HARNESS_OVERRIDES_INSTRUCTION_DEFINITIONS,
-        ...CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
-      },
+      queries: {},
+      instructions: CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
       streams: CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
     },
     handlers: {
-      queries: {
-        ...overrides.handlers.queries,
-        ...assignments.handlers.queries,
-      },
-      instructions: {
-        ...overrides.handlers.instructions,
-        ...assignments.handlers.instructions,
-      },
+      queries: assignments.handlers.queries,
+      instructions: assignments.handlers.instructions,
       streams: assignments.handlers.streams,
     },
   });
@@ -1044,37 +1020,6 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
     });
   });
 
-  it('reads after a write still running on the daemon, so an abandoned write is never undone unseen', async () => {
-    await writeFile(overridesPath(), SAVED_FILE);
-    const daemon = mockDaemon.dispatcher;
-    if (!daemon) throw new Error('no daemon');
-    const options = {
-      caller: {
-        principalId: 'local-desktop-user',
-        clientInstanceId: 'test',
-        authorityId: 'daemon-authority',
-        interfaceKind: 'desktop',
-        grants: [CORE_MODEL_HARNESS_OVERRIDES_GRANT],
-      },
-    };
-    // A replace main gave up on keeps running; the next read waits for it.
-    const written = daemon.instruction(
-      'core.model.harnessOverrides.replace',
-      {
-        expectedHash: hashModelHarnessOverridesBytes(SAVED_FILE),
-        overrides: { [EDITED]: 'claude', [SAVED]: 'claude' },
-      },
-      options,
-    );
-    const read = daemon.query('core.model.harnessOverrides.get', {}, options);
-    const [{ hash }, saved] = (await Promise.all([written, read])) as [
-      { hash: string },
-      { hash: string; overrides: Record<string, string> },
-    ];
-    expect(saved.hash).toBe(hash);
-    expect(saved.overrides).toEqual({ [EDITED]: 'claude', [SAVED]: 'claude' });
-  });
-
   it('reads and saves a file larger than any cap a read could have had', async () => {
     const many = Object.fromEntries(
       Array.from({ length: 3_000 }, (_, index) => [
@@ -1175,29 +1120,6 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
 
     await resetHarness(CLI_MODEL);
     await expect(savedOverrides()).resolves.toEqual({ [SAVED]: 'claude' });
-
-    // The daemon refuses a replace whose document is not model ids mapped
-    // to known harnesses, whoever sends it.
-    const current = await readFile(overridesPath(), 'utf8');
-    await expect(
-      mockDaemon.dispatcher?.instruction(
-        'core.model.harnessOverrides.replace',
-        {
-          expectedHash: hashModelHarnessOverridesBytes(current),
-          overrides: { [SAVED]: 'not-a-harness' },
-        },
-        {
-          caller: {
-            principalId: 'local-desktop-user',
-            clientInstanceId: 'test',
-            authorityId: 'daemon-authority',
-            interfaceKind: 'desktop',
-            grants: [CORE_MODEL_HARNESS_OVERRIDES_GRANT],
-          },
-        },
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(current);
   });
 
   // CAN-5092: the daemon runs the assignment policy over the catalog main
@@ -1253,9 +1175,6 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
     await writeFile(overridesPath(), SAVED_FILE);
     // A daemon no host has published to has no catalog yet.
     await expect(
-      daemonCall('query', 'core.model.harnessAssignments.get'),
-    ).resolves.toEqual({ state: 'catalogPending' });
-    await expect(
       daemonCall('instruction', SET, { modelId: EDITED, harness: 'claude' }),
     ).rejects.toMatchObject({
       payload: { code: 'core.model.harnessAssignments.catalogPending' },
@@ -1269,11 +1188,11 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
     for (const listener of mockDaemon.leaseActive) listener();
     await until(() => sent().includes(PUBLISH));
     expect(sent()).toEqual([PUBLISH]);
-    const state = (await daemonCall(
-      'query',
-      'core.model.harnessAssignments.get',
-    )) as { state: string; snapshot: { revision: number } };
-    expect(state.state).toBe('ready');
+    // Main follows the snapshot the daemon answered the publish with.
+    await until(() => getModelHarnessAssignmentSnapshot().revision > revision);
+    const state = {
+      snapshot: { revision: getModelHarnessAssignmentSnapshot().revision },
+    };
     expect(state.snapshot.revision).toBeGreaterThan(revision);
 
     // A restart main has not noticed yet: the change publishes first.
@@ -1315,15 +1234,14 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
 });
 
 // CAN-9459: Copilot's connection reads no longer assert the retired Copilot
-// harness flag. The registered `copilot-connection:account`, `:models` and
-// `:usage` handlers run as production code, in an isolated registry with only
+// harness flag. The registered `copilot-connection:account` and `:models`
+// handlers run as production code, in an isolated registry with only
 // the Copilot connection service, the owning window lookup and the model
 // broadcasts replaced: each reaches its service read for the owning window,
 // and a sender with no window is still refused.
 describe('Copilot connection reads (CAN-9459)', () => {
   const ACCOUNT = { host: 'github.com', login: 'person' };
   const MODELS = [{ id: 'copilot-gpt', label: 'GPT' }];
-  const USAGE = { premiumRequests: { used: 3, limit: 300 } };
 
   /** A renderer sender whose window exists unless `windowless`. */
   function sender(windowless = false): {
@@ -1345,22 +1263,19 @@ describe('Copilot connection reads (CAN-9459)', () => {
     return { sender: contents, senderFrame: mainFrame };
   }
 
-  it('reads the account, models and usage with no harness flag gate', async () => {
+  it('reads the account and models with no harness flag gate', async () => {
     const reads: string[] = [];
     let published = 0;
     async function exercise({
       account,
       models,
-      usage,
     }: {
       account: string;
       models: string;
-      usage: string;
     }): Promise<void> {
-      expect([account, models, usage]).toEqual([
+      expect([account, models]).toEqual([
         IPC_CHANNELS.copilotConnectionAccount,
         IPC_CHANNELS.copilotConnectionModels,
-        IPC_CHANNELS.copilotConnectionUsage,
       ]);
       const call = (channel: string, event: unknown): Promise<unknown> => {
         // The file's IPC registration capture records these handlers too.
@@ -1371,8 +1286,7 @@ describe('Copilot connection reads (CAN-9459)', () => {
 
       await expect(call(account, sender())).resolves.toEqual(ACCOUNT);
       await expect(call(models, sender())).resolves.toEqual(MODELS);
-      await expect(call(usage, sender())).resolves.toEqual(USAGE);
-      expect(reads).toEqual(['account', 'models', 'usage']);
+      expect(reads).toEqual(['account', 'models']);
       // A model list refreshes the model registry for every window.
       expect(published).toBe(1);
 
@@ -1380,7 +1294,7 @@ describe('Copilot connection reads (CAN-9459)', () => {
       await expect(call(account, sender(true))).rejects.toThrow(
         'Copilot setup window is unavailable.',
       );
-      expect(reads).toEqual(['account', 'models', 'usage']);
+      expect(reads).toEqual(['account', 'models']);
     }
 
     try {
@@ -1413,10 +1327,6 @@ describe('Copilot connection reads (CAN-9459)', () => {
             reads.push('models');
             return Promise.resolve(MODELS);
           },
-          readCopilotAccountUsage: (): Promise<unknown> => {
-            reads.push('usage');
-            return Promise.resolve(USAGE);
-          },
         }));
         const shared = await import('@canopy/desktop-shared/types');
         const { registerCopilotConnectionHandlers } =
@@ -1427,7 +1337,6 @@ describe('Copilot connection reads (CAN-9459)', () => {
         await exercise({
           account: shared.IPC_CHANNELS.copilotConnectionAccount,
           models: shared.IPC_CHANNELS.copilotConnectionModels,
-          usage: shared.IPC_CHANNELS.copilotConnectionUsage,
         });
       });
     } finally {

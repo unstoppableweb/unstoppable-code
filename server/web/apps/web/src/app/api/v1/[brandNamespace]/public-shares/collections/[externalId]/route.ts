@@ -1,5 +1,6 @@
 import { requireBrandForRoute } from '@/lib/brand';
 import { getPublicCollectionShare } from '@/lib/collections/collection-service';
+import { pluginReaderVersion } from '@/lib/plugins/shared-plugin-service';
 import { v1Route } from '@/lib/observability/api-route';
 import { readPipelinePackageClientVersion } from '@/lib/pipelines/pipeline-package-auth';
 
@@ -16,6 +17,7 @@ export const GET = v1Route(
     const { externalId } = await params;
     const share = await getPublicCollectionShare(externalId, {
       clientPackageVersion: readPipelinePackageClientVersion(request),
+      pluginReaderVersion: pluginReaderVersion(request),
     });
     if (!share) {
       return Response.json(

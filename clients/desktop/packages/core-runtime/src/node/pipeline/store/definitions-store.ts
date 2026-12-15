@@ -32,6 +32,7 @@ import {
 import {
   assertAdmittedWriter,
   isStorageOutcomeUnknownError,
+  type StorageHostPlatform,
   type StorageOwnershipRow,
   type StorageTransitionOwner,
   type StorageWriterPrincipal,
@@ -48,6 +49,8 @@ export interface StoredPipelineInstallClaim {
   readonly writer: StorageWriterPrincipal;
   readonly module: string;
   readonly ownership?: readonly StorageOwnershipRow[];
+  /** The writing host's own OS, which decides the platform-scoped rows (CAN-7524). */
+  readonly platform?: StorageHostPlatform;
 }
 
 export interface StoredPipelineLockOptions {
@@ -105,6 +108,11 @@ export interface PipelineDefinitionStoreEnvironment {
   pruneDamagedIndexCopies(): void;
   /** The principal a write claims outside a writer context. */
   defaultWriter(): StorageWriterPrincipal;
+  /**
+   * The host's own OS, which a write with no writer context claims; absent,
+   * the install supplies it (CAN-7524).
+   */
+  defaultPlatform?(): StorageHostPlatform;
   /** The module a write claims for admission. */
   readonly writerModule: string;
   /**
@@ -113,7 +121,23 @@ export interface PipelineDefinitionStoreEnvironment {
    * read; with no record, the compiled ownership table decides.
    */
   ownerFlipRecordPath?(): string;
+  /**
+   * Whether this host's writes stamp the index with
+   * {@link PIPELINE_DEFINITIONS_INDEX_VERSION} (CAN-9910): only the
+   * definitions' owner, the daemon, does, so a build from before the flip,
+   * which refuses to write an index above version 1, never writes beside it.
+   */
+  readonly claimsIndexVersion?: boolean;
 }
+
+/**
+ * The newest definitions index format this build reads and writes
+ * (CAN-9910). Version 2 is version 1 stamped by the daemon once it owns the
+ * definitions: every earlier build still reads it but refuses to write it,
+ * so an older CLI or app left on the machine can't change a workflow behind
+ * the daemon's back. A later format refuses here the same way.
+ */
+export const PIPELINE_DEFINITIONS_INDEX_VERSION = 2;
 
 function safeReadFile(filePath: string): string | null {
   try {
@@ -233,6 +257,8 @@ type IndexRead =
 export interface StoredPipelineWriterContext {
   readonly writer: StorageWriterPrincipal;
   readonly ownership: readonly StorageOwnershipRow[];
+  /** The writing host's own OS, which decides the platform-scoped rows. */
+  readonly platform: StorageHostPlatform;
 }
 
 /** A stored definition's index entry and raw text, read for core. */
@@ -386,6 +412,10 @@ export interface PipelineDefinitionStore {
   readonly reconcileStoredPipelineIndex: () => StoredPipelineWriteResult<{
     readonly updated: number;
     readonly rebuilt: boolean;
+  }>;
+  /** Stamps the index with this build's format where this host claims it. */
+  readonly claimStoredPipelineIndexVersion: () => StoredPipelineWriteResult<{
+    readonly claimed: boolean;
   }>;
   readonly duplicateStoredPipeline: (id: string) => IPCResult<PipelineInfo>;
 }
@@ -642,7 +672,7 @@ export function createPipelineDefinitionStore(
       !Array.isArray(value) &&
       typeof value.version === 'number' &&
       Number.isFinite(value.version) &&
-      value.version > 1
+      value.version > PIPELINE_DEFINITIONS_INDEX_VERSION
     ) {
       const { pipelines, ...rest } = value;
       return {
@@ -828,6 +858,7 @@ export function createPipelineDefinitionStore(
         writerContext.writer,
         env.writerModule,
         writerContext.ownership,
+        writerContext.platform,
       );
   }
 
@@ -837,7 +868,12 @@ export function createPipelineDefinitionStore(
         namespace: 'pipeline_definitions',
         writer: writerContext?.writer ?? env.defaultWriter(),
         module: env.writerModule,
-        ...(writerContext && { ownership: writerContext.ownership }),
+        ...(writerContext
+          ? {
+              ownership: writerContext.ownership,
+              platform: writerContext.platform,
+            }
+          : env.defaultPlatform && { platform: env.defaultPlatform() }),
       });
       return true;
     } catch (error) {
@@ -896,6 +932,41 @@ export function createPipelineDefinitionStore(
     }
   }
 
+  /** The index's bytes, stamped with this build's format where it claims it. */
+  function serializeIndex(raw: RawIndex): string {
+    return JSON.stringify(
+      {
+        ...raw.rest,
+        ...(env.claimsIndexVersion === true && {
+          version: PIPELINE_DEFINITIONS_INDEX_VERSION,
+        }),
+        pipelines: raw.entries,
+      },
+      null,
+      2,
+    );
+  }
+
+  /**
+   * Stamps the index with this build's format where this host claims it
+   * (CAN-9910), creating an empty one if there is none, so earlier builds
+   * refuse to write from then on. Nothing is written where the index already
+   * carries it or this host doesn't claim it.
+   */
+  function claimStoredPipelineIndexVersion(): StoredPipelineWriteResult<{
+    readonly claimed: boolean;
+  }> {
+    if (env.claimsIndexVersion !== true)
+      return { ok: true, value: { claimed: false } };
+    return mutateIndex((raw) => {
+      const claimed = raw.rest.version !== PIPELINE_DEFINITIONS_INDEX_VERSION;
+      return {
+        ok: true,
+        value: { next: claimed ? raw : null, value: { claimed } },
+      };
+    });
+  }
+
   function mutateIndex<T>(
     mutate: (
       raw: RawIndex,
@@ -927,11 +998,7 @@ export function createPipelineDefinitionStore(
           installDurably(damagedCopyPath(userPipelineIndexPath()), read.bytes);
         installDurably(
           userPipelineIndexPath(),
-          JSON.stringify(
-            { ...result.value.next.rest, pipelines: result.value.next.entries },
-            null,
-            2,
-          ),
+          serializeIndex(result.value.next),
         );
         if (read.status === 'damaged') env.pruneDamagedIndexCopies();
       }
@@ -1642,29 +1709,41 @@ export function createPipelineDefinitionStore(
         // document with no entry: the same request may adopt it as it is.
         let adoptable = false;
         if (options.createId !== undefined) {
+          const createId = options.createId;
+          const documentName = `${createId}.yaml`;
+          // On a case-insensitive disk a case variant opens another id's
+          // document, so only the exact name is this create's.
+          const caseVariant = (value: unknown, name: string): boolean =>
+            typeof value === 'string' &&
+            value !== name &&
+            value.toLowerCase() === name.toLowerCase();
           let taken = false;
           let regular = false;
-          try {
-            regular = lstatSync(
-              path.join(userDir, `${options.createId}.yaml`),
-            ).isFile();
-            taken = true;
-          } catch (error) {
-            if (errorCode(error) !== 'ENOENT') throw error;
+          let variant = false;
+          for (const file of readdirSync(userDir, { withFileTypes: true })) {
+            if (file.name === documentName) {
+              taken = true;
+              regular = file.isFile();
+            } else if (caseVariant(file.name, documentName)) variant = true;
           }
-          const createId = options.createId;
+          variant ||= raw.entries.some(
+            (value) =>
+              isRecord(value) &&
+              (caseVariant(value.id, createId) ||
+                caseVariant(value.filename, documentName)),
+          );
           adoptable =
             taken &&
             regular &&
             !!requested &&
             !existing &&
+            !variant &&
             !raw.entries.some(
               (value) =>
                 isRecord(value) &&
-                (value.id === createId ||
-                  value.filename === `${createId}.yaml`),
+                (value.id === createId || value.filename === documentName),
             );
-          if (!requested || existing || (taken && !adoptable))
+          if (!requested || existing || variant || (taken && !adoptable))
             return refused(
               'exists',
               'Pipeline create identity already exists or is invalid',
@@ -1790,10 +1869,7 @@ export function createPipelineDefinitionStore(
           replaceCommitMarker: true,
           ...(commitMarker ? { commitMarker } : {}),
         });
-        const indexConfirmed = installDurably(
-          indexPath,
-          JSON.stringify({ ...next.rest, pipelines: next.entries }, null, 2),
-        );
+        const indexConfirmed = installDurably(indexPath, serializeIndex(next));
         const saved: StoredPipelineInfo = {
           ...entry,
           source: 'user',
@@ -2176,6 +2252,7 @@ export function createPipelineDefinitionStore(
     deleteStoredPipeline,
     updateStoredPipeline,
     reconcileStoredPipelineIndex,
+    claimStoredPipelineIndexVersion,
     duplicateStoredPipeline,
   };
 }

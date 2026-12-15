@@ -23,6 +23,7 @@ import type { z } from 'zod';
 import { loggerFor } from '@/lib/logger';
 import { isRealtimeStreamEnabled } from '@/lib/realtime/route-support';
 import type { CloudChatAccess } from '@/lib/cloud/cloud-chat-access';
+import { maskConversationChangedPayload } from '@/lib/cloud/core-row-masking';
 import {
   accountEventFrames,
   isAccountSubscription,
@@ -351,9 +352,11 @@ async function* frames(
       continue;
     const sequence = Number(frame.id);
     if (!Number.isSafeInteger(sequence) || sequence <= last) continue;
-    const payload = jsonObject(frame.data);
-    if (payload === null)
+    const read = jsonObject(frame.data);
+    if (read === null)
       throw refuse('internal', 'Core sent an unreadable chat change.');
+    // Task rows and subagent prompts leave the server masked (CAN-9901).
+    const payload = maskConversationChangedPayload(read);
     last = sequence;
     yield {
       ...conversationChanged(scope, sequence, payload),

@@ -106,6 +106,11 @@ export interface CanopyProxyErrorSummaryProps {
   error: CanopyProxyError;
   dataTestId?: string;
   messageId?: string;
+  /**
+   * The row's id for its credits stop line (CAN-8894), where the host keys
+   * its transcript differently or offers no retry. Defaults to `messageId`.
+   */
+  refusalMessageId?: string;
 }
 
 /** One plain, catalog-owned refusal on desktop and every Portal transcript. */
@@ -113,6 +118,7 @@ export function CanopyProxyErrorSummary({
   error,
   dataTestId = 'canopy-proxy-error-summary',
   messageId,
+  refusalMessageId = messageId,
 }: CanopyProxyErrorSummaryProps): JSX.Element {
   const openSettings = useContext(AccountRecoveryContext);
   const recovery = useContext(RetryRecoveryContext);
@@ -146,7 +152,12 @@ export function CanopyProxyErrorSummary({
   }, [code, recovery, messageId]);
   const copy = useCanopyProxyErrorCopy(error);
   if (code === 'no_billing_source')
-    return <AiCreditsStopLine dataTestId={dataTestId} />;
+    return (
+      <AiCreditsStopLine
+        dataTestId={dataTestId}
+        {...(refusalMessageId !== undefined ? { refusalMessageId } : {})}
+      />
+    );
   const description = copy.description ?? null;
   const copyDetails = correlationId ? (
     <CopyDetailsButton

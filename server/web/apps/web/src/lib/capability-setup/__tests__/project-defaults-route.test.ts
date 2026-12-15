@@ -169,6 +169,8 @@ function memoryStore(): CapabilitySetupStore &
       userId === 10 ? 'ADMIN' : userId === 11 ? 'MEMBER' : null,
     projectAccess: async () => null,
     organizationBots: async () => [],
+    suggestedBotHides: async () => [],
+    setSuggestedBotHide: async () => undefined,
     readDefaults: async () => defaults,
     writeDefaults: async (_organizationId, written, expected) => {
       if (expected !== defaults.revision) return { ok: false };

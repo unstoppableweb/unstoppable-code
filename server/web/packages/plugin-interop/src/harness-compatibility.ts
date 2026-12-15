@@ -5,6 +5,7 @@ import type {
   HarnessCompatibilityResult,
   HARNESS_COMPATIBILITY_VERSION,
   HARNESS_COMPATIBILITY_RULES_VERSION,
+  PluginDetails,
 } from '@canopy/protocol/plugins';
 import { cursorLoadsPluginMemberKind } from './cursor-support';
 import { PLUGIN_HARNESSES } from './harness-support';
@@ -79,6 +80,11 @@ export interface CompatibilityInventory {
 export interface CompatibilityFacetEvidence {
   /** False for missing bytes, failed parsing or an incomplete source listing. */
   complete: boolean;
+  /**
+   * The inventory may leave a part out, or list one some harness skips. What
+   * it lists still rates Partial or Unsupported, but no harness rates Full.
+   */
+  mayOmitParts?: boolean;
   inventory: CompatibilityInventory;
   /** Root .app.json is content even though older inventories omit it. */
   rootApp: boolean;
@@ -218,9 +224,8 @@ function classifyFacet(
             : 'nothing_loadable',
     };
   }
-  return missing.length === 0
-    ? { level: 'full' }
-    : { level: 'partial', missing };
+  if (missing.length > 0) return { level: 'partial', missing };
+  return evidence.mayOmitParts ? undefined : { level: 'full' };
 }
 
 /** Pure derivation. Call only at ingestion/refresh, never while projecting UI rows. */
@@ -274,4 +279,117 @@ export function classifyHarnessCompatibility(
         rulesVersion: COMPATIBILITY_RULES_VERSION,
         harnesses,
       };
+}
+
+const CURSOR_FAMILY: readonly HarnessCompatibilityHarness[] = [
+  'cursor',
+  'copilot',
+  'opencode',
+];
+
+interface RatedFacet {
+  readonly name: string;
+  readonly details?: PluginDetails | null;
+}
+
+/** A plugin's catalog rating and scanned facets, from any host's listing. */
+export interface RatedPlugin {
+  readonly facets: {
+    readonly claude?: RatedFacet;
+    readonly codex?: RatedFacet;
+  };
+  readonly harnessCompatibility?: HarnessCompatibility;
+}
+
+function detailsEvidence(details: PluginDetails): CompatibilityFacetEvidence {
+  return {
+    complete: true,
+    // Full claims every part loads, so it needs a scan that looked for all of
+    // them. Details saved before the scan recorded `rootApp` never did.
+    mayOmitParts: details.rootApp === undefined || details.scanGaps === true,
+    rootApp: details.rootApp === true,
+    inventory: {
+      skills: details.skills,
+      commands: details.commands,
+      agents: details.agents,
+      apps: details.apps ?? [],
+      hooks: details.hooks,
+      mods: details.mods ?? [],
+      mcpServers: details.mcpServers,
+      lspServers: details.lspServers,
+    },
+    // Every harness loads these transports. A server one of them skips (turned
+    // off, or with no command to start) is a scan gap.
+    mcpHarnesses: details.mcpServers.map(() => HARNESSES),
+  };
+}
+
+/**
+ * The plugin's rating as this app's sessions load it: the catalog's, with
+ * two corrections from the same rules over the scanned Claude and native
+ * Codex facets, or those rules alone when the catalog has no rating. One Add
+ * (CAN-6816) and the Works with support labels read this one rating.
+ *
+ * - A rating made before Claude Code converted Codex plugins (CAN-6816) still
+ *   says `no_conversion`; the local rule replaces it.
+ * - A Cursor-family session projects the Claude or Codex facet and never
+ *   loads a publisher's Cursor or Copilot manifest, so a `native` rating
+ *   there is replaced by what the facet rule says that session loads.
+ * - Claude and Codex run their own version only where the listing has one. A
+ *   `native` rating read from the repository's other manifest is replaced the
+ *   same way: from Claude's marketplace, Codex gets a converted copy.
+ */
+export function pluginHarnessCompatibility(
+  plugin: RatedPlugin,
+): HarnessCompatibility | undefined {
+  const local = localPluginHarnessCompatibility(plugin);
+  const catalog = plugin.harnessCompatibility;
+  if (catalog === undefined) return local;
+  const harnesses: HarnessCompatibility['harnesses'] = {
+    ...catalog.harnesses,
+  };
+  const { claude, codex } = plugin.facets;
+  const converted: readonly HarnessCompatibilityHarness[] = [
+    ...CURSOR_FAMILY,
+    ...(claude && !codex ? (['codex'] as const) : []),
+    ...(codex && !claude ? (['claude'] as const) : []),
+  ];
+  for (const harness of HARNESSES) {
+    const rated = harnesses[harness];
+    const stale =
+      (rated?.level === 'unsupported' && rated.reason === 'no_conversion') ||
+      (rated?.level === 'native' && converted.includes(harness));
+    if (!stale) continue;
+    const derived = local?.harnesses[harness];
+    if (derived === undefined) delete harnesses[harness];
+    else harnesses[harness] = derived;
+  }
+  return { ...catalog, harnesses };
+}
+
+function localPluginHarnessCompatibility(
+  plugin: RatedPlugin,
+): HarnessCompatibility | undefined {
+  const claude = plugin.facets.claude?.details;
+  const codex = plugin.facets.codex?.details;
+  const manifests: PublisherPluginManifest[] = [];
+  if (plugin.facets.claude)
+    manifests.push({
+      path: '.claude-plugin/plugin.json',
+      manifest: { name: plugin.facets.claude.name },
+    });
+  if (plugin.facets.codex)
+    manifests.push({
+      path: '.codex-plugin/plugin.json',
+      manifest: { name: plugin.facets.codex.name },
+    });
+  if (!claude && !codex) return undefined;
+  return classifyHarnessCompatibility({
+    kind: 'plugin',
+    publisherManifests: manifests,
+    facets: {
+      ...(claude ? { claude: detailsEvidence(claude) } : {}),
+      ...(codex ? { codex: detailsEvidence(codex) } : {}),
+    },
+  });
 }

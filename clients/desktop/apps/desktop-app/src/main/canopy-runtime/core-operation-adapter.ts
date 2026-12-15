@@ -13,6 +13,16 @@ import {
   logMainProcessInfo,
   logMainProcessWarn,
 } from '../lib/main-process-logging';
+import { toCanopyClientError } from '@canopy/core-client';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  CORE_INITIATED_WORK_HOOK_CHAT_KIND,
+  CORE_INITIATED_WORK_QUEUED_HOOK_CHAT_KIND,
+  CORE_INITIATED_WORK_QUEUED_HOOK_PIPELINE_KIND,
+  OPERATION_GRANTS,
+  type CoreOperationCancelResult,
+} from '@canopy/protocol/canopy-core';
+import { createDaemonOperationRoute } from './daemon-operation-route';
 import { onDaemonOwnerQuit } from './electron-daemon-owner';
 import { createOwnerLiveness } from './owner-liveness';
 import type { ElectronDaemonHealth } from './electron-daemon-health';
@@ -75,6 +85,46 @@ export async function daemonOperationServiceAdmitting(options?: {
   await daemonOperationService?.admitting(options);
 }
 
+/** The hook queue child kinds core-daemon runs itself (CAN-9909 H2 A). */
+const DAEMON_DOMAIN_KINDS = [
+  CORE_INITIATED_WORK_HOOK_CHAT_KIND,
+  CORE_INITIATED_WORK_QUEUED_HOOK_CHAT_KIND,
+  CORE_INITIATED_WORK_QUEUED_HOOK_PIPELINE_KIND,
+] as const;
+const cancelSessions = new AbortController();
+
+/**
+ * Delivers a cancel of a daemon-run kind to the daemon's domain, over main's
+ * peer session to `core.operation.cancel`. The requester was already
+ * recorded over the owner lane (`ledgerDomainCancel`); the ledger keeps that
+ * first intent, so this session's caller never replaces it. Its refusals
+ * come back as they are.
+ */
+async function deliverCancelInDaemon(
+  operationId: string,
+  request: { reason: string },
+): Promise<CoreOperationCancelResult> {
+  const access = await import('./electron-daemon-access');
+  const { authorityId } = await access.getElectronDaemonFilesContext();
+  const session = await access.getElectronDaemonConnections().get(
+    {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-main:operation-cancel',
+      authorityId,
+      interfaceKind: 'desktop',
+      grants: [OPERATION_GRANTS.read, OPERATION_GRANTS.cancel],
+    },
+    cancelSessions.signal,
+  );
+  try {
+    return await createDaemonOperationRoute({
+      client: () => session.client,
+    }).cancel({ operationId, ...request });
+  } catch (error) {
+    throw new CanopyOperationError(toCanopyClientError(error).payload);
+  }
+}
+
 /** The daemon-owned ledger; Electron main retains cancellation and domain recovery. */
 export function createDaemonCoreOperationAdapter(options: {
   /** The owner connection's client; read at each call. */
@@ -100,6 +150,10 @@ export function createDaemonCoreOperationAdapter(options: {
     },
     onEventRecoveryDiagnostic: (message): void => {
       logMainProcessInfo(`[operations] ${message}`);
+    },
+    ledgerDomainCancel: {
+      kinds: DAEMON_DOMAIN_KINDS,
+      deliver: deliverCancelInDaemon,
     },
   });
   // A quit's ledger calls end within its budget; the next launch reconciles.

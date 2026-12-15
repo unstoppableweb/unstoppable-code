@@ -539,6 +539,7 @@ function DialogLayer({
           title="Archive chat?"
           onClose={noop}
           portalContainer={layer}
+          // A specimen drawn inline on the lab page, not a modal over it.
           trapFocus={false}
           closeOnEscape={false}
           footer={

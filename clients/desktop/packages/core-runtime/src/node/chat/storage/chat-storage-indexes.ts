@@ -9,6 +9,7 @@ import type {
 import type { VisualOwnerFence } from './chat-visual-contracts';
 import { assertTranscriptIdentity } from './chat-transcript-artifacts';
 import type { TranscriptDescriptor } from './chat-transcript-log';
+import type { ChatTurnLaunchAttemptLedger } from './chat-turn-launch-attempts';
 import { isRecord } from '../../type-guards';
 
 export interface ChatIndexEntry extends Omit<
@@ -45,6 +46,8 @@ export interface ChatRecoveryIndex {
   removedMessageKeys?: string[];
   /** First-block ownership fences for staged visuals; absent when empty. */
   visualOwnersByChatId?: Record<string, Record<string, VisualOwnerFence>>;
+  /** The chat turn launch attempts (CAN-9909 8-C D2); absent when none was minted. */
+  turnLaunchAttempts?: ChatTurnLaunchAttemptLedger;
   /**
    * Legacy files retained as evidence: unreadable sources, and family files
    * migration read but did not use or never reads (a superseded snapshot, the

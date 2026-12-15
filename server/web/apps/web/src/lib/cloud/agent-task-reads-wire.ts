@@ -4,7 +4,15 @@
  * answered with the REG-3089 shape, so a caller falls back to today's
  * behaviour against an older Core instead of trusting a partial answer.
  */
+import { redactToolCallInput } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import { z } from 'zod';
+import {
+  isJsonRecord,
+  maskCoreAgentTaskRow,
+  maskCoreTaskUserMessage,
+  maskTextField,
+  withField,
+} from './core-row-masking';
 import { parseCoreAgentTask } from './core-wire';
 
 /** Core's task id: hex UUID shaped, any version (Core mints v8-style ids). */
@@ -71,6 +79,77 @@ export function readAgentTaskSummaryPage(body: unknown): AgentTaskSummaryPage {
   return { supported: true, items, nextCursor: page.data.nextCursor };
 }
 
+/*
+ * Credential masking of Core's raw rows (CAN-9899). The task list route, the
+ * task transcript route and the web core transcript page send these rows on
+ * as Core wrote them, so the page readers below mask them first, for every
+ * caller, with the rule the browser applies when it parses the same rows
+ * (CAN-9881, `core-wire.ts`). Masking is idempotent, so the browser masking
+ * again reads the same values; only a string tool result whose prompt was
+ * masked is re-sent as compact JSON. It is a heuristic: a credential the
+ * shared vocabulary does not recognise, or a row in a shape not read here,
+ * passes through. The task row and message rules live in `core-row-masking.ts`.
+ */
+
+/** A tool call's `args`: a string as is, an object or array as JSON text. */
+function maskToolArgs(args: unknown): unknown {
+  if (typeof args === 'string') return redactToolCallInput(args);
+  if (typeof args !== 'object' || args === null) return args;
+  const text = JSON.stringify(args);
+  const masked = redactToolCallInput(text);
+  if (masked === text) return args;
+  const parsed: unknown = JSON.parse(masked);
+  return parsed;
+}
+
+/** A tool result's top-level `prompt` (a Codex collaboration's) masked. */
+function maskToolResultPrompt(result: unknown): unknown {
+  if (isJsonRecord(result)) return maskTextField(result, 'prompt');
+  if (typeof result !== 'string' || !result.trimStart().startsWith('{'))
+    return result;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(result);
+  } catch {
+    return result;
+  }
+  if (!isJsonRecord(parsed)) return result;
+  const masked = maskTextField(parsed, 'prompt');
+  return masked === parsed ? result : JSON.stringify(masked);
+}
+
+/**
+ * A raw Core session event row (`{taskId, seq, type, payload}`) with a tool
+ * call's `args`, a tool result's `prompt` and a task upsert's task row
+ * masked; any other row is returned as is.
+ */
+function maskCoreAgentTaskEvent(event: unknown): unknown {
+  if (!isJsonRecord(event) || !isJsonRecord(event.payload)) return event;
+  const { payload } = event;
+  switch (event.type) {
+    case 'tool.call':
+      return withField(
+        event,
+        'payload',
+        withField(payload, 'args', maskToolArgs(payload.args)),
+      );
+    case 'tool.result':
+      return withField(
+        event,
+        'payload',
+        withField(payload, 'result', maskToolResultPrompt(payload.result)),
+      );
+    case 'task.upsert':
+      return withField(
+        event,
+        'payload',
+        withField(payload, 'task', maskCoreAgentTaskRow(payload.task)),
+      );
+    default:
+      return event;
+  }
+}
+
 const taskListPageSchema = z.object({
   tasks: z.array(z.unknown()),
   nextCursor: z.string().min(1).nullable(),
@@ -81,7 +160,7 @@ export type AgentTaskListPage =
   | { readonly supported: false }
   | {
       readonly supported: true;
-      /** Core's task rows that parse, verbatim. */
+      /** Core's task rows that parse, masked (CAN-9899). */
       readonly tasks: readonly unknown[];
       readonly nextCursor: string | null;
       readonly snapshotId: string;
@@ -93,7 +172,9 @@ export function readAgentTaskListPage(body: unknown): AgentTaskListPage {
   if (!page.success) return { supported: false };
   return {
     supported: true,
-    tasks: page.data.tasks.filter((task) => parseCoreAgentTask(task).ok),
+    tasks: page.data.tasks
+      .filter((task) => parseCoreAgentTask(task).ok)
+      .map(maskCoreAgentTaskRow),
     nextCursor: page.data.nextCursor,
     snapshotId: page.data.snapshotId,
   };
@@ -130,7 +211,17 @@ export function readAgentTaskTranscriptPage(
 ): AgentTaskTranscriptPage {
   const page = transcriptPageSchema.safeParse(body);
   if (!page.success) return { supported: false };
-  return { supported: true, ...page.data };
+  return {
+    supported: true,
+    ...page.data,
+    task: maskCoreAgentTaskRow(page.data.task),
+    // Every row here is the task's: its USER messages are the spawn prompt
+    // and the parent agent's later messages (CAN-9901).
+    messages: page.data.messages.map((message) =>
+      maskCoreTaskUserMessage(message, { inTask: true }),
+    ),
+    events: page.data.events.map(maskCoreAgentTaskEvent),
+  };
 }
 
 /**

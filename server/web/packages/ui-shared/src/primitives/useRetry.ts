@@ -6,7 +6,7 @@ import { isPromiseLike } from '../lib/promise-like';
 /** The one label of every retry control: a failed place, notice, or toast. */
 export const TRY_AGAIN_LABEL = 'Try again';
 
-/** A retry control's label while its work runs, beside its spinner. */
+/** A retry control's accessible busy label; the control shows only its spinner. */
 export const TRYING_AGAIN_LABEL = 'Trying again…';
 
 export interface RetryState {

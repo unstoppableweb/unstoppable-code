@@ -1,3 +1,5 @@
+import type { ChatInputRefusalCode } from './input-delivery';
+
 export type ChatTurnPhase = 'idle' | 'background' | 'foreground';
 
 /** Transient host-owned reason an explicit queued retry cannot send yet. */
@@ -18,6 +20,34 @@ export type QueuedMessageWaitingReason =
   // Sent from a paired computer before a restart; only a send from this
   // computer releases it (CAN-7947).
   | 'remote_held';
+
+/**
+ * The refusals a typed steer's row, back in the queue, can show beside
+ * `steer_unavailable` while the turn that refused it runs (CAN-9857). Only
+ * codes a person can understand that don't mean the turn is gone; the rest
+ * keep the generic reason.
+ */
+export const QUEUED_MESSAGE_STEER_REFUSALS = [
+  'steering-unavailable',
+  'session-not-steerable',
+  'not-steerable',
+  'compact-turn',
+  'review-turn',
+  'delivery-backlog',
+  'handoff-interrupted',
+] as const satisfies readonly ChatInputRefusalCode[];
+
+export type QueuedMessageSteerRefusal =
+  (typeof QUEUED_MESSAGE_STEER_REFUSALS)[number];
+
+export function isQueuedMessageSteerRefusal(
+  value: unknown,
+): value is QueuedMessageSteerRefusal {
+  return (
+    typeof value === 'string' &&
+    QUEUED_MESSAGE_STEER_REFUSALS.some((code) => code === value)
+  );
+}
 
 /**
  * The kinds of setting a held send can wait to apply, in display order.

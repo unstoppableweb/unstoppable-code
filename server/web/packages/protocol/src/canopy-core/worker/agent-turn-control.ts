@@ -267,7 +267,7 @@ export const WorkerAgentTurnControlErrorSchema =
     retry: CanopyKeyedRetryDirectiveSchema,
   });
 
-/** Exported for explicit composition; no host registers it yet (CAN-9115). */
+/** Exported for explicit composition; the in-process desktop worker serves it (CAN-9115). */
 export const WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.agent.turn.steer': defineCanopyInstruction({

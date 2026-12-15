@@ -192,6 +192,11 @@ export interface SlackReplyRow extends SlackEventKey {
   readonly finalReservedAt: Date | null;
   readonly finalPostedAt: Date | null;
   readonly finalMessageTs: string | null;
+  /**
+   * The final post's text, decrypted in memory, for card edits that make no
+   * read-back (CAN-10212); null when none is stored or it can't be read.
+   */
+  readonly finalCardBase: string | null;
   readonly approvalReservedAt: Date | null;
   readonly approvalPostedAt: Date | null;
   /** When a follow-up's pending mark was added (CAN-9846). */
@@ -289,11 +294,16 @@ export interface SlackReplyStore {
     token: string,
     now: Date,
   ): Promise<SlackReplyWrite>;
+  /**
+   * Confirms the final post; `cardBase`, the text this send posted, is kept
+   * encrypted until the row completes (CAN-10212).
+   */
   confirmFinal(
     key: SlackEventKey,
     token: string,
     messageTs: string | null,
     now: Date,
+    cardBase?: string,
   ): Promise<SlackReplyWrite>;
   /** Clears the reservation stamped `reservedAt`, after a definite refusal. */
   clearFinal(

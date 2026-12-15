@@ -2,6 +2,10 @@ import { cloudLatencyContext } from '@/lib/cloud/cloud-latency';
 import { cloudRoute } from '@/lib/observability/api-route';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 import { getOwnedChat } from '@/lib/cloud/cloud-service';
+import {
+  CloudWorkspaceDefaultsConflictError,
+  WORKSPACE_DEFAULTS_CONFLICT_CODES,
+} from '@/lib/cloud/cloud-errors';
 import { readJsonObjectBody } from '@/lib/cloud/request-body';
 import { parsePluginSelectionsInput } from '@/lib/capabilities/cloud-chat-capabilities';
 import {
@@ -52,6 +56,16 @@ export const PUT = cloudRoute(
       if (!parsedSelections.ok) {
         return jsonError(400, parsedSelections.error);
       }
+      // The defaults the picker showed (CAN-9977); absent from older clients.
+      const basedOn = parsed.body.basedOnDefaultsRevision;
+      if (
+        basedOn !== undefined &&
+        (typeof basedOn !== 'string' ||
+          basedOn.length === 0 ||
+          basedOn.length > 64)
+      ) {
+        return jsonError(400, 'basedOnDefaultsRevision is invalid');
+      }
 
       // The owner's save gives a chat without a catalog brand this request's
       // (REG-3042); the bundle is then built against the chat's brand.
@@ -67,6 +81,7 @@ export const PUT = cloudRoute(
             request,
             auth.user,
           ),
+        basedOn,
       );
       switch (result.kind) {
         case 'unchanged-empty':
@@ -80,6 +95,15 @@ export const PUT = cloudRoute(
           return jsonError(413, result.message);
         case 'conflict':
           return jsonError(409, result.message);
+        case 'defaults-changed': {
+          const refusal = new CloudWorkspaceDefaultsConflictError(
+            WORKSPACE_DEFAULTS_CONFLICT_CODES.changed,
+          );
+          return Response.json(
+            { error: { code: refusal.code, message: refusal.message } },
+            { status: refusal.status },
+          );
+        }
       }
     });
   },

@@ -1945,7 +1945,8 @@ async function readDaemonCollectionsIndex(
   });
 }
 
-async function readDaemonMcpServersIndex(dataRoot: string): Promise<{
+/** The device MCP index's enabled configs and every server it lists (read-only). */
+export async function readDaemonMcpServersIndex(dataRoot: string): Promise<{
   readonly rows: CatalogPluginCatalogListResult['mcpServers'];
   readonly serverIds: string[];
 }> {

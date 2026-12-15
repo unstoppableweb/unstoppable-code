@@ -1424,12 +1424,15 @@ export function normalizeWorkspacePluginDefaultsForSave(
 export async function prepareDaemonPluginDefaultsSave(
   workspaceId: string,
   /**
-   * The defaults the save leaves, or (CAN-9911) how the daemon's decision
-   * would change this view's config: null when it would write nothing.
+   * The defaults the save leaves, (CAN-9911) how the daemon's decision would
+   * change this view's config (callback returning null writes nothing and
+   * skips normalization), or top-level null when the daemon derives the
+   * defaults (CAN-9911 T05: always normalize).
    */
   change:
     | ChatTabPluginSelections
-    | ((config: WorkspaceConfigFile) => ChatTabPluginSelections | null),
+    | ((config: WorkspaceConfigFile) => ChatTabPluginSelections | null)
+    | null,
 ): Promise<string> {
   const { detail, manifest } = await runW5ReadView(
     {
@@ -1453,11 +1456,12 @@ export async function prepareDaemonPluginDefaultsSave(
     throw new WorkspaceConfigUnreadableError();
   const next = typeof change === 'function' ? change(detail.config) : change;
   if (
-    next !== null &&
-    !pluginSelectionsEqual(
-      normalizePluginSelections(detail.config.defaultPluginSelections),
-      normalizePluginSelections(next),
-    )
+    change === null ||
+    (next !== null &&
+      !pluginSelectionsEqual(
+        normalizePluginSelections(detail.config.defaultPluginSelections),
+        normalizePluginSelections(next),
+      ))
   ) {
     await normalizeProjectChatsBeforeDefaultsChange(
       workspaceId,

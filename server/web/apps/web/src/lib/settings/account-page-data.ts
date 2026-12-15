@@ -3,6 +3,7 @@ import type {
   AccountAccountPageData,
   AccountBillingOrg,
   AccountBillingPageData,
+  AccountGitPageData,
   AccountIntegrationsPageData,
   AccountInvoicePageData,
   AccountProfilePageData,
@@ -86,9 +87,10 @@ export async function readAccountSecurityPageData(
 }
 
 /**
- * `/account/integrations`: GitHub for cloud work and Slack (CAN-7606). Each
- * section is on only where it is offered; the web page redirects to
- * `/account` when neither is, and here that is `forbidden`.
+ * `/account/integrations`: the messaging apps (CAN-7606) and webhooks, and a
+ * link to Git where GitHub for cloud work is offered. Each section is on
+ * only where it is offered; the web page redirects to `/account` when none
+ * is, and here that is `forbidden`.
  */
 export async function readAccountIntegrationsPageData(
   viewer: SettingsViewer,
@@ -110,6 +112,7 @@ export async function readAccountIntegrationsPageData(
   return settingsReadOk({
     userId: viewer.user.externalId,
     githubCloud,
+    gitPage: true,
     slack,
     messagingChannels: messagingChannelsOffered({
       slack,
@@ -118,6 +121,18 @@ export async function readAccountIntegrationsPageData(
       discord,
     }),
   });
+}
+
+/**
+ * `/account/git`: GitHub for cloud work. Offered only where this deployment
+ * offers Cloud Git; the web page redirects to `/account` otherwise, and here
+ * that is `forbidden`.
+ */
+export function readAccountGitPageData(
+  viewer: SettingsViewer,
+): SettingsReadOutcome<AccountGitPageData['data']> {
+  if (!isCloudGitConnectOffered()) return SETTINGS_FORBIDDEN;
+  return settingsReadOk({ userId: viewer.user.externalId });
 }
 
 /**

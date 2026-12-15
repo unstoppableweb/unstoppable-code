@@ -29,6 +29,7 @@ import { parseAntigravityTurnUsage } from './antigravity-usage';
 import { LAYOUT_BLOCK_TYPES } from './transcript-fingerprint';
 import { applyAssistantPatches } from './assistant-snapshot';
 import { normalizeCodexNeutralItem } from './codex-neutral-item';
+import { redactToolCallInput } from './tool-call-input-redaction';
 import { isUserTurnBoundary } from './turn-boundary';
 import { normalizeEpochMs } from './epoch-ms';
 import {
@@ -3019,6 +3020,18 @@ function handleClaudeAssistantEvent(
   };
 }
 
+/** The tool of the call `toolUseId`, from the newest message holding it. */
+function toolNameOfCall(
+  messages: readonly ChatMessage[],
+  toolUseId: string,
+): string | undefined {
+  for (let at = messages.length - 1; at >= 0; at -= 1)
+    for (const block of messages[at]?.blocks ?? [])
+      if (block.type === 'tool_use' && block.toolUseId === toolUseId)
+        return block.toolName;
+  return undefined;
+}
+
 function handleClaudeUserEvent(
   state: TranscriptReducerState,
   data: Record<string, unknown>,
@@ -3061,6 +3074,7 @@ function handleClaudeUserEvent(
   const sourceSlots: Array<{ sourceIndex: number; blockOrdinal: number }> = [];
   const blocks = parseClaudeToolResults(
     replayContent,
+    (toolUseId) => toolNameOfCall(state.messages, toolUseId),
     options.onToolBlock
       ? (sourceIndex, blockOrdinal): void => {
           if (sourceSlots.length < (options.toolBlockCaptureLimit ?? 65))
@@ -4082,7 +4096,7 @@ function applyCodexCollabAgentItem(
         ? findCodexAgentReceiverBlock(messages, receiverThreadIds[0])
         : undefined;
     const agentBlockId = receiverBlock?.agentBlockId ?? `codex-agent-${callId}`;
-    const prompt = asString(item.prompt);
+    const prompt = redactToolCallInput(asString(item.prompt));
     const model =
       typeof item.model === 'string' && item.model.length > 0
         ? item.model

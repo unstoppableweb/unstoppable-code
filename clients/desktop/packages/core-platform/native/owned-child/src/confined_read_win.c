@@ -38,7 +38,11 @@
 // thread, and listConfinedDirectory enumerates a directory reached the same
 // way through its own handle (FileIdBothDirectoryInfo), so a name swapped for
 // a junction mid-listing cannot redirect it. The listed directory's handle
-// must name its intended in-root path before and after enumeration.
+// must name its intended in-root path before and after enumeration, keep its
+// identity across it, and still be what its name binds to afterwards (not
+// deleted, not a reparse point): a directory swapped mid-listing, such as the
+// empty one Node makes before turning it into a junction, is refused, never
+// listed. The listing carries both identities for the caller to compare.
 #ifndef _WIN32
 #error "core-owned-child (Windows) supports Windows only"
 #endif
@@ -614,15 +618,20 @@ static cr_state cr_check_component(HANDLE handle, const cr_identity *root,
 // Opens each of `names` relative to its parent's handle, from the root's,
 // never following a reparse point, checking each with cr_check_component.
 // The last is opened to read (`file`) or list. `*out` is the last handle
-// (the root's for no names) on CR_PRESENT, else INVALID_HANDLE_VALUE; every
+// (the root's for no names) on CR_PRESENT, else INVALID_HANDLE_VALUE. With
+// `parent_out`, the last component's parent stays open there on CR_PRESENT
+// (the root's handle for one name, INVALID_HANDLE_VALUE for none); every
 // other handle the walk opened is closed.
-static cr_state cr_walk(nt_create_file_fn create, HANDLE root_handle,
-                        const cr_identity *root, const cr_string *names,
-                        size_t count, bool file, HANDLE *out) {
+static cr_state cr_walk_keeping(nt_create_file_fn create, HANDLE root_handle,
+                                const cr_identity *root,
+                                const cr_string *names, size_t count,
+                                bool file, HANDLE *out, HANDLE *parent_out) {
   HANDLE current = root_handle;
   *out = INVALID_HANDLE_VALUE;
+  if (parent_out) *parent_out = INVALID_HANDLE_VALUE;
   for (size_t at = 0; at < count; at++) {
     bool last = at + 1 == count;
+    bool keep = parent_out && last;
     ACCESS_MASK access = !last  ? FILE_TRAVERSE
                          : file ? FILE_READ_DATA
                                 : CL_DIRECTORY_ACCESS;
@@ -631,18 +640,29 @@ static cr_state cr_walk(nt_create_file_fn create, HANDLE root_handle,
         cr_open_child_as(create, current, &names[at], access,
                          last && file ? CR_SHARE_READ_FILE : CR_SHARE_ALL,
                          last && file ? FILE_SEQUENTIAL_ONLY : 0, &child);
-    if (current != root_handle) CloseHandle(current);
+    HANDLE parent = current;
+    if (parent != root_handle && !keep) CloseHandle(parent);
     current = child;
-    if (current == INVALID_HANDLE_VALUE)
-      return status >= 0 ? CR_IO : cr_open_failure(status);
-    cr_state state = cr_check_component(current, root, last, file);
+    cr_state state =
+        current == INVALID_HANDLE_VALUE
+            ? (status >= 0 ? CR_IO : cr_open_failure(status))
+            : cr_check_component(current, root, last, file);
     if (state != CR_PRESENT) {
-      CloseHandle(current);
+      if (current != INVALID_HANDLE_VALUE) CloseHandle(current);
+      if (keep && parent != root_handle) CloseHandle(parent);
       return state;
     }
+    if (keep) *parent_out = parent;
   }
   *out = current;
   return CR_PRESENT;
+}
+
+static cr_state cr_walk(nt_create_file_fn create, HANDLE root_handle,
+                        const cr_identity *root, const cr_string *names,
+                        size_t count, bool file, HANDLE *out) {
+  return cr_walk_keeping(create, root_handle, root, names, count, file, out,
+                         NULL);
 }
 
 // Reads the file behind `file` only while it has exactly one link and is on
@@ -770,11 +790,20 @@ typedef struct {
   uint64_t size;
 } cl_entry;
 
+// A directory identity as the listing reports it: volume serial, extended
+// flag, file index, FileIdInfo volume and ID, packed with no padding. Only
+// compared for equality, inside the daemon; never used to reopen anything.
+#define CL_STAMP_BYTES (4u + 1u + 8u + 8u + 16u)
+
 typedef struct {
   cl_entry *entries;
   size_t count;
   // More entries than the caller's bound exist; `entries` holds the first.
   bool truncated;
+  // The listed handle's identity, taken before enumeration, and the identity
+  // its name binds to after it; equal on CR_PRESENT.
+  uint8_t identity[CL_STAMP_BYTES];
+  uint8_t bound[CL_STAMP_BYTES];
 } cl_listing;
 
 static void cl_listing_free(cl_listing *listing) {
@@ -870,12 +899,79 @@ finished:
   return state;
 }
 
+static void cl_pack(uint8_t *at, const void *value, size_t bytes,
+                    size_t *offset) {
+  memcpy(at + *offset, value, bytes);
+  *offset += bytes;
+}
+
+// Packs a directory handle's identity, or fails when the handle is a reparse
+// point, is not a directory, is marked for deletion or does not answer: a
+// directory the racer is deleting (the empty one Node makes before turning it
+// into a junction, removed when that fails) is never listed.
+static cr_state cl_stamp(HANDLE handle, uint8_t out[CL_STAMP_BYTES]) {
+  cr_kind kind = cr_inspect(handle);
+  if (kind == CR_REPARSE) return CR_UNSAFE;
+  if (kind != CR_DIRECTORY) return CR_IO;
+  FILE_STANDARD_INFO standard;
+  if (!GetFileInformationByHandleEx(handle, FileStandardInfo, &standard,
+                                    sizeof standard))
+    return CR_IO;
+  if (standard.DeletePending) return CR_UNSAFE;
+  cr_identity identity;
+  if (!cr_identify(handle, &identity)) return CR_IO;
+  memset(out, 0, CL_STAMP_BYTES);
+  size_t offset = 0;
+  uint32_t serial = identity.serial;
+  uint8_t extended = identity.extended ? 1 : 0;
+  uint64_t volume = identity.extended ? identity.id.volume : 0;
+  cl_pack(out, &serial, sizeof serial, &offset);
+  cl_pack(out, &extended, sizeof extended, &offset);
+  cl_pack(out, &identity.index, sizeof identity.index, &offset);
+  cl_pack(out, &volume, sizeof volume, &offset);
+  if (identity.extended)
+    cl_pack(out, identity.id.id, sizeof identity.id.id, &offset);
+  return CR_PRESENT;
+}
+
+// What the listed directory's name binds to now, packed as cl_stamp packs:
+// the root reopened by its path, or the last name reopened relative to its
+// parent's still-open handle, with no data access (so no share mode is
+// contested) and never following a reparse point. Any failure means the name
+// no longer binds to a live directory: CR_UNSAFE, CR_ROOT_CHANGED for the
+// root, or CR_IO when nothing answers.
+static cr_state cl_rebind(nt_create_file_fn create, const wchar_t *root,
+                          size_t root_chars, HANDLE parent,
+                          const cr_string *last, uint8_t out[CL_STAMP_BYTES]) {
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  cr_state state;
+  if (!last) {
+    cr_identity unused;
+    state = cr_open_root(root, root_chars, 0, &handle, &unused);
+    if (state != CR_PRESENT) return state;
+  } else {
+    NTSTATUS status =
+        cr_open_child_as(create, parent, last, 0, CR_SHARE_ALL, 0, &handle);
+    if (handle == INVALID_HANDLE_VALUE) return status >= 0 ? CR_IO : CR_UNSAFE;
+  }
+  state = cl_stamp(handle, out);
+  CloseHandle(handle);
+  return state;
+}
+
 // Lists the directory `count` components below the root, opened as cr_read
 // opens a file's ancestors (each on the root's volume). Its outcomes are
 // cr_read's, but a last component that is not a directory is
 // CR_NOT_DIRECTORY, and the listed handle's final path is checked both before
 // and after enumeration, so a directory moved out of the root mid-listing is
-// refused rather than listed.
+// refused rather than listed. The listing is also `present` only while its
+// name still binds to the directory it enumerated: the handle's identity is
+// taken before enumeration and again after, and the name is then reopened
+// from its parent's held handle (the root by its path) and must be that same
+// directory, not deleted and not a reparse point. A directory swapped,
+// removed or made again mid-listing (as when a junction replaces it) is
+// CR_UNSAFE, or CR_ROOT_CHANGED for the root; it is never listed, even
+// empty. Both identities go back with the listing for the caller to compare.
 static cr_state cl_list(const wchar_t *root, size_t root_chars,
                         const wchar_t *expected, size_t expected_chars,
                         const cr_string *names, size_t count, uint32_t limit,
@@ -884,20 +980,37 @@ static cr_state cl_list(const wchar_t *root, size_t root_chars,
   if (!create) return CR_IO;
   HANDLE root_handle = INVALID_HANDLE_VALUE;
   HANDLE current = INVALID_HANDLE_VALUE;
+  HANDLE parent = INVALID_HANDLE_VALUE;
   cr_identity root_identity;
   cr_name name = CR_UNNAMED;
+  uint8_t after[CL_STAMP_BYTES];
   cr_state state = cr_open_root(root, root_chars, CL_DIRECTORY_ACCESS,
                                 &root_handle, &root_identity);
   if (state != CR_PRESENT) return state;
-  state = cr_walk(create, root_handle, &root_identity, names, count, false,
-                  &current);
+  state = cr_walk_keeping(create, root_handle, &root_identity, names, count,
+                          false, &current, &parent);
   if (state != CR_PRESENT) goto checked;
   name = cr_handle_named(current, expected, expected_chars, root_chars);
   if (name == CR_NAMED) {
+    state = cl_stamp(current, listing->identity);
+    if (state != CR_PRESENT) goto swapped;
     state = cl_enumerate(current, limit, listing);
     if (state != CR_PRESENT) goto checked;
     name = cr_handle_named(current, expected, expected_chars, root_chars);
-    if (name == CR_NAMED) goto done;
+    if (name == CR_NAMED) {
+      state = cl_stamp(current, after);
+      if (state == CR_PRESENT &&
+          memcmp(after, listing->identity, CL_STAMP_BYTES) != 0)
+        state = CR_UNSAFE;
+      if (state == CR_PRESENT)
+        state = cl_rebind(create, root, root_chars, parent,
+                          count ? &names[count - 1] : NULL, listing->bound);
+      if (state == CR_PRESENT &&
+          memcmp(listing->bound, listing->identity, CL_STAMP_BYTES) != 0)
+        state = CR_UNSAFE;
+      if (state == CR_PRESENT) goto done;
+      goto swapped;
+    }
     cl_listing_free(listing);
   }
   // The root itself is listed with no components: any move is root-level.
@@ -907,12 +1020,22 @@ static cr_state cl_list(const wchar_t *root, size_t root_chars,
   }
   state = cr_name_failure(name);
   if (state == CR_ROOT_CHANGED) goto done;
+  goto checked;
+swapped:
+  // The listed directory itself changed under its name; for the root that is
+  // root-level, as any move of it is. An unanswering handle stays io.
+  if (count == 0) {
+    if (state == CR_UNSAFE) state = CR_ROOT_CHANGED;
+    if (state != CR_IO) goto done;
+  }
 checked:
   name = cr_handle_named(root_handle, root, root_chars, root_chars);
   if (name != CR_NAMED) state = cr_root_failure(name);
 done:
   if (current != INVALID_HANDLE_VALUE && current != root_handle)
     CloseHandle(current);
+  if (parent != INVALID_HANDLE_VALUE && parent != root_handle)
+    CloseHandle(parent);
   CloseHandle(root_handle);
   if (state != CR_PRESENT) cl_listing_free(listing);
   return state;
@@ -953,10 +1076,18 @@ static napi_value cl_result(napi_env env, cr_state state,
             napi_set_element(env, entries, (uint32_t)at, item) != napi_ok)
           return NULL;
       }
+      napi_value identity, bound;
       if (napi_set_named_property(env, out, "entries", entries) != napi_ok ||
           napi_get_boolean(env, listing->truncated, &truncated) != napi_ok ||
           napi_set_named_property(env, out, "truncated", truncated) !=
-              napi_ok)
+              napi_ok ||
+          napi_create_buffer_copy(env, CL_STAMP_BYTES, listing->identity,
+                                  NULL, &identity) != napi_ok ||
+          napi_set_named_property(env, out, "identity", identity) !=
+              napi_ok ||
+          napi_create_buffer_copy(env, CL_STAMP_BYTES, listing->bound, NULL,
+                                  &bound) != napi_ok ||
+          napi_set_named_property(env, out, "boundIdentity", bound) != napi_ok)
         return NULL;
       return out;
     }
@@ -1667,6 +1798,124 @@ done:
     for (size_t at = 0; at < to_count; at++) free(to_names[at].text);
     free(to_names);
   }
+  if (names) {
+    for (size_t at = 0; at < count; at++) free(names[at].text);
+    free(names);
+  }
+  free(root.text);
+  if (code) {
+    napi_throw_error(env, code, "Memory folder commit refused.");
+    return NULL;
+  }
+  napi_value ok = NULL;
+  return napi_get_boolean(env, true, &ok) == napi_ok ? ok : NULL;
+}
+
+#define CR_FILE_DISPOSITION_INFO_EX ((FILE_INFO_BY_HANDLE_CLASS)21)
+// FILE_DISPOSITION_FLAG_DELETE | _POSIX_SEMANTICS | _IGNORE_READONLY_ATTRIBUTE
+#define CR_DISPOSITION_EX_FLAGS 0x13UL
+
+// folderEntryUnlink(root, components, folder, entry) (CAN-9912): the
+// "unlink" walk above, but the leaf may be any name except a plain
+// directory: a file with more than one link, a symlink, a junction or a
+// directory symlink (opened with FILE_OPEN_REPARSE_POINT, so the link itself
+// goes and never its target). A missing folder is a changed one; a missing
+// leaf is ENOENT.
+napi_value confined_folder_entry_unlink(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4];
+  char folder_id[64] = {0};
+  char entry_id[64] = {0};
+  cr_string root = {NULL, 0};
+  cr_string *names = NULL;
+  size_t count = 0;
+  wchar_t *parent_expected = NULL;
+  wchar_t *file_expected = NULL;
+  wchar_t *rooted = NULL;
+  HANDLE root_handle = INVALID_HANDLE_VALUE;
+  HANDLE parent_handle = INVALID_HANDLE_VALUE;
+  HANDLE file_handle = INVALID_HANDLE_VALUE;
+  const char *code = CR_FOLDER_COMMIT;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok ||
+      argc != 4 || !cr_copy_string(env, argv[0], CR_MAX_ROOT_CHARS, &root) ||
+      !cr_valid_root(&root) ||
+      !cr_copy_utf8(env, argv[2], folder_id, sizeof folder_id) ||
+      !cr_copy_utf8(env, argv[3], entry_id, sizeof entry_id) ||
+      strcmp(entry_id, "absent") == 0 ||
+      !cr_copy_components(env, argv[1], &root, &names, &count))
+    goto done;
+  size_t root_chars = 0, parent_chars = 0, file_root_chars = 0, file_chars = 0;
+  parent_expected =
+      cr_expected_path(&root, names, count - 1, &root_chars, &parent_chars);
+  file_expected =
+      cr_expected_path(&root, names, count, &file_root_chars, &file_chars);
+  if (parent_expected) rooted = calloc(root_chars + 1, sizeof *rooted);
+  nt_create_file_fn create = cr_nt_create_file();
+  code = "EIO";
+  if (!parent_expected || !file_expected || !rooted || !create ||
+      file_root_chars != root_chars)
+    goto done;
+  wmemcpy(rooted, parent_expected, root_chars);
+  code = CR_FOLDER_CHANGED;
+  cr_identity root_identity, parent_identity, file_identity;
+  if (cr_open_root(rooted, root_chars, FILE_TRAVERSE, &root_handle,
+                   &root_identity) != CR_PRESENT ||
+      cr_walk(create, root_handle, &root_identity, names, count - 1, false,
+              &parent_handle) != CR_PRESENT ||
+      cr_handle_named(parent_handle, parent_expected, parent_chars,
+                      root_chars) != CR_NAMED ||
+      !cr_identify(parent_handle, &parent_identity) ||
+      !cr_same_volume(&parent_identity, &root_identity) ||
+      !cr_identity_matches(&parent_identity, folder_id))
+    goto done;
+  NTSTATUS status = cr_open_child_as(
+      create, parent_handle, &names[count - 1], DELETE | FILE_WRITE_ATTRIBUTES,
+      CR_SHARE_READ_FILE, 0, &file_handle);
+  if (file_handle == INVALID_HANDLE_VALUE) {
+    code = status >= 0 ? "EIO" : cr_nt_unlink_code(status);
+    goto done;
+  }
+  cr_kind kind = cr_inspect(file_handle);
+  if (kind == CR_UNKNOWN || kind == CR_DIRECTORY ||
+      cr_handle_named(file_handle, file_expected, file_chars, root_chars) !=
+          CR_NAMED ||
+      !cr_identify(file_handle, &file_identity) ||
+      !cr_same_volume(&file_identity, &root_identity) ||
+      !cr_identity_matches(&file_identity, entry_id) ||
+      cr_handle_named(parent_handle, parent_expected, parent_chars,
+                      root_chars) != CR_NAMED ||
+      cr_handle_named(root_handle, rooted, root_chars, root_chars) != CR_NAMED)
+    goto done;
+  // POSIX semantics drop the name now and ignore read-only; a file system
+  // without them takes the read-only clear and plain disposition, as libuv.
+  ULONG flags = CR_DISPOSITION_EX_FLAGS;
+  if (!SetFileInformationByHandle(file_handle, CR_FILE_DISPOSITION_INFO_EX,
+                                  &flags, sizeof flags)) {
+    DWORD error = GetLastError();
+    FILE_DISPOSITION_INFO disposition = {TRUE};
+    if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
+        error == ERROR_INVALID_FUNCTION)
+      error = cr_clear_readonly_if_needed(file_handle) &&
+                      SetFileInformationByHandle(file_handle,
+                                                 FileDispositionInfo,
+                                                 &disposition,
+                                                 sizeof disposition)
+                  ? ERROR_SUCCESS
+                  : GetLastError();
+    if (error != ERROR_SUCCESS) {
+      code = cr_win32_unlink_code(error);
+      goto done;
+    }
+  }
+  code = NULL;
+done:
+  if (file_handle != INVALID_HANDLE_VALUE) CloseHandle(file_handle);
+  if (parent_handle != INVALID_HANDLE_VALUE && parent_handle != root_handle)
+    CloseHandle(parent_handle);
+  if (root_handle != INVALID_HANDLE_VALUE) CloseHandle(root_handle);
+  free(rooted);
+  free(file_expected);
+  free(parent_expected);
   if (names) {
     for (size_t at = 0; at < count; at++) free(names[at].text);
     free(names);

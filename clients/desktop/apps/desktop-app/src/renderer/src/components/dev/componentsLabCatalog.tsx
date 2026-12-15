@@ -58,6 +58,9 @@ import { BotProposalCardSpecimen } from './componentsLabBotProposalCard';
 import { WorkCardSpecimen } from './componentsLabWorkCard';
 import { BotCreatorMarkSpecimen } from './componentsLabBotCreatorMark';
 import { BotDecisionLineSpecimen } from './componentsLabBotDecisionLine';
+import { BotApprovalLineSpecimen } from './componentsLabBotApprovalLine';
+import { BotModeNudgeSpecimen } from './componentsLabBotModeNudge';
+import { BotTriggersSpecimen } from './componentsLabBotTriggers';
 import {
   AccountSignInSpecimen,
   AuthProviderButtonSpecimen,
@@ -485,6 +488,33 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/bots/BotDecisionLine.tsx',
     prs: [13755],
     View: BotDecisionLineSpecimen,
+  },
+  {
+    id: 'bot-approval-line',
+    name: 'Bot Waiting for you row',
+    group: 'Unified',
+    note: 'The row for a call a Bot mode held for the person: waiting with Approve, Always allow and Decline (busy while an answer is on its way), Always allow not offered, off under an org limit or refused, each mode note and answer problem, every answered and closed outcome, and the stored call in Details.',
+    source: 'packages/ui-shared/src/components/bots/BotApprovalLine.tsx',
+    prs: [],
+    View: BotApprovalLineSpecimen,
+  },
+  {
+    id: 'bot-mode-nudge',
+    name: 'Bot mode streak card',
+    group: 'Unified',
+    note: 'After 5 of 5 approvals of one kind, offers Switch to Autopilot through the typed AUTOPILOT confirmation, Not now and Bot mode settings; saving, a failed save, and the "Mode changed to Autopilot by you." line after it.',
+    source: 'packages/ui-app/src/bots/bot-mode/BotModeNudgeCard.tsx',
+    prs: [],
+    View: BotModeNudgeSpecimen,
+  },
+  {
+    id: 'bot-triggers',
+    name: 'Bot triggers',
+    group: 'Unified',
+    note: "A custom Bot's Triggers tab: Linear, GitHub and Webhook tabs; a source not set up with its one button; one switch per event with copy chips; the ⋯ menu (Change label, Remove); the webhook's Available soon line; a failed save, loading and a failed load.",
+    source: 'packages/ui-app/src/bots/triggers/BotTriggersPanel.tsx',
+    prs: [],
+    View: BotTriggersSpecimen,
   },
   {
     id: 'auth-provider-button',

@@ -265,7 +265,8 @@ export const SCHEDULED_JOBS: Readonly<
           more:
             result.examined !== 0 ||
             result.expiredSessions !== 0 ||
-            result.expiredOwnerDepartureNotices !== 0,
+            result.expiredOwnerDepartureNotices !== 0 ||
+            result.retiredContainers > 0,
           counts: countsOf(result, [
             'examined',
             'referenced',
@@ -273,6 +274,7 @@ export const SCHEDULED_JOBS: Readonly<
             'failed',
             'expiredSessions',
             'expiredOwnerDepartureNotices',
+            'retiredContainers',
           ]),
         };
       });

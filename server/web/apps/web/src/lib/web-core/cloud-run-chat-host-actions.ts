@@ -139,6 +139,8 @@ export interface CloudHostProjectDispatch {
   readonly message?: WebPipelineMessageOptions;
   /** The step's withdrawal: a send withdrawn mid-upload sends nothing. */
   readonly signal?: AbortSignal;
+  /** A schedule started the run (CAN-10104). */
+  readonly unattended?: boolean;
 }
 
 /** The port's answer: its receipt, or the refusal it stands for. */
@@ -806,6 +808,7 @@ async function sendAgentMessage(
           : { pipelineName: run.pipelineName }),
         ...(Object.keys(message).length === 0 ? {} : { message }),
         ...(signal === undefined ? {} : { signal }),
+        ...(run.automation ? { unattended: true } : {}),
       },
       hostRequest,
       signal,

@@ -23,6 +23,7 @@ import type {
 import type { PersistedToolOutputReference } from '@canopy/protocol/canopy-core/core';
 import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import type { ClaudeAiCreditsFallbackErrorCode } from '@canopy/protocol/llm-gateway';
 import type {
   AgentProviderType,
@@ -423,6 +424,33 @@ export interface VoiceTurnBlock {
 }
 
 /**
+ * Display-only (CAN-10119): a message a live share viewer wrote in this
+ * chat, merged into the chat's display list from the host's comment store
+ * (`core.liveShareComment.*`) on a synthetic `system` row. It is never
+ * stored: the transcript storage validator refuses it, and no transcript
+ * read, projection or history builder ever sees one. To a viewer it is just
+ * the chat; the owner can attach it to a prompt, which quotes it as
+ * untrusted data.
+ */
+export interface LiveShareCommentBlock {
+  type: 'live_share_comment';
+  commentId: string;
+  /** The email the owner entered for the author's grant. */
+  authorName: string;
+  /** The author no longer has access (D8). */
+  authorRemoved: boolean;
+  /** The viewing person wrote it. */
+  own: boolean;
+  body: string;
+  /** Unix ms when it was written. */
+  timestamp: number;
+  /** The message it replies to, or null. */
+  anchorMessageId: string | null;
+  /** The replied-to message's first text, for the reply line. */
+  replyExcerpt: string | null;
+}
+
+/**
  * A quiet line where the account proxy moved the chat to another account
  * (CAN-4021): the account that reached a limit or failed, and the account
  * that took over. Labels are often emails, so renderers block them from
@@ -653,6 +681,7 @@ export type PersistedChatBlock =
   | { type: 'hook_info'; triggerName: string; timestamp: number }
   | { type: 'automation_info'; activityName?: string; timestamp: number }
   | VoiceTurnBlock
+  | LiveShareCommentBlock
   | CompactionInfoBlock
   | ClaudeTerminalSyncWarningBlock
   | AccountProxySwitchBlock
@@ -816,6 +845,16 @@ export interface PersistedChatMessage {
    * computer's host-only actions. Never projected to a controller.
    */
   remoteInput?: true;
+  /**
+   * Host-only (CAN-10162): the Bot mode origins the sending agent's request
+   * carried (`agentSenderProvenance.botModeOrigins`), kept for an input with
+   * no input-delivery row (a scheduled send fired natively), so the turn it
+   * starts reads its real set. Validated when read; the floor marker when the
+   * request's set was garbled. Never projected to a controller. A watcher
+   * delivery or a fork's first message keeps here the set of the turn that
+   * armed it, copied from its send request (C3); it only adds limits.
+   */
+  botModeOrigins?: StoredBotModeOrigins;
   /**
    * Claude-only grouping link: the `tool_use` id of the parent agent call
    * whose output this message belongs to. Preserved for backward compatibility

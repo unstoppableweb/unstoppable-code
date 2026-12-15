@@ -23,9 +23,16 @@ export interface PipelineOwnerChannel {
    * reports since `ownerSubscribed()` stays true.
    */
   onOwnerEpochEnd(listener: (replaced: boolean) => void): () => void;
+  /**
+   * The client instances the current owner declared it registers keyed
+   * writes for (CAN-7524), fixed when it subscribed; undefined when no
+   * owner is subscribed or it declared none.
+   */
+  ownerWriterClients(): readonly string[] | undefined;
 }
 
 interface OwnerSubscription {
+  readonly writerClients?: readonly string[];
   end(): void;
   unsubscribe(): void;
 }
@@ -91,6 +98,9 @@ export function createPipelineOwnerChannel(): PipelineOwnerChannel {
           let stop: (() => void) | null = null;
           let stopped = false;
           const subscription: OwnerSubscription = {
+            ...(params.writerClients && {
+              writerClients: Object.freeze([...params.writerClients]),
+            }),
             end: () => sink.end('completed'),
             unsubscribe: () => {
               stopped = true;
@@ -111,6 +121,7 @@ export function createPipelineOwnerChannel(): PipelineOwnerChannel {
       },
     },
     ownerSubscribed: () => current !== null,
+    ownerWriterClients: () => current?.writerClients,
     onOwnerChange(listener) {
       listeners.add(listener);
       return () => {

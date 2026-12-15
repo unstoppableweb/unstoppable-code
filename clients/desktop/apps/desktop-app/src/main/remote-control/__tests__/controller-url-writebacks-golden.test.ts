@@ -430,7 +430,8 @@ describe('start page URLs a paired controller sends back (CAN-7082)', () => {
     const channels = CONTROLLER_SENT_BACK_URL_CHANNELS.filter(
       (channel) => !channel.startsWith('mcp-servers:'),
     );
-    expect(channels).toHaveLength(23);
+    expect(channels).not.toContain('standalone-chat:import-project');
+    expect(channels).toHaveLength(22);
     current = await harness({
       answers: Object.fromEntries(channels.map((channel) => [channel, reply])),
     });

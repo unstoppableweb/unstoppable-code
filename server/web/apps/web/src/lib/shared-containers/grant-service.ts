@@ -3,22 +3,15 @@ import type {
   SharedContainerCreateRequest,
   SharedContainerGrantSummary,
   SharedContainerMemberSummary,
-  SharedContainerSummary,
 } from '@canopy/protocol/shared-containers';
 import {
   DEFAULT_SHARED_CONTAINER_LIST_LIMIT,
   MAX_SHARED_CONTAINER_LIST_LIMIT,
   SHARED_CONTAINER_CLOUD_CHAT_OWNER_ORGANIZATION_MISMATCH_ERROR_CODE,
-  SHARED_CONTAINER_DISMISSAL_NOT_FOUND_ERROR_CODE,
   SHARED_CONTAINER_GRANT_NOT_FOUND_ERROR_CODE,
   SHARED_CONTAINER_INSUFFICIENT_ROLE_ERROR_CODE,
-  SHARED_CONTAINER_EXTERNAL_SHARING_DISABLED_ERROR_CODE,
 } from '@canopy/protocol/shared-containers';
-import {
-  canPublishSharedResource,
-  isGuestPrincipal,
-  type CurrentCanopyApiUser,
-} from '@/lib/canopy-api-auth';
+import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { prisma } from '@/lib/prisma';
 import {
   decodeKeysetCursor,
@@ -30,20 +23,8 @@ import { getOwnedChat } from '@/lib/cloud/cloud-service';
 import { lockCloudWorkspace } from '@/lib/cloud/cloud-workspace-lock';
 import { isCloudChatSharingEnabledForUserId } from '@/lib/feature-flags/cloud-chat-sharing';
 import { isUuid } from '@/lib/uuid';
-import { normalizeEmailAddress } from '@/lib/email-validation';
-import {
-  INVITE_EMAIL_RATE_LIMIT,
-  INVITE_EMAIL_RATE_WINDOW_MS,
-  INVITE_RESEND_COOLDOWN_MS,
-} from '@/lib/invite-service';
-import { findActiveUserByVerifiedEmail } from '@/lib/verified-email-user';
-import { isSharedContainerExternalSharingEnabled } from '@/lib/feature-flags/shared-container-external-sharing';
 import { Prisma } from '../../../generated/client';
-import { SharedResourceAuthError } from '@/lib/shared-resources/shared-resource-auth';
-import {
-  resolveContainerAccess,
-  resolveDismissedContainerAccess,
-} from './container-auth';
+import { resolveContainerAccess } from './container-auth';
 import {
   authorizeOrg,
   authorizeOrgMembership,
@@ -60,7 +41,7 @@ import {
   evaluateCloudChatOwnerEligibility,
   evaluateCloudChatOwnerIdentityEligibility,
 } from './cloud-chat-eligibility';
-import { sendSharedContainerInviteEmail } from './shared-container-email';
+import { SHARED_CONTAINER_RETIRED_CODE } from './retired';
 
 type ContainerWithRelations = Prisma.SharedContainerGetPayload<{
   include: typeof CONTAINER_INCLUDE;
@@ -192,7 +173,7 @@ async function lockCloudChatGrantSubjects(
   return row;
 }
 
-export function mapConcurrentGrantError(
+function mapConcurrentGrantError(
   error: unknown,
 ): SharedContainerServiceError | null {
   const postgresCode = postgresErrorCode(error);
@@ -224,52 +205,6 @@ export function mapConcurrentGrantError(
   }
 }
 
-export async function lockAuthorizedSourceWorktree(
-  tx: Prisma.TransactionClient,
-  worktreeId: number,
-  organizationId: number | null,
-  userId: number,
-): Promise<'SINGLE_REPO' | 'MULTI_REPO' | 'COWORK'> {
-  const rows = await tx.$queryRaw<
-    Array<{
-      id: number;
-      workspaceType: 'SINGLE_REPO' | 'MULTI_REPO' | 'COWORK';
-    }>
-  >(Prisma.sql`
-    SELECT w.id, ws.workspace_type AS "workspaceType"
-    FROM worktrees w
-    INNER JOIN workspaces ws ON ws.id = w.workspace_id
-    WHERE w.id = ${worktreeId}
-      AND w.created_by_user_id = ${userId}
-      AND (
-        (w.owner_type = 'USER'::"TelemetryOwnerType" AND w.owner_user_id = ${userId})
-        OR (
-          w.owner_type = 'ORGANIZATION'::"TelemetryOwnerType"
-          AND w.owner_organization_id = ${organizationId}
-        )
-        OR (
-          w.owner_type = 'TEAM'::"TelemetryOwnerType"
-          AND EXISTS (
-            SELECT 1
-            FROM organization_teams ot
-            INNER JOIN organization_team_users otu
-              ON otu.organization_team_id = ot.id
-            WHERE ot.id = w.owner_organization_team_id
-              AND ot.organization_id = ${organizationId}
-              AND otu.user_id = ${userId}
-            FOR KEY SHARE OF ot, otu
-          )
-        )
-      )
-    FOR SHARE OF w, ws
-  `);
-  const row = rows[0];
-  if (rows.length !== 1 || !row) {
-    throw new SharedContainerServiceError(404, 'Source worktree not found');
-  }
-  return row.workspaceType;
-}
-
 async function upsertGrantForContainer(
   tx: Prisma.TransactionClient,
   sourceContainer: ContainerWithRelations,
@@ -277,17 +212,7 @@ async function upsertGrantForContainer(
   ownerUserId: number,
   recipientUserId: number,
   capabilities: SharedContainerCreateRequest['capabilities'],
-  options: {
-    audience?: 'ORGANIZATION' | 'DIRECT';
-    grantOrganizationId?: number | null;
-    recipientEmail?: string | null;
-    lastNotifiedAt?: Date | null;
-  } = {},
 ) {
-  const grantOrganizationId =
-    'grantOrganizationId' in options
-      ? (options.grantOrganizationId ?? null)
-      : organizationId;
   // Every grant writer takes the parent lock before touching a grant row.
   // Revision publication uses the same parent-to-child lock order.
   const locked = await tx.$queryRaw<Array<{ id: number }>>(Prisma.sql`
@@ -355,11 +280,9 @@ async function upsertGrantForContainer(
     const created = await tx.sharedContainerGrant.createMany({
       data: {
         containerId: container.id,
-        organizationId: grantOrganizationId,
-        audience: options.audience ?? 'ORGANIZATION',
+        organizationId,
+        audience: 'ORGANIZATION',
         recipientUserId,
-        recipientEmail: options.recipientEmail ?? null,
-        lastNotifiedAt: options.lastNotifiedAt ?? null,
         capabilities,
         viaLinkId: null,
       },
@@ -374,15 +297,9 @@ async function upsertGrantForContainer(
         where,
         data: {
           capabilities,
-          audience: options.audience ?? 'ORGANIZATION',
-          organizationId: grantOrganizationId,
+          audience: 'ORGANIZATION',
+          organizationId,
           viaLinkId: null,
-          ...(options.recipientEmail !== undefined
-            ? { recipientEmail: options.recipientEmail }
-            : {}),
-          ...(options.lastNotifiedAt !== undefined
-            ? { lastNotifiedAt: options.lastNotifiedAt }
-            : {}),
         },
       });
       return { container, grant, createdGrant: false };
@@ -402,7 +319,7 @@ async function upsertGrantForContainer(
   );
 }
 
-export function shareEventSurface(user: CurrentCanopyApiUser): 'API' | 'WEB' {
+function shareEventSurface(user: CurrentCanopyApiUser): 'API' | 'WEB' {
   // Account routes adapt their cookie session to the API-user contract with
   // apiKeyId 0; persisted API keys always have positive database identities.
   return user.apiKeyId === 0 ? 'WEB' : 'API';
@@ -516,24 +433,21 @@ export async function createContainerGrant(
     kind: 'member' as const,
     userId: request.recipientUserId,
   };
-  if (request.cloudChatId !== undefined) {
-    const ownerIdentityEligibility =
-      evaluateCloudChatOwnerIdentityEligibility(user);
-    if (ownerIdentityEligibility === 'not-found') {
-      throw new SharedContainerServiceError(404, 'Cloud chat not found');
-    }
-    if (ownerIdentityEligibility === 'insufficient-role') {
-      throw new SharedContainerServiceError(
-        403,
-        'You do not have permission to publish shared resources',
-        SHARED_CONTAINER_INSUFFICIENT_ROLE_ERROR_CODE,
-      );
-    }
-  } else if (
-    request.organizationId
-      ? !canPublishSharedResource(user)
-      : user.status !== 'ACTIVE' || isGuestPrincipal(user)
-  ) {
+  // Worktree and Cowork shares are retired (CAN-10121); only cloud chats
+  // create grants.
+  if (request.cloudChatId === undefined) {
+    throw new SharedContainerServiceError(
+      410,
+      'Sharing a whole workspace is no longer available',
+      SHARED_CONTAINER_RETIRED_CODE,
+    );
+  }
+  const ownerIdentityEligibility =
+    evaluateCloudChatOwnerIdentityEligibility(user);
+  if (ownerIdentityEligibility === 'not-found') {
+    throw new SharedContainerServiceError(404, 'Cloud chat not found');
+  }
+  if (ownerIdentityEligibility === 'insufficient-role') {
     throw new SharedContainerServiceError(
       403,
       'You do not have permission to publish shared resources',
@@ -544,84 +458,117 @@ export async function createContainerGrant(
     ? await authorizeOrg(user.id, request.organizationId)
     : null;
 
-  if (request.cloudChatId !== undefined) {
-    if (!membership || recipient.kind !== 'member') {
-      throw new SharedContainerServiceError(
-        400,
-        'Cloud chat sharing is organization-only',
-      );
-    }
-    const ownerEligibility = evaluateCloudChatOwnerEligibility(
-      user,
-      membership.orgId,
+  if (!membership || recipient.kind !== 'member') {
+    throw new SharedContainerServiceError(
+      400,
+      'Cloud chat sharing is organization-only',
     );
-    if (ownerEligibility === 'not-found') {
-      throw new SharedContainerServiceError(404, 'Cloud chat not found');
-    }
-    if (ownerEligibility === 'insufficient-role') {
-      throw new SharedContainerServiceError(
-        403,
-        'You do not have permission to publish shared resources',
-        SHARED_CONTAINER_INSUFFICIENT_ROLE_ERROR_CODE,
-      );
-    }
-    const cloudChatId = request.cloudChatId;
-    if (
-      surface === 'desktop' ||
-      !(await isCloudChatSharingEnabledForUserId(user.id))
-    ) {
-      throw new SharedContainerServiceError(404, 'Not found');
-    }
-    if (
-      request.capabilities.length !== 2 ||
-      request.capabilities[0] !== 'VIEW' ||
-      request.capabilities[1] !== 'PROMPT'
-    ) {
-      throw new SharedContainerServiceError(
-        400,
-        'Cloud chat capabilities must be VIEW and PROMPT',
-      );
-    }
-    if (!isUuid(request.cloudChatId) || !isUuid(recipient.userId)) {
-      throw new SharedContainerServiceError(404, 'Cloud chat not found');
-    }
-    const chat = await getOwnedChat(user.id, request.cloudChatId);
-    if (!chat || chat.protocolVersion !== 2 || chat.ownerIsGuest) {
-      throw new SharedContainerServiceError(404, 'Cloud chat not found');
-    }
-    // CAN-3458: an org-owned chat carries that organization's capabilities, so
-    // it stays inside it. Personal (null) chats carry only personal and global
-    // content and may be shared into any organization the owner belongs to.
-    const ownerOrganizationId = chat.workspaceOwnerOrganizationId ?? null;
-    if (
-      ownerOrganizationId !== null &&
-      ownerOrganizationId !== membership.orgId
-    ) {
-      throw new SharedContainerServiceError(
-        400,
-        'Share this chat with members of the organization that owns its project',
-        SHARED_CONTAINER_CLOUD_CHAT_OWNER_ORGANIZATION_MISMATCH_ERROR_CODE,
-      );
-    }
-    const recipientMembership = await prisma.organizationUser.findFirst({
-      where: {
-        organizationId: membership.orgId,
-        user: {
-          externalId: recipient.userId,
-          ...cloudChatRecipientUserWhere(membership.orgId, user.id),
-        },
+  }
+  const ownerEligibility = evaluateCloudChatOwnerEligibility(
+    user,
+    membership.orgId,
+  );
+  if (ownerEligibility === 'not-found') {
+    throw new SharedContainerServiceError(404, 'Cloud chat not found');
+  }
+  if (ownerEligibility === 'insufficient-role') {
+    throw new SharedContainerServiceError(
+      403,
+      'You do not have permission to publish shared resources',
+      SHARED_CONTAINER_INSUFFICIENT_ROLE_ERROR_CODE,
+    );
+  }
+  const cloudChatId = request.cloudChatId;
+  if (
+    surface === 'desktop' ||
+    !(await isCloudChatSharingEnabledForUserId(user.id))
+  ) {
+    throw new SharedContainerServiceError(404, 'Not found');
+  }
+  if (
+    request.capabilities.length !== 2 ||
+    request.capabilities[0] !== 'VIEW' ||
+    request.capabilities[1] !== 'PROMPT'
+  ) {
+    throw new SharedContainerServiceError(
+      400,
+      'Cloud chat capabilities must be VIEW and PROMPT',
+    );
+  }
+  if (!isUuid(request.cloudChatId) || !isUuid(recipient.userId)) {
+    throw new SharedContainerServiceError(404, 'Cloud chat not found');
+  }
+  const chat = await getOwnedChat(user.id, request.cloudChatId);
+  if (!chat || chat.protocolVersion !== 2 || chat.ownerIsGuest) {
+    throw new SharedContainerServiceError(404, 'Cloud chat not found');
+  }
+  // CAN-3458: an org-owned chat carries that organization's capabilities, so
+  // it stays inside it. Personal (null) chats carry only personal and global
+  // content and may be shared into any organization the owner belongs to.
+  const ownerOrganizationId = chat.workspaceOwnerOrganizationId ?? null;
+  if (
+    ownerOrganizationId !== null &&
+    ownerOrganizationId !== membership.orgId
+  ) {
+    throw new SharedContainerServiceError(
+      400,
+      'Share this chat with members of the organization that owns its project',
+      SHARED_CONTAINER_CLOUD_CHAT_OWNER_ORGANIZATION_MISMATCH_ERROR_CODE,
+    );
+  }
+  const recipientMembership = await prisma.organizationUser.findFirst({
+    where: {
+      organizationId: membership.orgId,
+      user: {
+        externalId: recipient.userId,
+        ...cloudChatRecipientUserWhere(membership.orgId, user.id),
       },
-      include: {
-        user: {
-          select: { id: true, externalId: true, name: true, image: true },
-        },
+    },
+    include: {
+      user: {
+        select: { id: true, externalId: true, name: true, image: true },
       },
-    });
-    if (!recipientMembership) {
-      throw new SharedContainerServiceError(404, 'Recipient not found');
-    }
+    },
+  });
+  if (!recipientMembership) {
+    throw new SharedContainerServiceError(404, 'Recipient not found');
+  }
 
-    let result: Awaited<ReturnType<typeof upsertGrantForContainer>>;
+  let result: Awaited<ReturnType<typeof upsertGrantForContainer>>;
+  try {
+    result = await prisma.$transaction(async (tx) => {
+      const lockedSubjects = await lockCloudChatGrantSubjects(
+        tx,
+        membership.orgId,
+        user.id,
+        cloudChatId,
+        recipient.userId,
+      );
+      // Delete CLOUD_CHAT containers before rolling back to a pre-CAN-3290 image.
+      const container = await tx.sharedContainer.upsert({
+        where: { cloudChatId: lockedSubjects.cloudChatId },
+        create: {
+          containerType: 'CLOUD_CHAT',
+          cloudChatId: lockedSubjects.cloudChatId,
+          organizationId: membership.orgId,
+          ownerUserId: user.id,
+        },
+        update: {},
+        include: CONTAINER_INCLUDE,
+      });
+      return upsertGrantForContainer(
+        tx,
+        container,
+        membership.orgId,
+        user.id,
+        lockedSubjects.recipientUserId,
+        request.capabilities,
+      );
+    });
+  } catch (error) {
+    if (prismaErrorCode(error) !== 'P2002') {
+      throw mapConcurrentGrantError(error) ?? error;
+    }
     try {
       result = await prisma.$transaction(async (tx) => {
         const lockedSubjects = await lockCloudChatGrantSubjects(
@@ -631,18 +578,16 @@ export async function createContainerGrant(
           cloudChatId,
           recipient.userId,
         );
-        // Delete CLOUD_CHAT containers before rolling back to a pre-CAN-3290 image.
-        const container = await tx.sharedContainer.upsert({
+        const container = await tx.sharedContainer.findUnique({
           where: { cloudChatId: lockedSubjects.cloudChatId },
-          create: {
-            containerType: 'CLOUD_CHAT',
-            cloudChatId: lockedSubjects.cloudChatId,
-            organizationId: membership.orgId,
-            ownerUserId: user.id,
-          },
-          update: {},
           include: CONTAINER_INCLUDE,
         });
+        if (!container) {
+          throw new SharedContainerServiceError(
+            409,
+            'Concurrent shared-container update conflicted',
+          );
+        }
         return upsertGrantForContainer(
           tx,
           container,
@@ -652,517 +597,24 @@ export async function createContainerGrant(
           request.capabilities,
         );
       });
-    } catch (error) {
-      if (prismaErrorCode(error) !== 'P2002') {
-        throw mapConcurrentGrantError(error) ?? error;
-      }
-      try {
-        result = await prisma.$transaction(async (tx) => {
-          const lockedSubjects = await lockCloudChatGrantSubjects(
-            tx,
-            membership.orgId,
-            user.id,
-            cloudChatId,
-            recipient.userId,
-          );
-          const container = await tx.sharedContainer.findUnique({
-            where: { cloudChatId: lockedSubjects.cloudChatId },
-            include: CONTAINER_INCLUDE,
-          });
-          if (!container) {
-            throw new SharedContainerServiceError(
-              409,
-              'Concurrent shared-container update conflicted',
-            );
-          }
-          return upsertGrantForContainer(
-            tx,
-            container,
-            membership.orgId,
-            user.id,
-            lockedSubjects.recipientUserId,
-            request.capabilities,
-          );
-        });
-      } catch (retryError) {
-        throw mapConcurrentGrantError(retryError) ?? retryError;
-      }
-    }
-
-    return {
-      container: toSummary(
-        result.container,
-        ['VIEW', 'PROMPT'],
-        request.organizationId,
-      ),
-      grant: {
-        id: result.grant.externalId,
-        containerId: result.container.externalId,
-        recipient: { kind: 'member', ...memberSummary(recipientMembership) },
-        capabilities: result.grant.capabilities,
-        createdAt: result.grant.createdAt.toISOString(),
-        updatedAt: result.grant.updatedAt.toISOString(),
-      },
-    };
-  }
-
-  if (request.capabilities.length !== 1 || request.capabilities[0] !== 'VIEW') {
-    throw new SharedContainerServiceError(
-      400,
-      'Worktree capabilities must be VIEW',
-    );
-  }
-
-  if (!request.worktreeId || !isUuid(request.worktreeId)) {
-    throw new SharedContainerServiceError(404, 'Source worktree not found');
-  }
-
-  if (
-    recipient.kind === 'member' &&
-    (!membership || !isUuid(recipient.userId))
-  ) {
-    throw new SharedContainerServiceError(404, 'Recipient not found');
-  }
-  const normalizedEmail =
-    recipient.kind === 'email' ? normalizeEmailAddress(recipient.email) : null;
-  if (recipient.kind === 'email' && !normalizedEmail) {
-    throw new SharedContainerServiceError(400, 'Invalid recipient email');
-  }
-  if (
-    recipient.kind === 'email' &&
-    !(await isSharedContainerExternalSharingEnabled(user))
-  ) {
-    throw new SharedContainerServiceError(404, 'Not found');
-  }
-
-  const worktree = await prisma.worktree.findFirst({
-    where: {
-      externalId: request.worktreeId,
-      createdByUserId: user.id,
-      OR: [
-        { ownerType: 'USER', ownerUserId: user.id },
-        {
-          ownerType: 'ORGANIZATION',
-          ...(membership
-            ? { ownerOrganizationId: membership.orgId }
-            : { ownerOrganizationId: -1 }),
-        },
-        {
-          ownerType: 'TEAM',
-          ownerOrganizationTeam: {
-            organizationId: membership?.orgId ?? -1,
-            users: { some: { userId: user.id } },
-          },
-        },
-      ],
-    },
-    select: { id: true },
-  });
-  if (!worktree) {
-    throw new SharedContainerServiceError(404, 'Source worktree not found');
-  }
-
-  const ownerOrganizationId = membership?.orgId ?? null;
-  if (normalizedEmail && ownerOrganizationId !== null) {
-    const config = await prisma.organizationConfig.findUnique({
-      where: { organizationId: ownerOrganizationId },
-      select: { allowExternalContainerSharing: true },
-    });
-    if (config?.allowExternalContainerSharing !== true) {
-      throw new SharedContainerServiceError(
-        403,
-        'Sharing outside this organization is disabled',
-        SHARED_CONTAINER_EXTERNAL_SHARING_DISABLED_ERROR_CODE,
-      );
+    } catch (retryError) {
+      throw mapConcurrentGrantError(retryError) ?? retryError;
     }
   }
-
-  const selectedMembership =
-    recipient.kind === 'member'
-      ? await prisma.organizationUser.findFirst({
-          where: {
-            organizationId: ownerOrganizationId ?? -1,
-            user: { externalId: recipient.userId, status: 'ACTIVE' },
-          },
-          include: {
-            user: {
-              select: { id: true, externalId: true, name: true, image: true },
-            },
-          },
-        })
-      : null;
-  if (
-    recipient.kind === 'member' &&
-    (!selectedMembership || selectedMembership.user.id === user.id)
-  ) {
-    throw new SharedContainerServiceError(404, 'Recipient not found');
-  }
-
-  const emailUser = normalizedEmail
-    ? await findActiveUserByVerifiedEmail(normalizedEmail)
-    : null;
-  const emailMembership =
-    emailUser && ownerOrganizationId !== null
-      ? await prisma.organizationUser.findUnique({
-          where: {
-            organizationId_userId: {
-              organizationId: ownerOrganizationId,
-              userId: emailUser.id,
-            },
-          },
-          select: { userId: true },
-        })
-      : null;
-  const now = new Date();
-  let shouldNotify = false;
-  let previousLastNotifiedAt: Date | null = null;
-  let result: Awaited<ReturnType<typeof upsertGrantForContainer>> | null = null;
-  let pendingInvite: {
-    externalId: string;
-    createdAt: Date;
-    lastNotifiedAt: Date | null;
-  } | null = null;
-
-  const runCreate = (resolveConcurrentWinner = false) =>
-    prisma.$transaction(async (tx) => {
-      if (normalizedEmail) {
-        await tx.$queryRaw(
-          Prisma.sql`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`,
-        );
-      }
-      const workspaceType = await lockAuthorizedSourceWorktree(
-        tx,
-        worktree.id,
-        ownerOrganizationId,
-        user.id,
-      );
-      let container = resolveConcurrentWinner
-        ? await tx.sharedContainer.findUnique({
-            where: { worktreeId: worktree.id },
-            include: CONTAINER_INCLUDE,
-          })
-        : await tx.sharedContainer.upsert({
-            where: { worktreeId: worktree.id },
-            create: {
-              containerType:
-                workspaceType === 'COWORK'
-                  ? 'COWORK_WORK_ENTRY'
-                  : 'CODE_WORKTREE',
-              worktreeId: worktree.id,
-              organizationId: ownerOrganizationId,
-              ownerUserId: user.id,
-            },
-            update: {},
-            include: CONTAINER_INCLUDE,
-          });
-      if (!container) {
-        throw new SharedContainerServiceError(
-          409,
-          'Concurrent shared-container update conflicted',
-        );
-      }
-
-      let existingGrant: {
-        recipientEmail: string | null;
-        lastNotifiedAt: Date | null;
-      } | null = null;
-      if (normalizedEmail) {
-        await tx.$queryRaw(
-          Prisma.sql`SELECT id FROM shared_containers WHERE id = ${container.id} FOR UPDATE`,
-        );
-        if (emailUser) {
-          existingGrant = await tx.sharedContainerGrant.findUnique({
-            where: {
-              containerId_recipientUserId: {
-                containerId: container.id,
-                recipientUserId: emailUser.id,
-              },
-            },
-            select: { recipientEmail: true, lastNotifiedAt: true },
-          });
-        }
-      }
-      const preserveOpaqueEmailRow = Boolean(
-        normalizedEmail &&
-        (!emailUser ||
-          (existingGrant && existingGrant.recipientEmail !== normalizedEmail)),
-      );
-      if (normalizedEmail && preserveOpaqueEmailRow) {
-        if (container.organizationId !== ownerOrganizationId) {
-          const rehomed = await tx.sharedContainer.updateMany({
-            where: {
-              id: container.id,
-              ownerUserId: user.id,
-              grants: { none: {} },
-              dismissals: { none: {} },
-              pendingInvites: { none: {} },
-              revisions: { none: {} },
-              stagingSessions: { none: {} },
-              turnAttributions: { none: {} },
-              link: { is: null },
-            },
-            data: { organizationId: ownerOrganizationId },
-          });
-          if (rehomed.count !== 1) {
-            throw new SharedContainerServiceError(
-              409,
-              'Source worktree is already shared with another owner scope',
-            );
-          }
-          container = await tx.sharedContainer.findUniqueOrThrow({
-            where: { id: container.id },
-            include: CONTAINER_INCLUDE,
-          });
-        }
-        const existing = await tx.sharedContainerPendingInvite.findUnique({
-          where: {
-            containerId_normalizedEmail: {
-              containerId: container.id,
-              normalizedEmail,
-            },
-          },
-        });
-        if (!existing) {
-          const [recentInvites, recentGrants] = await Promise.all([
-            tx.sharedContainerPendingInvite.count({
-              where: {
-                invitedByUserId: user.id,
-                createdAt: {
-                  gte: new Date(now.getTime() - INVITE_EMAIL_RATE_WINDOW_MS),
-                },
-              },
-            }),
-            tx.sharedContainerGrant.count({
-              where: {
-                container: { ownerUserId: user.id },
-                recipientEmail: { not: null },
-                createdAt: {
-                  gte: new Date(now.getTime() - INVITE_EMAIL_RATE_WINDOW_MS),
-                },
-              },
-            }),
-          ]);
-          if (recentInvites + recentGrants >= INVITE_EMAIL_RATE_LIMIT) {
-            throw new SharedContainerServiceError(
-              429,
-              'Too many invitations. Try again later.',
-            );
-          }
-        }
-        const notify =
-          !existing?.lastNotifiedAt ||
-          existing.lastNotifiedAt.getTime() <=
-            now.getTime() - INVITE_RESEND_COOLDOWN_MS;
-        previousLastNotifiedAt = existing?.lastNotifiedAt ?? null;
-        pendingInvite = await tx.sharedContainerPendingInvite.upsert({
-          where: {
-            containerId_normalizedEmail: {
-              containerId: container.id,
-              normalizedEmail,
-            },
-          },
-          create: {
-            containerId: container.id,
-            normalizedEmail,
-            invitedByUserId: user.id,
-            capabilities: request.capabilities,
-            lastNotifiedAt: notify ? now : null,
-          },
-          update: {
-            capabilities: request.capabilities,
-            ...(notify ? { lastNotifiedAt: now } : {}),
-          },
-          select: { externalId: true, createdAt: true, lastNotifiedAt: true },
-        });
-        shouldNotify = notify;
-        return;
-      }
-
-      const targetUserId = selectedMembership?.user.id ?? emailUser?.id;
-      if (!targetUserId || targetUserId === user.id) {
-        throw new SharedContainerServiceError(404, 'Recipient not found');
-      }
-      if (normalizedEmail && !existingGrant) {
-        const [recentInvites, recentGrants] = await Promise.all([
-          tx.sharedContainerPendingInvite.count({
-            where: {
-              invitedByUserId: user.id,
-              createdAt: {
-                gte: new Date(now.getTime() - INVITE_EMAIL_RATE_WINDOW_MS),
-              },
-            },
-          }),
-          tx.sharedContainerGrant.count({
-            where: {
-              container: { ownerUserId: user.id },
-              recipientEmail: { not: null },
-              createdAt: {
-                gte: new Date(now.getTime() - INVITE_EMAIL_RATE_WINDOW_MS),
-              },
-            },
-          }),
-        ]);
-        if (recentInvites + recentGrants >= INVITE_EMAIL_RATE_LIMIT) {
-          throw new SharedContainerServiceError(
-            429,
-            'Too many invitations. Try again later.',
-          );
-        }
-      }
-      shouldNotify = Boolean(
-        normalizedEmail &&
-        (!existingGrant?.lastNotifiedAt ||
-          existingGrant.lastNotifiedAt.getTime() <=
-            now.getTime() - INVITE_RESEND_COOLDOWN_MS),
-      );
-      previousLastNotifiedAt = existingGrant?.lastNotifiedAt ?? null;
-      const audience =
-        normalizedEmail && !emailMembership ? 'DIRECT' : 'ORGANIZATION';
-      result = await upsertGrantForContainer(
-        tx,
-        container,
-        ownerOrganizationId,
-        user.id,
-        targetUserId,
-        request.capabilities,
-        {
-          audience,
-          grantOrganizationId:
-            audience === 'ORGANIZATION' ? ownerOrganizationId : null,
-          recipientEmail: normalizedEmail,
-          ...(normalizedEmail && shouldNotify ? { lastNotifiedAt: now } : {}),
-        },
-      );
-      if (normalizedEmail) {
-        await tx.sharedContainerPendingInvite.deleteMany({
-          where: { containerId: container.id, normalizedEmail },
-        });
-      }
-    });
-  try {
-    await runCreate();
-  } catch (error) {
-    if (prismaErrorCode(error) === 'P2002') {
-      try {
-        await runCreate(true);
-      } catch (retryError) {
-        throw mapConcurrentGrantError(retryError) ?? retryError;
-      }
-    } else {
-      throw mapConcurrentGrantError(error) ?? error;
-    }
-  }
-
-  // Interactive transaction callbacks assign these outcome slots before
-  // commit; TypeScript does not model closure assignment flow.
-  const grantResult = result as Awaited<
-    ReturnType<typeof upsertGrantForContainer>
-  > | null;
-  const inviteResult = pendingInvite as {
-    externalId: string;
-    createdAt: Date;
-    lastNotifiedAt: Date | null;
-  } | null;
-
-  const responseContainer =
-    grantResult?.container ??
-    (await prisma.sharedContainer.findUniqueOrThrow({
-      where: { worktreeId: worktree.id },
-      include: CONTAINER_INCLUDE,
-    }));
-  const createdGrant = grantResult?.createdGrant === true;
-  if (createdGrant && grantResult) {
-    await recordShareEvent({
-      entityType: 'SHARED_CONTAINER',
-      eventType: 'PUBLISHED',
-      surface: shareEventSurface(user),
-      audience: 'DIRECT',
-      entityExternalId: grantResult.container.externalId,
-      sharedContainerId: grantResult.container.id,
-      actorUserId: user.id,
-      targetUserId: grantResult.grant.recipientUserId,
-    });
-  }
-
-  if (normalizedEmail && shouldNotify) {
-    const notificationId =
-      grantResult?.grant.externalId ?? inviteResult?.externalId;
-    if (notificationId) {
-      try {
-        await sendSharedContainerInviteEmail({
-          email: normalizedEmail,
-          notificationKey: `${notificationId}:${now.getTime()}`,
-          containerTitle: responseContainer.title,
-          ownerName: user.name,
-          organizationName:
-            responseContainer.ownerMembership?.organization.name ?? null,
-          existingAccount: emailUser !== null,
-        });
-      } catch (error) {
-        await prisma.$transaction(async (tx) => {
-          const where = { externalId: notificationId, lastNotifiedAt: now };
-          const data = { lastNotifiedAt: previousLastNotifiedAt };
-          if (grantResult) {
-            await tx.sharedContainerGrant.updateMany({ where, data });
-          } else {
-            // A verified recipient may claim the invite while the email
-            // publisher is in flight. Updating the pending row first either
-            // wins its row lock (so claim copies the restored timestamp) or
-            // waits for claim to delete it. In the latter case, restore the
-            // replacement grant carrying the same external id.
-            const restoredInvite =
-              await tx.sharedContainerPendingInvite.updateMany({ where, data });
-            if (restoredInvite.count === 0) {
-              await tx.sharedContainerGrant.updateMany({ where, data });
-            }
-          }
-        });
-        throw error;
-      }
-    }
-  }
-
-  if (normalizedEmail) {
-    const record = grantResult?.grant ?? inviteResult;
-    if (!record) throw new Error('Missing email recipient record');
-    const updatedAt = grantResult
-      ? (grantResult.grant.lastNotifiedAt ?? grantResult.grant.createdAt)
-      : (inviteResult?.lastNotifiedAt ?? inviteResult?.createdAt);
-    if (!updatedAt) throw new Error('Missing email recipient timestamp');
-    return {
-      container: toSummary(
-        responseContainer,
-        ['VIEW'],
-        request.organizationId,
-        responseContainer.organizationId === null ? 'direct' : 'organization',
-      ),
-      grant: {
-        id: record.externalId,
-        containerId: responseContainer.externalId,
-        recipient: { kind: 'email', email: normalizedEmail, status: 'invited' },
-        capabilities: request.capabilities,
-        createdAt: record.createdAt.toISOString(),
-        updatedAt: updatedAt.toISOString(),
-      },
-    };
-  }
-
-  if (!grantResult || !selectedMembership)
-    throw new Error('Missing member grant');
 
   return {
     container: toSummary(
-      grantResult.container,
-      ['VIEW'],
+      result.container,
+      ['VIEW', 'PROMPT'],
       request.organizationId,
     ),
     grant: {
-      id: grantResult.grant.externalId,
-      containerId: grantResult.container.externalId,
-      recipient: { kind: 'member', ...memberSummary(selectedMembership) },
-      capabilities: grantResult.grant.capabilities,
-      createdAt: grantResult.grant.createdAt.toISOString(),
-      updatedAt: grantResult.grant.updatedAt.toISOString(),
+      id: result.grant.externalId,
+      containerId: result.container.externalId,
+      recipient: { kind: 'member', ...memberSummary(recipientMembership) },
+      capabilities: result.grant.capabilities,
+      createdAt: result.grant.createdAt.toISOString(),
+      updatedAt: result.grant.updatedAt.toISOString(),
     },
   };
 }
@@ -1359,31 +811,11 @@ export async function listContainerRecipients(
   };
 }
 
-async function lockGrantForDismissal(
-  tx: Prisma.TransactionClient,
-  containerId: number,
-  recipientUserId: number,
-) {
-  await tx.$queryRaw(
-    Prisma.sql`SELECT id FROM shared_containers WHERE id = ${containerId} FOR UPDATE`,
-  );
-  await tx.$queryRaw(Prisma.sql`
-    SELECT id
-    FROM shared_container_grants
-    WHERE container_id = ${containerId}
-      AND recipient_user_id = ${recipientUserId}
-    FOR UPDATE
-  `);
-  return tx.sharedContainerGrant.findUnique({
-    where: { containerId_recipientUserId: { containerId, recipientUserId } },
-  });
-}
-
 /**
- * Deletes the tombstone a removed recipient could restore from. The owner
- * reaches it by the removed grant's id; afterwards restore is a 404. It
- * records no share event on purpose: the removal already recorded DISMISSED,
- * and deleting a tombstone changes no one's access.
+ * Deletes a dismissal row left by a recipient's earlier removal; the owner
+ * reaches it by the removed grant's id. It records no share event on purpose:
+ * the removal already recorded DISMISSED, and deleting the row changes no
+ * one's access.
  */
 async function revokeDismissal(
   where: Prisma.SharedContainerDismissalWhereInput,
@@ -1392,11 +824,8 @@ async function revokeDismissal(
   return deleted.count > 0;
 }
 
-/**
- * Delete one grant and record the revocation. Shared by owner removal and
- * the Owner/Admin external-share removal (CAN-3420); callers authorize.
- */
-export async function revokeGrantRecord(
+/** Delete one grant and record the revocation; callers authorize. */
+async function revokeGrantRecord(
   actorUserId: number,
   containerExternalId: string,
   containerId: number,
@@ -1405,58 +834,26 @@ export async function revokeGrantRecord(
   eventType: 'REVOKED' | 'DISMISSED',
   emitShareEvent: boolean,
   grantExternalId?: string,
-  writeDismissal = false,
 ): Promise<void> {
   // The database BEFORE DELETE triggers atomically remove stale replay rows
   // and insert/notify the revocation event. They also cover FK cascades.
   // A grantless container is intentionally retained so a later regrant keeps
-  // its stable external identity and revision lineage; owner listings hide it
-  // until then. Revision rows remain immutable; CAN-2545 retires overflow via
-  // a side table and deletes only their artifact references.
+  // its stable external identity; owner listings hide it until then.
   try {
-    await prisma.$transaction(async (tx) => {
-      // A recipient's removal is recoverable: snapshot the grant under its
-      // row lock so the tombstone is exactly what the delete removed. The
-      // parent lock comes first, like every other grant writer.
-      const snapshot = writeDismissal
-        ? await lockGrantForDismissal(tx, containerId, recipientUserId)
-        : null;
-      const deleted = await tx.sharedContainerGrant.deleteMany({
-        where: {
-          containerId,
-          recipientUserId,
-          ...(grantExternalId ? { externalId: grantExternalId } : {}),
-        },
-      });
-      if (deleted.count === 0) {
-        throw new SharedContainerServiceError(
-          404,
-          'Grant not found',
-          SHARED_CONTAINER_GRANT_NOT_FOUND_ERROR_CODE,
-        );
-      }
-      if (snapshot) {
-        const dismissal = {
-          organizationId: snapshot.organizationId,
-          audience: snapshot.audience,
-          recipientEmail: snapshot.recipientEmail,
-          lastNotifiedAt: snapshot.lastNotifiedAt,
-          viaLinkId: snapshot.viaLinkId,
-          capabilities: snapshot.capabilities,
-          grantExternalId: snapshot.externalId,
-          grantCreatedAt: snapshot.createdAt,
-          createdAt: new Date(),
-        };
-        // Upsert: a restore-then-remove loop reuses (container, recipient).
-        await tx.sharedContainerDismissal.upsert({
-          where: {
-            containerId_recipientUserId: { containerId, recipientUserId },
-          },
-          create: { containerId, recipientUserId, ...dismissal },
-          update: dismissal,
-        });
-      }
+    const deleted = await prisma.sharedContainerGrant.deleteMany({
+      where: {
+        containerId,
+        recipientUserId,
+        ...(grantExternalId ? { externalId: grantExternalId } : {}),
+      },
     });
+    if (deleted.count === 0) {
+      throw new SharedContainerServiceError(
+        404,
+        'Grant not found',
+        SHARED_CONTAINER_GRANT_NOT_FOUND_ERROR_CODE,
+      );
+    }
   } catch (error) {
     throw mapConcurrentGrantError(error) ?? error;
   }
@@ -1676,115 +1073,5 @@ export async function dismissReceivedContainer(
     shareEventSurface(user),
     'DISMISSED',
     access.container.containerType !== 'CLOUD_CHAT',
-    undefined,
-    access.container.containerType !== 'CLOUD_CHAT',
   );
-}
-
-function dismissalNotFound(): SharedContainerServiceError {
-  // One response for "no tombstone", "someone else's tombstone", "wrong
-  // organization", and "no longer authorized": restore never reveals which.
-  return new SharedContainerServiceError(
-    404,
-    'Shared container not found',
-    SHARED_CONTAINER_DISMISSAL_NOT_FOUND_ERROR_CODE,
-  );
-}
-
-/**
- * Restores a share its recipient removed, as a pending invitation. The
- * tombstone is re-authorized like a live grant first, then re-inserted with
- * the removed grant's identity and fields, so the existing grant INSERT
- * trigger signals the recipient's other devices. Idempotent when an
- * authorized live grant already exists and no tombstone does.
- */
-export async function restoreDismissedContainer(
-  user: CurrentCanopyApiUser,
-  organizationExternalId: string | undefined,
-  containerExternalId: string,
-): Promise<SharedContainerSummary> {
-  if (!isUuid(containerExternalId)) throw dismissalNotFound();
-  let restored: SharedContainerSummary | null = null;
-  try {
-    const tombstone = await prisma.sharedContainerDismissal.findFirst({
-      where: {
-        recipientUserId: user.id,
-        container: { externalId: containerExternalId },
-      },
-      include: { container: { select: { externalId: true } } },
-    });
-    if (tombstone) {
-      // Authorize before taking the container lock: the evaluator reads on
-      // other pooled connections, and holding the lock across them lets a
-      // burst of restores starve the pool. Nothing is trusted from this read
-      // beyond the snapshot itself. The transaction consumes the tombstone by
-      // id, so one revoked or replaced since then inserts nothing, and a
-      // restored grant is authorized again on every use.
-      const access = await resolveDismissedContainerAccess(
-        user,
-        tombstone,
-        organizationExternalId,
-      );
-      restored = await prisma.$transaction(async (tx) => {
-        await tx.$queryRaw(
-          Prisma.sql`SELECT id FROM shared_containers WHERE id = ${tombstone.containerId} FOR UPDATE`,
-        );
-        // Consume the tombstone before re-creating the grant. The owner's
-        // revoke deletes it without the container lock, so it may have gone
-        // since the read above; a restore that cannot delete it must not
-        // insert.
-        const consumed = await tx.sharedContainerDismissal.deleteMany({
-          where: { id: tombstone.id },
-        });
-        if (consumed.count !== 1) return null;
-        const created = await tx.sharedContainerGrant.createMany({
-          data: {
-            externalId: tombstone.grantExternalId,
-            containerId: tombstone.containerId,
-            organizationId: tombstone.organizationId,
-            audience: tombstone.audience,
-            recipientUserId: tombstone.recipientUserId,
-            recipientEmail: tombstone.recipientEmail,
-            lastNotifiedAt: tombstone.lastNotifiedAt,
-            viaLinkId: tombstone.viaLinkId,
-            capabilities: tombstone.capabilities,
-            createdAt: tombstone.grantCreatedAt,
-          },
-          skipDuplicates: true,
-        });
-        // A duplicate that inserted nothing falls through to the live grant;
-        // the tombstone is already gone, so it never outlives one.
-        if (created.count !== 1) return null;
-        return toSummary(
-          access.container,
-          tombstone.capabilities,
-          organizationExternalId,
-          access.access,
-        );
-      });
-    }
-  } catch (error) {
-    if (error instanceof SharedResourceAuthError) throw dismissalNotFound();
-    throw mapConcurrentGrantError(error) ?? error;
-  }
-  if (restored) return restored;
-  try {
-    const access = await resolveContainerAccess(
-      user,
-      containerExternalId,
-      organizationExternalId,
-    );
-    if (access.isOwner || access.container.containerType === 'CLOUD_CHAT') {
-      throw dismissalNotFound();
-    }
-    return toSummary(
-      access.container,
-      access.capabilities,
-      organizationExternalId,
-      access.access,
-    );
-  } catch (error) {
-    if (error instanceof SharedResourceAuthError) throw dismissalNotFound();
-    throw error;
-  }
 }

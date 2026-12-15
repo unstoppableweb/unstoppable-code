@@ -1,8 +1,10 @@
 import { z } from 'zod';
 
 import { canopyJsonValueSchemaWithin } from '../errors';
+import { servedRevisionGated } from '../served-revision-gate';
 import { BOT_SHARE_FAILURE_REASONS } from '../../bots/share-desktop';
 import { BotIdSchema } from '../core/bots/record';
+import { BOT_MODE_ORIGINS_MAX } from '../../bots/bot-mode-origins';
 import {
   BOT_PROPOSAL_BRIEF_MAX_LENGTH,
   BotLegacyMigrationTaskIdSchema,
@@ -15,11 +17,16 @@ import {
 import { LedgerErrorDetailsSchema } from '../core/ledger/schemas';
 import {
   PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH,
+  PIPELINE_DEFINITION_EXECUTION_SCOPES,
   PIPELINE_DEFINITION_FORMATS,
   PIPELINE_DEFINITION_SOURCES,
+  PIPELINE_DEFINITION_TRIGGER_TYPES,
 } from '../core/pipeline/schemas';
 import { ExplorerMemoryTargetSchema } from '../core/memory/explorer';
+import { PIPELINE_DEFINITION_QUERY_ERROR_CODES } from '../core/pipeline/operations';
 import { MemoryTargetSchema } from '../core/memory/maintenance';
+import { CatalogPluginHarnessesSchema } from '../core/catalog/snapshot';
+import { WorkerPipelinePluginSelectionsSchema } from './pipeline-host-values';
 import {
   WorkerPipelineModelAliasResolutionsSchema,
   WorkerPipelinePluginCollectionSnapshotsSchema,
@@ -63,6 +70,14 @@ import {
  * fire its `worktree:precommit:failure` hooks. The step's identity is the
  * request's own; the report carries each failed repository's bounded,
  * redacted hook output, never a path outside the checkout.
+ *
+ * `owner.pipeline.botModeStep` (CAN-10162 R5) asks the desktop owner whether
+ * one step of a run that Bots started may run now, under the lowest current
+ * mode of those Bots. It names the step's kind from a closed list and the
+ * run's stored set; the owner classes and decides it. Only a local owner
+ * receives it; a step the owner doesn't admit runs nothing. Only an owner
+ * that serves it receives it, so with an older owner the request is
+ * unavailable and the step refuses.
  *
  * `owner.pipeline.childCapabilities` (CAN-6868 follow-up 3) asks a remote
  * owner to resolve the plugin collections and model aliases a same-target
@@ -130,11 +145,14 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.codex.pluginRefs',
   'owner.precommit.failure',
   'owner.pipeline.childCapabilities',
+  'owner.pipeline.botModeStep',
   'owner.isolatedJob.write',
   'owner.isolatedJob.read',
   'owner.isolatedJob.run',
   'owner.definition.precheck',
   'owner.definition.effects',
+  'owner.definition.sources',
+  'owner.definition.visibility',
   'owner.bots.provisionPrimary',
   'owner.bots.readPrimary',
   'owner.bots.deliverWatcherMessage',
@@ -173,6 +191,8 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.memory.consolidation.resolveModel',
   'owner.memory.consolidation.runHelper',
   'owner.memory.consolidation.restageImport',
+  'owner.catalog.mainFacts',
+  'owner.automation.run.execute',
 ] as const;
 export type WorkerPipelineOwnerAction =
   (typeof WORKER_PIPELINE_OWNER_ACTIONS)[number];
@@ -211,6 +231,8 @@ export const WORKER_PIPELINE_OWNER_SCOPES = [
   'core:bots',
   'core:memory',
   'core:memory-consolidation',
+  'core:catalog',
+  'core:automation',
 ] as const;
 export type WorkerPipelineOwnerScope =
   (typeof WORKER_PIPELINE_OWNER_SCOPES)[number];
@@ -234,11 +256,25 @@ export const WORKER_PIPELINE_OWNER_SCOPE_PENDING_MAX = 64;
  * each kind and the revision it serves when it subscribes, and a subscriber
  * that names none never receives them. Every other owner request goes to any
  * owner, as before. Effects revision 2 adds an import's effects and a
- * routed write's owner key (CAN-7507).
+ * routed write's owner key (CAN-7507), with `ownerRequired` when the app
+ * sent the write (CAN-7729); revision 3 adds a setEnabled the owner records
+ * (CAN-7524), so an older owner is never asked one it would answer without
+ * recording. Precheck revision 2, owner-keyed precheck and declared owner
+ * clients (CAN-7524): a precheck carries an edit's or delete's owner key, so
+ * the app tells its own install journal undo from any other write, and an
+ * older owner gets the precheck without it. The owner's subscription
+ * declares the client instances it registers writes for (`writerClients`),
+ * and only their writes carry `ownerRequired`. Precheck revision 3 answers a
+ * package-installed source's pin, and effects revision 4 finishes a resent
+ * copy and rolls back a refused one (CAN-7590). Precheck revision 3 also
+ * checks a share link's set and clear (CAN-7524), so an older owner is never
+ * asked one.
  */
 export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
-  'owner.definition.precheck': 1,
-  'owner.definition.effects': 2,
+  'owner.definition.precheck': 3,
+  'owner.definition.effects': 4,
+  'owner.definition.sources': 1,
+  'owner.definition.visibility': 1,
   'owner.bots.provisionPrimary': 1,
   'owner.bots.readPrimary': 1,
   'owner.bots.deliverWatcherMessage': 1,
@@ -277,6 +313,9 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.memory.consolidation.resolveModel': 2,
   'owner.memory.consolidation.runHelper': 2,
   'owner.memory.consolidation.restageImport': 1,
+  'owner.catalog.mainFacts': 1,
+  'owner.pipeline.botModeStep': 1,
+  'owner.automation.run.execute': 1,
 } as const satisfies Partial<Record<WorkerPipelineOwnerAction, number>>);
 
 const OWNER_SERVED_REVISION_BY_ACTION = new Map<string, number>(
@@ -285,19 +324,29 @@ const OWNER_SERVED_REVISION_BY_ACTION = new Map<string, number>(
 
 /**
  * The revision an owner must serve to receive `request` (CAN-7522), or
- * undefined when every owner answers it. Only an import's effects and a
- * request carrying an owner key need effects revision 2. A consolidation
- * model or helper request for a Bot needs revision 2 (CAN-9910 PR2): an
- * older owner would read the Bot as user memory.
+ * undefined when every owner answers it. An import's effects and an effect
+ * carrying an owner key need effects revision 2, and a precheck carrying
+ * one needs precheck revision 2. A copy's finish or rollback needs effects
+ * revision 4, and a share link's precheck precheck revision 3. A
+ * consolidation model or helper request for a Bot needs revision 2 (CAN-9910
+ * PR2): an older owner would read the Bot as user memory.
  */
 export function workerPipelineOwnerRequestRevision(request: {
   readonly action: string;
   readonly op?: unknown;
+  readonly phase?: unknown;
   readonly ownerKey?: unknown;
   readonly target?: unknown;
 }): number | undefined {
-  if (request.action === 'owner.definition.effects')
+  if (request.action === 'owner.definition.effects') {
+    if (request.phase === 'finish' || request.phase === 'rollback') return 4;
+    if (request.op === 'setEnabled') return 3;
     return request.op === 'import' || request.ownerKey !== undefined ? 2 : 1;
+  }
+  if (request.action === 'owner.definition.precheck') {
+    if (request.op === 'remoteSet' || request.op === 'remoteClear') return 3;
+    return request.ownerKey !== undefined ? 2 : 1;
+  }
   if (
     request.action === 'owner.memory.consolidation.resolveModel' ||
     request.action === 'owner.memory.consolidation.runHelper'
@@ -313,12 +362,30 @@ export function workerPipelineOwnerRequestRevision(request: {
   return OWNER_SERVED_REVISION_BY_ACTION.get(request.action);
 }
 
+/** The golden proving no owner below precheck revision 3 gets a share link's check. */
+const SHARE_LINK_PRECHECK_GOLDEN =
+  'apps/core-daemon/src/__tests__/pipeline-definition-owner-import.test.ts :: never sends a share link precheck to an owner serving definition prechecks below revision 3';
+
 /** What a pipeline definition write is, to the owner that checks it. */
 export const WORKER_PIPELINE_OWNER_DEFINITION_OPS = [
   'upsert',
   'delete',
   'duplicate',
 ] as const;
+
+/**
+ * The definition sources only the owner reads (CAN-9910): its checkouts'
+ * project workflows and, with its Cloud credential, the curated catalog and
+ * shared workflows.
+ */
+export const WORKER_PIPELINE_OWNER_DEFINITION_SOURCES = [
+  'project',
+  'curated',
+  'shared',
+] as const;
+
+/** The most rows one owner definition listing or visibility check carries. */
+export const WORKER_PIPELINE_OWNER_DEFINITION_ROWS_MAX = 4096;
 
 /**
  * A non-secret reference to a capability a remote owner granted (P9,
@@ -469,6 +536,28 @@ const routingContext = {
 /** The largest child definition `owner.pipeline.childCapabilities` carries, as JSON. */
 export const WORKER_PIPELINE_OWNER_CHILD_DOCUMENT_MAX = 1_048_576;
 
+/**
+ * A step's kind for `owner.pipeline.botModeStep` (CAN-10162 R5), closed:
+ * an inline `run`, an action that runs a process, a composite or workflow
+ * action (whose own steps each ask), or a host action by id.
+ */
+export const WorkerPipelineBotModeStepSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('run') }),
+  z.strictObject({ kind: z.literal('process') }),
+  z.strictObject({ kind: z.literal('composite') }),
+  z.strictObject({ kind: z.literal('pipeline') }),
+  z.strictObject({
+    kind: z.literal('host'),
+    action: z.string().min(1).max(256),
+  }),
+]);
+export type WorkerPipelineBotModeStep = z.infer<
+  typeof WorkerPipelineBotModeStepSchema
+>;
+
+/** The most refusal text one `owner.pipeline.botModeStep` answer carries. */
+export const WORKER_PIPELINE_OWNER_BOT_MODE_MESSAGE_MAX = 1024;
+
 /** The most repositories one `owner.precommit.failure` reports. */
 export const WORKER_PIPELINE_OWNER_PRECOMMIT_REPOS_MAX = 64;
 /** The longest pre-commit hook output one repository reports, in characters. */
@@ -544,6 +633,48 @@ const definitionSourceDocument = z.strictObject({
   icon: text(4096),
   format: z.enum(PIPELINE_DEFINITION_FORMATS),
   text: z.string().max(PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH),
+  /** The source's own checksum, which a copy's expected checksum names. */
+  checksum: text(256).optional(),
+});
+
+/** A definition read's scope, as the core's list or get carries it. */
+const definitionReadScope = z.strictObject({
+  workspaceId: id.optional(),
+  worktreeId: id.optional(),
+  repoId: id.optional(),
+});
+
+/** One row an owner-read source lists (CAN-9910). */
+const definitionSourceEntry = z.strictObject({
+  source: z.enum(PIPELINE_DEFINITION_SOURCES),
+  definitionId: id,
+  name: text(4096),
+  description: text(65_536),
+  icon: text(4096),
+  readonly: z.boolean(),
+  revision: z.number().int().min(0),
+  owner: id.nullable(),
+  createdAt: text(64).nullable(),
+  updatedAt: text(64).nullable(),
+  triggerTypes: z
+    .array(z.enum(PIPELINE_DEFINITION_TRIGGER_TYPES))
+    .max(16)
+    .optional(),
+  executionScopes: z
+    .array(z.enum(PIPELINE_DEFINITION_EXECUTION_SCOPES))
+    .max(16)
+    .optional(),
+  checksum: text(256).optional(),
+});
+
+/**
+ * The package bytes a copy of a package-installed source holds (CAN-7590):
+ * the sha256 of the source's stored bytes its install record pins, bound to
+ * that source. The core checks the bytes it holds against it.
+ */
+const definitionPin = z.strictObject({
+  definitionId: id,
+  contentHash: z.string().regex(/^[0-9a-f]{64}$/),
 });
 
 const ChatLearningWorkOwnerSchema = z.discriminatedUnion('kind', [
@@ -574,6 +705,138 @@ const MemoryConsolidationRestageImportEntrySchema = z.strictObject({
   sourceTool: z.enum(['claude-code', 'codex']).optional(),
   noteId: z.string().min(1).max(128).optional(),
   retiredAt: z.string().min(1).max(64).optional(),
+});
+
+/*
+ * `owner.catalog.mainFacts` (CAN-9911 T05, interim): what only Electron main
+ * can read for core-daemon's catalog snapshot and selection reads. Main keeps
+ * the cloud reads, the project access check and its caches; the daemon gets
+ * data only and never resolves, reads or runs a path from it. Each piece
+ * leaves when its owner moves: skill rows when the daemon skill reader lands
+ * (#12549); account MCP rows, account connections and the organization layer
+ * at CAN-6997; plugin rows and harness facts when plugin-resolver member
+ * discovery and the bundled-plugin overlay move to core-runtime.
+ */
+export const WORKER_PIPELINE_CATALOG_FACTS_ROWS_MAX = 4096;
+export const WORKER_PIPELINE_CATALOG_FACTS_CONNECTIONS_MAX = 1024;
+const catalogFactName = z.string().max(512);
+const catalogFactDescription = z.string().max(4096);
+
+/** Which kind of workspace a chat's connectors read under (desktop-shared ConnectorScope). */
+export const WorkerPipelineCatalogConnectorScopeSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject({
+      kind: z.literal('org-project'),
+      organizationId: id,
+      orgProjectId: id,
+    }),
+    z.strictObject({
+      kind: z.literal('org-workspace'),
+      organizationId: id.optional(),
+    }),
+    z.strictObject({ kind: z.literal('personal') }),
+  ],
+);
+
+/** A workspace's organization layer, and the organization refs it allows. */
+export const WorkerPipelineCatalogOrganizationLayerSchema = z.strictObject({
+  layer: WorkerPipelinePluginSelectionsSchema,
+  allowed: z.strictObject({
+    organizationId: id,
+    selections: WorkerPipelinePluginSelectionsSchema,
+  }),
+});
+
+/** Main's catalog rows and facts for one snapshot; every list is complete or the answer fails. */
+export const WorkerPipelineCatalogSnapshotFactsSchema = z.strictObject({
+  skills: z
+    .array(
+      z.strictObject({
+        sourceId: id,
+        skillName: id,
+        name: catalogFactName,
+        description: catalogFactDescription,
+        source: catalogFactName,
+        builtIn: z.literal(true).optional(),
+      }),
+    )
+    .max(WORKER_PIPELINE_CATALOG_FACTS_ROWS_MAX),
+  plugins: z
+    .array(
+      z.strictObject({
+        marketplaceId: id,
+        pluginName: id,
+        name: catalogFactName,
+        description: catalogFactDescription,
+        marketplaceName: catalogFactName,
+        claudeSupported: z.boolean(),
+        codexSupported: z.boolean(),
+        /** Absent when main's plugin cache had no installed copy to read. */
+        facts: z
+          .strictObject({
+            description: catalogFactDescription,
+            harnesses: CatalogPluginHarnessesSchema,
+          })
+          .optional(),
+      }),
+    )
+    .max(WORKER_PIPELINE_CATALOG_FACTS_ROWS_MAX),
+  /** One row per hosted account the device lists no server for. */
+  accountMcpServers: z
+    .array(
+      z.strictObject({
+        serverId: id,
+        configId: id,
+        serverName: catalogFactName,
+        configName: catalogFactName,
+        connectionId: id,
+        connectionState: z.enum([
+          'connected',
+          'reauth_required',
+          'not_connected',
+        ]),
+        connectionEnabled: z.boolean().optional(),
+      }),
+    )
+    .max(WORKER_PIPELINE_CATALOG_FACTS_CONNECTIONS_MAX),
+  /**
+   * The listed Collections main's resource context allows, decided per
+   * Collection as main's own index read does. The daemon lists no other.
+   */
+  allowedCollectionIds: z.array(id).max(WORKER_PIPELINE_CATALOG_FACTS_ROWS_MAX),
+  /** Plugins Codex reports installed but disabled; main fails the answer when it can't read them. */
+  codexDisabledPluginRefs: z
+    .array(z.strictObject({ marketplaceId: id, pluginName: id }))
+    .max(WORKER_PIPELINE_CATALOG_FACTS_ROWS_MAX),
+});
+
+/**
+ * A worktree's chat tabs as a catalog selection read needs them, read-only:
+ * each tab's id and its selection fields, legacy `bundleIds` already merged.
+ * Main answers it from its chat state while Electron main still owns chats
+ * (CAN-9911 T05, until chat ownership moves to core-daemon).
+ */
+export const WorkerPipelineCatalogChatTabSchema = z.strictObject({
+  id,
+  pluginSelections: WorkerPipelinePluginSelectionsSchema.optional(),
+  disabledGlobalPluginSelections: WorkerPipelinePluginSelectionsSchema.pick({
+    collectionIds: true,
+    skillRefs: true,
+    pluginRefs: true,
+    mcpServerRefs: true,
+  })
+    .partial()
+    .optional(),
+  inheritedPluginDefaultsVersion: z.number().int().min(0).optional(),
+});
+
+const CatalogAccountConnectionSchema = z.strictObject({
+  id,
+  serverKey: id,
+  configId: id,
+  kind: z.enum(['CURATED', 'CUSTOM']),
+  isDefault: z.boolean().optional(),
 });
 
 export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
@@ -832,9 +1095,26 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
   z
     .strictObject({
       action: z.literal('owner.definition.precheck'),
-      op: z.enum(WORKER_PIPELINE_OWNER_DEFINITION_OPS),
-      /** The definition written; null for a copy, whose id is the core's. */
+      // Precheck revision 3 (CAN-7524): a share link's set and clear, which
+      // an owner below it is never sent (`workerPipelineOwnerRequestRevision`).
+      op: servedRevisionGated(
+        z.enum([
+          ...WORKER_PIPELINE_OWNER_DEFINITION_OPS,
+          'remoteSet',
+          'remoteClear',
+        ]),
+        {
+          remoteSet: { revision: 3, golden: SHARE_LINK_PRECHECK_GOLDEN },
+          remoteClear: { revision: 3, golden: SHARE_LINK_PRECHECK_GOLDEN },
+        },
+      ),
+      /**
+       * The definition written; null for a copy, whose id is the core's, and
+       * for a share link's clear, which names its share.
+       */
       definitionId: id.nullable(),
+      /** A share link clear's share (CAN-7524). */
+      remoteId: id.optional(),
       /** A copy's source. */
       origin: definitionOrigin.optional(),
       /**
@@ -845,12 +1125,23 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
         workspaceId: id.optional(),
         worktreeId: id.optional(),
       }),
+      /**
+       * Precheck revision 2 (CAN-7524): the edit's or delete's owner key, as
+       * its effects carry it, so the app can tell the install journal undo
+       * it sent from any other write. Never the idempotency key itself.
+       */
+      ownerKey: z
+        .string()
+        .regex(/^[0-9a-f]{64}$/)
+        .optional(),
     })
     .refine(
       (value) =>
-        (value.op === 'duplicate') === (value.definitionId === null) &&
-        (value.op === 'duplicate') === (value.origin !== undefined),
-      'Only a copy names its source, and only a copy names no definition.',
+        (value.op === 'duplicate' || value.op === 'remoteClear') ===
+          (value.definitionId === null) &&
+        (value.op === 'duplicate') === (value.origin !== undefined) &&
+        (value.op === 'remoteClear') === (value.remoteId !== undefined),
+      'Only a copy names its source, only a copy or a share link clear names no definition, and only a share link clear names its share.',
     ),
   /**
    * The owner's side effects of a definition write (CAN-7522), keyed by the
@@ -860,12 +1151,49 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
   z
     .strictObject({
       action: z.literal('owner.definition.effects'),
-      op: z.enum([
-        ...WORKER_PIPELINE_OWNER_DEFINITION_OPS,
-        'import',
-        'reconcile',
-      ]),
-      phase: z.enum(['beforeCommit', 'afterCommit', 'reconcile']),
+      // An owner serving definition effects below revision 3 never gets a
+      // 'setEnabled' (`workerPipelineOwnerRequestRevision`).
+      op: servedRevisionGated(
+        z.enum([
+          ...WORKER_PIPELINE_OWNER_DEFINITION_OPS,
+          'import',
+          'setEnabled',
+          'reconcile',
+        ]),
+        {
+          setEnabled: {
+            revision: 3,
+            golden:
+              'apps/core-daemon/src/__tests__/pipeline-definition-owner-import.test.ts :: never sends a setEnabled effect to an owner serving definition effects below revision 3',
+          },
+        },
+      ),
+      /**
+       * Effects revision 4 (CAN-7590): `finish` completes a resent copy's
+       * package install and answers its pin; `rollback` takes back what a
+       * refused copy recorded before its commit.
+       */
+      phase: servedRevisionGated(
+        z.enum([
+          'beforeCommit',
+          'afterCommit',
+          'reconcile',
+          'finish',
+          'rollback',
+        ]),
+        {
+          finish: {
+            revision: 4,
+            golden:
+              "apps/core-daemon/src/__tests__/pipeline-definition-owner-import.test.ts :: never sends a copy's finish or rollback to an owner serving definition effects below revision 4",
+          },
+          rollback: {
+            revision: 4,
+            golden:
+              "apps/core-daemon/src/__tests__/pipeline-definition-owner-import.test.ts :: never sends a copy's finish or rollback to an owner serving definition effects below revision 4",
+          },
+        },
+      ),
       definitionId: id.nullable(),
       origin: definitionOrigin.optional(),
       /**
@@ -877,14 +1205,53 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
         .string()
         .regex(/^[0-9a-f]{64}$/)
         .optional(),
+      /**
+       * The write came from the app, so the app must hold the owner it
+       * registered under `ownerKey` (CAN-7524, CAN-7729): an effect the app
+       * holds no registration for is refused and nothing is committed.
+       */
+      ownerRequired: z.literal(true).optional(),
+      /** The enabled state a setEnabled records in the app (CAN-7524). */
+      enabled: z.boolean().optional(),
     })
     .refine(
       (value) =>
         (value.op === 'reconcile') === (value.phase === 'reconcile') &&
         (value.op === 'reconcile') === (value.definitionId === null) &&
-        (value.op === 'duplicate') === (value.origin !== undefined),
-      'Only a reconcile names no definition, and only a copy names its source.',
+        (value.op === 'duplicate') === (value.origin !== undefined) &&
+        (value.op === 'setEnabled') === (value.enabled !== undefined) &&
+        (value.ownerRequired === undefined || value.ownerKey !== undefined) &&
+        ((value.phase !== 'finish' && value.phase !== 'rollback') ||
+          value.op === 'duplicate') &&
+        (value.phase !== 'finish' || value.ownerKey !== undefined),
+      'Only a reconcile names no definition, only a copy names its source, only a setEnabled names a state, a required owner names its key, and only a copy is finished, by its key, or rolled back.',
     ),
+  /**
+   * Lists or reads one source only the owner reads (CAN-9910), for a core
+   * that serves `core.pipeline.definition.*`: no `definitionId` lists it.
+   * `owner` is a run owner's read. A read, so a resend changes nothing.
+   */
+  z.strictObject({
+    action: z.literal('owner.definition.sources'),
+    source: z.enum(WORKER_PIPELINE_OWNER_DEFINITION_SOURCES),
+    definitionId: id.optional(),
+    scope: definitionReadScope,
+    query: text(1024).optional(),
+    projectDiscovery: z.literal('bounded').optional(),
+    owner: id.optional(),
+  }),
+  /**
+   * Which stored definitions the owner shows in a scope, with each one's
+   * saved owner (CAN-9910): the owner keeps the saved owners and applies
+   * the organization contexts. One it leaves out is not shown.
+   */
+  z.strictObject({
+    action: z.literal('owner.definition.visibility'),
+    definitions: z
+      .array(definitionOrigin)
+      .max(WORKER_PIPELINE_OWNER_DEFINITION_ROWS_MAX),
+    scope: definitionReadScope,
+  }),
   /**
    * Provisions a newly created custom Bot's Primary chat tab and first Task
    * in Electron main until chat state moves to the daemon (CAN-9910 B1).
@@ -1233,6 +1600,52 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
     sourcePath: hostPath,
     previous: MemoryConsolidationRestageImportEntrySchema,
   }),
+  /** Main-only catalog facts for a daemon catalog read (CAN-9911 T05, interim). */
+  z.strictObject({
+    action: z.literal('owner.catalog.mainFacts'),
+    /** Skill rows, plugin rows with harness facts, and hosted account MCP rows. */
+    snapshot: z.boolean(),
+    /** The account's MCP connections, for legacy `account:` refs. */
+    accountConnections: z.boolean(),
+    /** The organization layer of this workspace, when it reads under one. */
+    organization: z
+      .strictObject({
+        workspaceId: id,
+        connectorScope: WorkerPipelineCatalogConnectorScopeSchema,
+      })
+      .nullable(),
+    /** This worktree's chat tabs, while main owns chats; absent or null when not asked. */
+    chatTabs: z
+      .strictObject({ workspaceId: id, worktreeId: id })
+      .nullable()
+      .optional(),
+  }),
+  /**
+   * Whether one step of a run Bots started may run now (CAN-10162 R5): the
+   * step's kind and the set the step runs under (`floor` when it can't be
+   * read). Garbled or over-long input fails the request, so the step refuses.
+   */
+  z.strictObject({
+    action: z.literal('owner.pipeline.botModeStep'),
+    step: WorkerPipelineBotModeStepSchema,
+    origins: z.union([
+      z.literal('floor'),
+      z.array(z.string().min(1).max(256)).max(BOT_MODE_ORIGINS_MAX),
+    ]),
+  }),
+  /**
+   * CAN-9910 A1: core-daemon's automation scheduler found these schedules
+   * due at `revision` of the automation store. Electron main runs its due
+   * pass over them (target gates, the run's start and the store save).
+   */
+  z.strictObject({
+    action: z.literal('owner.automation.run.execute'),
+    activityIds: z.array(text(256).min(1)).min(1).max(1_000),
+    revision: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .nullable(),
+  }),
 ] as const;
 
 /** What core answers an owner request with, apart from host-local values. */
@@ -1466,15 +1879,62 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
       z.strictObject({
         allowed: z.literal(true),
         source: definitionSourceDocument.optional(),
+        /** Only the proven owner can confirm a registered unlisted removal. */
+        unlistedSha256: z
+          .string()
+          .regex(/^[0-9a-f]{64}$/)
+          .optional(),
+        /** Precheck revision 3: a package-installed source's pin. */
+        pinned: definitionPin.optional(),
       }),
       z.strictObject({
         allowed: z.literal(false),
-        code: z.enum(['contextMismatch', 'definitionNotFound']),
+        code: z.enum([
+          'contextMismatch',
+          'definitionNotFound',
+          'packageMismatch',
+        ]),
         message: text(1024),
       }),
     ]),
   }),
-  z.strictObject({ kind: z.literal('definition.effects') }),
+  z.strictObject({
+    kind: z.literal('definition.effects'),
+    /** A finished copy's pin, when its install record pins one. */
+    pinned: definitionPin.optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('definition.sources'),
+    /** The listing, the read (null: no such definition) or the refusal. */
+    answer: z.discriminatedUnion('status', [
+      z.strictObject({
+        status: z.literal('listed'),
+        entries: z
+          .array(definitionSourceEntry)
+          .max(WORKER_PIPELINE_OWNER_DEFINITION_ROWS_MAX),
+      }),
+      z.strictObject({
+        status: z.literal('read'),
+        document: definitionSourceEntry
+          .extend({
+            format: z.enum(PIPELINE_DEFINITION_FORMATS),
+            text: z.string().max(PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH),
+          })
+          .nullable(),
+      }),
+      z.strictObject({
+        status: z.literal('refused'),
+        code: z.enum(PIPELINE_DEFINITION_QUERY_ERROR_CODES),
+        message: text(4096),
+      }),
+    ]),
+  }),
+  z.strictObject({
+    kind: z.literal('definition.visibility'),
+    visible: z
+      .array(z.strictObject({ definitionId: id, owner: id.nullable() }))
+      .max(WORKER_PIPELINE_OWNER_DEFINITION_ROWS_MAX),
+  }),
   z.strictObject({ kind: z.literal('bots.provisionPrimary') }),
   z.strictObject({
     kind: z.literal('bots.readPrimary'),
@@ -1836,6 +2296,51 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
     refusalKind: z.enum(['moved', 'origin-unknown', 'error']).optional(),
     message: text(4_096).optional(),
   }),
+  z.strictObject({
+    kind: z.literal('catalog.mainFacts'),
+    /** Present exactly when the request asked for the snapshot facts. */
+    snapshot: WorkerPipelineCatalogSnapshotFactsSchema.optional(),
+    /** Present when asked; null when the account's list can't be read (signed out, offline). */
+    accountConnections: z
+      .array(CatalogAccountConnectionSchema)
+      .max(WORKER_PIPELINE_CATALOG_FACTS_CONNECTIONS_MAX)
+      .nullable()
+      .optional(),
+    /** Present when asked; null when the workspace reads under no organization layer. */
+    organization:
+      WorkerPipelineCatalogOrganizationLayerSchema.nullable().optional(),
+    /** Present exactly when asked: every tab of that worktree, none when it has none. */
+    chatTabs: z
+      .array(WorkerPipelineCatalogChatTabSchema)
+      .max(WORKER_PIPELINE_CATALOG_FACTS_ROWS_MAX)
+      .optional(),
+  }),
+  /** A refusal's fixed text names only the mode, never step input. */
+  z.strictObject({
+    kind: z.literal('pipeline.botModeStep'),
+    allowed: z.boolean(),
+    message: z
+      .string()
+      .max(WORKER_PIPELINE_OWNER_BOT_MODE_MESSAGE_MAX)
+      .optional(),
+  }),
+  /**
+   * `busy`: a pass was already running and takes these next; `not_ready`:
+   * the scheduler has not started. `unconfirmed` names the runs a pass
+   * admitted whose save could not be confirmed and that it never started.
+   */
+  z.strictObject({
+    kind: z.literal('automation.run.execute'),
+    status: z.enum(['done', 'busy', 'not_ready']),
+    unconfirmed: z
+      .array(
+        z.strictObject({
+          activityId: text(256).min(1),
+          runId: text(256).min(1),
+        }),
+      )
+      .max(1_000),
+  }),
 ]);
 export type WorkerPipelineOwnerResult = z.output<
   typeof WorkerPipelineOwnerResultSchema
@@ -1877,11 +2382,14 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
   'owner.codex.pluginRefs': 'codex.pluginRefs',
   'owner.precommit.failure': 'precommit.failure',
   'owner.pipeline.childCapabilities': 'pipeline.childCapabilities',
+  'owner.pipeline.botModeStep': 'pipeline.botModeStep',
   'owner.isolatedJob.write': 'isolatedJob.write',
   'owner.isolatedJob.read': 'isolatedJob.read',
   'owner.isolatedJob.run': 'isolatedJob.run',
   'owner.definition.precheck': 'definition.precheck',
   'owner.definition.effects': 'definition.effects',
+  'owner.definition.sources': 'definition.sources',
+  'owner.definition.visibility': 'definition.visibility',
   'owner.bots.provisionPrimary': 'bots.provisionPrimary',
   'owner.bots.readPrimary': 'bots.readPrimary',
   'owner.bots.deliverWatcherMessage': 'bots.deliverWatcherMessage',
@@ -1929,6 +2437,8 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
   'owner.memory.consolidation.runHelper': 'memory.consolidation.runHelper',
   'owner.memory.consolidation.restageImport':
     'memory.consolidation.restageImport',
+  'owner.catalog.mainFacts': 'catalog.mainFacts',
+  'owner.automation.run.execute': 'automation.run.execute',
 });
 
 const OWNER_ACTIONS: ReadonlySet<string> = new Set(

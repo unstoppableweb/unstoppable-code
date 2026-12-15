@@ -461,10 +461,39 @@ export type CoreWorktreeDeleteResult = z.output<
   typeof CoreWorktreeDeleteResultSchema
 >;
 
+/**
+ * Schema revision 2 of `core.worktree.update` (CAN-9912): the sidebar save's
+ * `expectedCreatedAt` and the branch grouping's `worktreeOrder`. Sent only to
+ * a core that advertises the revision; the web core serves neither.
+ */
+export const CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION = 2;
+
+/**
+ * Schema revision 3 of `core.worktree.update` (CAN-9912): no wire change; a
+ * core advertising it reconciles the sidebar group sidecar whenever a save
+ * changes a branch stack, so a client sends `branchGroupingOverride` only to
+ * such a core.
+ */
+export const CORE_WORKTREE_UPDATE_GROUP_RECONCILE_REVISION = 3;
+
+/** The most ids a revision-2 `worktreeOrder` names. */
+export const CORE_WORKTREE_UPDATE_ORDER_MAX_ITEMS = 4096;
+
 export const CoreWorktreeUpdateParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema.optional(),
   worktreeId: id,
   expectedRevision: revision,
+  // Revision 2: the row's `createdAt` as the caller read it, so a recreated
+  // id is refused as not found.
+  expectedCreatedAt: expectedCreatedAt.optional(),
+  // Revision 2: the list's ids in their new relative order, applied in the
+  // same decision as the patch. An id not in the list takes no slot; every
+  // unnamed row follows in its stored order.
+  worktreeOrder: z
+    .array(id)
+    .min(1)
+    .max(CORE_WORKTREE_UPDATE_ORDER_MAX_ITEMS)
+    .optional(),
   patch: z
     .strictObject({
       label: z.string().max(256).nullable().optional(),
@@ -497,6 +526,13 @@ export const CoreWorktreeUpdateParamsSchema = z.strictObject({
 export type CoreWorktreeUpdateParams = z.output<
   typeof CoreWorktreeUpdateParamsSchema
 >;
+
+/** The revisions a host serving `core.worktree.update`'s host fields and group reconcile advertises. */
+export const CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS: Readonly<
+  Record<string, number>
+> = {
+  'core.worktree.update': CORE_WORKTREE_UPDATE_GROUP_RECONCILE_REVISION,
+};
 
 export const CoreWorktreeArchiveParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema.optional(),
@@ -558,17 +594,22 @@ export type CoreWorktreeArchiveResult = z.output<
   typeof CoreWorktreeArchiveResultSchema
 >;
 
+const WORKTREE_ERROR_CODES = [
+  'core.worktree.invalidState',
+  'core.worktree.revisionConflict',
+  'core.worktree.notFound',
+  'core.worktree.idempotencyKeyReused',
+  'core.worktree.requestInProgress',
+  'core.worktree.recoveryRequired',
+  'core.worktree.outcomeExpired',
+] as const;
 const worktreeError = CanopyErrorPayloadSchema.extend({
+  code: z.enum(WORKTREE_ERROR_CODES).optional(),
+});
+// Only a create's key can be settled as abandoned (CAN-7263).
+const worktreeCreateError = CanopyErrorPayloadSchema.extend({
   code: z
-    .enum([
-      'core.worktree.invalidState',
-      'core.worktree.revisionConflict',
-      'core.worktree.notFound',
-      'core.worktree.idempotencyKeyReused',
-      'core.worktree.requestInProgress',
-      'core.worktree.recoveryRequired',
-      'core.worktree.outcomeExpired',
-    ])
+    .enum([...WORKTREE_ERROR_CODES, 'core.worktree.createAbandoned'])
     .optional(),
 });
 
@@ -610,7 +651,9 @@ export const CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS =
       requiredGrants: ['core.worktree.write'],
       params: CoreWorktreeCreateParamsSchema,
       result: CoreWorktreeCreateResultSchema,
-      error: worktreeError.extend({ retry: CanopyKeyedRetryDirectiveSchema }),
+      error: worktreeCreateError.extend({
+        retry: CanopyKeyedRetryDirectiveSchema,
+      }),
     }),
     'core.worktree.delete': defineCanopyInstruction({
       plane: 'core',

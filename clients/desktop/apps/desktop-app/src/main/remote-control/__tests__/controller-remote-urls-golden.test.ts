@@ -18,6 +18,7 @@ import {
 import type { LookupAddress } from 'node:dns';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { serialize } from 'node:v8';
 import type {
   ChatSessionCloudExportListResponse,
   ChatSessionImportInspectResponse,
@@ -209,7 +210,7 @@ const OUT_ONLY_GIT_FIELDS: ReadonlyArray<readonly [string, readonly string[]]> =
         'workspace:set-private-memory',
       ],
     ],
-    ['url', ['canopy-json:read', 'workspace:init-git']],
+    ['url', ['workspace:init-git']],
     [
       'sourceUrl',
       [
@@ -329,6 +330,7 @@ type BridgeHandler = (args: readonly unknown[]) => Promise<unknown>;
 async function harness(
   results: Readonly<Record<string, unknown>> = RESULTS,
   handlers: Readonly<Record<string, BridgeHandler>> = {},
+  kind: 'desktop' | 'mobile' = 'desktop',
 ): Promise<Harness> {
   const hub = new InMemoryRelayHub();
   const laptop = createTestDevice(hub, 'Laptop');
@@ -348,7 +350,7 @@ async function harness(
   };
   const session = new RemoteHostSession({
     session: responder,
-    kind: 'desktop',
+    kind,
     attributedDeviceId: responder.peerDeviceId,
     createBridge: (): Promise<HostBridge> => Promise.resolve(bridge),
     mainWindowPushes: {
@@ -388,7 +390,14 @@ async function harness(
         pushes.push({ channel: payload.channel, args: payload.args });
     },
   });
-  await controller.request(REMOTE_METHODS.hello, { version: VERSION });
+  await controller.request(REMOTE_METHODS.hello, {
+    version: VERSION,
+    ...(kind === 'mobile'
+      ? {
+          controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+        }
+      : {}),
+  });
   await session.start();
   return {
     controller,
@@ -1854,5 +1863,157 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
     expect(
       sanitizeRemoteUrl(`https://example.invalid/org/repo.git?token=${SECRET}`),
     ).toBe('https://example.invalid/org/repo.git');
+  });
+});
+
+/**
+ * CAN-10193: a phone refuses any message over 12 MiB, and a refused chat
+ * read leaves the chat unopened. A phone's chat state and pages through the
+ * real host session arrive within that, with the newest messages and a
+ * cursor to the rest; a desktop controller still gets them whole.
+ */
+describe("a phone's chat reads fit what it reads at once (CAN-10193)", () => {
+  const PHONE_MAX = 12 * 1024 * 1024;
+  const MiB = 1024 * 1024;
+  const scope = { projectId: 'project', worktreeId: 'worktree' };
+  let current: Harness | null = null;
+  afterEach(() => {
+    current?.close();
+    current = null;
+  });
+
+  const read = async (
+    kind: 'desktop' | 'mobile',
+    channel: string,
+    result: unknown,
+  ): Promise<unknown> => {
+    current = await harness({ [channel]: result }, {}, kind);
+    return current.controller.request(REMOTE_METHODS.invoke, {
+      channel,
+      args: [{ ...scope, chatId: 'chat-1' }],
+    });
+  };
+
+  /** A long agent-to-agent chat: its send ledger alone passes the limit. */
+  const state = {
+    schemaVersion: 1,
+    ...scope,
+    revision: 7,
+    tabsFile: {
+      activeTabId: 'chat-1',
+      tabs: [
+        {
+          id: 'chat-1',
+          title: 'Fleet',
+          turnEnds: { turn: { outcome: 'completed', endedAt: 1 } },
+          inputDelivery: {
+            version: 1,
+            epoch: 1,
+            rows: Array.from({ length: 200 }, (_, index) => ({
+              id: `send-${index}`,
+              text: 'x'.repeat(64 * 1024),
+            })),
+          },
+          messages: [{ id: 'm', role: 'assistant', timestamp: 1, blocks: [] }],
+        },
+      ],
+    },
+    archives: [],
+    runtimeByChatId: {},
+    queue: [],
+  };
+
+  const toolMessage = (index: number): Record<string, unknown> => ({
+    id: `m${index}`,
+    role: 'system',
+    timestamp: index,
+    blocks: [
+      {
+        type: 'tool_result',
+        toolUseId: `t${index}`,
+        toolName: 'Bash',
+        output: 'o'.repeat(512 * 1024),
+        isError: false,
+      },
+    ],
+  });
+
+  it('a phone opens a chat whose state passes its limit, with the fields it reads', async () => {
+    expect(serialize(state).byteLength).toBeGreaterThan(PHONE_MAX);
+    const reply = await read('mobile', IPC_CHANNELS.chatGetState, state);
+    expect(serialize(reply).byteLength).toBeLessThan(PHONE_MAX);
+    expect(reply).toEqual({
+      ...state,
+      tabsFile: {
+        activeTabId: 'chat-1',
+        tabs: [
+          {
+            id: 'chat-1',
+            title: 'Fleet',
+            turnEnds: { turn: { outcome: 'completed', endedAt: 1 } },
+          },
+        ],
+      },
+    });
+  });
+
+  it('a phone reads the newest messages of a page past its limit, then the rest', async () => {
+    const messages = Array.from({ length: 40 }, (_, index) =>
+      toolMessage(index),
+    );
+    messages.push({
+      id: 'report',
+      role: 'assistant',
+      timestamp: 40,
+      blocks: [{ type: 'text', text: 'r'.repeat(3 * MiB) }],
+    });
+    const page = {
+      messages,
+      totalMessages: 541,
+      transcriptRevision: 3,
+      before: 500,
+    };
+    expect(serialize(page).byteLength).toBeGreaterThan(PHONE_MAX);
+    const reply = await read(
+      'mobile',
+      IPC_CHANNELS.chatGetTranscriptPage,
+      page,
+    );
+    expect(serialize(reply).byteLength).toBeLessThan(PHONE_MAX);
+    expect(reply).toMatchObject({ totalMessages: 541, transcriptRevision: 3 });
+    const kept =
+      typeof reply === 'object' &&
+      reply !== null &&
+      'messages' in reply &&
+      Array.isArray(reply.messages)
+        ? reply.messages
+        : [];
+    const left = messages.length - kept.length;
+    expect(left).toBeGreaterThan(0);
+    // The oldest are left for the next older read, which starts past them.
+    expect(reply).toMatchObject({ before: 500 + left });
+    expect(kept[0]).toEqual(messages[left]);
+    // The newest message is kept as a preview of its text.
+    expect(kept[kept.length - 1]).toEqual({
+      id: 'report',
+      role: 'assistant',
+      timestamp: 40,
+      blocks: [{ type: 'text', text: `${'r'.repeat(16 * 1024)}…` }],
+    });
+  });
+
+  it('a desktop controller still reads the whole state and page', async () => {
+    expect(await read('desktop', IPC_CHANNELS.chatGetState, state)).toEqual(
+      state,
+    );
+    current?.close();
+    const page = {
+      messages: Array.from({ length: 30 }, (_, index) => toolMessage(index)),
+      totalMessages: 30,
+      transcriptRevision: 1,
+    };
+    expect(
+      await read('desktop', IPC_CHANNELS.chatGetTranscriptPage, page),
+    ).toEqual(page);
   });
 });

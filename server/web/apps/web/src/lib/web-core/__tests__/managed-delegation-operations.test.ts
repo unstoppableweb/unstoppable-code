@@ -242,6 +242,28 @@ describe('core.managedDelegation on the web core (CAN-6291)', () => {
       'd-1',
       'user',
     );
+    // A run-generation guarded stop can't be enforced on cloud delegations,
+    // so it is refused rather than stopping whatever run is current.
+    mockService.stopManagedDelegation.mockClear();
+    await expect(
+      outcome(
+        WEB_CORE_MANAGED_DELEGATION_OPERATIONS[
+          'core.managedDelegation.stop'
+        ].handle({
+          session,
+          params: {
+            ...CHAT,
+            delegationId: 'd-1',
+            ...KEYED,
+            expectedRunGeneration: 2,
+          },
+        }),
+      ),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { kind: 'invalid_argument' },
+    });
+    expect(mockService.stopManagedDelegation).not.toHaveBeenCalled();
     // Stop all runs under the chat's fence, as the user.
     mockService.stopAllManagedDelegationsUnderFence.mockResolvedValue({
       ok: true,

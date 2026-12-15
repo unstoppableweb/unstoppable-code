@@ -8,7 +8,7 @@ import {
 } from 'react';
 import { REPLAY_MASK_CLASS } from '../../lib/replay-privacy';
 import { LoadingSpinner } from '../../primitives/LoadingSpinner';
-import { CHAT_META_TEXT_CLASS, StepRow } from './StepRow';
+import { STEP_ROW_DETAIL_INK_CLASS, StepRow } from './StepRow';
 import {
   TURN_WAITING_LABEL,
   isTurnTimerPaused,
@@ -293,13 +293,17 @@ export const TurnWorkHeader = forwardRef<
       data-testid={dataTestId}
       data-turn-header={state}
     >
-      <div className="flex min-w-0 items-center gap-2 border-b pb-1">
+      {/* In a narrow panel the outcome and the actions wrap below the
+          label instead of running into each other. */}
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 border-b pb-1">
         <span
           className="flex min-h-8 min-w-0 items-center pointer-coarse:min-h-11"
           data-turn-header-slot=""
         >
+          {/* The chat's body size (text-s), in the step rows' secondary ink:
+              the header names the work, so it reads at the steps' scale
+              rather than as a minor meta line. */}
           <StepRow
-            meta
             ref={ref}
             icon={
               starting ? (
@@ -363,9 +367,15 @@ export const TurnWorkHeader = forwardRef<
           />
         </span>
         {outcome != null ? (
-          // 6px after the chevron, as a step row's detail sits after its words.
+          // The slot reads as the header's detail, in a step row's detail
+          // ink. Without a chevron it starts one space (8px gap less 4px)
+          // after the label, with a "·" that gets 4px more on both sides,
+          // so it sits two spaces from the words around it. After the
+          // chevron it starts with words, 12px from the chevron's box (the
+          // 8px gap and 4px of padding), about 15px from its glyph. In a
+          // narrow panel the words wrap rather than run out of view.
           <span
-            className={`relative -ml-0.5 flex min-w-0 items-center ${CHAT_META_TEXT_CLASS}`}
+            className={`relative ${foldable ? 'pl-1 ' : '-ml-1 '}flex min-w-0 flex-wrap items-center gap-1 text-s ${STEP_ROW_DETAIL_INK_CLASS} [&_[data-turn-separator]]:px-1`}
             data-turn-work-header-outcome=""
           >
             {outcome}

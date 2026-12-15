@@ -37,6 +37,7 @@ import {
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { WorktreeBranchRenameRefusedError } from '../worktree-branch-rename';
 import { WorkspaceConfigUnreadableError } from '@canopy/core-runtime/node/w5/file-store';
+import { registerW5ListFailClosedSuite } from './w5-list-fail-closed-suite';
 // GB4 (CAN-5542) PR 1: Electron main's daemon-backed W5 store when its
 // record-port connection drops, on a real commit-log worker and real files.
 // The record port runs through the unreachable guard, as the production
@@ -164,6 +165,7 @@ import {
   updateWorkspaceWorktrees,
   writeWorkspaceConfig,
   writeWorkspaceWorktrees,
+  prepareDaemonLegacyAccountSave,
   prepareDaemonPluginDefaultsSave,
   setBeforeProjectPluginDefaultsChangeHandler,
   PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED,
@@ -504,6 +506,96 @@ it('prepares the window default-plugins save against the captured daemon image, 
   } finally {
     clear();
   }
+});
+
+it('distinguishes daemon-derived null from a callback no-op in prepareDaemonPluginDefaultsSave and guards legacy redecision (CAN-9911 T05)', async () => {
+  await installGuardedStore();
+  const initialSelections = {
+    collectionIds: ['old'],
+    skillRefs: [],
+    pluginRefs: [],
+  };
+  const changedSelections = {
+    collectionIds: ['next'],
+    skillRefs: [],
+    pluginRefs: [],
+  };
+  await writeWorkspaceConfig('a', {
+    version: 1,
+    type: 'multi-repo',
+    repos: [],
+    defaultPluginSelections: initialSelections,
+  });
+  const path = join(root, 'a', 'workspace.json');
+  const original = readFileSync(path, 'utf8');
+  const expectedHash = createHash('sha256').update(original).digest('hex');
+  const normalize = jest.fn((): Promise<void> => Promise.resolve());
+  setBeforeProjectPluginDefaultsChangeHandler(normalize);
+
+  // Top-level literal null (T05 daemon-derived): normalizes once without writing manifest.
+  await expect(prepareDaemonPluginDefaultsSave('a', null)).resolves.toBe(
+    expectedHash,
+  );
+  expect(normalize).toHaveBeenCalledTimes(1);
+  expect(readFileSync(path, 'utf8')).toBe(original);
+
+  // Callback returning null (useHere no-op): skips normalization.
+  normalize.mockClear();
+  await expect(prepareDaemonPluginDefaultsSave('a', () => null)).resolves.toBe(
+    expectedHash,
+  );
+  expect(normalize).toHaveBeenCalledTimes(0);
+
+  // Equal concrete selection and callback returning equal selection: skip normalization.
+  await expect(
+    prepareDaemonPluginDefaultsSave('a', { ...initialSelections }),
+  ).resolves.toBe(expectedHash);
+  await expect(
+    prepareDaemonPluginDefaultsSave('a', () => ({ ...initialSelections })),
+  ).resolves.toBe(expectedHash);
+  expect(normalize).toHaveBeenCalledTimes(0);
+
+  // Changed concrete and callback values: each normalizes once.
+  await expect(
+    prepareDaemonPluginDefaultsSave('a', changedSelections),
+  ).resolves.toBe(expectedHash);
+  expect(normalize).toHaveBeenCalledTimes(1);
+  await expect(
+    prepareDaemonPluginDefaultsSave('a', () => changedSelections),
+  ).resolves.toBe(expectedHash);
+  expect(normalize).toHaveBeenCalledTimes(2);
+
+  // Failure during preparation throws and does not touch manifest.
+  normalize.mockRejectedValueOnce(new Error('boom'));
+  await expect(prepareDaemonPluginDefaultsSave('a', null)).rejects.toThrow(
+    PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED,
+  );
+  expect(readFileSync(path, 'utf8')).toBe(original);
+
+  // Legacy redecision mismatch or null refuses with conflict before normalizing.
+  normalize.mockClear();
+  await expect(
+    prepareDaemonLegacyAccountSave('a', () => null, changedSelections),
+  ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+  await expect(
+    prepareDaemonLegacyAccountSave(
+      'a',
+      () => initialSelections,
+      changedSelections,
+    ),
+  ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+  expect(normalize).toHaveBeenCalledTimes(0);
+
+  // Matching legacy redecision normalizes once and returns captured hash.
+  await expect(
+    prepareDaemonLegacyAccountSave(
+      'a',
+      () => changedSelections,
+      changedSelections,
+    ),
+  ).resolves.toBe(expectedHash);
+  expect(normalize).toHaveBeenCalledTimes(1);
+  expect(readFileSync(path, 'utf8')).toBe(original);
 });
 
 // CAN-6897: a version bump (any own commit) reassembles each served request
@@ -2524,3 +2616,6 @@ describe('worktree branch rename fails closed on a daemon outage (CAN-9913 PR 7.
     }
   });
 });
+
+// CAN-9912 L6 D3-1: W5 list and get reads fail closed, no in-process fallback.
+registerW5ListFailClosedSuite();

@@ -1,4 +1,5 @@
 export * from './accountMcpRows';
+export * from './accountMcpProjects';
 export * from './AutomationSendAs';
 export * from './AutomationSharedWrites';
 export * from './McpAccountControls';
@@ -69,6 +70,7 @@ export * from './customizeDiscoveryDescription';
 export * from './customizeTelemetry';
 export * from './collectionUpdateSummary';
 export * from './useCollectionUpdateSummaries';
+export * from './publicCollectionShareFreshness';
 export * from './CustomizeTabSections';
 
 export {
@@ -100,6 +102,10 @@ export * from './useMcpSignInSession';
 export * from './McpNeedsYouSection';
 export * from './mcp-needs-you-connect-finish';
 export * from './recommended-connector-cues';
+export { releaseRecommendedConnectorsCache } from './recommended-connectors-read-cache';
 export * from './RecommendedConnectorsHint';
 export * from './mcp-needs-you-model';
 export * from './PluginsPickerFooter';
+export * from './mcp-sign-in-placement';
+export * from './useMcpSignInPlacementDriver';
+export * from './McpSignInPlacementPicker';

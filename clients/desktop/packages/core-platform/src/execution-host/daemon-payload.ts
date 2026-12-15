@@ -48,6 +48,17 @@ export const DAEMON_BUNDLED_PIPELINES_DIRECTORY = Object.freeze([
   'pipelines',
 ]);
 
+/**
+ * The bundled skills `build:core-daemon` stages beside the daemon (CAN-4483),
+ * as path segments under the executable's directory: the same brand-rendered
+ * tree Electron main reads as its bundled skills directory. The daemon's skill
+ * list only reads it.
+ */
+export const DAEMON_BUNDLED_SKILLS_DIRECTORY = Object.freeze([
+  'resources',
+  'skills',
+]);
+
 /** Inert vault payload beside every daemon; delivery does not enable a key slot. */
 export const DAEMON_SECRET_PROTECTION_FILE = 'core-secret-protection.node';
 export const DAEMON_SECRET_PROTECTION_RECEIPT =

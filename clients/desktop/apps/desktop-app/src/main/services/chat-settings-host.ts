@@ -116,7 +116,11 @@ export function createCoreChatSettingsHost(
         // a chat with no tab saved nothing, and a retry of one already saved
         // answers already_applied and changes nothing live (CAN-8142). An
         // effect that threw is repaired by the next change or a restart.
-        if (change.remote && result.outcome !== 'applied') return result;
+        if (
+          (change.remote || thinkingLevel === 'persistent') &&
+          result.outcome !== 'applied'
+        )
+          return result;
         const tab =
           result.outcome === 'not_found'
             ? undefined

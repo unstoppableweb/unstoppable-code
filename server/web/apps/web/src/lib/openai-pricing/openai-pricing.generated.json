@@ -6,7 +6,7 @@
     "pricingUrl": "https://developers.openai.com/api/docs/pricing",
     "codexPricingUrl": "https://developers.openai.com/codex/pricing",
     "codexSpeedUrl": "https://developers.openai.com/codex/speed",
-    "fetchedAt": "2026-11-17T19:00:15.865Z",
+    "fetchedAt": "2026-12-13T00:13:12.074Z",
     "generatedBy": "scripts/update-openai-pricing.mjs"
   },
   "cache": {
@@ -30,6 +30,28 @@
     "fast": "fast"
   },
   "models": {
+    "gpt-6.3-astra": {
+      "model": "gpt-6.3-astra",
+      "displayName": "GPT-6.3 Astra",
+      "standard": {
+        "input": 8,
+        "cachedInput": 0.4,
+        "cacheWriteInput": 10,
+        "output": 40
+      },
+      "longContext": {
+        "inputTokenThresholdExclusive": 272000,
+        "inputMultiplier": 2,
+        "cachedInputMultiplier": 2,
+        "cacheWriteInputMultiplier": 2,
+        "outputMultiplier": 1.5
+      },
+      "codexFast": {
+        "supported": true,
+        "standardCostMultiplier": 2,
+        "appliesTo": ["tokens"]
+      }
+    },
     "gpt-6.2-astra": {
       "model": "gpt-6.2-astra",
       "displayName": "GPT-6.2 Astra",
@@ -188,10 +210,10 @@
       "model": "gpt-5.6-sol",
       "displayName": "GPT-5.6 Sol",
       "standard": {
-        "input": 4,
-        "cachedInput": 0.4,
-        "cacheWriteInput": 5,
-        "output": 20
+        "input": 5,
+        "cachedInput": 0.5,
+        "cacheWriteInput": 6.25,
+        "output": 30
       },
       "longContext": {
         "inputTokenThresholdExclusive": 272000,

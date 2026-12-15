@@ -1,3 +1,7 @@
+import type { ThinkingLevel } from '@canopy/protocol/thinking';
+import { LiveShareQuoteReference } from '@canopy/ui-app/sharing';
+import { liveShareQuoteMarker } from '@canopy/protocol/untrusted-quote';
+import { useLiveShareQuoteStore } from '@/live-share/live-share-comments';
 import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { isPlanProposal } from '@canopy/desktop-shared/plan-review';
@@ -83,6 +87,7 @@ import { ClaudeConnectorNotice } from '@canopy/ui-app/chat-panel';
 import {
   ComposerTipArbiterProvider,
   UnresolvedCapabilitySelection,
+  FieldError,
 } from '@canopy/ui-shared/components';
 import { pickProvider } from '@/lib/pickProvider';
 import { useComposerMenu } from '@/hooks/useComposerMenu';
@@ -270,6 +275,7 @@ import { composerEffortControl } from './composerEffortControl';
 import {
   pairedComputerModelLabel,
   pairedChatThinkingLevels,
+  pairedChatHasPersistent,
   pairedComputerPickerModels,
   pairedCatalogNotice,
   pairedComputerProviderAvailability,
@@ -399,7 +405,6 @@ import {
   isAgentModel,
   isTerminalBackedInterfaceMode,
 } from '@canopy/desktop-shared/types';
-import { DEFAULT_VOICE_DICTATION_ENABLED } from '@canopy/desktop-shared/constants/preferences';
 import { computeUsageLimitResumePrompt } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import { normalizeEpochMs } from '@canopy/desktop-shared/ai-credits-routing-state';
 import {
@@ -450,7 +455,6 @@ import { useResumeInterruptedTurnOnAiCredits } from '@/hooks/useResumeInterrupte
 import { ModelUnlockConfirmedBanner } from './ModelUnlockConfirmedBanner';
 import { ModelUnlockPendingBanner } from './ModelUnlockPendingBanner';
 import { ModelGatewayKeyBanner } from './ModelGatewayKeyBanner';
-import { ApprovalsUpgradeNotice } from './ApprovalsUpgradeNotice';
 import { ToolApprovalDock } from './ToolApprovalDock';
 import {
   canApprovalTakeFocus,
@@ -595,15 +599,10 @@ import { useVoiceTranscription } from '@/hooks/useVoiceTranscription';
 import { useHoldToDictate } from '@/hooks/useHoldToDictate';
 import { useSpeechModelPrompt } from '@/hooks/useSpeechModelPrompt';
 import { useDictationKeys } from '@/hooks/useDictationKeys';
-import { onVoiceDictationEnabledChanged } from '@/lib/voice/voice-dictation-pref';
+import { useVoiceDictationGate } from '@/hooks/useVoiceDictationGate';
 import { createSlateVoiceTarget } from '@/lib/voice/insert-into-slate';
 import { shouldMarkFinalTranscriptAsVoiceInput } from './dictation-input-mode';
 import { shouldMaterializeCodexThread } from './codex-thread-materialization';
-import { localPlatform } from '@/lib/local-platform';
-import {
-  shouldProbeVoiceSupport,
-  showsVoiceAffordance,
-} from '@/lib/voice/voice-platform';
 import {
   getCwdFromFileIndex,
   rewriteFileReferencesForCwd,
@@ -1210,6 +1209,21 @@ export const ChatInput = memo(function ChatInput(
     </ComposerNoticeScope>
   );
 });
+
+/**
+ * Why an attached live share message can't go with this send, or null: a
+ * scheduled send or a command would drop the quote (CAN-10119).
+ */
+function liveShareQuoteBlockedReason(
+  scheduled: boolean,
+  text: string,
+): string | null {
+  if (scheduled)
+    return "A quoted message can't be scheduled. Remove it, or send now.";
+  if (text.startsWith('/'))
+    return "A quoted message can't go with a command. Remove it to run the command.";
+  return null;
+}
 
 function ChatInputContent({
   tab,
@@ -2901,6 +2915,12 @@ function ChatInputContent({
   const pendingSelections = isEditingQueued
     ? NO_PENDING_SELECTIONS
     : (livePendingSelections ?? NO_PENDING_SELECTIONS);
+  // A live share message the owner attached (CAN-10119): a removable chip;
+  // attaching or removing never sends. The live composer only.
+  const liveAttachedQuote = useLiveShareQuoteStore((s) =>
+    tabId !== undefined ? s.byChat[tabId] : undefined,
+  );
+  const attachedQuote = isEditingQueued ? undefined : liveAttachedQuote;
   // The chips row owns the (provider-bound) freshness subscription and reports
   // the latest map here for send-time serialization.
   const selectionFreshnessRef = useRef<Record<string, SelectionFreshness>>({});
@@ -3305,6 +3325,17 @@ function ChatInputContent({
   const pairedComputerModels = Array.isArray(pairedTask)
     ? pairedTask
     : undefined;
+  const pairedPersistent = usePairedComputerModelCatalogStore((state) =>
+    pairedComputerProjectId && composerWorktreeId && tab && model
+      ? pairedChatHasPersistent(
+          state,
+          pairedComputerProjectId,
+          composerWorktreeId,
+          tab.id,
+          model,
+        )
+      : false,
+  );
   const pairedCatalogState = useMemo(
     () =>
       pairedComputerProjectId === undefined
@@ -3409,41 +3440,10 @@ function ChatInputContent({
   // on: an AI-Credits-routed chat displays and cycles the gateway-advertised
   // set, not the model's native tiers.
   const aiCreditsRouted = tab ? isTabAiCreditsRouted(tab) : false;
-  const supportedThinkingLevels =
-    webCoreLevels ??
-    pairedChatLevels ??
-    getEffectiveSupportedThinkingLevelsForModel(
-      model,
-      aiCreditsRouted,
-      effectiveProviderType ?? 'claude',
-      thinkingHarness,
-    );
-  const effortVisible =
-    offersThinkingLevelChoice(supportedThinkingLevels) &&
-    scopeCapabilities.chatThinkingLevel === true;
-  // A cloud or paired model that runs fast mode without effort levels gets
-  // the speed-only panel, as does any fast-mode model with a single level.
-  const effortControl = composerEffortControl({
-    effortVisible,
-    supportsFastMode,
-    runsElsewhere: nonLocalProject,
-    singleLevel: supportedThinkingLevels.length === 1,
-  });
-  // Tiers the model does not support display as the nearest lower supported
-  // tier (e.g. `ultra` on non-Ultra models) while the canonical stored value
-  // is preserved until the user cycles. Gateway-advertised supported levels
-  // are honored through the hydrated model registry.
-  const displayThinkingLevel = clampThinkingLevelForModel(
-    thinkingLevel,
-    model,
-    thinkingHarness,
-    aiCreditsRouted,
-    supportedThinkingLevels,
-  );
   // Speed availability follows this chat's actual route: its model, Auto
   // routing, captured harness, and billing lane. Only Codex chats read it.
   const speedControl = useContextualCodexSpeedControl({
-    enabled: localSpeedControl,
+    enabled: localSpeedControl || (!nonLocalProject && isCodex),
     context:
       tab && composerProjectId && composerWorktreeId
         ? {
@@ -3465,6 +3465,48 @@ function ChatInputContent({
       aiCreditsRouted,
     },
   });
+  const declaredThinkingLevels =
+    webCoreLevels ??
+    pairedChatLevels ??
+    getEffectiveSupportedThinkingLevelsForModel(
+      model,
+      aiCreditsRouted,
+      effectiveProviderType ?? 'claude',
+      thinkingHarness,
+    );
+  const supportedThinkingLevels: readonly ThinkingLevel[] =
+    !autoSelected &&
+    isCodex &&
+    !aiCreditsRouted &&
+    (speedControl.persistentAvailable || pairedPersistent) &&
+    declaredThinkingLevels.length > 0
+      ? [...declaredThinkingLevels, 'persistent']
+      : declaredThinkingLevels;
+  const effortVisible =
+    offersThinkingLevelChoice(supportedThinkingLevels) &&
+    scopeCapabilities.chatThinkingLevel === true;
+  // A cloud or paired model that runs fast mode without effort levels gets
+  // the speed-only panel, as does any fast-mode model with a single level.
+  const effortControl = composerEffortControl({
+    effortVisible,
+    supportsFastMode,
+    runsElsewhere: nonLocalProject,
+    singleLevel: supportedThinkingLevels.length === 1,
+  });
+  // Tiers the model does not support display as the nearest lower supported
+  // tier (e.g. `ultra` on non-Ultra models) while the canonical stored value
+  // is preserved until the user cycles. Gateway-advertised supported levels
+  // are honored through the hydrated model registry.
+  const displayThinkingLevel =
+    thinkingLevel === 'persistent'
+      ? thinkingLevel
+      : clampThinkingLevelForModel(
+          thinkingLevel,
+          model,
+          thinkingHarness,
+          aiCreditsRouted,
+          supportedThinkingLevels,
+        );
   // A model that cannot run Ultra fast steps the chat down to Fast (or
   // Regular) rather than holding a choice its next turn would be refused.
   const localRequestedSpeed = useCodexSpeedDowngrade({
@@ -4300,6 +4342,13 @@ function ChatInputContent({
   ]);
 
   const serializedDraft = useMemo(() => serializeEditorValue(value), [value]);
+  const quoteBlockedReason =
+    attachedQuote === undefined
+      ? null
+      : liveShareQuoteBlockedReason(
+          tab?.scheduledSendDraft?.runAt !== undefined,
+          serializedDraft.text.trim(),
+        );
   // The composer's text as the editor holds it now (CAN-6614 Copy draft).
   const readComposerText = useCallback(
     (): string => serializeEditorValue(editor.children).text.trim(),
@@ -7051,51 +7100,7 @@ function ChatInputContent({
     ],
   );
 
-  // Voice dictation. Feature-detect on mount; the mic button is hidden when
-  // on-device recognition is not available (no Swift helper, older macOS,
-  // Linux/Windows, etc.) so there's no UI affordance to confuse the user.
-  // The user can also disable it explicitly from Settings → Dictation.
-  //
-  // On platforms that never expose voice dictation (Windows, Linux), we skip
-  // the IPC probe entirely and never load the preference, so the microphone
-  // button is unreachable from this composer.
-  const [voiceSupported, setVoiceSupported] = useState(false);
-  const [voiceEnabledPref, setVoiceEnabledPref] = useState(
-    DEFAULT_VOICE_DICTATION_ENABLED,
-  );
-  useEffect(() => {
-    if (!shouldProbeVoiceSupport(localPlatform())) {
-      setVoiceSupported(false);
-      return;
-    }
-    let cancelled = false;
-    const voiceApi = window.api.voice;
-    if (!voiceApi) return;
-    void voiceApi
-      .isSupported()
-      .then((result) => {
-        if (!cancelled) setVoiceSupported(showsVoiceAffordance(result));
-      })
-      .catch(() => {
-        if (!cancelled) setVoiceSupported(false);
-      });
-    void window.api
-      .loadPreferences()
-      .then((prefs) => {
-        if (!cancelled) setVoiceEnabledPref(prefs.voiceDictationEnabled);
-      })
-      .catch(() => {
-        // Leave default `true` in place so the mic stays visible if the
-        // preference file is unreadable.
-      });
-    const unsubscribe = onVoiceDictationEnabledChanged((enabled) => {
-      if (!cancelled) setVoiceEnabledPref(enabled);
-    });
-    return (): void => {
-      cancelled = true;
-      unsubscribe();
-    };
-  }, []);
+  const { voiceSupported, voiceEnabledPref } = useVoiceDictationGate();
 
   // `dictationInputMode` tracks whether the next send was authored by the mic —
   // flips to 'voice' when the provider commits a final transcript, and back to
@@ -7480,6 +7485,18 @@ function ChatInputContent({
       setBillingRecoveryRequest((request) => request + 1);
       return;
     }
+    // An attached live share message rides an ordinary send only
+    // (CAN-10119): a scheduled send or a command would drop it silently.
+    // The chip says why (`quoteBlockedReason`); the send doesn't go.
+    if (
+      !editingState &&
+      !isTerminalMode &&
+      tabId !== undefined &&
+      useLiveShareQuoteStore.getState().byChat[tabId] !== undefined &&
+      liveShareQuoteBlockedReason(scheduledRunAt !== undefined, trimmed) !==
+        null
+    )
+      return;
     const submittedPlanMode = isGenuinePlanModeUse({
       planMode,
       planAvailable: canUsePlanMode,
@@ -7500,6 +7517,12 @@ function ChatInputContent({
     const stagedSelectionIds = stagedSelections.map(
       (selection) => selection.id,
     );
+    // The attached quote, snapshot like the selections: Send carries only
+    // its comment id, as the message's quote marker (CAN-10119).
+    const stagedQuote =
+      !editingState && !isTerminalMode && tabId !== undefined
+        ? useLiveShareQuoteStore.getState().byChat[tabId]
+        : undefined;
     // The target worktree's active plan, read at submit before anything
     // yields: a plan focused while this send waits belongs to the next one.
     const activePlan = captureActivePlanContext(
@@ -7546,6 +7569,7 @@ function ChatInputContent({
       for (const selectionId of stagedSelectionIds) {
         if (tabId) chatStore.removePendingEditorSelection(tabId, selectionId);
       }
+      if (tabId && stagedQuote) useLiveShareQuoteStore.getState().clear(tabId);
     }
     if (reserveComposerInputs || draftSubmission) {
       const chatStore = useChatStore.getState();
@@ -7582,6 +7606,8 @@ function ChatInputContent({
         for (const selection of stagedSelections) {
           chatStore.addPendingEditorSelection(tabId, selection);
         }
+        if (stagedQuote && reserveComposerInputs)
+          useLiveShareQuoteStore.getState().attach(tabId, stagedQuote);
       }
       if (draftSubmission && dispatchMayHaveRun) {
         const restorable = draftSubmission.settleAmbiguous();
@@ -7667,6 +7693,10 @@ function ChatInputContent({
           freshness: selectionFreshnessRef.current[selection.id] ?? 'checking',
         })),
       );
+      // The attached quote's reference leads the visible text; main resolves
+      // the comment itself from core's store at send (CAN-10119).
+      if (stagedQuote && reserveComposerInputs)
+        expanded.text = `${liveShareQuoteMarker(stagedQuote.commentId)}\n${expanded.text}`;
 
       if (editingState) {
         const inputMode = dictationInputModeRef.current;
@@ -11132,11 +11162,6 @@ function ChatInputContent({
                 agentName={agentSecretsAgentName}
               />
             </ComposerNoticeRank>
-            {scopeCapabilities.chatApprovalMode === true && (
-              <ComposerNoticeRank kind="approvals-upgrade">
-                <ApprovalsUpgradeNotice />
-              </ComposerNoticeRank>
-            )}
             {/* Neither a native login nor spendable credits: nothing can pay for
                 the next turn, and the raw provider `Please run /login` names only
                 one of the two remedies. Surfaces both up front (ECW-9091). */}
@@ -11516,6 +11541,24 @@ function ChatInputContent({
               />
             </div>
           )}
+        {attachedQuote !== undefined && tabId !== undefined && (
+          <div className="flex min-w-0 px-2 pt-2">
+            <LiveShareQuoteReference
+              authorName={attachedQuote.authorName}
+              onRemove={(): void =>
+                useLiveShareQuoteStore.getState().clear(tabId)
+              }
+            />
+            {quoteBlockedReason !== null && (
+              <FieldError
+                id="live-share-quote-blocked"
+                data-testid="live-share-quote-blocked"
+              >
+                {quoteBlockedReason}
+              </FieldError>
+            )}
+          </div>
+        )}
         {/* Attachments lead the box, above the text: code selections first,
             then files, in one strip. */}
         {(pendingAttachments.length > 0 || pendingSelections.length > 0) && (
@@ -11780,6 +11823,12 @@ function ChatInputContent({
               {effortControl !== 'none' ? (
                 <ThinkingLevelPanelPicker
                   testId="chat-input-thinking-level-button"
+                  selectionKey={JSON.stringify([
+                    composerProjectId,
+                    composerWorktreeId,
+                    tab?.id,
+                    model,
+                  ])}
                   // A cloud model may run fast mode without effort levels,
                   // as on the web (CAN-6322).
                   speedOnly={effortControl === 'speed-only'}

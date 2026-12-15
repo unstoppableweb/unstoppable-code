@@ -145,7 +145,7 @@ export interface CorePlanDetectedWriteSources {
   ): Promise<() => void>;
 }
 
-function keyReused(): CanopyOperationError {
+export function keyReused(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'conflict',
     message: 'This idempotency key was used with other parameters.',
@@ -154,7 +154,7 @@ function keyReused(): CanopyOperationError {
 }
 
 /** Shared-container recipient scopes stay read-only for every caller. */
-function assertWritable(projectId: string): void {
+export function assertWritable(projectId: string): void {
   if (projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID) return;
   throw new CanopyOperationError(
     {
@@ -227,20 +227,20 @@ async function damagedError(cause: unknown, file: string): Promise<unknown> {
  * the fence's own details, which the plan operations' error schema does not
  * carry (the dispatcher would answer them as an internal failure).
  */
-function admissionRefusal(cause: unknown): unknown {
+export function admissionRefusal(cause: unknown): unknown {
   if (!(cause instanceof CanopyOperationError)) return cause;
   const { kind, message, retry } = cause.payload;
   return new CanopyOperationError({ kind, message, retry }, cause);
 }
 
 /** What ends a write's call: its abort signal and its absolute deadline. */
-interface CallEnd {
+export interface CallEnd {
   signal: AbortSignal;
   /** Epoch milliseconds; absent when the caller set no deadline. */
   deadlineAt: number | undefined;
 }
 
-function callEnd(context: CanopyHandlerContext): CallEnd {
+export function callEnd(context: CanopyHandlerContext): CallEnd {
   const parsed =
     context.metadata.deadlineAt === undefined
       ? undefined

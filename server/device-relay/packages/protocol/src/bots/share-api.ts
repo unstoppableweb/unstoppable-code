@@ -129,7 +129,15 @@ export function sharedBotIdForCreateKey(
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-/** Body of `PUT /api/v1/<ns>/bots/<botId>`. */
+/**
+ * Body of `PUT /api/v1/<ns>/bots/<botId>`.
+ *
+ * Repeating a saved update that carries only `bot` and the expected fields
+ * is not a 409 (CAN-9583): it writes nothing and returns the stored Bot. The
+ * audience, link and revision in that reply may be newer than the reviewed
+ * ones, so don't publish a link from it without another review. A repeat
+ * whose reviewed hash is also a hash of the stored content is still a 409.
+ */
 export interface UpdateSharedBotBody {
   bot: SharedBotDocument;
   /** Refuse with 409 when the stored content changed since it was read. */
@@ -156,7 +164,8 @@ export interface UpdateSharedBotBody {
  * routes, `PUT /api/v1/bots/<botId>/reviewed` and `POST
  * /api/v1/bots/<botId>/public-share/reviewed`, require all three fields and
  * refuse with 409 under the row lock when the stored row moved or its
- * public link isn't the reviewed one. A server before them has no such
+ * public link isn't the reviewed one (except a repeated content update, see
+ * {@link UpdateSharedBotBody}). A server before them has no such
  * route, so it answers 404 and writes nothing.
  */
 export interface ReviewedSharedBotVersion {

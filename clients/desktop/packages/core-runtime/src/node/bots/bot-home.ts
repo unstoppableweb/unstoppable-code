@@ -44,6 +44,14 @@ import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
 import { parseBotMode, type BotMode } from '@canopy/protocol/bots/bot-mode';
 import { parseBotModeIntroSeenAt } from '@canopy/protocol/bots/bot-mode-intro';
 import {
+  applyBotTriggerChange,
+  botTriggerSettingsForStorage,
+  isNewerBotTriggerSettings,
+  parseBotTriggerSettings,
+  type BotTriggerChange,
+  type BotTriggerSettings,
+} from '@canopy/protocol/bots/bot-triggers';
+import {
   BOT_SHARE_SCOPES,
   isSharedBotDocument,
   sharedBotIdForCreateKey,
@@ -1478,6 +1486,12 @@ export interface BotSettingsFile {
    * set.
    */
   readonly botModeIntroSeenAt: string | null;
+  /**
+   * CAN-10216: what starts the Bot from Linear, GitHub or a webhook, read
+   * through `parseBotTriggerSettings`. Written only when a source is set up;
+   * a write without a triggers change keeps the stored value as it was.
+   */
+  readonly triggers: BotTriggerSettings;
 }
 
 export type BotShareCleanupRead =
@@ -1498,6 +1512,11 @@ export type BotSettingsPatch = Partial<
   > & {
     /** CAN-10161: records the card as shown unless it already was. */
     readonly botModeIntroSeenAt: string;
+    /**
+     * CAN-10216: one change to the Bot's triggers, applied to the stored
+     * value inside the settings write.
+     */
+    readonly triggersChange: BotTriggerChange;
     readonly pluginSelections: ChatTabPluginSelections;
     /**
      * CAN-9774: skills and plugins added to the current selections, inside
@@ -2096,6 +2115,9 @@ export function normalizeBotSettings(
     botModeIntroSeenAt: parseBotModeIntroSeenAt(
       isRecord(value) ? value.botModeIntroSeenAt : undefined,
     ),
+    triggers: parseBotTriggerSettings(
+      isRecord(value) ? value.triggers : undefined,
+    ),
   };
 }
 
@@ -2132,6 +2154,15 @@ export function botSettingsForWrite(
   if (shareRead.status === 'unreadable') throw new BotSettingsUnreadableError();
   const stored: unknown = raw === null ? undefined : JSON.parse(raw);
   const current = normalizeBotSettings(stored, brandInternalName);
+  const storedTriggers: unknown = isRecord(stored)
+    ? stored.triggers
+    : undefined;
+  // CAN-10216: triggers a newer app wrote are kept, never overwritten.
+  if (
+    patch.triggersChange !== undefined &&
+    isNewerBotTriggerSettings(storedTriggers)
+  )
+    throw new BotDefinitionVersionError(undefined);
   const settings = normalizeBotSettings(
     {
       version: 1,
@@ -2163,6 +2194,12 @@ export function botSettingsForWrite(
       // Write-once: the first time the card showed stays (CAN-10161).
       botModeIntroSeenAt:
         current.botModeIntroSeenAt ?? patch.botModeIntroSeenAt ?? null,
+      triggers:
+        patch.triggersChange === undefined
+          ? storedTriggers
+          : botTriggerSettingsForStorage(
+              applyBotTriggerChange(current.triggers, patch.triggersChange),
+            ),
     },
     brandInternalName,
   );
@@ -2173,14 +2210,22 @@ export function botSettingsForWrite(
     botMode,
     botModeIntroSeenAt,
     resumeAfterUsageLimits,
+    triggers,
     ...rest
   } = settings;
+  // CAN-10216: a write without a triggers change keeps what is stored, as
+  // stored (a newer app's, or an unreadable one, included).
+  const writtenTriggers =
+    patch.triggersChange === undefined
+      ? storedTriggers
+      : botTriggerSettingsForStorage(triggers);
   const kept = {
     ...rest,
     ...(workAtOnce === BOT_WORK_AT_ONCE_DEFAULT ? {} : { workAtOnce }),
     ...(botMode === null ? {} : { botMode }),
     ...(resumeAfterUsageLimits ? {} : { resumeAfterUsageLimits }),
     ...(botModeIntroSeenAt === null ? {} : { botModeIntroSeenAt }),
+    ...(writtenTriggers === undefined ? {} : { triggers: writtenTriggers }),
   };
   const written =
     patch.share === undefined &&

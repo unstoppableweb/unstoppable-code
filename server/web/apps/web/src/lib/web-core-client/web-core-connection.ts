@@ -19,6 +19,10 @@
 // on it (CAN-6341).
 // ---------------------------------------------------------------------------
 
+import {
+  CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_INSTRUCTION_DEFINITIONS,
+  CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_QUERY_DEFINITIONS,
+} from '@canopy/protocol/canopy-core/core/integration/mcp-scope-claims';
 import type { RecommendedConnectorsClient } from '@canopy/app-core/client';
 import {
   CoreCoworkRequestError,
@@ -61,6 +65,7 @@ import {
   CORE_CHAT_LIVE_STREAM_DEFINITIONS,
   CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SECRET_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MARKETPLACE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MARKETPLACE_QUERY_DEFINITIONS,
   CORE_CHAT_CONVERSATION_PAGE_QUERY_DEFINITIONS,
@@ -240,11 +245,20 @@ export const WEB_CORE_CLIENT_DEFINITIONS: WebCoreClientDefinitions = {
       CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS['core.managedDelegation.list'],
     'core.managedDelegation.get':
       CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS['core.managedDelegation.get'],
+    // The MCP Projects editor's "All projects" (CAN-8553).
+    ...CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_QUERY_DEFINITIONS,
   },
   instructions: {
+    // Saving and ending "All projects" in the MCP Projects editor (CAN-8553).
+    ...CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_INSTRUCTION_DEFINITIONS,
     'core.catalog.recommendedConnectors.dismiss':
       CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS[
         'core.catalog.recommendedConnectors.dismiss'
+      ],
+    // Hide on a suggested Bot in the Bots section (CAN-9877).
+    'core.catalog.suggestedBots.hide':
+      CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS[
+        'core.catalog.suggestedBots.hide'
       ],
     ...WORKER_TERMINAL_INSTRUCTION_DEFINITIONS,
     // A cloud terminal's keepalive (CAN-6924).

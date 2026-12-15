@@ -321,6 +321,10 @@ function RuntimeBridge({
             }
           : {}),
         ...(request.hostSend ? { hostSend: request.hostSend } : {}),
+        // CAN-10162 C1c: main's set for a send this call makes, as it came.
+        ...(request.botModeOrigins
+          ? { botModeOrigins: request.botModeOrigins }
+          : {}),
         ...(request.originChatTabId && request.originWorktreeId
           ? {
               originChat: {

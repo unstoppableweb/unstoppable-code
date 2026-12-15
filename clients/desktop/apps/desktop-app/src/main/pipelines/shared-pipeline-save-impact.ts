@@ -28,7 +28,7 @@ export async function getSharedPipelineSaveImpact(
     hiddenKinds.add(kind);
     automations.push({
       id: `hidden-${kind}`,
-      name: 'Another automation',
+      name: 'Another workflow',
       kind,
     });
   };

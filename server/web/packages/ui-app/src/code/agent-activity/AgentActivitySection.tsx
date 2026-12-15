@@ -27,7 +27,6 @@ export interface AgentActivitySectionProps {
   readonly pipelineRunItems?: readonly ReactNode[];
   /** Watched GitHub workflow run rows, listed after the artifact rows. */
   readonly githubRunItems?: readonly ReactNode[];
-  readonly variant: 'active' | 'completed';
   readonly defaultExpanded?: boolean;
 }
 
@@ -43,7 +42,6 @@ export const AgentActivitySection = memo(function AgentActivitySection({
   artifactItems = EMPTY_ITEMS,
   pipelineRunItems = EMPTY_ITEMS,
   githubRunItems = EMPTY_ITEMS,
-  variant,
   defaultExpanded = true,
 }: AgentActivitySectionProps): JSX.Element | null {
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -58,13 +56,9 @@ export const AgentActivitySection = memo(function AgentActivitySection({
   if (itemCount === 0) return null;
   // The section reads as part of the turn (AA1): its header is a step row,
   // its items are rows under the header's words, and nothing draws a card.
-  // A live turn's section is pinned below the transcript, so it keeps that
-  // dock's top hairline.
+  // A streaming turn lists it in place, as a finished turn does.
   return (
-    <AgentActivityPanel
-      active={variant === 'active'}
-      data-testid={`agent-activity-${variant}`}
-    >
+    <AgentActivityPanel data-testid="agent-activity">
       <StepRow
         icon={<AgentIcon size="sm" />}
         label="Agent activity"
@@ -79,7 +73,7 @@ export const AgentActivitySection = memo(function AgentActivitySection({
         // The items are conversation content (artifacts, runs): blocked from
         // session replay. The header stays recorded.
         <div
-          className={`${REPLAY_BLOCK_CLASS} flex flex-col gap-2 ${variant === 'active' ? 'max-h-[min(240px,35vh)] overflow-y-auto' : ''}`}
+          className={`${REPLAY_BLOCK_CLASS} flex flex-col gap-2`}
           data-testid="agent-activity-items"
         >
           {artifactItems.length + githubRunItems.length > 0 ? (

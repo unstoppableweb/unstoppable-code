@@ -1,7 +1,11 @@
 import { normalize } from 'node:path';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import { normalizeFileAnnotationDocument } from '@canopy/core-runtime/node/annotations';
+import {
+  annotationDataRootPaths,
+  normalizeFileAnnotationDocument,
+} from '@canopy/core-runtime/node/annotations';
 import {
   IPC_CHANNELS,
   type FileAnnotationDocument,
@@ -21,6 +25,7 @@ import {
   toHostFileAnnotationDocument,
 } from '../canopy-runtime/annotation-legacy-projection';
 import { withFileAnnotationsUpdateWindows } from '../canopy-runtime/annotation-update-publisher';
+import { getDataDir } from '../lib/paths';
 import { validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
 import type { DesktopIpcCallerResolver } from './file-tree';
@@ -78,9 +83,13 @@ export async function getFileAnnotationsForIpc(
 ): Promise<FileAnnotationDocument> {
   const scope = validateScope(request);
   const projection = await createHostAnnotationProjection(scope);
+  const filePath = await annotationDataRootPaths(
+    getDataDir(),
+    hostPlatformOperatingSystem(),
+  ).project(normalize(request.filePath));
   const { document } = await dispatcher.query(
     'core.annotation.document.get',
-    { scope, file: projection.fileRef(normalize(request.filePath)) },
+    { scope, file: projection.fileRef(filePath) },
     { caller: annotationCaller(caller, 'read') },
   );
   return toHostFileAnnotationDocument(document, projection);
@@ -94,11 +103,17 @@ export async function saveFileAnnotationsForIpc(
   const scope = validateScope(request);
   assertWritableScope(scope.projectId);
   const revision = expectedRevision(request.expectedRevision);
-  const incoming = normalizeFileAnnotationDocument(request.document);
-  if (!incoming) {
+  const parsed = normalizeFileAnnotationDocument(request.document);
+  if (!parsed) {
     throw new Error('Invalid file annotation document.');
   }
   const projection = await createHostAnnotationProjection(scope);
+  // Prove the data-root spelling before exact projection. Otherwise a
+  // second live alias would turn an in-project path into a host handle.
+  const incoming = await annotationDataRootPaths(
+    getDataDir(),
+    hostPlatformOperatingSystem(),
+  ).document(parsed);
   const saving = dispatcher.instruction(
     'core.annotation.document.save',
     {
@@ -149,19 +164,24 @@ export async function appendFileAnnotationsForIpc(
 ): Promise<FileAnnotationDocument> {
   const scope = validateScope(request);
   assertWritableScope(scope.projectId);
-  const filePath: unknown = request.filePath;
-  if (typeof filePath !== 'string') {
+  const parsed = normalizeFileAnnotationDocument(request);
+  if (!parsed) {
     throw new Error('Invalid file annotation append request.');
   }
   const projection = await createHostAnnotationProjection(scope);
+  const incoming = await annotationDataRootPaths(
+    getDataDir(),
+    hostPlatformOperatingSystem(),
+  ).document(parsed);
+  const file = projection.fileRef(incoming.filePath);
   const appending = dispatcher.instruction(
     'core.annotation.document.append',
     {
       scope,
-      file: projection.fileRef(normalize(filePath)),
-      annotations: portableAnnotations(request.annotations, projection),
+      file,
+      annotations: portableAnnotations(incoming.annotations, projection),
       commentThreads: portableCommentThreads(
-        request.commentThreads,
+        incoming.commentThreads,
         projection,
       ),
     },
@@ -179,7 +199,7 @@ export async function appendFileAnnotationsForIpc(
     const stored = await dispatcher
       .query(
         'core.annotation.document.get',
-        { scope, file: projection.fileRef(normalize(filePath)) },
+        { scope, file },
         { caller: annotationCaller(caller, 'read') },
       )
       .catch(() => {
@@ -198,11 +218,15 @@ export async function dismissFileAnnotationForIpc(
   assertWritableScope(scope.projectId);
   validateId(request.annotationId, 'annotationId');
   const projection = await createHostAnnotationProjection(scope);
+  const filePath = await annotationDataRootPaths(
+    getDataDir(),
+    hostPlatformOperatingSystem(),
+  ).project(normalize(request.filePath));
   const { document } = await dispatcher.instruction(
     'core.annotation.document.dismiss',
     {
       scope,
-      file: projection.fileRef(normalize(request.filePath)),
+      file: projection.fileRef(filePath),
       annotationId: request.annotationId,
     },
     { caller: annotationCaller(caller, 'write') },

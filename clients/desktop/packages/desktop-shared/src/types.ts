@@ -1,3 +1,4 @@
+import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import type {
   WorkspaceRepoData,
   WorkspaceConfigFile,
@@ -10,7 +11,11 @@ import type {
   MessagingChannelListeningRequest,
 } from '@canopy/protocol/messaging-channels';
 import type { WorkflowProvenanceLog } from '@canopy/protocol/pipelines';
+import type { RoutedBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import type {
+  LiveShareOwnerCommentRequest,
+  LiveShareOwnerCommentResult,
   LiveShareOwnerRequest,
   LiveShareOwnerResult,
   LiveShareViewerEvent,
@@ -347,6 +352,7 @@ import type {
 } from './lib/bot-discovery';
 import type { InstallSharedAutomationBindings } from './lib/automation-install';
 import type { BotProposalsApi, BotsApi } from './lib/bot-proposals';
+import type { BotApprovalsApi } from './lib/bot-approvals';
 import type {
   ChatCreationAction,
   ChatSendAction,
@@ -515,10 +521,7 @@ export type {
   ProviderCarryoverSummary,
 } from './types/provider-carryover';
 export { isProviderCarryoverProvider } from './types/provider-carryover';
-import type {
-  ForeignActivityProjection,
-  ForeignActivityStopRequest,
-} from '@canopy/protocol/foreign-activity';
+import type { ForeignActivityProjection } from '@canopy/protocol/foreign-activity';
 import type {
   AgentDelegationSnapshot,
   ManagedDelegationTreeEntry,
@@ -655,8 +658,6 @@ import type {
   LocalMemoryConsolidationStatus,
   LocalMemoryRebuildResponse,
   LocalMemorySnapshotSummary,
-  LocalMemorySnapshotRestoreRequest,
-  LocalMemorySnapshotRestoreResponse,
 } from './types/local-memory';
 import type {
   MemorySyncConflict,
@@ -960,7 +961,7 @@ export {
 };
 import {
   THINKING_UI_OPTIONS,
-  isThinkingLevel,
+  isChatThinkingLevel,
   normalizePersistedThinkingLevel,
   normalizeThinkingForUi,
 } from '@canopy/execution-engine/thinking';
@@ -989,8 +990,6 @@ import type {
   ReviewCommentThread,
 } from './types/code-review';
 import type {
-  DeferredToolsReloadBeginRequest,
-  DeferredToolsReloadFinishRequest,
   DeferredToolsReloadCancelRequest,
   DeferredToolsReloadAck,
   DeferredToolsReloadEvent,
@@ -1051,6 +1050,7 @@ export {
   THINKING_UI_OPTIONS,
   encodeThinkingSetting,
   isThinkingSetting,
+  isChatThinkingLevel,
   isThinkingLevel,
   normalizePersistedThinkingLevel,
   normalizeThinkingForUi,
@@ -2489,14 +2489,6 @@ export interface OrgProjectsApi {
    * the sidebar's Move to organization dialog.
    */
   moveWorkspace(request: OrgProjectMoveRequest): Promise<OrgProjectMoveResult>;
-  /** Service-level (CAN-3415); the sidebar's Move uses {@link moveWorkspace}. */
-  convertWorkspace(
-    request: OrgProjectConvertWorkspaceRequest,
-  ): Promise<OrgProjectConversionResult>;
-  /** The rollback for {@link convertWorkspace}; works with the flag off. */
-  moveBackToPersonal(
-    request: OrgProjectMoveBackToPersonalRequest,
-  ): Promise<OrgProjectMoveBackResult>;
   onOwnershipChanged(
     callback: (event: OrgProjectOwnershipChangedEvent) => void,
   ): () => void;
@@ -4846,14 +4838,6 @@ export interface ChatProjectsFile {
   projects: ChatProjectData[];
 }
 
-export interface CanopyJsonReadRequest {
-  repoPath: string;
-}
-
-export interface CanopyJsonReadResponse {
-  manifest: CanopyJsonFile | null;
-}
-
 export interface WorkspaceSourceWarning {
   code:
     | 'missing-remote'
@@ -4900,11 +4884,6 @@ export interface WorkspaceReferenceRepoStatusEvent {
   workspaceId: string;
   status: WorkspaceReferenceRepoStatus | null;
   didUpdateReferenceRepo?: boolean;
-}
-
-export interface WorkspaceResolveReferenceRepoWarningRequest {
-  workspaceId: string;
-  warningCode: WorkspaceReferenceRepoWarningCode;
 }
 
 export interface WorkspaceRequestReferenceRepoRefreshRequest {
@@ -7948,19 +7927,14 @@ export function getThinkingUiValueForProvider(
  *
  * `auto` is no longer a valid input — unknown values are routed through
  * {@link normalizePersistedThinkingLevel} (which migrates `auto` to `high`).
- * `max` is preserved for both providers; provider-wire support for Codex is
- * handled by the model-aware backend mapping, not here. The `provider`
- * parameter is retained on the public API so call sites that compute the
- * provider can keep passing it — the unified canonical level set means the
- * mapping is currently identity, but keeping the seam avoids churn at every
- * call site if a future divergence reappears.
+ * Persistent belongs only to native Codex chats.
  */
-export function normalizeThinkingForProvider(
-  level: ThinkingLevel,
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  _provider: AgentProviderType,
-): ThinkingLevel {
-  if (!isThinkingLevel(level)) {
+export function normalizeThinkingForProvider<T extends ThinkingLevel>(
+  level: T,
+  provider: AgentProviderType,
+): T | StandardThinkingLevel {
+  if (level === 'persistent' && provider !== 'codex') return 'high';
+  if (!isChatThinkingLevel(level)) {
     return normalizePersistedThinkingLevel(level, 'medium');
   }
   return level;
@@ -8028,10 +8002,15 @@ export function resolveProviderModelConfig(
   const thinkingCandidate =
     selectedConfig?.thinkingLevel ??
     selection.thinkingLevel ??
-    defaultConfig?.thinkingLevel ??
+    (defaultConfig?.thinkingLevel === 'persistent'
+      ? undefined
+      : defaultConfig?.thinkingLevel) ??
     'high';
+  if (thinkingCandidate === 'persistent' && provider !== 'codex') {
+    throw new Error('Persistent effort requires a Codex chat.');
+  }
   const thinkingLevel = normalizeThinkingForProvider(
-    isThinkingLevel(thinkingCandidate) ? thinkingCandidate : 'high',
+    isChatThinkingLevel(thinkingCandidate) ? thinkingCandidate : 'high',
     provider,
   );
   const requestedSpeed =
@@ -10257,7 +10236,6 @@ export interface ChatApi {
   resumeStoppedTurn(
     req: ChatResumeStoppedTurnRequest,
   ): Promise<ChatResumeStoppedTurnResult>;
-  destroySession(req: ChatCancelRequest): Promise<void>;
   /**
    * Stop an in-flight transient-retry cycle for a chat. Dismissing the banner
    * cancels the auto-retry process (it does not merely hide the banner).
@@ -10401,22 +10379,6 @@ export interface ChatApi {
   // tool-call id — so the whole reload surface lives here on `ChatApi` rather
   // than being split across two interfaces.
   // -------------------------------------------------------------------------
-  /**
-   * Begin the deferred-tools reload lifecycle after a Load returned
-   * `success` / `partial_success`. Idempotent by `requestId`; a stale or
-   * mismatched id is rejected without mutating another tab.
-   */
-  beginDeferredToolsReload(
-    req: DeferredToolsReloadBeginRequest,
-  ): Promise<DeferredToolsReloadAck>;
-  /**
-   * Finish the reload: hand the backend the resume settings (including the
-   * pre-`updatePlugins` `sdkSessionId`) and the original user message id to
-   * reuse for the hidden continuation. Idempotent by `requestId`.
-   */
-  finishDeferredToolsReload(
-    req: DeferredToolsReloadFinishRequest,
-  ): Promise<DeferredToolsReloadAck>;
   /** Cancel an in-flight reload. Idempotent by `requestId`. */
   cancelDeferredToolsReload(
     req: DeferredToolsReloadCancelRequest,
@@ -11390,15 +11352,6 @@ export interface StandaloneChatListResponse {
   chats: StandaloneChatMeta[];
 }
 
-export interface StandaloneChatReadSummaryRequest {
-  chatId: string;
-  projectId?: string;
-}
-
-export interface StandaloneChatReadSummaryResponse {
-  summary: string;
-}
-
 /** Versioned `workspaces/{workspaceId}/work-entries.json` shape. */
 export interface CoworkWorkEntriesFile {
   version: 1;
@@ -12210,24 +12163,12 @@ export interface StandaloneChatMetaUpdatedEvent {
 export interface StandaloneChatApi {
   init(projectId?: string): Promise<void>;
   list(projectId?: string): Promise<StandaloneChatListResponse>;
-  readSummary(
-    req: StandaloneChatReadSummaryRequest,
-  ): Promise<StandaloneChatReadSummaryResponse>;
   readArchive(
     req: StandaloneArchiveReadRequest,
   ): Promise<StandaloneArchiveReadResponse>;
   resumeArchive(
     req: StandaloneArchiveResumeRequest,
   ): Promise<StandaloneArchiveResumeResponse>;
-  loadWorkspace(
-    req: StandaloneWorkspaceSnapshotRequest,
-  ): Promise<StandaloneWorkspaceSnapshotResponse>;
-  exportProject(
-    req: StandaloneProjectExportRequest,
-  ): Promise<StandaloneProjectExportResponse>;
-  importProject(
-    req: StandaloneProjectImportRequest,
-  ): Promise<StandaloneProjectImportResponse>;
   onMetaUpdated(
     cb: (event: StandaloneChatMetaUpdatedEvent) => void,
   ): () => void;
@@ -15186,11 +15127,6 @@ export interface SetTrackedBaseBranchRequest {
   baseBranch: string | null;
 }
 
-export interface LocalMemoryImportRequest {
-  /** Current code workspace; omitted when no workspace is selected. */
-  workspaceId?: string;
-}
-
 export interface LocalMemoryImportResult {
   disabled: boolean;
   staged: number;
@@ -15450,6 +15386,10 @@ export type SharedArtifactIpcResult<T> =
  */
 export interface LiveShareApi {
   owner(request: LiveShareOwnerRequest): Promise<LiveShareOwnerResult>;
+  /** Viewers' messages in the owner's own chats, on the owner channel. */
+  ownerComments(
+    request: LiveShareOwnerCommentRequest,
+  ): Promise<LiveShareOwnerCommentResult>;
   viewer(request: LiveShareViewerRequest): Promise<LiveShareViewerResult>;
   onEvent(listener: (event: LiveShareViewerEvent) => void): () => void;
 }
@@ -15675,7 +15615,7 @@ export interface CanopyApi {
   ) => () => void;
   /** Subscribe to main-window Settings destinations delivered by the host. */
   onDeepLinkSettingsOpen: (
-    cb: (section: DesktopSettingsDeepLink['section'] | 'approvals') => void,
+    cb: (section: DesktopSettingsDeepLink['section']) => void,
   ) => () => void;
   onDeepLinkOrgProjectOpen: (
     cb: (event: OrgProjectDeepLinkOpenEvent) => void,
@@ -15757,9 +15697,6 @@ export interface CanopyApi {
   ) => Promise<PreferencesData>;
   createPrimaryDataDir: () => Promise<ResolvedCanopyDataDir>;
   openMemoryDir: (workspaceId?: string) => Promise<void>;
-  importClaudeMemory: (
-    request: LocalMemoryImportRequest,
-  ) => Promise<LocalMemoryImportResult>;
   onAutoArchiveCompleted: (
     cb: (event: AutoArchiveNotification) => void,
   ) => () => void;
@@ -15919,9 +15856,6 @@ export interface CanopyApi {
   ) => Promise<ReadWorkspaceDriftSummaryResponse>;
   getRemoteUrl: (request: GetRemoteUrlRequest) => Promise<GetRemoteUrlResponse>;
   linkRemote: (request: LinkRemoteRequest) => Promise<void>;
-  readCanopyJson: (
-    request: CanopyJsonReadRequest,
-  ) => Promise<CanopyJsonReadResponse>;
   browseForCloneDirectory: () => Promise<BrowseDirResponse>;
   createWorktree: (
     request: CreateWorktreeRequest,
@@ -16153,9 +16087,6 @@ export interface CanopyApi {
   onProjectSourceChangesApplied: (
     cb: (event: ProjectSourceChangesAppliedEvent) => void,
   ) => () => void;
-  resolveWorkspaceReferenceRepoWarning: (
-    request: WorkspaceResolveReferenceRepoWarningRequest,
-  ) => Promise<void>;
   requestWorkspaceReferenceRepoRefresh: (
     request: WorkspaceRequestReferenceRepoRefreshRequest,
   ) => Promise<void>;
@@ -16556,10 +16487,6 @@ export interface CanopyApi {
   listLocalMemorySnapshots: (
     request: LocalMemoryScopeRequest,
   ) => Promise<LocalMemorySnapshotSummary[]>;
-  /** Replaces the scope's index and topics with a snapshot. */
-  restoreLocalMemorySnapshot: (
-    request: LocalMemorySnapshotRestoreRequest,
-  ) => Promise<LocalMemorySnapshotRestoreResponse>;
   /** Memory sync's state for the Memory settings and panel. */
   getMemorySyncState: () => Promise<MemorySyncState>;
   onMemorySyncChanged: (
@@ -17044,7 +16971,6 @@ export interface CanopyApi {
   nativeSubagents: NativeSubagentsApi;
   foreignActivity: {
     get: () => Promise<ForeignActivityProjection>;
-    stop: (request: ForeignActivityStopRequest) => Promise<void>;
     onChanged: (
       listener: (projection: ForeignActivityProjection) => void,
     ) => () => void;
@@ -17132,6 +17058,8 @@ export interface CanopyApi {
   experiments: LabsExperimentsApi;
   /** The Bot proposal card's route (CAN-8133); this computer's windows only. */
   botProposals: BotProposalsApi;
+  /** A Bot chat's "Waiting for you" rows (CAN-10159); this computer's windows only. */
+  botApprovals: BotApprovalsApi;
   /**
    * Bot registry change events (CAN-8304), the person's New Bot and Bot
    * settings (CAN-7405); this computer's windows only.
@@ -19495,6 +19423,11 @@ export interface AppAdvisorActionRequest {
   source: 'assistant' | 'ui';
   /** Main-only: the one trusted host send the renderer still executes. */
   hostSend?: 'start_branched_agent';
+  /**
+   * Main-only (CAN-10162 C1c): the Bots a send this action makes carries,
+   * from the tool request. Only the renderer bridge sets it.
+   */
+  botModeOrigins?: RoutedBotModeOrigins;
 }
 
 /**
@@ -19573,6 +19506,12 @@ export type AppAdvisorRendererToolRequest =
       expectedWorkflowAssistantRoute?: AppAdvisorWorkflowAssistantRoute;
       originChatTabId?: string;
       hostSend?: 'start_branched_agent';
+      /**
+       * Main-only (CAN-10162 C1c): the Bots a send this action makes
+       * carries. Set while Bot modes are on, on the actions the renderer
+       * carries out as a send; never from the call's own input.
+       */
+      botModeOrigins?: RoutedBotModeOrigins;
       /**
        * CAN-4133: set when the call arrived through the ui.app_advisor.present
        * interface tool. The renderer runs only presentation actions for it.
@@ -20663,6 +20602,13 @@ export interface AppAdvisorWatcher {
   deliveryError?: string;
   dedupeKey: string;
   createdByToolUseId?: string;
+  /**
+   * Backend-only: the Bots that started the turn that armed this watcher in
+   * a Bot chat (CAN-10162 C3). Its command and deliveries act no higher than
+   * their lowest current mode. Validated when read: anything but a set is the
+   * Read-only floor; absent (armed before C3, or outside a Bot chat) is none.
+   */
+  botModeOrigins?: StoredBotModeOrigins;
   /** Backend-only durable local delivery, retried with the same id after restart. */
   pendingLocalDelivery?: {
     deliveryId: string;
@@ -21226,9 +21172,6 @@ export interface AppAdvisorWorkflowDraftRequest {
  * declared under `IPC_CHANNELS.appAdvisor*`.
  */
 export interface AppAdvisorApi {
-  /** Open this computer's Settings → Approvals in the main window. */
-  openApprovalsSettings(): Promise<void>;
-
   /**
    * Open a new workflow draft for this Bot in the main window, from the
    * Orchestrator window's Workflows panel (CAN-7371).
@@ -22009,6 +21952,7 @@ export const IPC_CHANNELS = {
   w5RecoveryPrepare: 'w5-recovery:prepare',
   backgroundServiceStatus: 'background-service:status', // renderer → main invoke
   backgroundServiceRetry: 'background-service:retry', // renderer → main invoke
+  backgroundServiceItDetails: 'background-service:it-details', // renderer → main invoke
   backgroundServiceStatusChanged: 'background-service:status-changed', // main → renderer event
   codexSpeedRead: 'codex-speed:read', // renderer → main invoke
   codexSpeedReadRoute: 'codex-speed:read-route', // renderer → main invoke
@@ -22036,7 +21980,6 @@ export const IPC_CHANNELS = {
   preferencesSetApprovalDefault: 'preferences:set-approval-default',
   preferencesCreatePrimaryDataDir: 'preferences:create-primary-data-dir',
   preferencesOpenMemoryDir: 'preferences:open-memory-dir',
-  preferencesImportClaudeMemory: 'preferences:import-claude-memory',
   localMemoryList: 'local-memory:list',
   localMemoryRead: 'local-memory:read',
   localMemoryUpdateItem: 'local-memory:update-item',
@@ -22050,7 +21993,6 @@ export const IPC_CHANNELS = {
   localMemoryConsolidate: 'local-memory:consolidate',
   localMemoryRebuild: 'local-memory:rebuild',
   localMemoryListSnapshots: 'local-memory:list-snapshots',
-  localMemoryRestoreSnapshot: 'local-memory:restore-snapshot',
   memorySyncGetState: 'memory-sync:get-state',
   memorySyncChanged: 'memory-sync:changed',
   memorySyncUpdateSettings: 'memory-sync:update-settings',
@@ -22062,7 +22004,6 @@ export const IPC_CHANNELS = {
   memorySyncRestore: 'memory-sync:restore',
   memorySyncDeleteFromCloud: 'memory-sync:delete-from-cloud',
   memorySyncSetProjectMemory: 'memory-sync:set-project-memory',
-  copilotConnectionUsage: 'copilot-connection:usage',
   copilotConnectionModels: 'copilot-connection:models',
   opencodeConnectionModels: 'opencode-connection:models',
   copilotConnectionStatus: REMOTE_IPC_CHANNELS.copilotConnectionStatus,
@@ -22191,7 +22132,6 @@ export const IPC_CHANNELS = {
   repoInitLocal: 'repo:init-local',
   repoGetRemoteUrl: 'repo:get-remote-url',
   repoLinkRemote: 'repo:link-remote',
-  canopyJsonRead: 'canopy-json:read',
   repoBrowseDir: 'repo:browse-dir',
   worktreeCreate: REMOTE_IPC_CHANNELS.worktreeCreate,
   worktreeArchive: REMOTE_IPC_CHANNELS.worktreeArchive,
@@ -22312,8 +22252,6 @@ export const IPC_CHANNELS = {
   workspaceRemoveRepoFromWorktree: 'workspace:remove-repo-from-worktree',
   workspaceReferenceRepoStatusEvent: 'workspace:reference-repo-status-event',
   workspaceSourceChangesApplied: 'workspace:source-changes-applied',
-  workspaceResolveReferenceRepoWarning:
-    'workspace:resolve-reference-repo-warning',
   workspaceRequestReferenceRepoRefresh:
     'workspace:request-reference-repo-refresh',
   workspaceApplySourceChanges: 'workspace:apply-source-changes',
@@ -22409,7 +22347,6 @@ export const IPC_CHANNELS = {
   chatQueueGetSnapshot: 'chat:queue-get-snapshot',
   chatCancel: REMOTE_IPC_CHANNELS.chatCancel,
   chatResumeStoppedTurn: 'chat:resume-stopped-turn',
-  chatDestroySession: 'chat:destroy-session',
   chatResetToPoint: 'chat:reset-to-point',
   chatTransientRetryCancel: 'chat:transient-retry-cancel',
   chatTransientRetryGetSnapshot: 'chat:transient-retry-get-snapshot',
@@ -22448,17 +22385,13 @@ export const IPC_CHANNELS = {
   chatPreparePlanFileSystemInstruction:
     'chat:prepare-plan-file-system-instruction',
   // Deferred-tools reload lifecycle (SearchDeferredTools / LoadDeferredTools).
-  // begin/finish/cancel are renderer → main invokes; the event channel is the
-  // main → renderer lifecycle notification.
-  chatDeferredToolsReloadBegin: 'chat:deferred-tools-reload-begin',
-  chatDeferredToolsReloadFinish: 'chat:deferred-tools-reload-finish',
+  // The renderer can cancel a reload and receives lifecycle events from main.
   chatDeferredToolsReloadCancel: 'chat:deferred-tools-reload-cancel',
   chatDeferredToolsReloadEvent: 'chat:deferred-tools-reload-event',
   codeReviewGet: 'code-review:get',
   codeReviewArm: 'code-review:arm',
   codeReviewGenerate: 'code-review:generate',
   codeReviewSaveComments: 'code-review:save-comments',
-  codeReviewRegister: 'code-review:register',
   codeReviewModalOpen: 'code-review:modal-open',
   codeReviewUpdated: 'code-review:updated',
   fileAnnotationsGet: 'file-annotations:get',
@@ -22541,12 +22474,8 @@ export const IPC_CHANNELS = {
   chatSearchUpdated: 'chat-search:updated', // main → renderer (broadcast, no payload)
   standaloneChatInit: 'standalone-chat:init',
   standaloneChatList: 'standalone-chat:list',
-  standaloneChatReadSummary: 'standalone-chat:read-summary',
   standaloneChatReadArchive: 'standalone-chat:read-archive',
   standaloneChatResumeArchive: 'standalone-chat:resume-archive',
-  standaloneChatLoadWorkspace: 'standalone-chat:load-workspace',
-  standaloneChatExportProject: 'standalone-chat:export-project',
-  standaloneChatImportProject: 'standalone-chat:import-project',
   standaloneChatMetaUpdated: 'standalone-chat:meta-updated',
   sidebarItemGroupsList: 'sidebar-item-groups:list',
   sidebarItemGroupsCreate: REMOTE_IPC_CHANNELS.sidebarItemGroupsCreate,
@@ -23022,6 +22951,10 @@ export const IPC_CHANNELS = {
   botProposalAnswer: 'bots:proposal-answer',
   // CAN-10156: Override on a Bot's Decided row. This computer's windows only.
   botDecisionOverride: 'bots:decision-override',
+  // CAN-10159: a Bot chat's "Waiting for you" rows. This computer's windows only.
+  botApprovalsList: 'bots:approvals-list',
+  botApprovalsAnswer: 'bots:approvals-answer',
+  botApprovalsChanged: 'bots:approvals-changed',
   // CAN-7400: the Bot registry read; Remote Control browsers use it.
   botsList: REMOTE_IPC_CHANNELS.botsList,
   // CAN-8299: Archive and Unarchive a custom Bot over Remote Control.
@@ -23068,7 +23001,6 @@ export const IPC_CHANNELS = {
   featureFlagsSnapshotChanged: 'feature-flags:snapshot-changed',
   foreignActivityGet: 'foreign-activity:get',
   foreignActivityChanged: 'foreign-activity:changed',
-  foreignActivityStop: 'foreign-activity:stop',
   managedDelegationActivityChanged: 'managed-delegation:activity-changed',
   managedDelegationActivityList: 'managed-delegation:activity-list',
   managedDelegationStop: 'managed-delegation:stop',
@@ -23143,7 +23075,6 @@ export const IPC_CHANNELS = {
   orgProjectsCheckRepositories: 'org-projects:check-repositories',
   orgProjectsSetupCancel: REMOTE_IPC_CHANNELS.orgProjectsSetupCancel,
   orgProjectsSetupProgress: REMOTE_IPC_CHANNELS.orgProjectsSetupProgress,
-  orgProjectsConvertWorkspace: 'org-projects:convert-workspace',
   orgProjectsMoveWorkspace: 'org-projects:move-workspace',
   cloudProjectsFindLink: 'cloud-projects:find-link',
   cloudProjectsLink: 'cloud-projects:link',
@@ -23179,7 +23110,6 @@ export const IPC_CHANNELS = {
   cloudChatsWakeFiles: 'cloud-chats:wake-files',
   cloudChatsUploadWorkspaceFile: 'cloud-chats:upload-workspace-file',
   cloudCopyAnalyze: 'cloud-copy:analyze',
-  orgProjectsMoveBackToPersonal: 'org-projects:move-back-to-personal',
   orgProjectsOwnershipChanged: 'org-projects:ownership-changed',
   orgProjectsList: REMOTE_IPC_CHANNELS.orgProjectsList,
   orgProjectLinksList: 'org-projects:links-list',
@@ -23272,7 +23202,6 @@ export const IPC_CHANNELS = {
     REMOTE_IPC_CHANNELS.appAdvisorWindowRendererReady,
   appAdvisorWindowCommand: 'app-advisor:window-command',
   appAdvisorOpenAgentArtifact: 'app-advisor:open-agent-artifact',
-  appAdvisorOpenApprovalsSettings: 'app-advisor:open-approvals-settings',
   appAdvisorOpenWorkflowDraft: 'app-advisor:open-workflow-draft',
   appAdvisorWorkflowDraftOpen: 'app-advisor:workflow-draft-open',
   appAdvisorOpenTurnFile: 'app-advisor:open-turn-file',

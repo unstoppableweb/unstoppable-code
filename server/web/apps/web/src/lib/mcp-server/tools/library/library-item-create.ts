@@ -142,7 +142,7 @@ export const libraryItemCreate = defineTool({
   server: 'account',
   title: 'Create a library item',
   description:
-    'Creates a skill, agent, pipeline, plugin, collection, or automation. Choose a private user, organization, or team owner explicitly; content fields cannot set sharing scope or organization ownership.',
+    'Creates a skill, agent, pipeline, plugin, collection, or automation (a scheduled workflow). Choose a private user, organization, or team owner explicitly; content fields cannot set sharing scope or organization ownership.',
   group: 'library',
   access: 'write',
   requiredScope: 'library:write',

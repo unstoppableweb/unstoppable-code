@@ -8,6 +8,7 @@ import {
   type FormEvent,
   type JSX,
   type KeyboardEvent,
+  type ReactNode,
   type RefObject,
 } from 'react';
 import {
@@ -54,6 +55,8 @@ export interface RenameDialogProps {
   readonly inputTestId?: string;
   readonly submitTestId?: string;
   readonly cancelTestId?: string;
+  /** More of the form, under the field, such as a choice the value goes with. */
+  readonly children?: ReactNode;
 }
 
 /**
@@ -82,6 +85,7 @@ export function RenameDialog({
   inputTestId,
   submitTestId,
   cancelTestId,
+  children,
 }: RenameDialogProps): JSX.Element {
   const [draft, setDraft] = useState(initialValue);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -168,6 +172,7 @@ export function RenameDialog({
             />
           </FormField>
         </div>
+        {children}
         <div className="flex items-center justify-end gap-2">
           <Button
             variant="secondary"

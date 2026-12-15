@@ -614,7 +614,7 @@ export function ErrorState({
         spacing="relaxed"
         titleWeight="normal"
         icon={
-          <WarningIcon size={24} aria-hidden="true" className="fg-tertiary" />
+          <WarningIcon size="xl" aria-hidden="true" className="fg-tertiary" />
         }
         title={
           // A string message can be a caught message quoting paths and

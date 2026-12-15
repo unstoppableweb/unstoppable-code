@@ -1,3 +1,8 @@
+import {
+  supportsCodexPersistentEffort,
+  type CodexSpeedRouteFacts,
+} from '@canopy/execution-engine/lib/codex-speed-availability';
+import { getCodexSpeedCatalogSnapshot } from '../model-routing/codex-account-models';
 import { agentCatalogHarnesses } from './agent-catalog-compatibility';
 import { isSelectableAgentOverrideModel } from '@canopy/execution-engine/model-catalog';
 import { isConcreteAgentModel } from '@canopy/protocol/models';
@@ -87,6 +92,7 @@ export function buildProjectedModelCatalog(
     opencode?: boolean;
     owner?: WorkOwner;
     projectId?: string;
+    persistentRoute?: CodexSpeedRouteFacts;
     /**
      * The model this catalog's destination pins an Agent on the default model
      * to (`resolveCatalogAgentDefaultModel`). Required, so no caller describes
@@ -99,6 +105,16 @@ export function buildProjectedModelCatalog(
   const catalog: ModelCatalogOption[] = [];
   const openCodeEnabled = options.opencode === true;
   const antigravityEnabled = options.antigravity === true;
+  const route = options.persistentRoute;
+  const persistentModel =
+    route &&
+    supportsCodexPersistentEffort(
+      getCodexSpeedCatalogSnapshot(),
+      route,
+      Date.now(),
+    )
+      ? route.runtimeModel
+      : null;
   const projectChoice = (option: ModelCatalogOption): void => {
     const preferredSurfaceSupported =
       (antigravityEnabled ||
@@ -145,6 +161,8 @@ export function buildProjectedModelCatalog(
   ): void => {
     const option = buildModelCatalogOption(id, { provider, defaultModel });
     if (!option) return;
+    if (persistentModel && provider === 'codex' && persistentModel === id)
+      option.codexPersistentAvailable = true;
     // Remote pickers need every runtime choice, not only the desktop display subset.
     const choices = getModelCatalogHarnessChoices(id).map(
       (choice): ModelCatalogHarnessChoice => ({

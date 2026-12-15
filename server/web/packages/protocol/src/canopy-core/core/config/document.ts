@@ -70,7 +70,18 @@ export const CONFIG_DOCUMENT_REFUSED_KEYS = [
   'claudeModsDisabled',
   'accountProxyConnection',
   'copilotAccount',
+  // core-daemon's Cursor connection is the key's one writer (CAN-9909).
+  'cursorEnabled',
 ] as const;
+
+/**
+ * Keys only a core-daemon module writes, through its own preferences
+ * document: rule 1 refuses them on the open path, and the owner path
+ * (`core.config.document.ownerUpdate`, Electron main's internal writes)
+ * refuses any change to them too. A patch that carries the stored value
+ * unchanged is not a change.
+ */
+export const CONFIG_DOCUMENT_DAEMON_OWNED_KEYS = ['cursorEnabled'] as const;
 
 /**
  * Keys `core.config.document.update` always drops (rule 2) and reports in
@@ -249,6 +260,24 @@ const KEYED_META = CanopyRequestMetadataSchema.extend({
   idempotencyKey: z.string().min(1).max(512),
 });
 
+const generationNumber = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+
+/**
+ * The workflow enablement chain a conditional save was decided on (CAN-8244
+ * phase 01h3): the document's generation and the last generation an
+ * enablement-aware build wrote, as the caller read them. Generation metadata
+ * only, never preference content.
+ */
+export const ConfigDocumentExpectedEnablementSchema = z.strictObject({
+  generation: generationNumber,
+  lastEnablementAwareGeneration: generationNumber.nullable(),
+  /** Whether a document existed when the caller read it. */
+  existed: z.boolean(),
+});
+export type ConfigDocumentExpectedEnablement = z.output<
+  typeof ConfigDocumentExpectedEnablementSchema
+>;
+
 const DOCUMENT_UPDATE_FIELDS = {
   patch: ConfigDocumentPatchSchema,
   /**
@@ -257,6 +286,16 @@ const DOCUMENT_UPDATE_FIELDS = {
    * it and retries a bounded number of times on conflict.
    */
   expectedRevision: ConfigDocumentRevisionSchema.optional(),
+  /**
+   * A precondition checked inside the serialized commit, against the
+   * generation and enablement chain stored there (CAN-8422): the save
+   * applies only while no `disabledPipelineIds` change and no save by a
+   * build that does not track the chain landed since `expectedEnablement`.
+   * Otherwise nothing is written: `conflict` with
+   * `core.config.enablementChainBroken`, which no retry clears. The revision
+   * cannot stand in for it, as it hashes content without the generation.
+   */
+  expectedEnablement: ConfigDocumentExpectedEnablementSchema.optional(),
   _meta: KEYED_META,
 };
 
@@ -320,6 +359,7 @@ const document = {
 const DOCUMENT_ERROR_CODES = [
   'core.config.invalidState',
   'core.config.revisionConflict',
+  'core.config.enablementChainBroken',
 ] as const;
 
 /**
@@ -391,7 +431,11 @@ export const CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CONFIG_GRANTS.documentOwn],
       params: ConfigDocumentOwnerUpdateParamsSchema,
       result: ConfigDocumentOwnerUpdateResultSchema,
-      error: keyedOperationErrorSchema(DOCUMENT_ERROR_CODES),
+      // The owner path refuses a change to a daemon-owned key (CAN-9909).
+      error: keyedOperationErrorSchema([
+        ...DOCUMENT_ERROR_CODES,
+        'core.config.protectedKey',
+      ]),
     }),
     // The owner path (T29): the notice belongs to the app shell.
     'core.config.loadError.acknowledge': defineCanopyInstruction({

@@ -44,6 +44,7 @@ function LineageButton({
     >
       <SubagentStatusGlyph status={node.status} size={10} />
       <Tooltip
+        whenClipped
         label={node.title}
         clamp
         replayBlock
@@ -102,6 +103,7 @@ export function SubagentLineageDetails({
         >
           <ChatIcon size={12} aria-hidden />
           <Tooltip
+            whenClipped
             label={tree.root.title}
             clamp
             replayBlock
@@ -147,6 +149,7 @@ export function SubagentLineageDetails({
         >
           <SubagentIcon size={12} className="fg-accent" />
           <Tooltip
+            whenClipped
             label={node.title}
             clamp
             replayBlock

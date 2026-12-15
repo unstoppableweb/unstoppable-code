@@ -3,6 +3,10 @@ import {
   STORAGE_OWNERSHIP,
 } from '@canopy/core-runtime/storage';
 import { botModeWatchRefusal } from './bot-mode-gate';
+import {
+  readBotModeOriginsStamp,
+  type BotModeCaller,
+} from '../bots/bot-mode-origins';
 import { publishAutoDeleteActivity } from '../lib/work-entry-auto-delete/activity';
 import { collectWatcherTargetKeys } from '../lib/auto-archive';
 import { z } from 'zod';
@@ -439,6 +443,9 @@ import {
   onAppAdvisorProjectAgentAccessChange,
 } from '../lib/app-advisor-project-agent-access';
 import type { AppAdvisorAccessDecision } from '../lib/app-advisor-project-agent-access';
+
+/** An arming call's runtime declaration (CAN-10162 C4); never stored. */
+type WatcherArmingCaller = Pick<BotModeCaller, 'chatTurn'>;
 
 const inlineReservationSchema = z.object({
   kind: z.literal('inline_chat_reservation'),
@@ -3360,6 +3367,27 @@ function isPersistedGitHubTarget(value: unknown): boolean {
   );
 }
 
+/**
+ * The stamp of the Bots that started the turn arming a row for
+ * `destination` now (CAN-10162 C3). The arming chat is the destination: a
+ * watcher wakes the chat that armed it. Read only on an agent's tool path;
+ * a row a person arms (`setup` without `armedByAgentTurn`) is not stamped.
+ * Outside a Bot chat it is the turn's own Bots, and empty for a person's
+ * turn or an arming runtime not declared a chat turn (C4).
+ */
+async function armingBotModeOrigins(
+  destination: AppAdvisorWatcherDestination,
+  armedBy: WatcherArmingCaller,
+): Promise<Pick<AppAdvisorWatcher, 'botModeOrigins'>> {
+  const stamp = await readBotModeOriginsStamp({
+    projectId: destination.projectId,
+    worktreeId: destination.worktreeId,
+    chatId: destination.chatId,
+    chatTurn: armedBy.chatTurn,
+  });
+  return stamp === undefined ? {} : { botModeOrigins: stamp };
+}
+
 function isPersistedWatcher(value: unknown): value is AppAdvisorWatcher {
   if (!isRecord(value)) return false;
   if (
@@ -4427,7 +4455,7 @@ async function validateWatcherTargetIsAwaitingFutureEvent(
     const automationId = entry.target.automationId.trim();
     const activity = await findAutomationActivity(automationId);
     if (!activity) {
-      return `Watcher target automation "${automationId}" was not found. Discover automation ids with the automation.list or automation.get actions.`;
+      return `Watcher target schedule "${automationId}" was not found. Discover schedule ids with the automation.list or automation.get actions.`;
     }
   }
 
@@ -5795,13 +5823,13 @@ async function isTerminalInterfaceChat(
 /** Firing context for an automation watcher fired at run completion. */
 function automationRunFireNote(event: AppAdvisorAutomationRunEvent): string {
   if (event.status === 'failure') {
-    return 'The automation run failed, so there is no dispatched work to wait on.';
+    return 'The scheduled run failed, so there is no dispatched work to wait on.';
   }
   if (event.status === 'skipped') {
-    return 'The automation run was skipped, so no work was dispatched.';
+    return 'The scheduled run was skipped, so no work was dispatched.';
   }
   if (event.status === 'canceled') {
-    return 'The automation run was canceled before dispatch, so no work was dispatched.';
+    return 'The scheduled run was canceled before dispatch, so no work was dispatched.';
   }
   const dispatchedProjectId = event.dispatched?.projectId;
   if (
@@ -5809,9 +5837,9 @@ function automationRunFireNote(event: AppAdvisorAutomationRunEvent): string {
     (typeof dispatchedProjectId === 'string' &&
       isBotProjectId(dispatchedProjectId))
   ) {
-    return 'The automation dispatched an Orchestrator prompt; the watcher fired at dispatch because Orchestrator chats emit no completion events.';
+    return 'The schedule dispatched an Orchestrator prompt; the watcher fired at dispatch because Orchestrator chats emit no completion events.';
   }
-  return 'The automation run completed without dispatching correlatable work.';
+  return 'The scheduled run completed without dispatching correlatable work.';
 }
 
 function isExecutionEvent(event: WatcherFiringEvent): event is ExecutionEvent {
@@ -5902,7 +5930,7 @@ function defaultFollowUpInstructionForTrigger(
     case 'worktree_pipeline_completion':
       return 'Review the pipeline execution details, including the execution report if available';
     case 'automation_run':
-      return 'Review the automation run outcome and the result of its dispatched work';
+      return 'Review the scheduled run outcome and the result of its dispatched work';
     case 'worktree_hook_triggered':
       return undefined;
     case 'github_workflow_runs_changed':
@@ -7295,7 +7323,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       !isCustomBotRow(watcher) ||
       (await this.localSchedulerStep(watcher.id)) !== undefined,
     modeRefusal: async (watcher): Promise<string | null> =>
-      (await botModeWatchRefusal(watcher.destination.projectId)) ?? null,
+      (await botModeWatchRefusal({
+        projectId: watcher.destination.projectId,
+        botModeOrigins: watcher.botModeOrigins,
+      })) ?? null,
     deliver: (watcher, event, deliveryId): Promise<void> =>
       this.deliverWatcher(watcher, event, deliveryId),
     run: runWatcherCommand,
@@ -7607,6 +7638,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   > {
     const destination = { ...input.destination };
     delete destination.delegationId;
+    const armed = await armingBotModeOrigins(destination, input);
     const recipient = trustedRecipient(destination);
     const effectTarget = watcherBatchEffectTarget(destination, [input.target]);
     if (effectTarget.kind === 'unresolved')
@@ -7840,6 +7872,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           updatedAt: now,
           dedupeKey: key,
           createdByToolUseId: input.createdByToolUseId,
+          ...armed,
         };
         wait.phase('enrichment');
         const executionContext = await inheritedWatcherContext(
@@ -8288,6 +8321,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     if (input.recipient.kind === 'delegate')
       destination.delegationId = input.recipient.delegationId;
     else delete destination.delegationId;
+    const armed = await armingBotModeOrigins(destination, input);
     if (
       hasInvalidRecipient(destination) ||
       input.watchers.length < 1 ||
@@ -8676,6 +8710,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             updatedAt: now,
             dedupeKey: key,
             createdByToolUseId: input.createdByToolUseId,
+            ...armed,
           };
           wait.phase('enrichment');
           const executionContext = await inheritedWatcherContext(
@@ -8781,6 +8816,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           updatedAt: now,
           dedupeKey: key,
           createdByToolUseId: input.createdByToolUseId,
+          ...armed,
         };
         wait.phase('enrichment');
         const executionContext = await inheritedWatcherContext(
@@ -10781,10 +10817,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     target: LocalWatcherTarget,
     destination: AppAdvisorWatcherDestination,
     toolUseId: string,
+    /** The arming runtime's declaration (CAN-10162 C4). */
+    armedBy: WatcherArmingCaller,
     followUpInstruction?: string,
     executionScope?: LocalWatcherScope,
     context?: { signal?: AbortSignal },
   ): Promise<AppAdvisorWatcherSummary> {
+    const armed = await armingBotModeOrigins(destination, armedBy);
     // CAN-9632: a custom Bot's chat may schedule a wakeup or watch a
     // command; its row is admitted for that Bot on every write. A delegate
     // stays no watcher recipient (`hasInvalidRecipient` below), as for
@@ -10977,6 +11016,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           createdAt: now,
           updatedAt: now,
           createdByToolUseId: toolUseId,
+          ...armed,
           ...(persistedExecutionScope
             ? { executionScope: persistedExecutionScope }
             : {}),
@@ -11577,8 +11617,22 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   async setup(
     input: SetupAppAdvisorWatchersInput,
     destination: AppAdvisorWatcherDestination,
-    context?: { toolUseId?: string; signal?: AbortSignal },
+    context?: {
+      toolUseId?: string;
+      signal?: AbortSignal;
+      /**
+       * Set only by an agent's tool call, with its runtime's declaration
+       * (C4): its turn armed the rows, so they carry the Bots that started
+       * that turn (CAN-10162 C3). Unset, the default for every person and UI
+       * path and any new caller, stores no stamp: a person's watcher wakes
+       * the chat as the chat's own turn.
+       */
+      armedByAgentTurn?: WatcherArmingCaller;
+    },
   ): Promise<SetupAppAdvisorWatchersResult> {
+    const armed = context?.armedByAgentTurn
+      ? await armingBotModeOrigins(destination, context.armedByAgentTurn)
+      : {};
     const customBotDestination = isCustomBotWatcherTarget(destination);
     const refusals = input.watchers.map(({ target, trigger }) =>
       isCustomBotWatcherTarget(target)
@@ -11993,6 +12047,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               updatedAt: now,
               dedupeKey,
               createdByToolUseId: context?.toolUseId,
+              ...armed,
             };
             const executionContext = await awaitRegistration(
               inheritedWatcherContext(watcher.target, destination),
@@ -12098,7 +12153,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   async watchGitHubItems(
     input: WatchGitHubItemsInput,
     destination: AppAdvisorWatcherDestination,
-    context?: {
+    context: WatcherArmingCaller & {
       toolUseId?: string;
       repositoryCandidates?: readonly string[];
       signal?: AbortSignal;
@@ -12182,15 +12237,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async watchGitHubWorkflowRuns(
     request: NormalizedWatchGitHubItemsRequest,
     destination: AppAdvisorWatcherDestination,
-    context:
-      | {
-          toolUseId?: string;
-          repositoryCandidates?: readonly string[];
-          signal?: AbortSignal;
-        }
-      | undefined,
+    context: WatcherArmingCaller & {
+      toolUseId?: string;
+      repositoryCandidates?: readonly string[];
+      signal?: AbortSignal;
+    },
     wait: ChatWaitOperation,
   ): Promise<WatchGitHubItemsResult> {
+    const armed = await armingBotModeOrigins(destination, context);
     wait.phase('target_resolution');
     const preparedTargets = prepareGitHubWorkflowRunTargets({
       items: request.items,
@@ -12567,6 +12621,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           updatedAt: now,
           dedupeKey,
           createdByToolUseId: context?.toolUseId,
+          ...armed,
           runtimeState,
         };
         wait.phase('authorization');
@@ -12618,9 +12673,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async watchGitHubPullRequests(
     request: NormalizedWatchGitHubPullRequestsRequest,
     destination: AppAdvisorWatcherDestination,
-    context: { toolUseId?: string; signal?: AbortSignal } | undefined,
+    context: WatcherArmingCaller & { toolUseId?: string; signal?: AbortSignal },
     wait: ChatWaitOperation,
   ): Promise<WatchGitHubItemsResult> {
+    const armed = await armingBotModeOrigins(destination, context);
     checkRegistrationSignal(context?.signal);
     const outcomes: GitHubPullRequestSetupOutcome[] = [];
     const watched: Array<{
@@ -12768,6 +12824,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           updatedAt: now,
           dedupeKey,
           createdByToolUseId: context?.toolUseId,
+          ...armed,
           // The baseline is the first comparison point, so a merge or queue
           // removal between the baseline read and this write is still
           // delivered.
@@ -14783,7 +14840,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       if (alreadyComplete) {
         await this.fireAutomationWatchersByIds(
           toFire.correlated.map((watcher) => watcher.id),
-          'The dispatched work had already completed when the automation run was recorded.',
+          'The dispatched work had already completed when the scheduled run was recorded.',
           await correlatedPipelineCompletion(correlation),
         );
       }
@@ -14892,7 +14949,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const build = (watcher: AppAdvisorWatcher): AppAdvisorAutomationRunEvent =>
       this.buildAutomationCompletionEvent(
         watcher,
-        'The automation run succeeded and its dispatched work has completed.',
+        'The scheduled run succeeded and its dispatched work has completed.',
         sanitizeWatcherEvent(completion),
         ended,
       );
@@ -15001,7 +15058,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       note:
         outcome === undefined || outcome.status === 'success'
           ? note
-          : 'The workflow the automation started did not succeed.',
+          : 'The workflow the schedule started did not succeed.',
       ...(completion !== undefined ? { completion } : {}),
     };
   }
@@ -15323,7 +15380,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         ? {}
         : {
             restartRecoveryNote:
-              'The automation run completed while the watcher service was restarting. Check the saved dispatched work outcome.',
+              'The scheduled run completed while the watcher service was restarting. Check the saved dispatched work outcome.',
           }),
     });
   }
@@ -16390,7 +16447,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   }
 
   private async deliverWatcherMessageToChat(
-    watcher: Pick<AppAdvisorWatcher, 'id' | 'destination'>,
+    watcher: Pick<AppAdvisorWatcher, 'id' | 'destination' | 'botModeOrigins'>,
     message: { text: string; hiddenContextText: string },
     deliveryId: string,
     watcherFired?: { kind: string },
@@ -16442,6 +16499,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           text: message.text,
           hiddenContextText: message.hiddenContextText,
           ...(watcherFired ? { watcherFired } : {}),
+          ...(watcher.botModeOrigins !== undefined
+            ? { botModeOrigins: watcher.botModeOrigins }
+            : {}),
         });
       }).catch((error: unknown) => {
         throw watcherAdmissionRefusal(error) ?? error;

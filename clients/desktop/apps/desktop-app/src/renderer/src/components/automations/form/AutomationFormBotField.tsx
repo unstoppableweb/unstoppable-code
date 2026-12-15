@@ -89,8 +89,8 @@ export function BotPickerField({
       {missing ? (
         <Notice intent="attention" data-testid={`${testId}-missing`}>
           {bots === null
-            ? 'This automation runs in a Bot, and Bots are off in Labs, so its runs stop.'
-            : 'The Bot this automation runs in is archived or deleted, so its runs stop. Pick another Bot.'}
+            ? 'This workflow runs in a Bot, and Bots are off in Labs, so its runs stop.'
+            : 'The Bot this workflow runs in is archived or deleted, so its runs stop. Pick another Bot.'}
         </Notice>
       ) : null}
     </>

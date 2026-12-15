@@ -299,14 +299,14 @@ function ModelAliasItem({
 
             {mode === 'none' && (
               <p className="text-xs fg-secondary">
-                Dispatch and automation setup must provide this model alias
-                before the workflow can run.
+                Dispatch and schedule setup must provide this model alias before
+                the workflow can run.
               </p>
             )}
 
             {mode !== 'none' && (
               <p className="text-xs fg-secondary">
-                Used as the workflow baseline. Dispatch and automation setup can
+                Used as the workflow baseline. Dispatch and schedule setup can
                 override it per run.
               </p>
             )}

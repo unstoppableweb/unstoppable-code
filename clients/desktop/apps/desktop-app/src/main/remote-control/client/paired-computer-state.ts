@@ -58,6 +58,9 @@ export function pairedComputerState(
         status: 'connected',
         version: connection.version,
         capabilities: oneWindowHostCapabilities(connection.hello, local),
+        ...(connection.hello.features?.codexPersistentEffort === true
+          ? { codexPersistentEffort: true as const }
+          : {}),
       };
     case 'ended':
       return {

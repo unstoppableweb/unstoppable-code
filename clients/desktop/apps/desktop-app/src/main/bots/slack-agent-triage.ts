@@ -11,22 +11,11 @@
 // Logs carry the outcome only: never the message, a Bot's name or ids.
 // ---------------------------------------------------------------------------
 
-import { app } from 'electron';
 import {
   APP_ADVISOR_PROJECT_ID,
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
-import { getExecutionHarnessForModel } from '@canopy/desktop-shared/types';
-import {
-  linkHelperAbort,
-  runHelperThroughWorker,
-} from '../helper-runs/helper-runs';
-import {
-  codexStructuredHelperRunner,
-  runStructuredHelper,
-  structuredHelperReportOnlyPermission,
-} from '../integration/structured-helper-dispatch';
 import {
   readLocalMemoryEnabledPreference,
   readPreferencesFile,
@@ -34,10 +23,8 @@ import {
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isRecord } from '../lib/type-guards';
-import {
-  resolveHelperInvocation,
-  resolveHelperWorkOwner,
-} from '../ollama/helper-invocation';
+import { runPortableHelper } from '../lib/daemon-helper-request-route';
+import { resolveHelperWorkOwner } from '../ollama/helper-invocation';
 import type { SlackRoutingBot } from './slack-agent-routing';
 
 /**
@@ -156,87 +143,40 @@ export async function scoreSlackBots(
   deadline.addEventListener('abort', () => abortController.abort(), {
     once: true,
   });
-  const system = SYSTEM_PROMPT;
-  const prompt = userPrompt(request, bots);
   try {
-    const response = await runHelperThroughWorker({
-      kind: 'slack_agent_routing',
-      model,
-      scope: { workspaceId: APP_ADVISOR_PROJECT_ID },
-      origin: 'system',
-      ...(workOwner === undefined ? {} : { workOwner }),
-      signal: abortController.signal,
-      launch: async (workerSignal) => {
-        const unlink = linkHelperAbort(workerSignal, abortController);
-        const invocation = await resolveHelperInvocation(model, undefined, {
-          signal: abortController.signal,
-          workspaceId: APP_ADVISOR_PROJECT_ID,
-          ...(workOwner === undefined ? {} : { workOwner }),
-        });
-        try {
-          const localMemoryEnabled = await readLocalMemoryEnabledPreference();
-          return getExecutionHarnessForModel(model) === 'codex'
-            ? await codexStructuredHelperRunner.run<ScoresResponse>({
-                repoPath: app.getPath('userData'),
-                model: invocation.sdkModel ?? model,
-                systemPrompt: system,
-                userMessage: prompt,
-                combinedPrompt: `${system}\n\n${prompt}\n\nRespond with ONLY a JSON object: {"scores":[{"id":"a1","score":0}]}`,
-                schema: SCORES_SCHEMA,
-                thinkingLevel: preferences.branchNamingThinkingLevel,
-                workspaceId: APP_ADVISOR_PROJECT_ID,
-                localMemoryEnabled,
-                permissionMode: 'report-only',
-                ...(invocation.codexConfig === undefined
-                  ? {}
-                  : { codexConfigOverride: invocation.codexConfig }),
-                waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-                abortController,
-                isResult: isScoresResponse,
-              })
-            : await runStructuredHelper<ScoresResponse>({
-                kind: 'slack_agent_routing',
-                label: 'Slack Bot Routing',
-                repoPath: app.getPath('userData'),
-                model: invocation.sdkModel ?? model,
-                provider:
-                  invocation.providerType === 'ollama' ? 'ollama' : 'claude',
-                executionHarness: invocation.harness,
-                maxTurns: 2,
-                systemPrompt: system,
-                userMessage: prompt,
-                schema: SCORES_SCHEMA,
-                thinkingLevel: preferences.branchNamingThinkingLevel,
-                localMemoryEnabled,
-                abortController,
-                timeoutMs: SLACK_TRIAGE_TIMEOUT_MS,
-                workspaceId: APP_ADVISOR_PROJECT_ID,
-                claudeEnvOverride: invocation.envOverride,
-                waitForQuotaRecovery: invocation.waitForQuotaRecovery,
-                isResult: isScoresResponse,
-                permission: structuredHelperReportOnlyPermission(),
-                settingSources: [],
-                strictMcpConfig: true,
-              });
-        } finally {
-          invocation.dispose?.();
-          unlink();
-        }
+    // `slack_agent_routing` is in HELPER_DAEMON_KINDS (CAN-9909 H): it runs
+    // on core-daemon, or in main on a route only main can run.
+    const response = await runPortableHelper(
+      {
+        kind: 'slack_agent_routing',
+        label: 'Slack Bot Routing',
+        model,
+        thinkingLevel: preferences.branchNamingThinkingLevel,
+        workspaceId: APP_ADVISOR_PROJECT_ID,
+        ...(workOwner && { workOwner }),
+        systemPrompt: SYSTEM_PROMPT,
+        userMessage: userPrompt(request, bots),
+        schema: SCORES_SCHEMA,
+        maxTurns: 2,
+        timeoutMs: SLACK_TRIAGE_TIMEOUT_MS,
+        localMemoryEnabled: await readLocalMemoryEnabledPreference(),
+        routing: { onDeviceOnly: false },
       },
-      usageOf: (result) => result.usage,
-    });
-    if (response.value === null) return null;
+      isScoresResponse,
+      abortController.signal,
+    );
+    if (response === null) return null;
     const scores = new Map<BotId, number>();
-    for (const row of response.value.scores) {
+    for (const row of response.scores) {
       const index = /^a(\d+)$/.exec(row.id)?.[1];
       const bot = index === undefined ? undefined : bots[Number(index) - 1];
       if (bot !== undefined) scores.set(bot.botId, row.score);
     }
     return scores;
-  } catch (error) {
-    logMainProcessWarn('Slack Bot routing score failed', {
-      error: error instanceof Error ? error.name : 'unknown',
-    });
+  } catch {
+    // runPortableHelper logs a failure; the only cancel here is the deadline.
+    if (abortController.signal.aborted)
+      logMainProcessWarn('Slack Bot routing score timed out');
     return null;
   }
 }

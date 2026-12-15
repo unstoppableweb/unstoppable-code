@@ -35,7 +35,6 @@ import {
 import { getDataDir } from '../../lib/paths';
 import { readPreferencesFile } from '../../lib/preferences-store';
 import { broadcastLocalMemoryChanged } from './change-events';
-import { requestLocalMemoryConsolidation } from './consolidation-scheduler';
 import { resolveLocalMemoryRunModel } from './helper-model';
 import { localMemoryStore } from './memory-store';
 import { resolveLocalMemoryPolicy } from './policy';
@@ -397,9 +396,9 @@ function getDesktopCoordinator(): ReturnType<
       }),
     savePreparedNote: (s, n, m) => localMemoryStore.savePreparedNote(s, n, m),
     seedUsage: (s, k) => localMemoryStore.seedUsage(s, k),
-    onNotesPublished: async (scope) => {
+    // The daemon's folder watch re-arms consolidation (CAN-9910 O6).
+    onNotesPublished: (scope) => {
       broadcastLocalMemoryChanged(scope);
-      await requestLocalMemoryConsolidation(scope);
     },
     isSyncReady: () => isChatLearningFlagEnabled() && chatsAreIdle(),
     subscribeAbort: ({ scope, initialBinding, initialAccountId }, abort) =>

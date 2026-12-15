@@ -30,7 +30,10 @@ import {
   type AgentSettingsPort,
   type AiGatewayAction,
 } from '@canopy/agent-actions';
-import type { PersonalAiGatewayConfig } from '@canopy/protocol/model-gateway';
+import type {
+  AiGatewayEntry,
+  PersonalAiGatewayConfig,
+} from '@canopy/protocol/model-gateway';
 import {
   parseAiGatewayKind,
   type AiGatewayKind,
@@ -51,11 +54,15 @@ export interface WebGatewayRead {
   readonly useInCloudChats: boolean;
   /** The preset a custom gateway URL belongs to. */
   readonly gatewayKind?: AiGatewayKind | null;
+  /** Every gateway, the default first (CAN-10011); `gateway` is the default. */
+  readonly gateways?: readonly AiGatewayEntry[];
 }
 
 /** An organization's gateway, with the preset a custom URL belongs to. */
 export type WebOrganizationGatewayRead = PersonalAiGatewayConfig & {
   readonly gatewayKind?: AiGatewayKind | null;
+  /** Every gateway, the default first (CAN-10011). */
+  readonly gateways?: readonly AiGatewayEntry[];
 };
 
 /**
@@ -82,9 +89,7 @@ export interface WebSettingsGatewayReads {
 export const webSettingsGatewayReads: WebSettingsGatewayReads = {
   readPersonal: async (userId, expectedOrganizationId) => {
     const {
-      personalGatewayConfig,
-      personalGatewayKind,
-      personalGatewayUseInCloudChats,
+      personalAiGatewayRead,
       requireGatewaySettings,
       resolvePersonalGatewayScope,
     } = await import('@/lib/model-gateway/service');
@@ -99,11 +104,13 @@ export const webSettingsGatewayReads: WebSettingsGatewayReads = {
         'Your Personal organization changed. Reload AI gateway settings.',
         { code: 'stale_scope' },
       );
+    const read = personalAiGatewayRead(scope.externalId, scope.config);
     return {
       organizationId: scope.externalId,
-      gateway: personalGatewayConfig(scope.externalId, scope.config),
-      useInCloudChats: personalGatewayUseInCloudChats(scope.config),
-      gatewayKind: personalGatewayKind(scope.config),
+      gateway: read.gateway,
+      useInCloudChats: read.useInCloudChats,
+      gatewayKind: read.gatewayKind,
+      gateways: read.gateways,
     };
   },
   readOrganization: async (userId, organizationId) => {
@@ -117,13 +124,22 @@ export const webSettingsGatewayReads: WebSettingsGatewayReads = {
       'read',
     );
     const { getOrganizationConfig } = await import('@/lib/teams/team-service');
-    const config = await getOrganizationConfig({ id: userId }, organizationId);
+    // Authorized above, so the list is read without another gate.
+    const { readOrganizationAiGateways } =
+      await import('@/lib/model-gateway/gateway-list-service');
+    const [config, list] = await Promise.all([
+      getOrganizationConfig({ id: userId }, organizationId),
+      readOrganizationAiGateways(organizationId),
+    ]);
     return {
+      gateways: list.gateways,
       organizationId,
       displayName: config.modelGatewayDisplayName ?? null,
       baseUrl: config.modelGatewayBaseUrl,
       models: config.modelGatewayModels,
-      enabled: config.enforceMemberModelGateway,
+      // Offered to members and the default switched on (CAN-10011).
+      enabled:
+        config.enforceMemberModelGateway && (list.gateways[0]?.enabled ?? true),
       onlyThisGateway: config.modelGatewayEnforced,
       promptCachePassthrough: config.modelGatewayPromptCachePassthrough,
       revision: config.modelGatewayRevision ?? 'absent',
@@ -194,6 +210,7 @@ async function readGateway(
           { kind: 'personal', expectedOrganizationId: read.organizationId },
           read.gateway,
           read.gatewayKind,
+          read.gateways,
         ),
         useInCloudChats: read.useInCloudChats,
       };
@@ -204,10 +221,25 @@ async function readGateway(
       { kind: 'organization', organizationId },
       gateway,
       gateway.gatewayKind,
+      gateway.gateways,
     );
   } catch (error) {
     throw gatewayReadError(error);
   }
+}
+
+function modelJson(model: PersonalAiGatewayConfig['models'][number]): {
+  [key: string]: AgentJson;
+} {
+  return {
+    id: model.id,
+    gatewayId: model.gatewayId,
+    label: model.label,
+    harness: model.harness,
+    contextWindow: model.contextWindow,
+    supportedThinkingLevels: [...model.supportedThinkingLevels],
+    toolSchemaProfile: model.toolSchemaProfile,
+  };
 }
 
 /** The read as desktop returns it: `{scope, gateway}`, never a key. */
@@ -217,10 +249,27 @@ function gatewayJson(
     | { kind: 'organization'; organizationId: string },
   gateway: PersonalAiGatewayConfig | null,
   gatewayKind: AiGatewayKind | null | undefined,
+  list: readonly AiGatewayEntry[] | undefined,
 ): { [key: string]: AgentJson } {
   return {
     scope,
     ...(gateway !== null && gatewayKind ? { gatewayKind } : {}),
+    // Every gateway, the default first (CAN-10011). Read-only here: cloud
+    // chats still route only the default.
+    ...(list === undefined
+      ? {}
+      : {
+          gateways: list.map((entry) => ({
+            gatewayId: entry.gatewayId,
+            displayName: entry.displayName,
+            baseUrl: entry.baseUrl,
+            kind: entry.kind,
+            models: entry.models.map(modelJson),
+            enabled: entry.enabled,
+            isDefault: entry.isDefault,
+            revision: entry.revision,
+          })),
+        }),
     gateway:
       gateway === null
         ? null
@@ -228,15 +277,7 @@ function gatewayJson(
             organizationId: gateway.organizationId,
             displayName: gateway.displayName,
             baseUrl: gateway.baseUrl,
-            models: gateway.models.map((model) => ({
-              id: model.id,
-              gatewayId: model.gatewayId,
-              label: model.label,
-              harness: model.harness,
-              contextWindow: model.contextWindow,
-              supportedThinkingLevels: [...model.supportedThinkingLevels],
-              toolSchemaProfile: model.toolSchemaProfile,
-            })),
+            models: gateway.models.map(modelJson),
             enabled: gateway.enabled,
             onlyThisGateway: gateway.onlyThisGateway,
             promptCachePassthrough: gateway.promptCachePassthrough,

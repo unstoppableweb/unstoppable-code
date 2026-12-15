@@ -150,15 +150,6 @@ export interface SidebarContextRowProps {
    */
   readonly contextsWithUpdates?: ReadonlySet<string>;
   /**
-   * Pending share invitations per context (CAN-4783), keyed like
-   * {@link contextsWithUpdates} (`contextUpdateKey`). A positive count on
-   * another listed context gets the same unread-blue dot, one per surface
-   * alongside any updates, and its count in the accessible name only. The
-   * current context, unlisted organizations and zero counts never show.
-   * Optional: hosts that omit it keep the updates-only cue.
-   */
-  readonly pendingSharesByContext?: ReadonlyMap<string, number>;
-  /**
    * Pending organization invitations (CAN-3672), from
    * `usePendingOrganizationInvitations`. A nonempty list gets an Invitations
    * group after the organizations, and the trigger the unread-blue dot with
@@ -237,57 +228,38 @@ export function buildOrganizationOptions<T extends NamedOrganization>(
     }));
 }
 
-/** `1 pending share`, `2 pending shares`. */
-function pendingSharesPhrase(count: number): string {
-  return `${count} pending ${count === 1 ? 'share' : 'shares'}`;
-}
-
 /** `1 pending invitation`, `2 pending invitations`. */
 function pendingInvitationsPhrase(count: number): string {
   return `${count} pending ${count === 1 ? 'invitation' : 'invitations'}`;
 }
 
-/** The attention a context row carries: updates and pending shares. */
+/** The attention a context row carries: its updates. */
 interface ContextAttention {
   readonly updated: boolean;
-  /** Positive, or 0 for none. */
-  readonly pendingShares: number;
 }
 
 /**
  * Each context's attention by key. The current context carries none: its
- * work and shares are already on screen.
+ * work is already on screen.
  */
 function contextAttention(
   currentKey: string,
   contextsWithUpdates: ReadonlySet<string> | undefined,
-  pendingSharesByContext: ReadonlyMap<string, number> | undefined,
 ): (key: string) => ContextAttention {
-  return (key) => {
-    if (key === currentKey) return { updated: false, pendingShares: 0 };
-    const count = pendingSharesByContext?.get(key) ?? 0;
-    return {
-      updated: contextsWithUpdates?.has(key) ?? false,
-      pendingShares: count > 0 ? count : 0,
-    };
-  };
+  return (key) => ({
+    updated: key !== currentKey && (contextsWithUpdates?.has(key) ?? false),
+  });
 }
 
-/** A menu row's accessible name: name, then `has updates`, then shares. */
+/** A menu row's accessible name: name, then `has updates`. */
 function contextOptionLabel(name: string, attention: ContextAttention): string {
-  return [
-    name,
-    ...(attention.updated ? ['has updates'] : []),
-    ...(attention.pendingShares > 0
-      ? [pendingSharesPhrase(attention.pendingShares)]
-      : []),
-  ].join(', ');
+  return [name, ...(attention.updated ? ['has updates'] : [])].join(', ');
 }
 
 /**
  * The trigger's accessible name and whether it carries the attention dot:
- * the current context, then other contexts with updates, then each one's
- * pending shares. Personal first, then organizations in menu order, as the
+ * the current context, then other contexts with updates, then pending
+ * invitations. Personal first, then organizations in menu order, as the
  * menu lists them. Only listed contexts count, so an unknown key never adds
  * an unnamed suffix or a stray dot.
  */
@@ -307,27 +279,17 @@ function contextTriggerLabel(
   const updatedContextNames = listedContexts
     .filter(({ updated }) => updated)
     .map(({ name }) => name);
-  const pendingShareSuffixes = listedContexts
-    .filter(({ pendingShares }) => pendingShares > 0)
-    .map(
-      ({ name, pendingShares }) =>
-        `${pendingSharesPhrase(pendingShares)} in ${name}`,
-    );
   return {
     label: [
       `Workspace context: ${currentLabel}`,
       ...(updatedContextNames.length > 0
         ? [`updates in ${updatedContextNames.join(', ')}`]
         : []),
-      ...pendingShareSuffixes,
       ...(pendingInvitations > 0
         ? [pendingInvitationsPhrase(pendingInvitations)]
         : []),
     ].join(', '),
-    attention:
-      updatedContextNames.length > 0 ||
-      pendingShareSuffixes.length > 0 ||
-      pendingInvitations > 0,
+    attention: updatedContextNames.length > 0 || pendingInvitations > 0,
   };
 }
 
@@ -409,7 +371,6 @@ export function SidebarContextRow({
   disabled = false,
   placement = 'footer',
   contextsWithUpdates,
-  pendingSharesByContext,
   invitations: invitationsProp,
   menuInstantInteractions = false,
   testIds,
@@ -454,7 +415,7 @@ export function SidebarContextRow({
     contextTriggerLabel(
       currentLabel,
       options,
-      contextAttention(currentKey, contextsWithUpdates, pendingSharesByContext),
+      contextAttention(currentKey, contextsWithUpdates),
       invitations?.items.length ?? 0,
     );
   const closeMenu = (): void => {
@@ -597,7 +558,6 @@ export function SidebarContextRow({
           context={context}
           organizations={organizations}
           contextsWithUpdates={contextsWithUpdates}
-          pendingSharesByContext={pendingSharesByContext}
           onClose={closeMenu}
           onSelect={onSelect}
           orgScoped={orgScoped}
@@ -892,8 +852,6 @@ export interface SidebarContextMenuItemsProps {
   readonly onClose: () => void;
   /** See {@link SidebarContextRowProps.contextsWithUpdates}. */
   readonly contextsWithUpdates?: ReadonlySet<string>;
-  /** See {@link SidebarContextRowProps.pendingSharesByContext}. */
-  readonly pendingSharesByContext?: ReadonlyMap<string, number>;
   /** See {@link SidebarContextRowProps.invitations}. */
   readonly invitations?: SidebarContextInvitations;
   /** Opens the decline confirmation outside the menu; omitted ⇒ no Decline. */
@@ -1064,7 +1022,6 @@ export function SidebarContextMenuItems({
   orgScoped,
   onClose,
   contextsWithUpdates,
-  pendingSharesByContext,
   invitations,
   onRequestDecline,
   disabled = false,
@@ -1076,14 +1033,9 @@ export function SidebarContextMenuItems({
   );
   const currentKey =
     context.kind === 'personal' ? 'personal' : context.organizationId;
-  const attentionOf = contextAttention(
-    currentKey,
-    contextsWithUpdates,
-    pendingSharesByContext,
-  );
+  const attentionOf = contextAttention(currentKey, contextsWithUpdates);
   const personalAttention = attentionOf('personal');
-  const personalNeedsAttention =
-    personalAttention.updated || personalAttention.pendingShares > 0;
+  const personalNeedsAttention = personalAttention.updated;
   const activityPrefix = testIds?.activityPrefix ?? 'sidebar-context-activity-';
   const optionPrefix =
     testIds?.optionOrganizationPrefix ?? 'sidebar-context-option-';
@@ -1128,7 +1080,7 @@ export function SidebarContextMenuItems({
           context.kind === 'organization' &&
           context.organizationId === organization.id;
         const attention = attentionOf(organization.id);
-        const needsAttention = attention.updated || attention.pendingShares > 0;
+        const needsAttention = attention.updated;
         const name = secondary
           ? `${organization.name} ${secondary}`
           : organization.name;
@@ -1137,9 +1089,8 @@ export function SidebarContextMenuItems({
             key={organization.id}
             role="menuitemradio"
             aria-checked={selected}
-            // Spell out the identity suffix and the attention dot (updates,
-            // pending shares), which the visible spans carry without
-            // separators or text.
+            // Spell out the identity suffix and the updates dot, which the
+            // visible spans carry without separators or text.
             aria-label={
               needsAttention
                 ? contextOptionLabel(name, attention)

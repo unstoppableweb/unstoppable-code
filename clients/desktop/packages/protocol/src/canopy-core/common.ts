@@ -71,6 +71,16 @@ export const CanopyRequestMetadataSchema = z.strictObject({
    * under an account main did not expect. Queries carry it too.
    */
   expectedCloudAccountId: z.string().min(1).max(256).optional(),
+  /**
+   * CAN-9905 LG-3a: the Ledger caller binding Electron main resolved for one
+   * `core.ledger.*` call it forwards to the daemon, JSON-encoded, with the
+   * original caller's interface and authority. Host-reserved: the
+   * dispatcher refuses it from any caller without `core.ledger.host` (only
+   * main's Ledger connection holds that grant), main drops a caller's own
+   * value and sets it only from its registry, and the daemon's Ledger reads
+   * it only for that one call.
+   */
+  ledgerCallerBinding: z.string().min(2).max(32_768).optional(),
 });
 
 /** `_meta` members every instruction admits that catalog pages leave out (CAN-4733). */
@@ -80,7 +90,34 @@ export const CANOPY_HOST_RESERVED_METADATA = [
   'repositorySelectionPath',
   'pluginDefaultsPreimage',
   'expectedCloudAccountId',
+  'ledgerCallerBinding',
 ] as const;
+
+/**
+ * The grant a caller must hold for the dispatcher to admit each host-reserved
+ * `_meta` member (CAN-9905 LG-3a n2), checked before a handler runs. `null`
+ * means the dispatcher admits it from any caller and the reader gates it:
+ * `dispatchId` is scoped to the caller's own peer, and the W5/catalog keys
+ * are accepted only from the launching desktop's proven peer by the daemon
+ * handlers that read them. Typed over the reserved list, so a new reserved
+ * key must state its grant here. It lives beside the list so the reserved
+ * key names stay in this one security-read file.
+ */
+export const CANOPY_HOST_RESERVED_METADATA_GRANTS: Readonly<
+  Record<
+    (typeof CANOPY_HOST_RESERVED_METADATA)[number],
+    z.output<typeof CanopyGrantNameSchema> | null
+  >
+> = Object.freeze({
+  dispatchId: null,
+  hookExecutionContext: null,
+  repositorySelectionPath: null,
+  pluginDefaultsPreimage: null,
+  expectedCloudAccountId: null,
+  // Only Electron main's Ledger connection (`LEDGER_HOST_GRANT`) says which
+  // caller a forwarded Ledger call runs as.
+  ledgerCallerBinding: 'core.ledger.host',
+});
 
 // Read queries do not negotiate keyed replay or carry a dispatch tag; the
 // operation catalog omits both.
@@ -117,6 +154,20 @@ export const CANOPY_INTERFACE_KINDS = [
   'worker',
   'test',
 ] as const;
+
+/**
+ * The principal a local core daemon gives every leased interface connection
+ * (CAN-9910). With the lease's client instance it keys a keyed write's replay
+ * receipt, so a host that routes writes looks receipts up under it.
+ */
+export const CANOPY_DAEMON_LEASED_PRINCIPAL_ID = 'local-user';
+
+/**
+ * The principal only a local core daemon's proven owner connection gets
+ * (CAN-5771): the owner-only writes, such as a prepared import, are keyed by
+ * it (CAN-9910).
+ */
+export const CANOPY_DAEMON_OWNER_PRINCIPAL_ID = 'desktop-owner';
 
 export const CanopyCallerDescriptorSchema = z.strictObject({
   principalId: BOUNDED_IDENTIFIER_SCHEMA,

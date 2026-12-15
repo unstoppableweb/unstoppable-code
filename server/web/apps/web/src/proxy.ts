@@ -501,6 +501,11 @@ export const ASSET_PREFIX_GUARDS: readonly string[] = [
   // (see '/mobile-app-hero.png' below) — a /login bounce here breaks the icon
   // for signed-in visitors as well.
   '/landing/',
+  // PDF.js worker, fonts, cmaps and wasm (`scripts/web/copy-pdf-worker.mjs`).
+  // A public shared PDF artifact loads them for signed-out viewers too; a
+  // /login bounce hands PDF.js an HTML page and the PDF never renders. Every
+  // file here is public, so keep the directory to that script's static output.
+  '/pdf-worker/',
 ];
 
 /** Exact paths exempt from every branch below. See {@link ASSET_PREFIX_GUARDS}. */

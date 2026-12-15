@@ -249,7 +249,8 @@ const BareIdentifierLink = forwardRef<
       role="link"
       tabIndex={0}
       data-testid="linear-reference"
-      className={INLINE_CHIP_CLASS}
+      // A span gets no link cursor from the web platform, so it asks for one.
+      className={`${INLINE_CHIP_CLASS} cursor-pointer`}
       onClick={openIssue}
       onKeyDown={(event) => {
         if (event.key === 'Enter') openIssue(event);

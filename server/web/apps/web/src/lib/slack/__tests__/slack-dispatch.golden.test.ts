@@ -725,6 +725,7 @@ beforeEach(() => {
       ownerImageReads.push(userId);
       return OWNER_IMAGE;
     },
+    ownerBotImages: async () => null,
     now: () => new Date(clock),
     logger: { warn: () => undefined },
   });

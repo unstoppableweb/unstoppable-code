@@ -280,42 +280,6 @@ export function RemoteControlAppAdvisorChat({
     state,
     onSendCommand,
   });
-  const [approvalsUpgradeNoticeVisible, setApprovalsUpgradeNoticeVisible] =
-    useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    if (visibleStatus !== 'active') return;
-    void client
-      .query('appAdvisor.settings.get', {})
-      .then((settings) => {
-        if (!cancelled) {
-          setApprovalsUpgradeNoticeVisible(
-            settings?.approvalsUpgradeNoticeDismissed === false,
-          );
-        }
-      })
-      .catch(() => {
-        // Match desktop: keep the notice hidden when its global preference
-        // cannot be loaded from the paired app.
-      });
-    return (): void => {
-      cancelled = true;
-    };
-  }, [client, visibleStatus]);
-
-  const dismissApprovalsUpgradeNotice = useCallback((): void => {
-    setApprovalsUpgradeNoticeVisible(false);
-    void client
-      .command('appAdvisor.settings.save', {
-        approvalsUpgradeNoticeDismissed: true,
-      })
-      .catch(() => {
-        // Best-effort, matching desktop: it remains hidden for this mount even
-        // if preference persistence fails.
-      });
-  }, [client]);
-
   const allSummaries = useMemo(
     () => selectAppAdvisorChatSummaries(state),
     [state],
@@ -1488,8 +1452,6 @@ export function RemoteControlAppAdvisorChat({
                 activeSummary?.claudeConnectorAvailability
               }
               usage={activeSummary?.usage}
-              approvalsUpgradeNoticeVisible={approvalsUpgradeNoticeVisible}
-              onDismissApprovalsUpgradeNotice={dismissApprovalsUpgradeNotice}
               chatId={activeChatId}
               snapshotMessages={snapshotMessages}
               snapshotTurnGroups={activeSummary?.chatTurnGroups}

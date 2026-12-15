@@ -41,7 +41,7 @@ import {
  * It is kept apart from the shared `core.catalog.write` so that holding that
  * grant never admits these writes, whose remote-install gate trusts the
  * caller's `remote` flag. The daemon grants it only to the launching desktop's
- * proven peer, which derives `remote` from the remote bridge itself.
+ * proven peer, which derives `remote` from the bridge or the import policy.
  */
 export const CORE_CATALOG_PLUGIN_WRITE_GRANTS = {
   local: 'core.catalog.pluginWrite.local',
@@ -109,6 +109,8 @@ export const CORE_CATALOG_PLUGIN_WRITE_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {
   ...CORE_CATALOG_PLUGIN_WRITE_REQUIRED_REVISIONS,
+  // Revision 2 window and bridge requests remain valid.
+  'core.catalog.plugin.installExternal': 3,
   ...Object.fromEntries(
     CORE_CATALOG_PLUGIN_MARKETPLACE_ROW_OPERATIONS.map((operation) => [
       operation,
@@ -131,6 +133,20 @@ export const CORE_CATALOG_PLUGIN_WRITE_CODES = {
   hostDeclined: 'core.catalog.pluginWrite.hostDeclined',
   originRejected: 'core.catalog.pluginWrite.originRejected',
   failed: 'core.catalog.pluginWrite.failed',
+} as const;
+
+/**
+ * TRANSITIONAL named residuals (CAN-9911 S1, Ruling 20:30 Q1/Q3): why a
+ * `hostDeclined` hands one request back to main, in `details.decline`. Each
+ * is sent only before any write; main reruns that one request in process.
+ */
+export const CORE_CATALOG_PLUGIN_WRITE_DECLINES = {
+  /** A provider or Git refused credentials; main reruns with its own secrets. */
+  credentialsRequired: 'credentialsRequired',
+  /** Codex refused a registration as already added; main repairs it. */
+  codexAlreadyAdded: 'codexAlreadyAdded',
+  /** An official Codex catalog's update; main merges `plugin/installed`. */
+  codexOfficialCatalog: 'codexOfficialCatalog',
 } as const;
 
 const COMMON_WRITE_CODES = [
@@ -213,7 +229,7 @@ export const CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS =
     'core.catalog.plugin.installExternal': defineCanopyInstruction({
       plane: 'core',
       domain: 'catalog',
-      version: 2,
+      version: 3,
       placement: 'core-only',
       idempotency: 'keyed',
       requiredGrants: [CORE_CATALOG_PLUGIN_WRITE_GRANTS.local],
@@ -295,9 +311,11 @@ export const CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_CATALOG_PLUGIN_WRITE_GRANTS.local],
       params: CatalogPluginCodexCompatPrepareParamsSchema,
       result: CatalogPluginCodexCompatResultSchema,
+      // A build the daemon leaves to main is declined for that request alone.
       error: keyedOperationErrorSchema([
         ...COMMON_WRITE_CODES,
         CORE_CATALOG_PLUGIN_WRITE_CODES.pluginNotFound,
+        CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined,
       ]),
     }),
     'core.catalog.recommendedPlugins.apply': defineCanopyInstruction({

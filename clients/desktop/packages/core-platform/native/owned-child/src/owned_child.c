@@ -582,11 +582,20 @@ static bool raise_fd(int *fd) {
   return true;
 }
 
-#ifdef __linux__
 // A capture failure is optional: the caller falls back to /dev/null.
 static bool open_stderr_capture(int fds[2]) {
+#ifdef __linux__
   if (pipe2(fds, O_CLOEXEC) != 0) return false;
-  if (!raise_fd(&fds[0]) || !raise_fd(&fds[1])) {
+  bool ok = true;
+#else
+  // Darwin has no pipe2; open_pipe marks its ends the same way. A spawn on
+  // another thread between pipe() and fcntl() can inherit the write end and
+  // delay EOF; the host's 500 ms post-exit drain deadline bounds that.
+  if (pipe(fds) != 0) return false;
+  bool ok = fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
+            fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0;
+#endif
+  if (!ok || !raise_fd(&fds[0]) || !raise_fd(&fds[1])) {
     close(fds[0]);
     close(fds[1]);
     fds[0] = fds[1] = -1;
@@ -594,7 +603,6 @@ static bool open_stderr_capture(int fds[2]) {
   }
   return true;
 }
-#endif
 
 // fds[0] stays with the parent, nonblocking; fds[1] becomes the child's fd 3.
 // Both ends are CLOEXEC, so no other spawn in this process inherits either.
@@ -722,9 +730,6 @@ static napi_value spawn_record(napi_env env, napi_callback_info info,
     throw_code(env, "ERR_OWNED_CHILD_ARGUMENT", "Owned child call is invalid.");
     return NULL;
   }
-#ifndef __linux__
-  capture_stderr = false;
-#endif
   char *executable = copy_string(env, argv[0]);
   char **args = copy_vector(env, argv[1], 1);
   char **environment = copy_vector(env, argv[2], 0);
@@ -755,11 +760,9 @@ static napi_value spawn_record(napi_env env, napi_callback_info info,
 #endif
   bool started = false;
   if (item && (!input || open_pipe(fds)) && (!channel || open_channel(pair))) {
-#ifdef __linux__
     // Diagnostics must not consume descriptors needed for the handoff. A
     // capture failure leaves both ends absent and fd 2 mapped to /dev/null.
     if (capture_stderr) open_stderr_capture(stderr_pipe);
-#endif
     posix_spawnattr_t attrs;
     posix_spawn_file_actions_t actions;
     if (posix_spawnattr_init(&attrs) == 0) {
@@ -810,7 +813,7 @@ static napi_value spawn_record(napi_env env, napi_callback_info info,
     if (pair[0] >= 0) close(pair[0]);
     if (stderr_pipe[0] >= 0) close(stderr_pipe[0]);
     free(item);
-#ifdef __linux__
+    // macOS too: an Endpoint Security exec denial surfaces only as EPERM.
     if (valid && spawn_error > 0) {
       napi_value message, error, number;
       napi_create_string_utf8(env, "Owned child could not be started.",
@@ -823,7 +826,6 @@ static napi_value spawn_record(napi_env env, napi_callback_info info,
       napi_set_named_property(env, error, "errno", number);
       napi_throw(env, error);
     } else
-#endif
       throw_code(env, valid ? "ERR_OWNED_CHILD_SPAWN" : "ERR_OWNED_CHILD_ARGUMENT",
                  valid ? "Owned child could not be started."
                        : "Owned child call is invalid.");
@@ -1764,6 +1766,53 @@ done:
   return make_bool(env, true);
 }
 
+// folderEntryUnlink(anchor, components, folder, entry) (CAN-9912): removes
+// one name of any kind but a directory (a file, link, FIFO or socket) from
+// the folder memory_folder reaches, after checking the entry is still the
+// one `entry` names. unlinkat never follows the name, so a link removes the
+// link itself. Errors are folderEntryCommit's.
+static napi_value folder_entry_unlink(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value args[4];
+  char *anchor = NULL, *folder_id = NULL, *entry_id = NULL;
+  char **components = NULL;
+  const char *name = NULL;
+  int folder = -1;
+  const char *code = "ERR_MEMORY_FOLDER_COMMIT";
+  if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok ||
+      argc != 4)
+    goto done;
+  anchor = copy_string(env, args[0]);
+  components = copy_vector(env, args[1], 1);
+  folder_id = copy_string(env, args[2]);
+  entry_id = copy_string(env, args[3]);
+  if (!anchor || !components || !folder_id || !entry_id ||
+      !strcmp(entry_id, MEMORY_FOLDER_ABSENT))
+    goto done;
+  folder = memory_folder(anchor, components, folder_id, &name, &code);
+  if (folder < 0) {
+    // Only the leaf may be gone; a missing folder is a changed one.
+    if (!strcmp(code, "ENOENT")) code = MEMORY_FOLDER_CHANGED;
+    goto done;
+  }
+  struct stat entry;
+  if (fstatat(folder, name, &entry, AT_SYMLINK_NOFOLLOW))
+    code = memory_errno_code(errno);
+  else if (S_ISDIR(entry.st_mode) || !memory_identity(&entry, entry_id))
+    code = MEMORY_FOLDER_CHANGED;
+  else
+    code = unlinkat(folder, name, 0) ? memory_errno_code(errno) : NULL;
+done:
+  if (folder >= 0) close(folder);
+  free(anchor); free(folder_id); free(entry_id);
+  free_vector(components);
+  if (code) {
+    throw_code(env, code, "Memory folder commit refused.");
+    return NULL;
+  }
+  return make_bool(env, true);
+}
+
 #define CONFINED_WRITE_MAX_SEGMENTS 64
 #define CONFINED_WRITE_MAX_BYTES (8u * 1024u * 1024u)
 
@@ -2422,6 +2471,8 @@ NAPI_MODULE_INIT() {
        inst},
       {"folderEntryCommit", NULL, folder_entry_commit, NULL, NULL, NULL,
        napi_enumerable, inst},
+      {"folderEntryUnlink", NULL, folder_entry_unlink, NULL, NULL, NULL,
+       napi_enumerable, inst},
       {"confinedWriteAtomic", NULL, confined_write_atomic, NULL, NULL, NULL,
        napi_enumerable, inst},
       {"socketPeer", NULL, socket_peer, NULL, NULL, NULL, napi_enumerable,
@@ -2440,8 +2491,6 @@ NAPI_MODULE_INIT() {
   if (napi_define_properties(env, exports, sizeof methods / sizeof *methods,
                              methods) != napi_ok)
     return NULL;
-#ifdef __linux__
   napi_set_named_property(env, exports, "stderrCapture", make_bool(env, true));
-#endif
   return exports;
 }

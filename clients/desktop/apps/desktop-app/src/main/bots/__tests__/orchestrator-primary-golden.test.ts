@@ -195,6 +195,7 @@ import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
   BOT_PRIMARY_SCOPE_ID,
+  botIdForProjectId,
   COWORK_HOME_WORKTREE_ID,
   isBotProjectId,
   projectIdForBotId,
@@ -268,6 +269,13 @@ import { createBotSettingsHandlers } from '../../ipc/bot-settings';
 import { JSDOM } from 'jsdom';
 import type * as ReactModule from 'react';
 import type * as ReactDomClient from 'react-dom/client';
+import type * as DesktopBotModeIntroHostModule from '../../../renderer/src/components/bots/DesktopBotModeIntroHost';
+import type * as BotModeIntroPendingModule from '../../../renderer/src/lib/bots/bot-mode-intro-pending';
+import type * as DesktopBotModeModule from '../../../renderer/src/lib/bots/desktop-bot-mode';
+import type * as DesktopBotsClientModule from '../../../renderer/src/lib/bots/desktop-bots-client';
+import type * as FeatureFlagsStoreModule from '../../../renderer/src/stores/featureFlagsStore';
+import type * as WorkspaceContextStoreModule from '../../../renderer/src/stores/workspaceContextStore';
+import type * as HostedSettingsRegistryModule from '../../../renderer/src/client/hosted-settings-client-registry';
 import type * as UiAppBots from '@canopy/ui-app/bots';
 import type * as LegacyTaskMigrationHook from '../../../renderer/src/components/bots/useLegacyTaskMigration';
 import type * as LegacyTaskMigrateMenuItemModule from '../../../renderer/src/components/bots/LegacyTaskMigrateMenuItem';
@@ -302,6 +310,7 @@ import type * as AdmissionModule from '../bot-effect-admission';
 import type * as WorkEntriesModule from '../../lib/cowork-work-entries';
 import type * as SenderContextModule from '../../agent-messaging/sender-context';
 import type * as BotModeOriginsModule from '@canopy/protocol/bots/bot-mode-origins';
+import type * as MainBotModeOriginsModule from '../bot-mode-origins';
 import type * as ChatServiceModule from '../../services/chat-service';
 import type * as ChatQueueServiceModule from '../../services/chat-queue-service';
 import type * as SidebarItemsModule from '../../lib/sidebar-items';
@@ -3439,9 +3448,11 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     id: string;
     status: string;
     trigger: string;
+    target: { kind: string; pipelineId?: string };
     destination: { projectId: string; chatId?: string };
     pendingLocalDelivery?: { deliveryId: string };
     deliveryError?: string;
+    botModeOrigins?: unknown;
     runtimeState?: {
       pendingDelivery?: unknown;
       running?: boolean;
@@ -3677,6 +3688,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       { kind: 'command_watch', ...run, cwd },
       destination,
       toolUseId,
+      { chatTurn: true },
       undefined,
       await watchers.captureLocalExecutionScope(scope),
     );
@@ -3850,7 +3862,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     // ScheduleWakeup and WatchCommand from a Bot chat (CAN-9632): the
     // App Advisor runtime's tools arm through createLocalWatcher, a regular
     // chat's and a managed delegate's through the watcher port.
-    await watchers.createLocalWatcher(wakeup, bot.primary, 'arm-wakeup');
+    await watchers.createLocalWatcher(wakeup, bot.primary, 'arm-wakeup', {
+      chatTurn: true,
+    });
     // As the watch_command tool arms it after approval: the selected
     // worktree is the execution scope and its checkout the cwd.
     const command = await commandWatcher(watchers, task, 'arm-command');
@@ -3865,6 +3879,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     expect(
       await armed(
         port.createLocalWatcherFor(wakeup, task, {
+          chatTurn: true,
           toolUseId: 'arm-port-wakeup',
         }),
       ),
@@ -3875,11 +3890,13 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     const delegate = { ...task, delegationId: 'delegation-1' };
     expect(
       await port.createLocalWatcherFor(wakeup, delegate, {
+        chatTurn: true,
         toolUseId: 'arm-delegate-wakeup',
       }),
     ).toEqual({ text: 'Watcher recipient is unavailable.', isError: true });
     expect(
       await port.createLocalWatcherFor(unscopedCommand, delegate, {
+        chatTurn: true,
         toolUseId: 'arm-delegate-command',
       }),
     ).toEqual({ text: BOT_FOLDER_COMMAND_REFUSAL, isError: true });
@@ -3912,6 +3929,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       wakeup,
       orchestrator,
       'arm-orchestrator-wakeup',
+      { chatTurn: true },
     );
     const orchestratorCommand = await commandWatcher(
       watchers,
@@ -4029,7 +4047,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       return Promise.resolve();
     });
     await expect(
-      watchers.createLocalWatcher(wakeup, paused.primary, 'arm-lost-wakeup'),
+      watchers.createLocalWatcher(wakeup, paused.primary, 'arm-lost-wakeup', {
+        chatTurn: true,
+      }),
     ).rejects.toThrow('Chat watcher access is unavailable.');
 
     // A Task chat deleted after arming's preflight is refused at its commit
@@ -4053,7 +4073,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     await restoreTask();
     revokeBeforeArmingCommits(watchers, removeTask);
     await expect(
-      watchers.createLocalWatcher(wakeup, task, 'arm-gone-wakeup'),
+      watchers.createLocalWatcher(wakeup, task, 'arm-gone-wakeup', {
+        chatTurn: true,
+      }),
     ).rejects.toThrow(/deleted or archived/);
 
     // CAN-9572: an automation-run watcher is refused the same way: for an
@@ -4090,7 +4112,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     await restoreTask();
     revokeBeforePublish(watchers, removeTask);
     await expect(
-      watchers.createLocalWatcher(wakeup, task, 'arm-archived-wakeup'),
+      watchers.createLocalWatcher(wakeup, task, 'arm-archived-wakeup', {
+        chatTurn: true,
+      }),
     ).rejects.toThrow(/deleted or archived/);
     expect(await watchers.list()).toEqual([]);
     expect(await endedRows(watchers, task.projectId)).toEqual([
@@ -4117,7 +4141,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
           .mockRejectedValueOnce(new Error('The chat store is unreadable.'));
       });
     await expect(
-      watchers.createLocalWatcher(wakeup, task, 'arm-unreadable-wakeup'),
+      watchers.createLocalWatcher(wakeup, task, 'arm-unreadable-wakeup', {
+        chatTurn: true,
+      }),
     ).rejects.toThrow('The chat store is unreadable.');
     jest.restoreAllMocks();
     skipAMinute();
@@ -4161,6 +4187,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         wakeup,
         bot.primary,
         `arm-${bot.botId}-wakeup`,
+        { chatTurn: true },
       );
     // CAN-9572: automation-run watchers of the Bots refused at fire.
     for (const [bot, automationId] of [
@@ -4286,7 +4313,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         .catch(() => ({ ok: false })),
     ).toMatchObject({ ok: false });
     await expect(
-      watchers.createLocalWatcher(wakeup, paused.primary, 'arm-while-off'),
+      watchers.createLocalWatcher(wakeup, paused.primary, 'arm-while-off', {
+        chatTurn: true,
+      }),
     ).rejects.toThrow('Bot was not found.');
 
     // Back on, then a restart: nothing is held, so nothing ended is sent. A
@@ -4294,7 +4323,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     gate.enabled = true;
     await watchers.resumeHeldChatWatcherDeliveries();
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    await watchers.createLocalWatcher(wakeup, sent.primary, 'arm-restart');
+    await watchers.createLocalWatcher(wakeup, sent.primary, 'arm-restart', {
+      chatTurn: true,
+    });
     watchers.shutdown();
     await watchers.drain();
     await host.chatState.getChatStateService().drain();
@@ -4313,6 +4344,110 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     await new Promise((resolve) => setTimeout(resolve, 1500));
     expect(first.delivered).toEqual(sentOnce);
     expect(second.delivered).toEqual([expect.objectContaining(sent.primary)]);
+  });
+
+  it('a wakeup or watcher a Bot turn armed carries that turn’s Bots through a restart, and one a person armed carries none (CAN-10162 C3)', async () => {
+    gate.enabled = true;
+    const first = watcherHost();
+    const bot = await createBot(first.host, 'Carried');
+    const starter: BotId = `bot_${'0'.repeat(25)}1`;
+    // The arming turn was started by `starter`; the stamp is the real one.
+    const origins = jest.requireActual<typeof MainBotModeOriginsModule>(
+      '../bot-mode-origins',
+    );
+    const read = jest
+      .spyOn(origins, 'readBotModeOriginsStamp')
+      .mockImplementation((chat) =>
+        Promise.resolve(
+          origins.botModeOriginsStamp(
+            { kind: 'set', origins: [starter] },
+            botIdForProjectId(chat.projectId),
+          ),
+        ),
+      );
+    const carried = [bot.botId, starter].sort();
+    await first.watchers.createLocalWatcher(
+      wakeup,
+      bot.primary,
+      'arm-carried',
+      { chatTurn: true },
+    );
+    expect(read).toHaveBeenCalledWith({ ...bot.primary, chatTurn: true });
+    // A Bot's SetupWatchers tool call says its turn armed the row.
+    expect(
+      await first.watchers.setup(
+        pipelineWatcher('tool-pipeline'),
+        bot.primary,
+        {
+          toolUseId: 'arm-tool-pipeline',
+          armedByAgentTurn: { chatTurn: true },
+        },
+      ),
+    ).toMatchObject({ ok: true });
+    // A person's "notify this chat when the run ends" from the Dispatch,
+    // Plan-ready or Task-ready modal or ChatInput, and the UI's create
+    // handler, pass no context, as setupAppAdvisorPipelineWatchersForExecution
+    // does: no Bot's turn is read, so the row carries no stamp.
+    read.mockClear();
+    expect(
+      await first.watchers.setup(
+        pipelineWatcher('person-pipeline'),
+        bot.primary,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(read).not.toHaveBeenCalled();
+    const rows = await storedRows(first.watchers);
+    const pipelineOf = (row: (typeof rows)[number]): string | undefined =>
+      row.target.pipelineId;
+    expect(
+      rows.map((row) => [row.trigger, pipelineOf(row), row.botModeOrigins]),
+    ).toEqual([
+      ['scheduled_wakeup', undefined, carried],
+      ['worktree_pipeline_completion', 'tool-pipeline', carried],
+      ['worktree_pipeline_completion', 'person-pipeline', undefined],
+    ]);
+    // The person's watcher wakes its Bot chat with no stamp, so the woken
+    // turn is the Bot's own and not floored; the Bot's watcher carries its set.
+    await first.watchers.handlePipelineTerminalEvent(
+      pipelineFinished('person-pipeline'),
+    );
+    await first.watchers.handlePipelineTerminalEvent(
+      pipelineFinished('tool-pipeline'),
+    );
+    // Both pipeline rows have written their delivery before the restart, so
+    // only the wakeup is left for the second host.
+    await settled(async () =>
+      (await storedRows(first.watchers)).every(
+        (row) => pipelineOf(row) === undefined || row.status === 'fired',
+      ),
+    );
+    expect(first.delivered).toHaveLength(2);
+    const deliveredFor = (pipelineId: string): object | undefined =>
+      first.delivered.find(
+        (delivery) =>
+          delivery.watcherId ===
+          rows.find((row) => pipelineOf(row) === pipelineId)?.id,
+      );
+    expect(deliveredFor('person-pipeline')).toBeDefined();
+    expect(deliveredFor('person-pipeline')).not.toHaveProperty(
+      'botModeOrigins',
+    );
+    expect(deliveredFor('tool-pipeline')).toMatchObject({
+      botModeOrigins: carried,
+    });
+    first.watchers.shutdown();
+    await first.watchers.drain();
+    await first.host.chatState.getChatStateService().drain();
+    read.mockRestore();
+    // After a restart the stored stamp, not a new read, goes with the
+    // delivery, so its turn is decided by the Bots that armed it.
+    const second = watcherHost();
+    skipAMinute();
+    await second.watchers.reconcileAtStartup();
+    await settled(() => second.delivered.length > 0);
+    expect(second.delivered).toEqual([
+      expect.objectContaining({ ...bot.primary, botModeOrigins: carried }),
+    ]);
   });
 
   it('ends an automation-run watcher that startup recovery refused (Bots turned off before its run ended), even when Bots come back before the end is written', async () => {
@@ -4375,7 +4510,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         toolUseId: 'arm-gone-pipeline',
       }),
     ).toMatchObject({ ok: true });
-    await watchers.createLocalWatcher(wakeup, task, 'arm-gone-wakeup');
+    await watchers.createLocalWatcher(wakeup, task, 'arm-gone-wakeup', {
+      chatTurn: true,
+    });
     expect(
       await watchers.setup(watchAutomation('automation-gone'), task, {
         toolUseId: 'arm-gone-automation',
@@ -4388,7 +4525,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     // result (production's for a chat with no live tab) ends the row.
     const racing = await createBot(host, 'Chat archived while sending');
     const racingTask = await createTaskChat(host, racing.primary.projectId);
-    await watchers.createLocalWatcher(wakeup, racingTask, 'arm-racing-wakeup');
+    await watchers.createLocalWatcher(wakeup, racingTask, 'arm-racing-wakeup', {
+      chatTurn: true,
+    });
     beforeSends.push(async (delivery) => {
       expect(delivery).toMatchObject(racingTask);
       await host.workEntries.removeWorkEntryRow(
@@ -4542,6 +4681,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       wakeup,
       refusedTask,
       'arm-refused-wakeup',
+      { chatTurn: true },
     );
     beforeSends.push(async () => {
       await host.workEntries.removeWorkEntryRow(
@@ -4591,6 +4731,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       wakeup,
       switchingTask,
       'arm-switching-wakeup',
+      { chatTurn: true },
     );
     chatInterface.mockRestore();
     skipped += 61_000;
@@ -4643,6 +4784,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         { ...unscopedCommand, command: input.command },
         bot.primary,
         'arm-plain-bot-folder',
+        { chatTurn: true },
       ),
     );
     expect(inBotFolder).toEqual({
@@ -4724,7 +4866,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         "This Bot chat uses the terminal interface, which can't receive watcher messages. Arm the watcher from a Bot chat that uses the chat interface.",
     });
     await expect(
-      watchers.createLocalWatcher(wakeup, terminalTask, 'arm-terminal-wakeup'),
+      watchers.createLocalWatcher(wakeup, terminalTask, 'arm-terminal-wakeup', {
+        chatTurn: true,
+      }),
     ).rejects.toThrow(/terminal interface/);
 
     // CAN-9632: a command runs in its execution scope, or without one (a
@@ -4736,6 +4880,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         unscopedCommand,
         terminal.primary,
         'arm-bot-folder-command',
+        { chatTurn: true },
       ),
     ).rejects.toThrow(BOT_FOLDER_COMMAND_REFUSAL);
     await expect(
@@ -4743,6 +4888,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         unscopedCommand,
         await orchestratorPrimary(host),
         'arm-bot-scope-command',
+        { chatTurn: true },
         undefined,
         {
           projectId: terminal.primary.projectId,
@@ -4763,7 +4909,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         "This Bot chat was deleted or archived, so a watcher can't wake it. Arm the watcher from a Bot chat that is open.",
     });
     await expect(
-      watchers.createLocalWatcher(wakeup, missingChat, 'arm-missing-wakeup'),
+      watchers.createLocalWatcher(wakeup, missingChat, 'arm-missing-wakeup', {
+        chatTurn: true,
+      }),
     ).rejects.toThrow(/deleted or archived/);
 
     expect(await watchers.list()).toEqual([]);
@@ -4771,7 +4919,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     // Archive removes the Bot's active watchers, its wakeup included; its
     // pipeline then finishing sends nothing.
     const bot = await createBot(host, 'Archive me');
-    await watchers.createLocalWatcher(wakeup, bot.primary, 'arm-archive');
+    await watchers.createLocalWatcher(wakeup, bot.primary, 'arm-archive', {
+      chatTurn: true,
+    });
     expect(
       await watchers.setup(pipelineWatcher('archive-pipeline'), bot.primary, {
         toolUseId: 'arm-archive-pipeline',
@@ -11949,5 +12099,499 @@ describe('Bot modes release: the one-time Autopilot card (CAN-10161)', () => {
         botModeIntroSeenAt: '2026-12-14T10:00:00.000Z',
       }).success,
     ).toBe(false);
+  });
+});
+
+describe('Bot modes: the streak card waits only while the intro card shows (CAN-10160 R7)', () => {
+  // The hosts need a DOM, but this file's other rows run in node; install
+  // one only for this block, before React DOM reads it at import.
+  let react: typeof ReactModule;
+  let reactDom: typeof ReactDomClient;
+  let introHost: typeof DesktopBotModeIntroHostModule;
+  let introMarks: typeof BotModeIntroPendingModule;
+  let botMode: typeof DesktopBotModeModule;
+  let botsClient: typeof DesktopBotsClientModule;
+  let flagsStore: typeof FeatureFlagsStoreModule;
+  let contextStore: typeof WorkspaceContextStoreModule;
+  let hostedSettings: typeof HostedSettingsRegistryModule;
+  let dom: JSDOM | undefined;
+  const domGlobals: string[] = [];
+  let restoreStores: (() => void) | undefined;
+  beforeAll(async () => {
+    dom = new JSDOM('<!doctype html><html><body></body></html>', {
+      url: 'http://localhost/',
+    });
+    for (const key of Object.getOwnPropertyNames(dom.window)) {
+      if (key in globalThis) continue;
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        writable: true,
+        value: Reflect.get(dom.window, key),
+      });
+      domGlobals.push(key);
+    }
+    Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
+    react = await import('react');
+    reactDom = await import('react-dom/client');
+    // The chat stores first, as the window's entry loads them: the Bot
+    // client reaches them through a cycle.
+    await import('../../../renderer/src/stores/chatStore');
+    introHost =
+      await import('../../../renderer/src/components/bots/DesktopBotModeIntroHost');
+    introMarks =
+      await import('../../../renderer/src/lib/bots/bot-mode-intro-pending');
+    botMode = await import('../../../renderer/src/lib/bots/desktop-bot-mode');
+    botsClient =
+      await import('../../../renderer/src/lib/bots/desktop-bots-client');
+    flagsStore = await import('../../../renderer/src/stores/featureFlagsStore');
+    contextStore =
+      await import('../../../renderer/src/stores/workspaceContextStore');
+    hostedSettings =
+      await import('../../../renderer/src/client/hosted-settings-client-registry');
+    const flags = flagsStore.useFeatureFlagsStore.getState();
+    const context = contextStore.useWorkspaceContextStore.getState();
+    // Bot modes on, in Personal, once main's context arrived.
+    flagsStore.useFeatureFlagsStore.setState({ isEnabled: () => true });
+    contextStore.useWorkspaceContextStore.setState({
+      hydrated: true,
+      state: { ...context.state, context: { kind: 'personal' } },
+    });
+    restoreStores = (): void => {
+      flagsStore.useFeatureFlagsStore.setState(flags, true);
+      contextStore.useWorkspaceContextStore.setState(context, true);
+    };
+  });
+  afterAll(() => {
+    restoreStores?.();
+    Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+    for (const key of domGlobals.splice(0))
+      Reflect.deleteProperty(globalThis, key);
+    dom?.window.close();
+    dom = undefined;
+  });
+
+  const GRANTS = 'Merge PRs without asking once CI is green.';
+  /**
+   * Main's Bot settings for each Bot, as its window route reads and saves
+   * them. Another window's save changes them here and main tells every
+   * window through `bots.onChanged`, as in production.
+   */
+  let stored: Map<string, { botMode: string | null; seenAt: string | null }>;
+  let botsChanged: Set<() => void>;
+  let roots: ReactDomClient.Root[];
+  beforeEach(() => {
+    stored = new Map();
+    botsChanged = new Set();
+    roots = [];
+    const entry = (
+      botId: string,
+    ): { botMode: string | null; seenAt: string | null } => {
+      let value = stored.get(botId);
+      if (value === undefined) {
+        value = { botMode: null, seenAt: null };
+        stored.set(botId, value);
+      }
+      return value;
+    };
+    Reflect.set(globalThis.window, 'api', {
+      loadPreferences: () => Promise.resolve({}),
+      onPreferencesChanged: () => (): void => undefined,
+      bots: {
+        loadSettings: ({ botId }: { botId: string }) => {
+          const value = entry(botId);
+          return Promise.resolve({
+            instructions: { content: GRANTS },
+            botMode: value.botMode,
+            botModeIntroSeenAt: value.seenAt,
+          });
+        },
+        onChanged: (listener: () => void) => {
+          botsChanged.add(listener);
+          return (): void => {
+            botsChanged.delete(listener);
+          };
+        },
+        saveSettings: async (
+          request:
+            | { botId: string; kind: 'botModeIntroSeen' }
+            | { botId: string; kind: 'botMode'; botMode: string | null },
+        ) => {
+          const value = entry(request.botId);
+          if (request.kind === 'botModeIntroSeen') {
+            const recorded = value.seenAt === null;
+            value.seenAt ??= '2026-12-15T10:00:00.000Z';
+            return Promise.resolve({ kind: 'botModeIntroSeen', recorded });
+          }
+          value.botMode = request.botMode;
+          return Promise.resolve({ kind: 'botMode', botMode: request.botMode });
+        },
+      },
+    });
+  });
+  afterEach(() => {
+    for (const root of roots.splice(0)) react.act(() => root.unmount());
+    Reflect.deleteProperty(globalThis.window, 'api');
+  });
+
+  /** Lets the reads and saves a change started reply; call inside act. */
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 10; i += 1)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  };
+  /** Mounts into its own node, so each can unmount alone. */
+  const mount = async (
+    element: ReactModule.ReactElement,
+  ): Promise<{ node: HTMLDivElement; root: ReactDomClient.Root }> => {
+    const node = document.createElement('div');
+    document.body.append(node);
+    const root = reactDom.createRoot(node);
+    roots.push(root);
+    await react.act(async () => {
+      root.render(element);
+      await settle();
+    });
+    return { node, root };
+  };
+  const introHostFor = (botId: string): ReactModule.ReactElement =>
+    react.createElement(introHost.DesktopBotModeIntroHost, {
+      botId,
+      botName: 'Release',
+    });
+  /**
+   * The streak card's own gate: `DesktopBotModeNudge` offers nothing while
+   * this reads true, and decides from the approvals otherwise.
+   */
+  const streakGate = (botId: string): ReactModule.ReactElement =>
+    react.createElement(function StreakGate() {
+      const waits = introMarks.useBotModeIntroPending(botId);
+      return react.createElement('p', null, waits ? 'waits' : 'decides');
+    });
+  const introShown = (node: HTMLElement): boolean =>
+    node.querySelector('[data-testid="bot-mode-intro"]') !== null;
+
+  it('lets the streak card show once the intro card stops showing because the mode changed from the header badge', async () => {
+    const BOT = 'bot_01jabcdefghjkmnpqrstvwx010';
+    const intro = await mount(introHostFor(BOT));
+    const gate = await mount(streakGate(BOT));
+    expect(introShown(intro.node)).toBe(true);
+    expect(gate.node.textContent).toBe('waits');
+
+    // The header badge saves Asks first, outside the card, as its
+    // `useDesktopBotMode().save` does.
+    await react.act(async () => {
+      await botsClient.saveDesktopBotMode(BOT, 'asks-first');
+      botMode.noteBotModeSaved();
+      await settle();
+    });
+    expect(introShown(intro.node)).toBe(false);
+    expect(gate.node.textContent).toBe('decides');
+
+    // Back on Decides small things by default, the card was shown once.
+    await react.act(async () => {
+      await botsClient.saveDesktopBotMode(BOT, null);
+      botMode.noteBotModeSaved();
+      await settle();
+    });
+    expect(introShown(intro.node)).toBe(false);
+    expect(gate.node.textContent).toBe('decides');
+  });
+
+  it('lets the streak card show once another window sets an override, and never brings the card back on a remount', async () => {
+    const BOT = 'bot_01jabcdefghjkmnpqrstvwx011';
+    const intro = await mount(introHostFor(BOT));
+    const gate = await mount(streakGate(BOT));
+    expect(introShown(intro.node)).toBe(true);
+    expect(gate.node.textContent).toBe('waits');
+
+    // Another window pins this Bot to Decides small things; main tells us.
+    const value = stored.get(BOT);
+    expect(value).toBeDefined();
+    if (value !== undefined) value.botMode = 'decides-small-things';
+    await react.act(async () => {
+      for (const listener of botsChanged) listener();
+      await settle();
+    });
+    expect(introShown(intro.node)).toBe(false);
+    expect(gate.node.textContent).toBe('decides');
+
+    // The owed card ended with the offer: a remount neither shows it nor
+    // holds the streak card back.
+    react.act(() => intro.root.unmount());
+    const again = await mount(introHostFor(BOT));
+    expect(introShown(again.node)).toBe(false);
+    expect(gate.node.textContent).toBe('decides');
+  });
+
+  it('lets the streak card show while the intro host is unmounted, and waits again when the owed card comes back', async () => {
+    const BOT = 'bot_01jabcdefghjkmnpqrstvwx012';
+    const intro = await mount(introHostFor(BOT));
+    const gate = await mount(streakGate(BOT));
+    expect(introShown(intro.node)).toBe(true);
+    expect(gate.node.textContent).toBe('waits');
+
+    react.act(() => intro.root.unmount());
+    expect(gate.node.textContent).toBe('decides');
+
+    // CAN-10161: a card the person hasn't acted on shows again on a remount.
+    const again = await mount(introHostFor(BOT));
+    expect(introShown(again.node)).toBe(true);
+    expect(gate.node.textContent).toBe('waits');
+
+    // Not now ends it for good.
+    const notNow = again.node.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-mode-intro-not-now"]',
+    );
+    expect(notNow).not.toBeNull();
+    await react.act(async () => {
+      notNow?.click();
+      await settle();
+    });
+    expect(introShown(again.node)).toBe(false);
+    expect(gate.node.textContent).toBe('decides');
+  });
+
+  it('keeps an unacted card through an organization read that fails once, so it shows again on the next good read', async () => {
+    const BOT = 'bot_01jabcdefghjkmnpqrstvwx013';
+    const ORG = 'org_bot_modes_r7';
+    let failReads = 0;
+    // The organization's settings through the hosted settings client, as
+    // the window's registered client reads them; a failed read is unknown.
+    hostedSettings.registerHostedSettingsCanopyClient({
+      capabilities: { accountOrganizationSettings: true },
+      settings: {
+        read: () => {
+          if (failReads > 0) {
+            failReads -= 1;
+            return Promise.reject(new Error('offline'));
+          }
+          return Promise.resolve({});
+        },
+      },
+    } as unknown as Parameters<
+      typeof hostedSettings.registerHostedSettingsCanopyClient
+    >[0]);
+    const before = contextStore.useWorkspaceContextStore.getState();
+    contextStore.useWorkspaceContextStore.setState({
+      state: {
+        ...before.state,
+        context: { kind: 'organization', organizationId: ORG },
+      },
+    });
+    try {
+      const intro = await mount(introHostFor(BOT));
+      const gate = await mount(streakGate(BOT));
+      expect(introShown(intro.node)).toBe(true);
+      expect(gate.node.textContent).toBe('waits');
+
+      // A focus re-read while offline: the card hides and the streak card
+      // may decide, but the card isn't over.
+      failReads = 1;
+      await react.act(async () => {
+        window.dispatchEvent(new window.Event('focus'));
+        await settle();
+      });
+      expect(introShown(intro.node)).toBe(false);
+      expect(gate.node.textContent).toBe('decides');
+
+      await react.act(async () => {
+        window.dispatchEvent(new window.Event('focus'));
+        await settle();
+      });
+      expect(introShown(intro.node)).toBe(true);
+      expect(gate.node.textContent).toBe('waits');
+      expect(introMarks.isBotModeIntroOwed(BOT)).toBe(true);
+    } finally {
+      await react.act(async () => {
+        contextStore.useWorkspaceContextStore.setState({ state: before.state });
+        await settle();
+      });
+    }
+  });
+});
+
+describe("A Bot's trigger settings (CAN-10216)", () => {
+  // Bot settings' save route in main over the Bot's settings file as raw
+  // text, read and written by the production normalizer and writer.
+  const BOT = 'bot_01jabcdefghjkmnpqrstvwxyt1' as const;
+  const files = new Map<BotId, string>();
+  const route = (
+    triggersOn: boolean,
+  ): ReturnType<typeof createBotSettingsHandlers> =>
+    createBotSettingsHandlers({
+      isTrustedSender: () => true,
+      isEnabled: () => true,
+      runtime: () => {
+        throw new Error('not used');
+      },
+      readInstructions: () => Promise.resolve({ content: '', revision: 'r0' }),
+      readSettings: (botId) =>
+        Promise.resolve(
+          normalizeBotSettings(
+            files.has(botId) ? JSON.parse(files.get(botId) ?? '') : undefined,
+          ),
+        ),
+      updateSettings: (botId, patch) => {
+        const write = botSettingsForWrite(files.get(botId) ?? null, patch);
+        files.set(botId, write.text);
+        return Promise.resolve(write.settings);
+      },
+      isTriggersEnabled: () => triggersOn,
+      readAlwaysAllow: () => Promise.resolve(false),
+      setAlwaysAllow: () => Promise.resolve(),
+    });
+  const event = {} as IpcMainInvokeEvent;
+  const stored = (): unknown => JSON.parse(files.get(BOT) ?? '{}');
+  const change = (
+    on: ReturnType<typeof createBotSettingsHandlers>,
+    value: unknown,
+  ): Promise<unknown> =>
+    on.save(event, { botId: BOT, kind: 'triggers', change: value });
+  const ALL_OFF = {
+    linear: null,
+    github: null,
+    webhook: null,
+  };
+
+  beforeEach(() => files.clear());
+
+  it('saves each change to the stored triggers, keeps them across a restart, and pauses a source with every event off', async () => {
+    const window1 = route(true);
+    expect(await window1.load(event, { botId: BOT })).toMatchObject({
+      triggers: ALL_OFF,
+    });
+    await expect(
+      change(window1, { op: 'setUp', source: 'linear', label: 'bot:design' }),
+    ).resolves.toEqual({
+      kind: 'triggers',
+      triggers: {
+        ...ALL_OFF,
+        linear: {
+          events: { assigned: true, mentioned: true, labelled: true },
+          label: 'bot:design',
+        },
+      },
+    });
+    // A second window's change lands on what is stored, not on its own copy.
+    const window2 = route(true);
+    await change(window2, { op: 'setUp', source: 'github' });
+    await change(window1, {
+      op: 'setEvent',
+      source: 'linear',
+      kind: 'mentioned',
+      on: false,
+    });
+    for (const kind of ['ci_failed', 'pr_merged', 'review_requested']) {
+      await change(window2, {
+        op: 'setEvent',
+        source: 'github',
+        kind,
+        on: false,
+      });
+    }
+    // A repeat changes nothing more.
+    await change(window2, { op: 'setUp', source: 'github' });
+    const restarted = route(true);
+    expect(await restarted.load(event, { botId: BOT })).toMatchObject({
+      triggers: {
+        linear: {
+          events: { assigned: true, mentioned: false, labelled: true },
+          label: 'bot:design',
+        },
+        github: {
+          events: {
+            ci_failed: false,
+            pr_merged: false,
+            review_requested: false,
+          },
+        },
+        webhook: null,
+      },
+    });
+    expect(stored()).toMatchObject({
+      triggers: { version: 1, github: { events: { ci_failed: false } } },
+    });
+    // Remove forgets the source; the file drops triggers when none is left.
+    await change(restarted, { op: 'remove', source: 'linear' });
+    await change(restarted, { op: 'remove', source: 'github' });
+    expect(stored()).not.toHaveProperty('triggers');
+  });
+
+  it('refuses a triggers save while the release switch is off, and anything off the contract, writing nothing', async () => {
+    await expect(
+      change(route(false), { op: 'setUp', source: 'github' }),
+    ).rejects.toThrow('Bot triggers are turned off.');
+    expect(files.has(BOT)).toBe(false);
+    const on = route(true);
+    for (const bad of [
+      { op: 'setUp', source: 'linear' },
+      { op: 'setUp', source: 'linear', label: ' bot:x' },
+      { op: 'setUp', source: 'linear', label: 'x'.repeat(81) },
+      { op: 'setUp', source: 'slack' },
+      { op: 'setEvent', source: 'github', kind: 'assigned', on: true },
+      { op: 'setEvent', source: 'webhook', kind: 'call', on: 'yes' },
+      { op: 'setLinearLabel', label: 'bad\nlabel' },
+      { op: 'toggle', source: 'github' },
+    ]) {
+      await expect(change(on, bad)).rejects.toThrow(
+        'Invalid Bot settings request.',
+      );
+    }
+    expect(files.has(BOT)).toBe(false);
+  });
+
+  it('reads garbled triggers as not set, keeps them through other saves, and never overwrites a newer version', async () => {
+    const on = route(true);
+    const garbled = {
+      version: 1,
+      linear: { events: { assigned: 'yes', labelled: true }, label: 7 },
+      github: 'on',
+      webhook: { events: null, webhookId: 'not a/valid id' },
+    };
+    files.set(BOT, JSON.stringify({ version: 1, triggers: garbled }));
+    expect(await on.load(event, { botId: BOT })).toMatchObject({
+      triggers: {
+        linear: {
+          events: { assigned: false, mentioned: false, labelled: true },
+          label: null,
+        },
+        github: null,
+        webhook: { events: { call: false }, webhookId: null },
+      },
+    });
+    // Another section's save keeps the stored triggers as they were.
+    await on.save(event, { botId: BOT, kind: 'workAtOnce', workAtOnce: 2 });
+    expect(stored()).toMatchObject({ workAtOnce: 2, triggers: garbled });
+
+    const newer = { version: 2, linear: { events: { assigned: true } } };
+    files.set(BOT, JSON.stringify({ version: 1, triggers: newer }));
+    expect(await on.load(event, { botId: BOT })).toMatchObject({
+      triggers: ALL_OFF,
+    });
+    await expect(
+      change(on, { op: 'setUp', source: 'github' }),
+    ).rejects.toThrow();
+    await on.save(event, { botId: BOT, kind: 'workAtOnce', workAtOnce: 3 });
+    expect(stored()).toMatchObject({ workAtOnce: 3, triggers: newer });
+  });
+
+  it('keeps the saved Linear label when the Bot is renamed, and changes it only on request', async () => {
+    const on = route(true);
+    await change(on, { op: 'setUp', source: 'linear', label: 'bot:design' });
+    // Set up again (a second window, or a renamed Bot's default): kept.
+    await change(on, { op: 'setUp', source: 'linear', label: 'bot:renamed' });
+    await change(on, { op: 'setLinearLabel', label: 'needs-design-review' });
+    expect(await on.load(event, { botId: BOT })).toMatchObject({
+      triggers: { linear: { label: 'needs-design-review' } },
+    });
+    // Changes to a source not set up change nothing.
+    await change(on, {
+      op: 'setEvent',
+      source: 'webhook',
+      kind: 'call',
+      on: true,
+    });
+    expect(await on.load(event, { botId: BOT })).toMatchObject({
+      triggers: { webhook: null, github: null },
+    });
   });
 });

@@ -1,7 +1,5 @@
 import { THINKING_LEVELS, type ThinkingLevel } from '../thinking/index';
 
-export * from './backtest';
-
 export const MODEL_ROUTING_MAX_BODY_BYTES = 64 * 1024;
 export const MODEL_ROUTING_MAX_CANDIDATES = 12;
 export const MODEL_ROUTING_MAX_RECENT_MESSAGES = 12;
@@ -35,6 +33,7 @@ export type ModelExecutionLane = 'provider_subscription' | 'ai_credits';
  * payload, fetched 2026-10-27. The three approved non-OpenAI additions use
  * Gateway rates fetched 2026-10-29, including Mercury 3 launch pricing.
  * GPT-6.2 Astra and Sol use the OpenAI API Standard rates fetched 2026-11-17.
+ * GPT-6.3 Astra uses OpenAI API Standard rates fetched 2026-12-11.
  * Gemini 4 Neon and Hydrogen use Gateway rates fetched 2026-11-23. Gemini 4
  * Carbon (its introductory price ended 2026-11-30), GLM 5.4 and Ergo 1.0 use
  * Gateway rates fetched 2026-12-02; the `approved` date names the latest of
@@ -43,7 +42,7 @@ export type ModelExecutionLane = 'provider_subscription' | 'ai_credits';
  * persisted estimates retain their historical basis.
  */
 export const MODEL_ROUTING_PRICING_REVISION =
-  'gateway:2026-10-07+openai:2026-11-17+approved:2026-12-02' as const;
+  'gateway:2026-10-07+openai:2026-12-11+approved:2026-12-02' as const;
 
 export interface ModelRoutingUsage {
   input: number;
@@ -151,6 +150,19 @@ const MODEL_ROUTING_STANDARD_TOKEN_RATES: Readonly<
     output: 0.000025,
     cacheReadInput: 0.0000005,
     cacheCreationInput: 0.00000625,
+  },
+  'openai/gpt-6.3-astra': {
+    input: 0.000008,
+    output: 0.00004,
+    cacheReadInput: 0.0000004,
+    cacheCreationInput: 0.00001,
+    longContext: {
+      thresholdExclusive: 272_000,
+      inputMultiplier: 2,
+      outputMultiplier: 1.5,
+      cacheReadMultiplier: 2,
+      cacheCreationMultiplier: 2,
+    },
   },
   'openai/gpt-6.2-astra': {
     input: 0.000008,
@@ -389,6 +401,7 @@ const MODEL_ROUTING_PRICING_ALIASES: Readonly<Record<string, string>> = {
   'claude-opus-4.7': 'anthropic/claude-opus-4.7',
   'claude-opus-4-6': 'anthropic/claude-opus-4.6',
   'claude-opus-4.6': 'anthropic/claude-opus-4.6',
+  'gpt-6.3-astra': 'openai/gpt-6.3-astra',
   'gpt-6.2-astra': 'openai/gpt-6.2-astra',
   'gpt-6.2-sol': 'openai/gpt-6.2-sol',
   'gpt-6-astra': 'openai/gpt-6-astra',

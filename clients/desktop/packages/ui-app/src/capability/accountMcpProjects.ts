@@ -1,4 +1,5 @@
 import { WORKSPACE_LABEL_PLURAL } from '@canopy/protocol';
+import { stableStringify } from '@canopy/protocol/plans';
 import {
   decideScopeAccountFill,
   McpScopeFillSchema,
@@ -247,6 +248,114 @@ export function rebaseMcpAccountProjectsDraft<
   const newClaimId =
     now === seen && now !== draft.newClaimId ? draft.newClaimId : freshClaimId;
   return { ...draft, scope, projects, newClaimId };
+}
+
+/** A project's refs of one connector, comparable; null when its defaults weren't read. */
+function connectorRefs(
+  project: McpAccountProjectInput,
+  serverKey: string,
+): string | null {
+  return project.defaults === null
+    ? null
+    : stableStringify(
+        (project.defaults.mcpServerRefs ?? []).filter(
+          (ref) => ref.serverId === serverKey,
+        ),
+      );
+}
+
+/**
+ * Whether a project's newer read differs, for this connector, only by what
+ * the scope's claim of this account fills: its refs of the connector are the
+ * same, or are what `decideScopeAccountFill` gives it (the fill runners ask
+ * the same). Its stored fill may move otherwise: the person never wrote it,
+ * and a save is checked against the stored one.
+ */
+function changedOnlyByFill(
+  staged: McpAccountProjectInput,
+  fresh: McpAccountProjectInput,
+  serverKey: string,
+  scope: McpAccountProjectsScope,
+  held: boolean,
+): boolean {
+  if (
+    staged.sharedChat !== fresh.sharedChat ||
+    (staged.otherChoice === true) !== (fresh.otherChoice === true)
+  )
+    return false;
+  const after = connectorRefs(fresh, serverKey);
+  if (connectorRefs(staged, serverKey) === after) return true;
+  if (
+    !held ||
+    scope.claim === null ||
+    scope.claimUsable === false ||
+    staged.sharedChat ||
+    staged.defaults === null
+  )
+    return false;
+  const decision = decideScopeAccountFill(
+    {
+      refs: staged.defaults.mcpServerRefs ?? [],
+      storedFill: staged.storedFill,
+      hasOtherChoice: staged.otherChoice === true,
+    },
+    scope.claim,
+    scope.liveConnectionIds,
+  );
+  return (
+    decision.kind === 'fill' &&
+    after ===
+      stableStringify(
+        decision.refs.filter((ref) => ref.serverId === serverKey),
+      ) &&
+    stableStringify(fresh.storedFill) === stableStringify(decision.fill)
+  );
+}
+
+/**
+ * The draft a save plans from, given the read made just before it
+ * (CAN-10136): what the person staged over that read when the only changes
+ * since are fills of this account's claim, so a project filled meanwhile
+ * saves at its new revision and stored fill. Anything else changed since
+ * (the scope's claim, this connector on a project) keeps the staged read,
+ * whose writes carry its revisions and claim as before.
+ */
+export function mcpAccountProjectsDraftForSave<
+  D extends McpAccountProjectDefaults,
+>(
+  draft: McpAccountProjectsDraft<D>,
+  fresh: McpAccountProjectsDraft<D>,
+  target: McpAccountProjectsTarget,
+): McpAccountProjectsDraft<D> {
+  const before = draft.scope;
+  const after = fresh.scope;
+  if (
+    before === null ||
+    after === null ||
+    before.scopeKey !== after.scopeKey ||
+    (before.claim?.claimId ?? null) !== (after.claim?.claimId ?? null) ||
+    (before.claimUsable === false) !== (after.claimUsable === false)
+  )
+    return draft;
+  const held = mcpAccountHoldsScope(target, after);
+  const freshById = new Map(
+    fresh.projects.map((project) => [project.id, project]),
+  );
+  const fillsOnly = draft.projects.every((project) => {
+    const next = freshById.get(project.id);
+    return (
+      next === undefined ||
+      changedOnlyByFill(project, next, target.ref.serverId, after, held)
+    );
+  });
+  return fillsOnly
+    ? rebaseMcpAccountProjectsDraft(
+        draft,
+        after,
+        fresh.projects,
+        fresh.newClaimId,
+      )
+    : draft;
 }
 
 /** The draft's rows, from its own read. */

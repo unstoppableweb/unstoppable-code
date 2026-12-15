@@ -2,6 +2,10 @@ import type { CloudAccountAuthority } from './authority';
 import { applyCloudAccountHeader } from './gateway-authorization';
 import { hasCloudAccountCredential } from './record';
 import { LABS_EXPERIMENTS_VERSION_HEADER } from '@canopy/protocol/experiments';
+import {
+  LEDGER_MIRROR_CAPABILITIES_HEADER,
+  LEDGER_MIRROR_VERSION_HEADER,
+} from '@canopy/protocol/ledger-sync';
 
 /**
  * Daemon cloud-account custody, consumer side (CAN-6997).
@@ -195,6 +199,10 @@ const METHODS: ReadonlySet<string> = new Set([
  */
 const EXTRA_HEADERS: ReadonlyMap<string, RegExp> = new Map([
   [LABS_EXPERIMENTS_VERSION_HEADER, /^[1-9][0-9]{0,2}$/],
+  // The Agent Ledger Feed's mirror reads (CAN-9905 LG-4, Ruling 20:27 Q6):
+  // version 2 rows with their global owners, and operations and parents.
+  [LEDGER_MIRROR_VERSION_HEADER.toLowerCase(), /^[12]$/],
+  [LEDGER_MIRROR_CAPABILITIES_HEADER.toLowerCase(), /^operations$/],
 ]);
 
 /** The names CloudAccountRequest.headers may carry. */

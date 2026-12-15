@@ -57,8 +57,11 @@ import { CORE_SOURCE_COMPOSITION_COMMAND_DEFINITIONS } from '@canopy/core-runtim
 // CAN-9910: Bot sharing (`core.bots.share.*`) is core-daemon's alone; the
 // desktop dispatcher registers no copy and calls it only through the owner
 // daemon client.
+// CAN-9909 8-C S31b: the turn launch is core-daemon's alone; Electron main
+// sends it only on its proven-peer daemon session.
 const {
   'worker.codeGraph.snapshot.import': codeGraphSnapshotImport,
+  'core.chat.turn.launch': chatTurnLaunch,
   'core.bots.share.state': botShareState,
   'core.bots.share.publish': botSharePublish,
   'core.bots.share.stop': botShareStop,
@@ -66,6 +69,7 @@ const {
   ...DESKTOP_BASE_INSTRUCTION_DEFINITIONS
 } = CANOPY_INSTRUCTION_DEFINITIONS;
 void codeGraphSnapshotImport;
+void chatTurnLaunch;
 void botShareState;
 void botSharePublish;
 void botShareStop;

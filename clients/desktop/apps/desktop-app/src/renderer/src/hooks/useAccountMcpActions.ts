@@ -31,6 +31,7 @@ import type {
   StartAccountMcpConnectionResponse,
 } from '@canopy/execution-engine/types/mcp-servers';
 import type { SecretValueInput } from '@canopy/execution-engine/types/stored-secrets';
+import { desktopMcpSignInPlacements } from '@/lib/mcpSignInPlacement';
 
 const REOPEN_ENDED = 'That login has ended. Log in again.';
 const REOPEN_FAILED = "Couldn't open the login page. Try again.";
@@ -113,6 +114,11 @@ export interface AccountMcpConnectOptions {
   secretSource?: AccountMcpSecretSource;
   /** Target key; defaults to the server or custom URL plus configuration. */
   pendingKey?: string;
+  /**
+   * The "All projects" choice this sign-in carries (CAN-8552). A start
+   * without it ends any other choice waiting on the same account.
+   */
+  placementAttemptId?: string;
   /** Receives the message for a recognized failure the caller shows itself. */
   onFailure?: (message: string) => void;
   /**
@@ -449,6 +455,12 @@ export function useAccountMcpActions(
       options.onOutcome?.({ kind: 'failed', message: null });
       return undefined;
     }
+    if (serverKey)
+      desktopMcpSignInPlacements.noteSignInStart({
+        serverKey,
+        configId,
+        attemptId: options.placementAttemptId ?? null,
+      });
     let finish: () => void = (): void => undefined;
     let wrote: () => void = (): void => undefined;
     const written = new Promise<void>((resolve) => {

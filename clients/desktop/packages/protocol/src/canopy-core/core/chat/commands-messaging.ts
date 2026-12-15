@@ -25,6 +25,13 @@ import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
 } from '../shared-messaging';
+import {
+  CORE_CHAT_MESSAGE_ADMITTED_SINCE_CHANGED,
+  CORE_CHAT_TURN_ATTEMPT_STOP_OUTCOMES,
+  CoreChatMessageSendAdmittedSinceSchema,
+  CoreChatTurnCancelAttemptSchema,
+  CoreChatTurnLaunchReceiptSchema,
+} from './turn-launch';
 
 const IdentifierSchema = z.string().min(1).max(512);
 const RevisionSchema = z.number().int().nonnegative();
@@ -119,6 +126,12 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
    * the runtime advertises it (CAN-6828).
    */
   expectedPrincipalId: IdentifierSchema.optional(),
+  /**
+   * Row 34's send precondition (CAN-9909 8-C D2): the queue's admitted user
+   * message ids as the caller read them; a changed set refuses the send
+   * before any write. Only the desktop's own core-daemon reads it.
+   */
+  admittedSince: CoreChatMessageSendAdmittedSinceSchema.optional(),
   /** Revision 2, 3 or 4, sent only when the runtime advertises it. */
   revision: z
     .union([
@@ -190,6 +203,12 @@ export const CoreChatMessageSendResultSchema =
     capabilities: CoreChatCapabilityStateSchema.optional(),
     /** Set with `applied` when the send was admitted but its dispatch failed, so no turn runs; `reason` says why (CAN-7735). */
     turnDispatch: z.literal('failed').optional(),
+    /**
+     * The single-use launch receipt a daemon-served standard send minted with
+     * its prompt (CAN-9909 8-C D2), for `core.chat.turn.launch`. The web core
+     * never sets it.
+     */
+    launchReceipt: CoreChatTurnLaunchReceiptSchema.optional(),
   });
 
 /** A queued entry's revision as the caller last read it (CAN-4112). */
@@ -319,13 +338,20 @@ export const CoreChatTurnCancelParamsSchema = z
      * first messages refuses it.
      */
     firstMessage: z.enum(['stop', 'dismiss']).optional(),
+    /**
+     * CAN-9909 8-C D4-Stop: the exact Stop of one daemon launch attempt, by
+     * its receipt and run; only the proven desktop peer sends it.
+     */
+    attempt: CoreChatTurnCancelAttemptSchema.optional(),
     reason: z.enum(['user', 'superseded', 'shutdown', 'policy', 'timeout']),
     _meta: CanopyQueryRequestMetadataSchema.optional(),
   })
   .refine(
     (params) =>
-      (params.turnId === undefined) !== (params.firstMessage === undefined),
-    'Name exactly one of turnId and firstMessage.',
+      [params.turnId, params.firstMessage, params.attempt].filter(
+        (arm) => arm !== undefined,
+      ).length === 1,
+    'Name exactly one of turnId, firstMessage and attempt.',
   );
 
 export const CoreChatTurnCancelResultSchema = z
@@ -446,6 +472,7 @@ export const CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS =
         'core.chat.message.revisionConflict',
         'core.chat.message.notFound',
         'core.chat.message.accountChanged',
+        CORE_CHAT_MESSAGE_ADMITTED_SINCE_CHANGED,
         // CAN-9199 S27a: the daemon chat host refused before admitting the
         // send, since its scope's storage did not resolve while a deletion
         // fence was held (kind unavailable, retry never).
@@ -505,6 +532,8 @@ export const CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS =
         firstMessage: z
           .strictObject({ withdrawn: z.boolean(), text: z.string().optional() })
           .optional(),
+        /** CAN-9909 8-C D4-Stop: what an `attempt` Stop did. */
+        attemptStop: z.enum(CORE_CHAT_TURN_ATTEMPT_STOP_OUTCOMES).optional(),
       }),
       error: CoreChatTurnCancelErrorSchema,
     }),

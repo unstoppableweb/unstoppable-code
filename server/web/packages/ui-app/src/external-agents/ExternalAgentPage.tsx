@@ -323,6 +323,9 @@ function ExternalAgentDetailView({
   // Connections (CAN-9004), so this page links there instead of offering
   // its own Pause and Remove.
   const firstParty = detail.firstPartyClient !== undefined;
+  // A Linear account link (CAN-10227) has no Connections row and no pause: it
+  // is disconnected here, which ends the link with it.
+  const linearLink = detail.firstPartyClient === 'linear';
   const openConnections = (): void => onOpenPath(CONNECTIONS_PATH);
   // Pausing or resuming reloads the agent, so it waits until edits are saved
   // or discarded rather than dropping them silently.
@@ -446,7 +449,7 @@ function ExternalAgentDetailView({
       <BackRow
         onBack={(): void => onOpenPath(EXTERNAL_AGENTS_PATH)}
         actions={
-          detail.status === 'expired' || firstParty ? null : (
+          detail.status === 'expired' || (firstParty && !linearLink) ? null : (
             <>
               <Button
                 variant="destructive"
@@ -457,7 +460,7 @@ function ExternalAgentDetailView({
               >
                 Remove
               </Button>
-              {detail.status === 'paused' ? (
+              {linearLink ? null : detail.status === 'paused' ? (
                 <Button
                   variant="secondary"
                   size="compact"
@@ -676,7 +679,17 @@ function ExternalAgentDetailView({
           </SettingsSection>
         </div>
 
-        {firstParty ? (
+        {linearLink ? (
+          <Notice
+            intent="neutral"
+            title="Linear access is fixed."
+            data-testid="external-agent-first-party-notice"
+            shape="settings"
+          >
+            It lets your own Linear changes start your Bots. Remove it to
+            disconnect your Linear account.
+          </Notice>
+        ) : firstParty ? (
           <FirstPartyAccessNotice onOpenConnections={openConnections} />
         ) : (
           <>

@@ -909,7 +909,6 @@ function TerminalAuthLoginModal({
       }
       maxWidth={snapshotsPanelOpen ? '4xl' : '3xl'}
       closeOnBackdrop
-      trapFocus={windowHosted}
       {...(windowHosted ? { restoreFocusWhen: () => false } : {})}
       overlayClassName="z-modal"
       ownerDocument={ownerDocument}

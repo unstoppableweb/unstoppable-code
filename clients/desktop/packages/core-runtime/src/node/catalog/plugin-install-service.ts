@@ -548,7 +548,11 @@ export function createPluginInstallService(
     origin: PluginWriteOriginatingCaller | 'catalog',
     companion = false,
   ): Promise<Outcome> {
-    const restricted = origin === 'catalog' || origin.kind === 'remoteDevice';
+    const importing = origin !== 'catalog' && origin.kind === 'main';
+    const restricted =
+      origin === 'catalog' ||
+      origin.kind === 'remoteDevice' ||
+      (importing && origin.strict);
     const market = catalog.marketplaces.find(
       (m) => m.id === target.marketplaceId,
     );
@@ -568,8 +572,39 @@ export function createPluginInstallService(
     const select = (
       snapshot: CopySnapshot,
       m: MarketplaceInfo,
-    ): ReturnType<typeof selectPluginCopy> =>
-      selectPluginCopy(snapshot, m, target.pluginName, sourceUrl, payload);
+    ): ReturnType<typeof selectPluginCopy> => {
+      const selection = selectPluginCopy(
+        snapshot,
+        m,
+        target.pluginName,
+        sourceUrl,
+        payload,
+      );
+      // Imports must honor a previously reviewed commit (CAN-10046). Main
+      // verifies branch reachability and can reuse its pinned copy offline.
+      // Check on the initial read and every publication retry under D3.
+      if (importing) {
+        const keys = options.sharedPinKeys?.(m, [
+          target.pluginName,
+          selection.name,
+          selection.entryName,
+        ]);
+        if (
+          !keys ||
+          snapshot.index.sharedUnknown ||
+          keys.some(
+            (key) => snapshot.index.shared?.[key]?.revision !== undefined,
+          )
+        )
+          throw new CanopyOperationError({
+            kind: 'capability_unavailable',
+            code: CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined,
+            message: 'This plugin is installed by the desktop app.',
+            retry: { kind: 'never' },
+          });
+      }
+      return selection;
+    };
     const before = select(await readCopies(catalog), market);
     if (before.row && hasPluginSkills(before.row)) unavailable();
     // The handler's preflight precedes this lock. Re-read inside it and
@@ -590,6 +625,12 @@ export function createPluginInstallService(
         origin,
       })
       .catch((error: unknown) => {
+        // A host's pre-write hand-back (CAN-9911 S1) reaches the caller as itself.
+        if (
+          error instanceof CanopyOperationError &&
+          error.payload.code === CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined
+        )
+          throw error;
         // Never let git diagnostics, even partial URLs, enter receipts or causes.
         const reason = remoteInstallFailureReason(
           error instanceof Error ? error.message : '',
@@ -634,17 +675,16 @@ export function createPluginInstallService(
         await store.publishPair({
           form: 'host',
           expected,
-          // Only the catalog alias keeps a share's pin (main's non-moving install).
-          index:
-            origin === 'catalog'
-              ? plan.index
-              : withoutSharedPins(
-                  plan.index,
-                  options.sharedPinKeys?.(current, [
-                    selection.name,
-                    selection.entryName,
-                  ]) ?? [],
-                ),
+          // Only a personal Install or Update moves a share's pin.
+          index: importing
+            ? plan.index
+            : withoutSharedPins(
+                plan.index,
+                options.sharedPinKeys?.(current, [
+                  selection.name,
+                  selection.entryName,
+                ]) ?? [],
+              ),
           catalog: replace(latest, plan.marketplace),
         });
       } catch (error) {
@@ -737,7 +777,10 @@ export function createPluginInstallService(
     installExternalPlugin: (request) =>
       exclusive(async () => {
         if (
-          request.remote !== (request.origin.kind === 'remoteDevice') ||
+          request.remote !==
+            (request.origin.kind === 'main'
+              ? request.origin.strict
+              : request.origin.kind === 'remoteDevice') ||
           (request.remote && request.disableRedirects !== true)
         )
           throw new CanopyOperationError({

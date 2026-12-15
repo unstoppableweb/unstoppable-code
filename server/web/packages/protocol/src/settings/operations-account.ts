@@ -15,11 +15,29 @@ import {
   type AccountDiscordLinkStartResult,
 } from './account-discord-link';
 import {
+  ACCOUNT_LINEAR_LINK_START_PATH,
+  ACCOUNT_LINEAR_LINKS_PATH,
+  accountLinearLinkInputSchema,
+  accountLinearLinkPath,
+  accountLinearLinksSchema,
+  accountLinearLinkStartInputSchema,
+  accountLinearLinkStartResultSchema,
+  type AccountLinearLinks,
+  type AccountLinearLinkStartResult,
+} from './account-linear-link';
+import {
   personalAiGatewayConfigSchema,
   personalAiGatewayUseInCloudChatsSchema,
   personalAiGatewayKindSchema,
   personalAiGatewayUpdateSchema,
   aiGatewayConnectSchema,
+  aiGatewayCreateFields,
+  aiGatewayIdField,
+  aiGatewayListRevisionField,
+  aiGatewayListSchema,
+  aiGatewayPatchFields,
+  aiGatewayRevisionField,
+  personalAiGatewayScopeField,
 } from '../model-gateway';
 import { aiGatewayConnectionResultSchema } from '../model-gateway/discovery';
 import {
@@ -30,13 +48,6 @@ import {
 } from '../canopy-core/core/integration/provider-key';
 import { z } from 'zod';
 import type { DigestPreferences } from '../digests/index';
-import {
-  MODEL_ROUTING_BACKTEST_MODES,
-  MODEL_ROUTING_BACKTEST_STATUSES,
-  type ModelRoutingBacktestCreateResponseV1,
-  type ModelRoutingBacktestLookupResponseV1,
-  type ModelRoutingBacktestV1,
-} from '../model-routing/backtest';
 import {
   PROFILE_SOCIAL_PLATFORMS,
   PUBLIC_PROFILE_BIO_MAX_LENGTH,
@@ -77,9 +88,10 @@ import {
 } from './account-delegation';
 import {
   ACCOUNT_SEND_WHILE_RUNNING_PATH,
-  accountSendWhileRunningSchema,
+  accountSendWhileRunningForAccountSchema,
+  accountSendWhileRunningUpdateInputSchema,
   accountSendWhileRunningUpdateSchema,
-  type AccountSendWhileRunning,
+  type AccountSendWhileRunningForAccount,
   type AccountSendWhileRunningUpdate,
 } from './account-send-while-running';
 import {
@@ -192,8 +204,10 @@ import {
   type AccountLabsResponse,
 } from '../experiments/index';
 import {
+  accountAppearanceForAccountSchema,
   accountAppearanceSchema,
   type AccountAppearance,
+  type AccountAppearanceForAccount,
 } from '../chat-detail/index';
 
 /**
@@ -284,23 +298,11 @@ function digestPath(digestId: string): string {
   return `${API}/account/digests/${settingsPathSegment(digestId)}`;
 }
 
-const ROUTING_BACKTEST_PATH = `${API}/account/model-routing-backtests`;
-
 const artifactKindSchema = z.enum(PROFILE_ARTIFACT_PATH_KINDS);
 
 const socialLinkInputSchema = z.strictObject({
   platform: z.enum(PROFILE_SOCIAL_PLATFORMS),
   url: z.string().min(1).max(2048),
-});
-
-const routingBacktestSchema = z.looseObject({
-  id: z.string(),
-  status: z.enum(MODEL_ROUTING_BACKTEST_STATUSES),
-  mode: z.enum(MODEL_ROUTING_BACKTEST_MODES),
-  rangeStartIso: z.string(),
-  rangeEndIso: z.string(),
-  progress: z.looseObject({}),
-  result: z.looseObject({}).nullable(),
 });
 
 const digestArchiveItemSchema = z.looseObject({
@@ -373,6 +375,13 @@ const artifactPublishableItemSchema = z.looseObject({
   published: z.boolean(),
 });
 
+/** The Personal AI gateway list (CAN-10011). */
+export const PERSONAL_AI_GATEWAYS_PATH = '/api/v1/settings/ai-gateways';
+
+function personalAiGatewayPath(gatewayId: string, suffix = ''): string {
+  return `${PERSONAL_AI_GATEWAYS_PATH}/${settingsPathSegment(gatewayId)}${suffix}`;
+}
+
 /** Compatibility route for a person's own provider keys. */
 export const MODEL_PROVIDERS_SETTINGS_PATH = '/api/v1/settings/model-providers';
 
@@ -400,6 +409,75 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       method: 'PATCH',
       path: '/api/v1/settings/ai-gateway',
       body: input,
+    }),
+  }),
+  // The Personal gateway list (CAN-10011). The single-gateway operations
+  // above keep reading and writing the default gateway, the list's first.
+  'account.settings.ai-gateways.list': defineSettingsRead({
+    transport: 'backend',
+    input: settingsEmptyInputSchema,
+    result: aiGatewayListSchema,
+    request: () => ({ method: 'GET', path: PERSONAL_AI_GATEWAYS_PATH }),
+  }),
+  'account.settings.ai-gateways.create': defineSettingsWrite({
+    maxInputBytes: 512 * 1024,
+    transport: 'backend',
+    input: z.strictObject({
+      ...personalAiGatewayScopeField,
+      ...aiGatewayListRevisionField,
+      ...aiGatewayCreateFields,
+    }),
+    result: aiGatewayListSchema,
+    request: (input) => ({
+      method: 'POST',
+      path: PERSONAL_AI_GATEWAYS_PATH,
+      body: input,
+    }),
+  }),
+  'account.settings.ai-gateways.update': defineSettingsWrite({
+    maxInputBytes: 512 * 1024,
+    transport: 'backend',
+    input: z.strictObject({
+      ...personalAiGatewayScopeField,
+      ...aiGatewayIdField,
+      ...aiGatewayRevisionField,
+      ...aiGatewayPatchFields,
+    }),
+    result: aiGatewayListSchema,
+    request: ({ gatewayId, ...body }) => ({
+      method: 'PATCH',
+      path: personalAiGatewayPath(gatewayId),
+      body,
+    }),
+  }),
+  'account.settings.ai-gateways.remove': defineSettingsWrite({
+    transport: 'backend',
+    input: z.strictObject({
+      ...personalAiGatewayScopeField,
+      ...aiGatewayIdField,
+      ...aiGatewayRevisionField,
+    }),
+    result: aiGatewayListSchema,
+    request: (input) => ({
+      method: 'DELETE',
+      path: settingsPathWithQuery(personalAiGatewayPath(input.gatewayId), {
+        expectedOrganizationId: input.expectedOrganizationId,
+        expectedRevision: input.expectedRevision,
+      }),
+    }),
+  }),
+  'account.settings.ai-gateways.make-default': defineSettingsWrite({
+    transport: 'backend',
+    input: z.strictObject({
+      ...personalAiGatewayScopeField,
+      ...aiGatewayIdField,
+      ...aiGatewayListRevisionField,
+    }),
+    result: aiGatewayListSchema,
+    request: ({ gatewayId, ...body }) => ({
+      method: 'POST',
+      path: personalAiGatewayPath(gatewayId, '/default'),
+      body,
     }),
   }),
   'account.settings.ai-gateway.connect': defineSettingsWrite({
@@ -710,57 +788,6 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: `${API}${PERSONAL_PROJECT_CATALOG_API_PATH}`,
     }),
   }),
-  'account.profile.routingBacktest.lookup': defineSettingsRead({
-    transport: 'backend',
-    input: z.strictObject({
-      startIso: z.iso.datetime(),
-      endIso: z.iso.datetime(),
-    }),
-    result: settingsDtoSchema<ModelRoutingBacktestLookupResponseV1>(
-      z.looseObject({
-        backtest: routingBacktestSchema.nullable(),
-        estimate: z.looseObject({}).nullable(),
-      }),
-    ),
-    request: (input) => ({
-      method: 'GET',
-      path: settingsPathWithQuery(ROUTING_BACKTEST_PATH, {
-        start: input.startIso,
-        end: input.endIso,
-      }),
-    }),
-  }),
-  'account.profile.routingBacktest.create': defineSettingsWrite({
-    transport: 'backend',
-    input: z.strictObject({
-      startIso: z.iso.datetime(),
-      endIso: z.iso.datetime(),
-      mode: z.enum(MODEL_ROUTING_BACKTEST_MODES),
-    }),
-    result: settingsDtoSchema<ModelRoutingBacktestCreateResponseV1>(
-      z.looseObject({ backtest: routingBacktestSchema, cached: z.boolean() }),
-    ),
-    request: (input) => ({
-      method: 'POST',
-      path: ROUTING_BACKTEST_PATH,
-      body: {
-        startIso: input.startIso,
-        endIso: input.endIso,
-        mode: input.mode,
-      },
-    }),
-  }),
-  'account.profile.routingBacktest.read': defineSettingsRead({
-    transport: 'backend',
-    input: z.strictObject({ backtestId: segmentIdSchema }),
-    result: settingsDtoSchema<{ backtest: ModelRoutingBacktestV1 }>(
-      z.looseObject({ backtest: routingBacktestSchema }),
-    ),
-    request: (input) => ({
-      method: 'GET',
-      path: `${ROUTING_BACKTEST_PATH}/${settingsPathSegment(input.backtestId)}`,
-    }),
-  }),
 
   /* ------------------------------------------------------------------------ */
   /* Notifications tab                                                        */
@@ -859,12 +886,14 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
   'account.appearance.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
-    result: settingsDtoSchema<AccountAppearance>(accountAppearanceSchema),
+    result: settingsDtoSchema<AccountAppearanceForAccount>(
+      accountAppearanceForAccountSchema,
+    ),
     request: () => ({ method: 'GET', path: `${API}/account/appearance` }),
   }),
   'account.appearance.update': defineSettingsWrite({
     transport: 'backend',
-    input: accountAppearanceSchema,
+    input: accountAppearanceForAccountSchema,
     result: settingsDtoSchema<AccountAppearance>(accountAppearanceSchema),
     request: (input) => ({
       method: 'PUT',
@@ -877,14 +906,14 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
   'account.appearance.sendWhileRunning.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
-    result: settingsDtoSchema<AccountSendWhileRunning>(
-      accountSendWhileRunningSchema,
+    result: settingsDtoSchema<AccountSendWhileRunningForAccount>(
+      accountSendWhileRunningForAccountSchema,
     ),
     request: () => ({ method: 'GET', path: ACCOUNT_SEND_WHILE_RUNNING_PATH }),
   }),
   'account.appearance.sendWhileRunning.update': defineSettingsWrite({
     transport: 'backend',
-    input: accountSendWhileRunningUpdateSchema,
+    input: accountSendWhileRunningUpdateInputSchema,
     result: settingsDtoSchema<AccountSendWhileRunningUpdate>(
       accountSendWhileRunningUpdateSchema,
     ),
@@ -1148,6 +1177,43 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       method: 'PATCH',
       path: accountDiscordLinkPath(input.linkId),
       body: { remoteId: input.remoteId },
+    }),
+  }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Bot triggers: Linear account link (CAN-10227)                            */
+  /* ------------------------------------------------------------------------ */
+
+  'account.linear.link.read': defineSettingsRead({
+    transport: 'backend',
+    input: settingsEmptyInputSchema,
+    result: settingsDtoSchema<AccountLinearLinks>(accountLinearLinksSchema),
+    request: () => ({ method: 'GET', path: ACCOUNT_LINEAR_LINKS_PATH }),
+  }),
+  /**
+   * Connect: Linear's authorize URL (`read`, identity only) for one computer.
+   * The callback links the Linear user only for the account that started it.
+   */
+  'account.linear.link.start': defineSettingsWrite({
+    transport: 'backend',
+    input: accountLinearLinkStartInputSchema,
+    result: settingsDtoSchema<AccountLinearLinkStartResult>(
+      accountLinearLinkStartResultSchema,
+    ),
+    request: (input) => ({
+      method: 'POST',
+      path: ACCOUNT_LINEAR_LINK_START_PATH,
+      body: { remoteId: input.remoteId },
+    }),
+  }),
+  /** Disconnect: unlinks and revokes the Linear connection together. */
+  'account.linear.link.remove': defineSettingsWrite({
+    transport: 'backend',
+    input: accountLinearLinkInputSchema,
+    result: settingsAcknowledgementSchema,
+    request: (input) => ({
+      method: 'DELETE',
+      path: accountLinearLinkPath(input.linkId),
     }),
   }),
 

@@ -32,7 +32,10 @@ import type {
   ModelHarness,
   ThinkingLevel,
 } from '@canopy/desktop-shared/types';
-import { isModelHarness, isThinkingLevel } from '@canopy/desktop-shared/types';
+import {
+  isModelHarness,
+  isChatThinkingLevel,
+} from '@canopy/desktop-shared/types';
 import {
   codexSpeedFastMode,
   codexSpeedFromFastMode,
@@ -1056,7 +1059,7 @@ function classifyClientSettingsAction(action: unknown): ClientSettingsAction {
       'Two different thinking levels were requested.',
     );
   const thinkingLevel = directThinking ?? configThinking;
-  if (thinkingLevel !== undefined && !isThinkingLevel(thinkingLevel))
+  if (thinkingLevel !== undefined && !isChatThinkingLevel(thinkingLevel))
     throw canopyInvalidArgumentError('Unsupported thinking level.');
   const requestedSpeed = modelConfig?.speed;
   if (requestedSpeed !== undefined && !isCodexSpeed(requestedSpeed))

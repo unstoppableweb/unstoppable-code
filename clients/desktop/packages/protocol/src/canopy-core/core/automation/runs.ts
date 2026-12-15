@@ -40,7 +40,16 @@ export const CORE_AUTOMATION_SKIP_REASONS = [
   'if_command_exit',
   'idempotency',
   'already_running',
+  // CAN-9910 A1 (Q2): due while no desktop was attached to core-daemon.
+  'host_unavailable',
 ] as const;
+
+/**
+ * CAN-9910 A1 (Q2/Q4, provisional until Nick decides): the run history text
+ * of an occurrence skipped as `host_unavailable`. One edit changes it.
+ */
+export const AUTOMATION_HOST_UNAVAILABLE_SKIP_MESSAGE =
+  'The app was not running when this was due, so it was skipped.';
 
 export const CORE_AUTOMATION_FAILURE_REASONS = [
   'workflow_limit',
@@ -133,7 +142,8 @@ export const CORE_AUTOMATION_RUN_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
     'core.automation.run.list': defineCanopyQuery({
       plane: 'core',
       domain: 'automation',
-      version: 1,
+      // 2: `host_unavailable` skip reason (CAN-9910 A1).
+      version: 2,
       placement: 'core-only',
       params: CoreAutomationRunListParamsSchema,
       result: CoreAutomationRunListResultSchema,

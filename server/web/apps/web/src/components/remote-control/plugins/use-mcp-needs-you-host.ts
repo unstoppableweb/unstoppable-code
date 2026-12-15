@@ -98,6 +98,7 @@ export function useMcpNeedsYouHost({
           catalog.curatedServers.some(
             (entry): boolean => entry.key === serverKey,
           )),
+      connectorsLoaded: catalog?.phase === 'ready',
       openAccount,
       signIn,
       addAnotherAccount: openConnect,

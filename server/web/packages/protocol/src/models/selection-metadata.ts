@@ -103,6 +103,17 @@ export function resolveModelSelectionMetadata(input: {
               source.provider === 'ollama' ? source.provider : choice.provider,
           }
         : source;
+  const levels: readonly ThinkingLevel[] =
+    metadataRow?.supportedThinkingLevels ??
+    (metadataRow?.thinkingLevels?.length
+      ? metadataRow.thinkingLevels
+      : undefined) ??
+    providerFallbackThinkingLevels(
+      harness ??
+        metadataRow?.provider ??
+        input.providerHint ??
+        input.executionHarness,
+    );
   return {
     selection,
     agentRow,
@@ -111,15 +122,13 @@ export function resolveModelSelectionMetadata(input: {
     metadataRow,
     executionHarness: harness,
     thinkingLevels:
-      metadataRow?.supportedThinkingLevels ??
-      (metadataRow?.thinkingLevels?.length
-        ? metadataRow.thinkingLevels
-        : undefined) ??
-      providerFallbackThinkingLevels(
-        harness ??
-          metadataRow?.provider ??
-          input.providerHint ??
-          input.executionHarness,
-      ),
+      selection !== undefined &&
+      selection === modelRow?.id &&
+      harness === 'codex' &&
+      metadataRow?.provider === 'codex' &&
+      metadataRow.codexPersistentAvailable === true &&
+      levels.length > 0
+        ? [...levels, 'persistent']
+        : levels,
   };
 }

@@ -20,19 +20,16 @@ import {
   readWorkspaceWorktreesUnlocked,
 } from '../lib/workspace-persistence';
 import { getObservabilityService } from '../observability';
-import {
-  callLedgerStoreOnDaemon,
-  ledgerJournalOnDaemon,
-  statLedgerDatabaseOnDaemon,
-} from './daemon-ledger-route';
-import { drainLedgerScopeBeforePurge, requestLedgerSync } from './sync-host';
+import { LedgerStorageHostError } from '@canopy/core-runtime/node/ledger/storage-host';
+import { statLedgerDatabaseOnDaemon } from './daemon-ledger-route';
+import { requestLedgerSync } from './sync-host';
 
 /*
- * Electron main's ports for the Agent Ledger engine in
- * @canopy/core-runtime/node/ledger (CAN-9905): the same readers, diagnostics
- * and sync scheduler the engine called when it lived here. The store and its
- * intent journals are core-daemon's (LG-2a): the engine reaches them only
- * over main's daemon route, and main opens nothing under <data>/ledger.
+ * Electron main's ports for the Agent Ledger modules main still runs
+ * (CAN-9905): the strict readers its responder answers the daemon's
+ * read-backs with, diagnostics and the sync request. The engine, the store
+ * and its intent journals are core-daemon's (LG-2a, LG-3b2): main has no
+ * store to call and opens nothing under <data>/ledger.
  *
  * Every port defers to its main function at call time, so import order and
  * import cycles through sync-host never bind one early. Each main/ledger
@@ -42,9 +39,17 @@ import { drainLedgerScopeBeforePurge, requestLedgerSync } from './sync-host';
 // The engine compares callers against its own copy of the desktop authority.
 DESKTOP_RUNTIME_AUTHORITY_ID satisfies typeof LOCAL_DESKTOP_AUTHORITY_ID;
 
+/** The store and its journals are the daemon's alone (LG-3b2): no call. */
+function onDaemonOnly(): never {
+  throw new LedgerStorageHostError(
+    'STORAGE_UNAVAILABLE',
+    'The Agent Ledger store is on core-daemon',
+  );
+}
+
 installLedgerHostPorts({
-  callLedgerStore: (method, args) => callLedgerStoreOnDaemon(method, args),
-  ledgerJournal: (journal) => ledgerJournalOnDaemon(journal),
+  callLedgerStore: onDaemonOnly,
+  ledgerJournal: onDaemonOnly,
   statLedgerDatabase: () => statLedgerDatabaseOnDaemon(),
   getArchivedContainerDir: (parentId, containerId) =>
     getArchivedContainerDir(parentId, containerId),
@@ -65,6 +70,6 @@ installLedgerHostPorts({
   recordAppDiagnostic: (record) =>
     getObservabilityService().recordAppDiagnostic(record),
   requestLedgerSync: () => requestLedgerSync(),
-  drainLedgerScopeBeforePurge: (ledgerId) =>
-    drainLedgerScopeBeforePurge(ledgerId),
+  // LG-3b2: purges run on the daemon, which drains its own outbox first.
+  drainLedgerScopeBeforePurge: onDaemonOnly,
 });

@@ -16,3 +16,4 @@ export {
 export * from './state';
 export * from './task';
 export * from './rebuild';
+export { isConsolidationInputClean } from '@canopy/memory-consolidation/input';

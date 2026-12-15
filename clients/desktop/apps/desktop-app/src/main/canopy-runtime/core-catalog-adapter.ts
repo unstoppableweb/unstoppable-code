@@ -6,16 +6,13 @@ import {
   createCoreCatalogHandlers,
   createCoreSkillCatalogHandlers,
   createCoreMcpRemovalHandlers,
+  installedCatalogRefs,
   type CoreMcpRemovalHost,
   type CoreCatalogHost,
   type CoreSkillCatalogHost,
 } from '@canopy/core-runtime/node/catalog';
 import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
-import {
-  createDesktopCatalogHost,
-  installedCatalogRefs,
-  type DesktopCatalogHostDeps,
-} from './core-catalog-host';
+import { createDesktopCatalogHost } from './core-catalog-host';
 import { createDesktopCatalogMutationHost } from './core-catalog-mutation-host';
 import { createDesktopSkillCatalogHost } from './core-skill-catalog-host';
 import {
@@ -25,6 +22,10 @@ import {
 } from './core-mcp-proxy-host';
 import { createDesktopCollectionEntryHost } from './core-collection-entry-host';
 import type { DesktopDomainAdapter } from './desktop-runtime';
+import {
+  withDaemonSkillCatalogList,
+  withDaemonSkillReads,
+} from '../lib/daemon-skill-catalog-route';
 import { listRemovalCandidatesInDaemon } from '../lib/daemon-mcp-curated-route';
 import { withDaemonMcpHarnessInstalls } from '../lib/daemon-mcp-harness-install-route';
 import {
@@ -33,10 +34,22 @@ import {
 } from './electron-daemon-runtime-client';
 import type { CatalogSourceDaemonRoute } from './daemon-catalog-reads-cutover';
 import {
+  daemonCatalogSelectionGet,
+  daemonCatalogSelectionUpdate,
+  daemonCatalogSnapshot,
+  withDaemonPluginPublish,
+} from '../lib/daemon-catalog-selection-route';
+import { withDaemonCatalogPluginInstall } from './daemon-catalog-plugin-install-route';
+import {
   withDaemonCollectionEntryDelete,
   withDaemonCollectionEntryGet,
   withDaemonCollectionEntryUpsert,
 } from './daemon-collection-entry-route';
+import {
+  defaultCatalogSourceWriteSteps,
+  withDaemonCatalogSourceDelete,
+  withDaemonCatalogSourceUpsert,
+} from './daemon-catalog-source-write-route';
 
 /** `core.catalog.*` on the desktop dispatcher (CAN-4123) over Electron main's stores. */
 export function createCoreCatalogAdapter(options: {
@@ -49,16 +62,11 @@ export function createCoreCatalogAdapter(options: {
   mcpProxyHost?: DesktopMcpProxyHost;
   /** Host behind the local `core.catalog.entry.*` (CAN-4170); tests may inject one. */
   collectionEntryHost?: CoreCollectionEntryHost;
-  dispatchWorkspacePluginsUpdate: DesktopCatalogHostDeps['dispatchWorkspacePluginsUpdate'];
 }): DesktopDomainAdapter {
   const runs = new CatalogMutationRuns({ operations: options.operations });
   const host =
     options.host ??
-    createDesktopCatalogMutationHost(
-      createDesktopCatalogHost({
-        dispatchWorkspacePluginsUpdate: options.dispatchWorkspacePluginsUpdate,
-      }),
-    );
+    createDesktopCatalogMutationHost(createDesktopCatalogHost());
   const handlers = createCoreCatalogHandlers({ host, runs });
   const skillHandlers = createCoreSkillCatalogHandlers({
     host: options.skillHost ?? createDesktopSkillCatalogHost(),
@@ -83,6 +91,13 @@ export function createCoreCatalogAdapter(options: {
   // CAN-3166 L7-A: daemon is the sole writer; an unreachable or latched daemon
   // throws unavailable with no in-process call.
   const harnessInstalls = withDaemonMcpHarnessInstalls();
+  // CAN-9911 L5: a key main already recorded replays here.
+  const sourceSteps = defaultCatalogSourceWriteSteps(
+    async (kind, params, context) =>
+      (await runs.receiptState({ kind, context, params })) !== 'none',
+    async (sourceId) =>
+      (await host.listSources()).some((source) => source.sourceId === sourceId),
+  );
   return {
     queries: {
       // Both production reads use the daemon. Main keeps the one-use pin
@@ -100,10 +115,14 @@ export function createCoreCatalogAdapter(options: {
           },
       ...harnessInstalls.queries,
       ...proxy.queries,
-      'core.catalog.snapshot.get': (params, context) =>
-        handlers.queries['core.catalog.snapshot.get'](params, context),
-      'core.catalog.selection.get': (params, context) =>
-        handlers.queries['core.catalog.selection.get'](params, context),
+      // CAN-9911 T05: served only by core-daemon, for every admitted caller;
+      // an injected host (tests) serves in process.
+      'core.catalog.snapshot.get': options.host
+        ? handlers.queries['core.catalog.snapshot.get']
+        : daemonCatalogSnapshot,
+      'core.catalog.selection.get': options.host
+        ? handlers.queries['core.catalog.selection.get']
+        : daemonCatalogSelectionGet,
       // CAN-9057 / CAN-9913: the production host's source list is read on the
       // daemon through the Lane 7 seam where selected; gate-off platforms
       // (Windows) return null and stay in process.
@@ -120,16 +139,14 @@ export function createCoreCatalogAdapter(options: {
                 )(params, context)
               : handlers.queries['core.catalog.source.list'](params, context);
           },
-      'core.catalog.skill.list': (params, context) =>
-        skillHandlers.queries['core.catalog.skill.list'](params, context),
-      'core.catalog.skill.read': (params, context) =>
-        skillHandlers.queries['core.catalog.skill.read'](params, context),
-      'core.catalog.skill.files.list': (params, context) =>
-        skillHandlers.queries['core.catalog.skill.files.list'](params, context),
-      'core.catalog.skill.file.read': (params, context) =>
-        skillHandlers.queries['core.catalog.skill.file.read'](params, context),
-      'core.catalog.skill.discover': (params, context) =>
-        skillHandlers.queries['core.catalog.skill.discover'](params, context),
+      'core.catalog.skill.list': options.skillHost
+        ? skillHandlers.queries['core.catalog.skill.list']
+        : withDaemonSkillCatalogList(
+            skillHandlers.queries['core.catalog.skill.list'],
+          ),
+      ...(options.skillHost
+        ? skillHandlers.queries
+        : withDaemonSkillReads(skillHandlers.queries)),
       // CAN-9911 S-E1/S-E2: the management and entry reads on the daemon.
       'core.catalog.entry.get': options.collectionEntryHost
         ? collectionEntries.queries['core.catalog.entry.get']
@@ -143,18 +160,39 @@ export function createCoreCatalogAdapter(options: {
       ...removal.instructions,
       ...harnessInstalls.instructions,
       ...proxy.instructions,
-      'core.catalog.selection.update': (params, context) =>
-        handlers.instructions['core.catalog.selection.update'](params, context),
-      'core.catalog.source.upsert': (params, context) =>
-        handlers.instructions['core.catalog.source.upsert'](params, context),
-      'core.catalog.source.delete': (params, context) =>
-        handlers.instructions['core.catalog.source.delete'](params, context),
+      'core.catalog.selection.update': options.host
+        ? handlers.instructions['core.catalog.selection.update']
+        : daemonCatalogSelectionUpdate,
+      // CAN-9911 L5: on the daemon; in process when it declines first.
+      'core.catalog.source.upsert': options.host
+        ? handlers.instructions['core.catalog.source.upsert']
+        : withDaemonCatalogSourceUpsert(
+            handlers.instructions['core.catalog.source.upsert'],
+            sourceSteps,
+          ),
+      'core.catalog.source.delete': options.host
+        ? handlers.instructions['core.catalog.source.delete']
+        : withDaemonCatalogSourceDelete(
+            handlers.instructions['core.catalog.source.delete'],
+            sourceSteps,
+          ),
       'core.catalog.source.refresh': (params, context) =>
         handlers.instructions['core.catalog.source.refresh'](params, context),
-      'core.catalog.plugin.install': (params, context) =>
-        handlers.instructions['core.catalog.plugin.install'](params, context),
-      'core.catalog.entry.publish': (params, context) =>
-        handlers.instructions['core.catalog.entry.publish'](params, context),
+      // CAN-9911 I3: on core-daemon's install service; main keeps the Portal
+      // side and runs it when the daemon declines.
+      'core.catalog.plugin.install': options.host
+        ? handlers.instructions['core.catalog.plugin.install']
+        : withDaemonCatalogPluginInstall(
+            handlers.instructions['core.catalog.plugin.install'],
+            { find: (entryId) => host.findPlugin(entryId) },
+          ),
+      // CAN-9911 S-E3a: a plugin without a package is served only by
+      // core-daemon; a skill and a plugin with a package stay in process.
+      'core.catalog.entry.publish': options.host
+        ? handlers.instructions['core.catalog.entry.publish']
+        : withDaemonPluginPublish(
+            handlers.instructions['core.catalog.entry.publish'],
+          ),
       'core.catalog.entry.unpublish': (params, context) =>
         handlers.instructions['core.catalog.entry.unpublish'](params, context),
       // CAN-9911 S-E2: on the daemon, in process when it declines.

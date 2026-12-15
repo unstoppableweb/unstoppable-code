@@ -496,7 +496,7 @@ async function run(
       };
     }
     if (claim.kind === 'replay') {
-      return authorizeStoredResult(claim.result, context);
+      return await authorizeStoredResult(claim.result, context);
     }
     if (claim.kind === 'in_progress') {
       const latest =
@@ -618,7 +618,7 @@ async function run(
         typeof activeTurnId === 'string' &&
         conversationTurnIdOf(activeTurnId) === lookup.turn.turnId;
       if (!currentTurnIsActive || typeof activeTurnId !== 'string') {
-        return completeOutcome(
+        return await completeOutcome(
           context,
           input,
           claimToken,
@@ -667,7 +667,7 @@ async function run(
         return { ok: false, error: outcomeUnknown() };
       }
       if (interrupted.outcome === 'interrupt_requested') {
-        return completeOutcome(
+        return await completeOutcome(
           context,
           input,
           claimToken,
@@ -690,7 +690,7 @@ async function run(
       if (!refreshed.ok) {
         return { ok: false, error: outcomeUnknown() };
       }
-      return completeOutcome(
+      return await completeOutcome(
         context,
         input,
         claimToken,

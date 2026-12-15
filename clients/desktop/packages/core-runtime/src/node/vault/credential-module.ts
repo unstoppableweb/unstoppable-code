@@ -77,6 +77,7 @@ export function createIntegrationCredentialModule(options: {
           credentialKind,
           secret,
           expectedLegacyGeneration,
+          ifAbsent,
         }) => {
           if (credentialKind !== 'github.pat') return unsupported();
           if (!expectedLegacyGeneration) throw refused('writeFailed');
@@ -89,13 +90,16 @@ export function createIntegrationCredentialModule(options: {
           if (generation === null || generation !== expectedLegacyGeneration)
             throw refused('writeFailed');
           const material = Buffer.from(secret, 'utf8');
+          const write = {
+            source: identity,
+            legacyGeneration: generation,
+            material,
+          };
           try {
             return result(
-              await options.authority.set({
-                source: identity,
-                legacyGeneration: generation,
-                material,
-              }),
+              await (ifAbsent
+                ? options.authority.importIfAbsent(write)
+                : options.authority.set(write)),
               true,
             );
           } finally {

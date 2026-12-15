@@ -1,6 +1,8 @@
 import type {
+  CloudSpeechModelId,
   VoiceChatTarget,
   VoiceModelStatus,
+  VoiceSpeechUnavailableReason,
 } from '@canopy/protocol/canopy-core';
 import type {
   VoiceCallCapabilities,
@@ -31,12 +33,66 @@ export interface ReadAloudSnapshot {
   readonly state: ReadAloudTurnState;
 }
 
+/** Options for one read aloud. */
+export interface ReadAloudOptions {
+  /**
+   * The chat the reply belongs to. A paid voice bills that chat's work
+   * owner; without it (Settings' preview) it bills the personal wallet.
+   */
+  readonly chat?: VoiceChatTarget;
+}
+
+/**
+ * Why a read aloud switched to the free voice. `unfunded`: no AI Credits.
+ * `policy_blocked`: the organization's model policy doesn't allow the voice.
+ * `unavailable`: anything else (the voice service failed or refused).
+ */
+export type CloudVoiceFallbackReason =
+  | Extract<VoiceSpeechUnavailableReason, 'unfunded' | 'policy_blocked'>
+  | 'unavailable';
+
+/** Sent at most once per read aloud, when it switches to the free voice. */
+export interface ReadAloudNotice {
+  readonly notice: 'cloud_voice_fallback';
+  readonly reason: CloudVoiceFallbackReason;
+}
+
+/**
+ * Whether the paid voice's AI Credits are funded. `unknown` when the host
+ * can't tell for every wallet that could pay (an organization pool it
+ * can't see), so Settings never warns a person whose organization pays.
+ */
+export type CloudSpeechFunding = 'funded' | 'unfunded' | 'unknown';
+
+/**
+ * The paid cloud voice, for Settings. Present only on hosts that can speak
+ * with it; without it Settings offers the free voice only.
+ */
+export interface CloudSpeechClient {
+  /**
+   * Whether the paid voice can speak now (signed in, offered by the
+   * service). While false, speech uses the free voice whatever is saved.
+   */
+  status(): Promise<{ readonly available: boolean }>;
+  /** Reads the AI Credits balance; call it only while a paid voice is chosen. */
+  funding(): Promise<CloudSpeechFunding>;
+  /** Calls `listener` when {@link status} or {@link funding} may change. */
+  subscribe(listener: () => void): Unsubscribe;
+}
+
 /** The voice read aloud and voice mode speak with, and voice mode's settings. */
 export interface VoicePreferences {
   /** A voice id from the voices' model, such as `af_heart`. */
   readonly voice: string;
   /** A multiple of the voice's normal pace, from 0.75 to 2. */
   readonly speed: number;
+  /**
+   * The saved speaking-voice model: `local` (the free voice) or a paid cloud
+   * model. The host speaks with it only while the cloud voice is available.
+   */
+  readonly speechModel: 'local' | CloudSpeechModelId;
+  /** The saved cloud voice, a catalog voice id such as `el_bella`. */
+  readonly cloudVoice: string;
   /** The voice agent's model; null follows the small tasks model. */
   readonly agentModel: string | null;
   /** Whether the voice agent asks before handing work off. */
@@ -102,7 +158,49 @@ export interface VoiceModeSnapshot {
    */
   readonly failure: string | null;
   readonly failureKey: string | null;
+  /**
+   * What the voice agent is saying: its caption in progress, or its last
+   * final one. Cleared when the person starts talking again (their first
+   * caption of a turn that isn't final) and when the session ends.
+   */
+  readonly agentText: string;
+  /**
+   * When the call first connected, in epoch ms; null before that. A
+   * reconnect keeps it, so the timer never restarts mid-call.
+   */
+  readonly startedAt: number | null;
+  /**
+   * The handoff the voice agent is asking about now, waiting for a yes or
+   * no; a newer proposal replaces it. Null when none waits.
+   */
+  readonly proposal: VoiceModeProposal | null;
+  /** Whether any handoff the person agreed to is still being worked on. */
+  readonly handoffWorking: boolean;
 }
+
+/** A handoff the voice agent proposed, for the person to send or not. */
+export interface VoiceModeProposal {
+  readonly handoffId: string;
+  readonly title: string;
+  readonly request?: string;
+}
+
+/**
+ * Voice mode when it's off. Frozen and shared: producers copy it and never
+ * change it.
+ */
+export const IDLE_VOICE_MODE_SNAPSHOT: VoiceModeSnapshot = Object.freeze({
+  key: null,
+  phase: 'idle',
+  percent: null,
+  liveText: '',
+  failure: null,
+  failureKey: null,
+  agentText: '',
+  startedAt: null,
+  proposal: null,
+  handoffWorking: false,
+});
 
 /**
  * A composer that offers voice mode: its stable key and the chat it sends
@@ -123,6 +221,22 @@ export interface VoiceModeSession {
   subscribe(listener: () => void): Unsubscribe;
   /** The microphone's level now, from 0 to 1 (meters poll it). */
   level(): number;
+  /** The voice agent's playback level now, from 0 to 1; 0 when silent. */
+  outputLevel(): number;
+  /**
+   * Answers the current {@link VoiceModeSnapshot.proposal} by tap: `true`
+   * sends the handoff, `false` declines it. Ignored with no proposal or
+   * while an answer for it is in flight. A refusal (already answered by
+   * voice, or an older computer) keeps the call running.
+   *
+   * Resolves `false` when the tap didn't go through and the proposal can be
+   * answered again (nothing to answer, or the computer refused it), so a
+   * view that held its buttons while the answer was on its way lets go of
+   * them; `true` otherwise. Never rejects.
+   */
+  answerProposal(send: boolean): Promise<boolean>;
+  /** Clears the last failure; ignored while a call runs. */
+  dismissFailure(): void;
   /**
    * A composer is showing: keeps its session alive while any composer
    * with its key shows, and lets one Home handed a turn to adopt it.
@@ -192,6 +306,16 @@ export interface VoiceCallChannelClient {
     callId: string,
     action: Extract<VoiceCallSignalRequest, { op: 'control' }>['action'],
   ): Promise<void>;
+  /**
+   * A tap answering a handoff the voice agent proposed, instead of saying
+   * yes or no. Rejects with the computer's refusal, for example when the
+   * handoff was already answered by voice or the computer is older.
+   */
+  handoff(
+    callId: string,
+    handoffId: string,
+    action: Extract<VoiceCallSignalRequest, { op: 'handoff' }>['action'],
+  ): Promise<void>;
   hangup(callId: string): Promise<void>;
   /** The computer's call events for this session; malformed ones are dropped. */
   onEvent(listener: (event: VoiceCallEvent) => void): Unsubscribe;
@@ -215,8 +339,19 @@ export interface VoiceFeaturesClient {
      * any other reply first; or stops `key` when it is getting ready or
      * playing. A first read downloads the voices, reporting progress.
      */
-    toggle(key: string, text: string | readonly string[]): void;
+    toggle(
+      key: string,
+      text: string | readonly string[],
+      options?: ReadAloudOptions,
+    ): void;
+    /**
+     * A read aloud's notices, such as its switch to the free voice. Absent
+     * on hosts whose read aloud never sends one.
+     */
+    onNotice?(listener: (notice: ReadAloudNotice) => void): Unsubscribe;
   };
+  /** The paid cloud voice; absent on hosts that offer the free voice only. */
+  readonly cloudSpeech?: CloudSpeechClient;
   /**
    * Voice mode's session. Read aloud and voice mode share the speakers, so
    * the host stops one when the other starts. Composers reach it through

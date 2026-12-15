@@ -495,6 +495,9 @@ export class CursorProvider implements AgentProvider {
             : assistantMode === 'pipeline-editor' && opts.pipelineEditorRuntime
               ? 'pipeline-editor'
               : 'default';
+        // The one declaration for this session's route and approval session
+        // (CAN-10162 C4): only the pipeline editor has no chat tab.
+        const chatTurn = serverMode !== 'pipeline-editor';
         if (assistantMode !== 'default' && serverMode === 'default')
           throw new Error(
             'Cursor is not available for this assistant surface.',
@@ -571,6 +574,7 @@ export class CursorProvider implements AgentProvider {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
+          chatTurn,
           provider: 'cursor',
           workspaceRoot: opts.cwd,
           mode: approvalMode,
@@ -912,6 +916,10 @@ export class CursorProvider implements AgentProvider {
                   projectId: opts.projectId,
                   worktreeId: opts.worktreeId,
                   chatId: opts.chatId,
+                  // A chat tab's own turns: the Bot mode gate reads them
+                  // (CAN-10162 C4). The pipeline editor's assistant has no
+                  // chat tab.
+                  chatTurn,
                   // CAN-8019: the automation turn's republish context.
                   ...artifactRepublishRuntimeFields(opts),
                   interfaceTools: opts.interfaceTools ?? [],

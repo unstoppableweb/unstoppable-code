@@ -14,6 +14,8 @@ import {
   type ExtraHeaders,
 } from './extra-headers';
 import { connectionsForClients } from './desktop-connections';
+import { listMcpScopeClaims } from './scope-accounts';
+import type { McpScopeAccountsListSchema } from '@canopy/protocol/canopy-core';
 import {
   startConnection,
   listConnections,
@@ -155,12 +157,16 @@ export function connectionRoute(
     const brand = await requireBrandForRequest(request);
     if (brand instanceof Response) return brand;
     try {
-      if (action === 'list')
-        return json({
-          connections: connectionsForClients(
-            await listConnections(auth.user, !bearer),
-          ),
-        });
+      if (action === 'list') {
+        const connections = connectionsForClients(
+          await listConnections(auth.user, !bearer),
+        );
+        const scopeAccounts: z.input<typeof McpScopeAccountsListSchema> = {
+          accountId: auth.user.externalId,
+          ...(await listMcpScopeClaims(auth.user.id, connections)),
+        };
+        return json({ connections, scopeAccounts });
+      }
       if (action === 'start') {
         const raw = await readBody(request);
         const body = startSchema.safeParse(raw);

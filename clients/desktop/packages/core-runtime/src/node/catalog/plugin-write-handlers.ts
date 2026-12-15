@@ -7,7 +7,7 @@ import {
   type CanopyErrorKind,
   type CanopyOperationCode,
   type CanopyRetryDirective,
-  type PluginWriteOrigin,
+  type CatalogPluginInstallExternalParams,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 import type {
@@ -142,7 +142,7 @@ function originRejected(message: string): CanopyOperationError {
  * a remote device (or the reverse) to change the install gate.
  */
 function resolveOrigin(
-  origin: PluginWriteOrigin,
+  origin: CatalogPluginInstallExternalParams['origin'],
   context: CanopyHandlerContext,
   remote?: boolean,
 ): PluginWriteOriginatingCaller {
@@ -154,6 +154,17 @@ function resolveOrigin(
     throw originRejected(
       'Only the desktop that owns this computer can name who asked for a plugin change.',
     );
+  }
+  if (origin.kind === 'main') {
+    if (remote !== origin.strict)
+      throw originRejected('Invalid desktop plugin import.');
+    return {
+      kind: 'main',
+      strict: origin.strict,
+      principalId: session.principalId,
+      clientInstanceId: session.clientInstanceId,
+      authorityId: session.authorityId,
+    };
   }
   if (remote !== undefined && remote !== (origin.kind === 'remoteDevice')) {
     throw originRejected(
@@ -547,7 +558,7 @@ export function createCoreCatalogPluginWriteHandlers(
         // the dedicated `core.catalog.pluginWrite.local` grant (never the
         // shared `core.catalog.write`), which the daemon grants only to the
         // launching desktop's proven peer; it derives `remote` and `origin`
-        // from `resolveRemoteBridgeSender`, never from a renderer, and
+        // from the bridge or main's import policy, never from a renderer, and
         // `resolveOrigin` has checked that the two agree.
         //
         // Known limit (same as the in-process gate): the SSRF lookup and git's

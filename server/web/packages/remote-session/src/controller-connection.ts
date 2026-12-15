@@ -19,7 +19,10 @@ import {
   UnknownRemoteMethodError,
   UploadPutResultSchema,
   WEB_CONTROLLER_MIN_PROTOCOL_VERSION,
+  chatStateUsesCodex,
   expiryOnHostClock,
+  inheritedPersistentPromptTarget,
+  requestsCodexPersistentEffort,
   unknownMethodMessage,
   type BrowserRemoteIpcTransport,
   type ControllerKind,
@@ -159,6 +162,7 @@ export async function helloHost(
     ...(profile.coreCalls === true ? { coreCalls: true } : {}),
     // This build parses `reason` in a secret-request.settle result.
     secretRequestSettleReason: true,
+    ...(profile.kind === 'browser' ? { codexPersistentEffort: true } : {}),
     // Its core calls carry an expiry on the host's clock (CAN-4182, 8398 4a).
     expiries: true,
   };
@@ -555,8 +559,40 @@ export class RemoteControllerConnection {
       rpc = await (deadline === undefined
         ? this.openRpc(channel)
         : this.openRpcBy(channel, deadline.expiresAt));
+      if (this.helloValue?.features?.codexPersistentEffort !== true) {
+        const browser = this.options.controller.kind === 'browser';
+        let refused = requestsCodexPersistentEffort(channel, args[0], {
+          classifyPrompt: browser,
+        });
+        // Only inherited slash sends to an older desktop need a round trip.
+        // Read and send on the same session, under the original deadline.
+        const target =
+          browser && !refused && channel === 'chat:command'
+            ? inheritedPersistentPromptTarget(args[0])
+            : undefined;
+        if (target) {
+          const { projectId, worktreeId, chatId } = target;
+          const state = await rpc.request(
+            REMOTE_METHODS.invoke,
+            {
+              channel: 'chat:get-state',
+              args: [{ projectId, worktreeId }],
+              ...(surface === 'main' ? {} : { surface }),
+            },
+            { expiresAt: deadline?.expiresAt },
+          );
+          refused = chatStateUsesCodex(state, chatId);
+        }
+        if (refused)
+          throw new RpcRemoteError(
+            'Update the paired computer to use Persistent effort.',
+            'remote_arguments_refused',
+          );
+      }
     } catch (error) {
       deadline?.onSettled?.();
+      if (error instanceof RpcClosedError)
+        throw new RemoteTransportDisconnectedError(channel);
       throw error;
     }
     // Out of time once the session is open (maybe after a reconnect): unsent.
@@ -827,6 +863,14 @@ export class RemoteControllerConnection {
   }
 
   private send(channel: string, args: unknown[], surface: RemoteSurface): void {
+    if (
+      this.helloValue?.features?.codexPersistentEffort !== true &&
+      requestsCodexPersistentEffort(channel, args[0], {
+        classifyPrompt: this.options.controller.kind === 'browser',
+      })
+    )
+      return;
+
     const rpc = this.rpc;
     if (rpc && !rpc.isClosed)
       rpc.notify(

@@ -6,6 +6,8 @@ import {
   CanopyHostExecutionSchema,
   CanopyStreamCursorSchema,
   canopyOperationAcceptsHostExecution,
+  CANOPY_HOST_RESERVED_METADATA,
+  CANOPY_HOST_RESERVED_METADATA_GRANTS,
   CanopyQueryRequestMetadataSchema,
   CanopyRequestMetadataSchema,
   safeParseCanopySchema,
@@ -255,6 +257,7 @@ function isHandlerBundle(
 }
 
 export { CanopyOperationError } from './errors';
+
 export function createCanopyDispatcher<
   const Q extends CanopyQueryDefinitionMap,
   const I extends CanopyInstructionDefinitionMap,
@@ -369,6 +372,16 @@ export function createCanopyDispatcher(
     const grants = new Set(caller.grants);
     if (definition.requiredGrants.some((grant) => !grants.has(grant)))
       throw canopyPermissionDeniedError();
+    const sentMetadata: Readonly<Record<string, unknown>> = metadata.data;
+    for (const key of CANOPY_HOST_RESERVED_METADATA) {
+      const grant = CANOPY_HOST_RESERVED_METADATA_GRANTS[key];
+      if (
+        grant !== null &&
+        sentMetadata[key] !== undefined &&
+        !grants.has(grant)
+      )
+        throw canopyPermissionDeniedError();
+    }
     if (callOptions.signal?.aborted) throw canopyCancelledError();
     const deadlineAt = metadata.data.deadlineAt
       ? Date.parse(metadata.data.deadlineAt)

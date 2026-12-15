@@ -17,6 +17,7 @@ import {
 import type { ChatThinkingProviderHint } from '@canopy/ui-shared/lib';
 import { resolveModelOptionProviderType } from '@canopy/ui-app';
 import { isCloudLocalId } from '@/lib/canopy-client/workspaces-canopy-client';
+import { withoutPersistent } from '@/lib/remote-control/ordinary-model-catalog';
 import type {
   RemoteControlChatSummaryEntity,
   RemoteControlSessionShellState,
@@ -341,7 +342,7 @@ export function resolveNewTaskComposerControls(
   const shellFallbackProviders = targetIsCloud
     ? input.shellCatalog.providerAvailability
     : undefined;
-  const availableModels = isCowork
+  const borrowedModels = isCowork
     ? (coworkReferenceChat?.availableModels ??
       carrierCatalog.availableModels ??
       shellFallbackModels)
@@ -349,6 +350,7 @@ export function resolveNewTaskComposerControls(
       controlsWorktree?.availableModels ??
       (targetIsCloud ? carrierCatalog.availableModels : undefined) ??
       shellFallbackModels);
+  const availableModels = borrowedModels && withoutPersistent(borrowedModels);
   const providerAvailability = isCowork
     ? (coworkReferenceChat?.providerAvailability ??
       carrierCatalog.providerAvailability ??

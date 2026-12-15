@@ -26,34 +26,34 @@ interface AccessCopy {
 
 const ACCESS_COPY: Record<AppAdvisorProjectAgentAccessSubject, AccessCopy> = {
   orchestrator: {
-    label: `Allow project agents to use ${ORCHESTRATOR_LABEL} chats and create automations`,
-    blockDescription: `Controls whether code and cowork agents can use ${ORCHESTRATOR_LABEL} tools and create automations that prompt ${ORCHESTRATOR_LABEL}.`,
+    label: `Allow project agents to use ${ORCHESTRATOR_LABEL} chats and create schedules`,
+    blockDescription: `Controls whether code and cowork agents can use ${ORCHESTRATOR_LABEL} tools and create schedules that prompt ${ORCHESTRATOR_LABEL}.`,
     rowsLabel: `${ORCHESTRATOR_LABEL} access`,
-    rowsDescription: `Whether code and cowork agents may message ${ORCHESTRATOR_LABEL} and create automations.`,
+    rowsDescription: `Whether code and cowork agents may message ${ORCHESTRATOR_LABEL} and create schedules.`,
     ownersDescription: `Agents in projects these owners own may use ${ORCHESTRATOR_LABEL}.`,
     noOwners: `No owners selected, so no project agents can use ${ORCHESTRATOR_LABEL}.`,
     modes: {
-      enabled: `Code and cowork agents can message, read, and watch ${ORCHESTRATOR_LABEL} chats, and can create automations that prompt ${ORCHESTRATOR_LABEL}.`,
+      enabled: `Code and cowork agents can message, read, and watch ${ORCHESTRATOR_LABEL} chats, and can create schedules that prompt ${ORCHESTRATOR_LABEL}.`,
       'selected-owners': `Only agents in projects owned by the selected owners (Personal or an organization) can message, read, and watch ${ORCHESTRATOR_LABEL} chats or create ${ORCHESTRATOR_LABEL} automations.`,
-      disabled: `Code and cowork agents can't message, read, or watch ${ORCHESTRATOR_LABEL} chats, or create automations that prompt ${ORCHESTRATOR_LABEL}. Automations that already exist keep running.`,
+      disabled: `Code and cowork agents can't message, read, or watch ${ORCHESTRATOR_LABEL} chats, or create schedules that prompt ${ORCHESTRATOR_LABEL}. Schedules that already exist keep running.`,
     },
   },
   bots: {
     label: 'Allow project agents to message Bots',
     blockDescription:
-      'Controls whether code and cowork agents can use Bot tools and create automations that prompt a Bot. It applies to every Bot.',
+      'Controls whether code and cowork agents can use Bot tools and create schedules that prompt a Bot. It applies to every Bot.',
     rowsLabel: 'Bots access',
     rowsDescription:
-      'Whether code and cowork agents may message Bots and create automations.',
+      'Whether code and cowork agents may message Bots and create schedules.',
     ownersDescription: 'Agents in projects these owners own may use Bots.',
     noOwners: 'No owners selected, so no project agents can use Bots.',
     modes: {
       enabled:
-        'Code and cowork agents can message, read, and watch Bot chats, and can create automations that prompt a Bot.',
+        'Code and cowork agents can message, read, and watch Bot chats, and can create schedules that prompt a Bot.',
       'selected-owners':
-        'Only agents in projects owned by the selected owners (Personal or an organization) can message, read, and watch Bot chats or create Bot automations.',
+        'Only agents in projects owned by the selected owners (Personal or an organization) can message, read, and watch Bot chats or create Bot schedules.',
       disabled:
-        "Code and cowork agents can't message, read, or watch Bot chats, or create automations that prompt a Bot. Automations that already exist keep running.",
+        "Code and cowork agents can't message, read, or watch Bot chats, or create schedules that prompt a Bot. Schedules that already exist keep running.",
     },
   },
 };

@@ -1,7 +1,7 @@
 import { isCodexSpeed } from '../automations';
 import { PersistedToolOutputReferenceSchema } from '../canopy-core/core/chat/transcript';
 import { CoreChatVisualReferenceSchema } from '../canopy-core/core/chat/visual';
-import { isThinkingLevel } from '../thinking';
+import { isChatThinkingLevel } from '../thinking';
 import { isAuthorityQualifiedId } from '../authority-qualified-id';
 import {
   RemoteControlDelegationBlocksRequestSchema,
@@ -938,7 +938,7 @@ function oneWindowModesPatchAllowed(patch: Record<string, unknown>): boolean {
     Object.keys(config).length === 1 &&
     onlyFields(config, ONE_WINDOW_MODE_CONFIG_FIELDS) &&
     (config.thinkingLevel === undefined ||
-      isThinkingLevel(config.thinkingLevel)) &&
+      isChatThinkingLevel(config.thinkingLevel)) &&
     (config.speed === undefined || isCodexSpeed(config.speed))
   );
 }

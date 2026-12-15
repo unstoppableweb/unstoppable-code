@@ -41,6 +41,7 @@ export const REVIEW_ERROR_REASONS = [
   'STOPPED',
   'MODEL_UNAVAILABLE',
   'DAMAGED_STATE',
+  'UNTRACKED_BASE',
 ] as const;
 export type ReviewErrorReason = (typeof REVIEW_ERROR_REASONS)[number];
 
@@ -58,10 +59,16 @@ export const REVIEW_ERROR_CODES = {
    * `details.stateFailure` says why. Reads answer what could be read.
    */
   DAMAGED_STATE: 'core.review.damagedState',
+  /**
+   * A read only (CAN-8939): the daemon serves a review only when every
+   * repository's base branch is tracked on the worktree, and refuses one
+   * that isn't, so its host reads the review instead.
+   */
+  UNTRACKED_BASE: 'core.review.untrackedBase',
 } as const satisfies Record<ReviewErrorReason, string>;
 
 export const ReviewOperationErrorDetailsSchema = z.strictObject({
-  reason: z.enum(REVIEW_ERROR_REASONS),
+  reason: z.enum(REVIEW_ERROR_REASONS).exclude(['UNTRACKED_BASE']),
   /** With `DAMAGED_STATE`, why the stored review cannot be written safely. */
   stateFailure: ReviewStateFailureSchema.optional(),
 });
@@ -75,9 +82,28 @@ const reviewErrorCode = z.enum([
   REVIEW_ERROR_CODES.STOPPED,
   REVIEW_ERROR_CODES.MODEL_UNAVAILABLE,
   REVIEW_ERROR_CODES.DAMAGED_STATE,
+  REVIEW_ERROR_CODES.UNTRACKED_BASE,
 ]);
 
 export const ReviewQueryErrorSchema = CanopyErrorPayloadSchema.extend({
+  code: reviewErrorCode
+    .exclude([
+      REVIEW_ERROR_CODES.DAMAGED_STATE,
+      REVIEW_ERROR_CODES.UNTRACKED_BASE,
+    ])
+    .optional(),
+  details: z
+    .strictObject({
+      reason: z
+        .enum(REVIEW_ERROR_REASONS)
+        .exclude(['DAMAGED_STATE', 'UNTRACKED_BASE']),
+    })
+    .optional(),
+  retry: CanopyQueryRetryDirectiveSchema,
+});
+
+/** `core.review.get`'s errors: the query errors and the daemon's untracked-base refusal. */
+export const ReviewGetErrorSchema = CanopyErrorPayloadSchema.extend({
   code: reviewErrorCode.exclude([REVIEW_ERROR_CODES.DAMAGED_STATE]).optional(),
   details: z
     .strictObject({
@@ -88,7 +114,7 @@ export const ReviewQueryErrorSchema = CanopyErrorPayloadSchema.extend({
 });
 
 export const ReviewInstructionErrorSchema = CanopyErrorPayloadSchema.extend({
-  code: reviewErrorCode.optional(),
+  code: reviewErrorCode.exclude([REVIEW_ERROR_CODES.UNTRACKED_BASE]).optional(),
   details: ReviewOperationErrorDetailsSchema.optional(),
   retry: CanopyKeyedRetryDirectiveSchema,
 });
@@ -118,7 +144,7 @@ export const CORE_REVIEW_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
     ...review,
     params: ReviewGetParamsSchema,
     result: ReviewGetResultSchema,
-    error: ReviewQueryErrorSchema,
+    error: ReviewGetErrorSchema,
     idempotency: 'inherent',
     requiredGrants: [REVIEW_GRANTS.read],
   }),

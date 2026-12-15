@@ -263,6 +263,14 @@ import { subscribePreferencesUpdated } from '@/lib/preferences-events';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { mcpSignInTargetKey } from '@canopy/app-state/mcp-sign-in';
 import { useCuratedMcpRowSignIn } from './useCuratedMcpRowSignIn';
+import { useMcpSignInPlacementDriver } from '@canopy/ui-app/capability';
+import { flattenMcpServerRows } from '@canopy/desktop-shared/lib/mcp-server-rows';
+import {
+  desktopMcpSignInPlacementPort,
+  desktopMcpSignInPlacements,
+  useDesktopSettledScopeKey,
+} from '@/lib/mcpSignInPlacement';
+import { reloadMcpAccountProjects } from '@/lib/workspaceDefaultMcp';
 
 // Customize analytics (CAN-6806); no visible effect.
 installDesktopCustomizeTelemetry();
@@ -486,6 +494,29 @@ export function PluginsPage({
     accountConnectionsAvailable,
     accountConnectionsUnavailableReason,
   } = useMcpServerList();
+  // A sign-in's "All projects" choice claims once its account connects,
+  // whichever connector page is open (CAN-8552).
+  const placementScopeKey = useDesktopSettledScopeKey();
+  const placementAccounts = useMemo(
+    () =>
+      accountConnectionsAvailable === true
+        ? flattenMcpServerRows(servers).flatMap((row) =>
+            row.scope === 'account' && row.accountConnection
+              ? [row.accountConnection]
+              : [],
+          )
+        : null,
+    [accountConnectionsAvailable, servers],
+  );
+  useMcpSignInPlacementDriver(desktopMcpSignInPlacements, {
+    ...desktopMcpSignInPlacementPort,
+    observed: {
+      accountKey: null,
+      scopeKey: placementScopeKey,
+      accounts: placementAccounts,
+    },
+    onPlaced: (): void => void reloadMcpAccountProjects(),
+  });
   // Repair lists device servers by ID; an account row's device copies count.
   const mcpServerNames = useMemo(() => {
     const names = new Map<string, string>();

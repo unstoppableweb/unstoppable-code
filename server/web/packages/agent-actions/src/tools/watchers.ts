@@ -635,7 +635,7 @@ function targetWatcherSetupJsonSchema(
                       automationId: {
                         type: 'string',
                         description:
-                          'Automation (scheduled activity) id for automation_run watchers. Discover ids with the automation.list dispatch action.',
+                          'Schedule (scheduled activity) id for automation_run watchers. Discover ids with the automation.list dispatch action.',
                       },
                     },
                     additionalProperties: false,

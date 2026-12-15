@@ -38,7 +38,10 @@ import {
   PIPELINES_VIEW_PARAM,
 } from '@/lib/marketplace/marketplace-params';
 import { InstalledStatusSnapshotProvider } from './installed-status-snapshot';
-import { CustomizeDiscoveryProvider } from '@canopy/ui-app/customize-discovery';
+import {
+  CustomizeDiscoveryProvider,
+  useResetCustomizeDiscovery,
+} from '@canopy/ui-app/customize-discovery';
 
 const PLUGINS_CHROME_SCOPE = { path: '/portal/plugins', descendants: true };
 
@@ -83,6 +86,18 @@ export function PluginsShell({
   children,
   guest = false,
 }: PluginsShellProps): JSX.Element {
+  return (
+    // Customize's filters live here, so they last across the section's tab
+    // routes (CAN-6809).
+    <CustomizeDiscoveryProvider storesSharedSeen={!guest}>
+      <PluginsShellFrame>{children}</PluginsShellFrame>
+    </CustomizeDiscoveryProvider>
+  );
+}
+
+function PluginsShellFrame({
+  children,
+}: Pick<PluginsShellProps, 'children'>): JSX.Element {
   const pathname = usePathname();
   const discover =
     useSearchParams().get(PIPELINES_VIEW_PARAM) === PIPELINES_DISCOVER_VIEW;
@@ -104,22 +119,35 @@ export function PluginsShell({
   const [rootRequest, setRootRequest] = useState(0);
   const [sectionRoot] = useState(createSidebarSectionRootRegistry);
   const sectionRef = useRef<HTMLDivElement>(null);
-  const onReturnToRoot = useCallback((): void => {
-    const root =
-      activeNavKey === 'workflows' ? WORKFLOWS_NAV_HREF : PLUGINS_NAV_HREF;
-    if (pathname?.replace(/\/+$/, '') !== root) return;
-    const section = sectionRoot.current();
-    returnSidebarSectionToRoot({
-      section: section && {
-        atRoot: section.atRoot,
-        resetInPlace: (): void => {
-          section.resetInPlace();
-          scrollSectionToTop(sectionRef.current);
+  const resetDiscovery = useResetCustomizeDiscovery();
+  const onReturnToRoot = useCallback(
+    (attention: boolean): void => {
+      if (attention) {
+        // While Customize's dot shows, its root opens at the Recommended
+        // section, which nothing left on may hide (CAN-9875). A fresh mount
+        // also drops a typed search still on its way to the URL.
+        resetDiscovery();
+        scrollSectionToTop(sectionRef.current);
+        setRootRequest((request) => request + 1);
+        return;
+      }
+      const root =
+        activeNavKey === 'workflows' ? WORKFLOWS_NAV_HREF : PLUGINS_NAV_HREF;
+      if (pathname?.replace(/\/+$/, '') !== root) return;
+      const section = sectionRoot.current();
+      returnSidebarSectionToRoot({
+        section: section && {
+          atRoot: section.atRoot,
+          resetInPlace: (): void => {
+            section.resetInPlace();
+            scrollSectionToTop(sectionRef.current);
+          },
         },
-      },
-      enterRoot: (): void => setRootRequest((request) => request + 1),
-    });
-  }, [activeNavKey, pathname, sectionRoot]);
+        enterRoot: (): void => setRootRequest((request) => request + 1),
+      });
+    },
+    [activeNavKey, pathname, resetDiscovery, sectionRoot],
+  );
   const chrome = useMemo(
     () => ({ activeNavKey, onReturnToRoot }),
     [activeNavKey, onReturnToRoot],
@@ -132,17 +160,13 @@ export function PluginsShell({
   return (
     <RemoteControlToastProvider store={toastStore}>
       <PluginsSectionRootContext.Provider value={sectionRoot}>
-        {/* Customize's filters live here, so they last across the section's
-            tab routes (CAN-6809). */}
-        <CustomizeDiscoveryProvider storesSharedSeen={!guest}>
-          {/* Box-less, so the pages lay out as before; it anchors the scroll
-              reset to the frame's content scroller around them. */}
-          <div key={rootRequest} ref={sectionRef} className="contents">
-            <InstalledStatusSnapshotProvider>
-              {children}
-            </InstalledStatusSnapshotProvider>
-          </div>
-        </CustomizeDiscoveryProvider>
+        {/* Box-less, so the pages lay out as before; it anchors the scroll
+            reset to the frame's content scroller around them. */}
+        <div key={rootRequest} ref={sectionRef} className="contents">
+          <InstalledStatusSnapshotProvider>
+            {children}
+          </InstalledStatusSnapshotProvider>
+        </div>
       </PluginsSectionRootContext.Provider>
       {/* Fixed-position, so it stays visible over every page and dialog. */}
       <ToastHost store={toastStore} />

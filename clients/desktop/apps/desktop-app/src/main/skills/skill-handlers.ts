@@ -170,7 +170,24 @@ export function registerSkillHandlers(): void {
     };
   };
 
-  registerIpcHandler(SKILLS_CHANNELS.LOAD, () => loadSkillsForCaller());
+  async function ownWindow(event: IpcMainInvokeEvent): Promise<boolean> {
+    if (!event?.sender || !event.senderFrame) return false;
+    const { isRemoteBridgeSender } =
+      await import('../remote-control/host/bridge-window');
+    return (
+      event.senderFrame === event.sender.mainFrame &&
+      !event.sender.isDestroyed() &&
+      !isRemoteBridgeSender(event.sender) &&
+      !!BrowserWindow.fromWebContents(event.sender)
+    );
+  }
+  registerIpcHandler(SKILLS_CHANNELS.LOAD, async (event) =>
+    (await ownWindow(event))
+      ? (await import('../lib/daemon-skill-catalog-route')).loadWindowSkills(
+          loadSkillsForCaller,
+        )
+      : loadSkillsForCaller(),
+  );
   registerIpcHandler(
     SKILLS_CHANNELS.FETCH_AVAILABLE,
     (_event, source: string) => fetchAvailableSkillsThroughCore(source),
@@ -203,9 +220,19 @@ export function registerSkillHandlers(): void {
   );
   registerIpcHandler(
     SKILLS_CHANNELS.READ_CONTENT,
-    async (_event, sourceId: string, skillName: string) => {
-      await assertStoredSkillContext(`${sourceId}/${skillName}`);
-      return service.readSkillContent(sourceId, skillName);
+    async (event, sourceId: string, skillName: string) => {
+      const inProcess = async (): Promise<
+        ReturnType<typeof service.readSkillContent>
+      > => {
+        await assertStoredSkillContext(`${sourceId}/${skillName}`);
+        return service.readSkillContent(sourceId, skillName);
+      };
+      return (await ownWindow(event))
+        ? (await import('../lib/daemon-skill-catalog-route')).readWindowSkill(
+            { sourceId, skillName },
+            inProcess,
+          )
+        : inProcess();
     },
   );
   registerIpcHandler(

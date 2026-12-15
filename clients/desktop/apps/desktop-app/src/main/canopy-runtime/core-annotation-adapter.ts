@@ -8,6 +8,7 @@ import { DAEMON_ANNOTATION_WRITE_PLATFORMS } from '@canopy/core-runtime/node/ann
 import {
   createAnnotationOperations,
   createFileAnnotationEngine,
+  projectAnnotationRoots,
   type AnnotationFileRoot,
   type AnnotationOperations,
 } from '@canopy/core-runtime/node/annotations';
@@ -139,10 +140,14 @@ async function readRoots(
       scope.projectId,
       scope.worktreeId,
     );
-    return roots.map((root) => ({
-      id: root.repoId,
-      absolutePath: root.absolutePath,
-    }));
+    return await projectAnnotationRoots(
+      roots.map((root) => ({
+        id: root.repoId,
+        absolutePath: root.absolutePath,
+      })),
+      getDataDir(),
+      hostPlatformOperatingSystem(),
+    );
   } catch {
     // A scope without file roots keeps its documents through host handles.
     return [];
@@ -154,7 +159,7 @@ export async function readAnnotationFileRoots(
   requested: AnnotationScope,
 ): Promise<readonly AnnotationFileRoot[]> {
   const scope = hostScope(requested);
-  const key = JSON.stringify([scope.projectId, scope.worktreeId]);
+  const key = JSON.stringify([getDataDir(), scope.projectId, scope.worktreeId]);
   const now = Date.now();
   const cached = rootsCache.get(key);
   if (cached && cached.expiresAt > now) return cached.roots;
@@ -181,6 +186,7 @@ export function getDesktopAnnotationOperations(): AnnotationOperations {
         );
       },
       dataRoot: getDataDir,
+      platform: hostPlatformOperatingSystem(),
       flushDirectory,
       // Refused once the daemon owns the store; reads stay open (CAN-4735).
       // Windows keeps it with main even where the rows name the daemon, and

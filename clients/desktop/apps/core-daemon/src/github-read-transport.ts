@@ -56,21 +56,23 @@ async function refusalReason(
 /**
  * A null desktop epoch says nothing about vault availability. Ask the same
  * lease port as the transport before entering a read model or a paused queue.
- * Only an explicit absent refusal while vault protection is positively
- * `available` permits a legacy write (`core.pullRequest.noCredential`). A PAT
- * that appeared since the epoch read must wait for a new dispatch.
+ * Any caller's dispatch, read or write, is served by `gh` when the vault has
+ * no PAT to give, locked or unavailable included (Rulings 13:12 and 13:51
+ * Dec 15). Only an explicit absent refusal while vault protection is
+ * positively `available` permits a legacy write
+ * (`core.pullRequest.noCredential`). A PAT that appeared since the epoch read
+ * must wait for a new dispatch.
  */
 export async function resolveGitHubCliScope(
   leases: GitHubCredentialLeasePort,
   operation: GitHubReadOperation,
-  eligible: boolean,
   vaultProtection?: () => Promise<string>,
 ): Promise<string> {
   const minted = await leases.mint({
     audience: {
       operation,
       key: randomUUID(),
-      ...(eligible && { githubCliFallback: true }),
+      githubCliFallback: true,
     },
     purpose: isGitHubWriteOperation(operation)
       ? 'github-api-write'
@@ -80,7 +82,6 @@ export async function resolveGitHubCliScope(
   if (minted.kind === 'refused')
     throw refused(await refusalReason(minted.reason, vaultProtection));
   try {
-    if (!eligible) throw refused('stale');
     const identity = await minted.lease.deliver(minted.lease, cliScope);
     if (identity.kind === 'refused')
       throw refused(await refusalReason(identity.reason, vaultProtection));

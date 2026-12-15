@@ -40,7 +40,9 @@ export function TurnOutcomeWords({
           >
             {(index > 0 || leadingSeparator) && (
               <>
-                <span aria-hidden="true">·</span>{' '}
+                <span aria-hidden="true" data-turn-separator="">
+                  ·
+                </span>{' '}
               </>
             )}
             {formatTurnOutcomeLabel(entry.key, entry.count, recoveredFailed)}

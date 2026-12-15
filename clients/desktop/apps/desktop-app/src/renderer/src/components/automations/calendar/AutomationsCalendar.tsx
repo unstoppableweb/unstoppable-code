@@ -214,8 +214,7 @@ export function AutomationsCalendar({
           intent="attention"
           data-testid="automations-calendar-truncated-banner"
         >
-          Some automations have more occurrences than can be shown in this
-          range.
+          Some workflows have more occurrences than can be shown in this range.
         </Notice>
       )}
       {(calendarView === 'day' || calendarView === 'week') && (

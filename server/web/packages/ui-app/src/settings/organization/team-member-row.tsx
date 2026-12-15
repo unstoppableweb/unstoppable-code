@@ -51,7 +51,7 @@ export function TeamMemberRow({
       <SettingsLink
         href={memberProfileHref(orgId, member.id)}
         data-testid="member-profile-link"
-        className="flex min-h-10 min-w-0 items-center gap-3 rounded-md transition-colors hover:bg-secondary/40"
+        className="flex min-h-10 min-w-0 items-center gap-3 rounded-md transition-colors hover:bg-subtle"
       >
         <span className={joinClassNames('shrink-0', blockClassName)}>
           <MemberAvatar name={member.name} image={member.image} />

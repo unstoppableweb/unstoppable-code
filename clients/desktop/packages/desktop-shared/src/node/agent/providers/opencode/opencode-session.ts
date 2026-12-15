@@ -517,6 +517,8 @@ export class OpenCodeProvider implements AgentProvider {
             projectId: opts.projectId,
             worktreeId: opts.worktreeId,
             chatId: opts.chatId,
+            // As its route declares (CAN-10162 C4).
+            chatTurn: opts.assistantMode !== 'pipeline-editor',
             provider: 'opencode',
             workspaceRoot: opts.cwd,
             mode: approvalMode,
@@ -802,6 +804,9 @@ export class OpenCodeProvider implements AgentProvider {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
+          // A chat tab's own turns: the Bot mode gate reads them
+          // (CAN-10162 C4). The pipeline editor's assistant has no chat tab.
+          chatTurn: opts.assistantMode !== 'pipeline-editor',
           // CAN-8019: the automation turn's republish context.
           ...artifactRepublishRuntimeFields(opts),
           interfaceTools: opts.interfaceTools ?? [],

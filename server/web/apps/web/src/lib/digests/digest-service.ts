@@ -1302,7 +1302,7 @@ export async function generateDigest(
     // may therefore settle negative by design; this check only refuses a payer
     // that was already empty before generation began.
     if (models.length > 0 && !(await hasSpendableCredits(payer))) {
-      return refuseForCredits();
+      return await refuseForCredits();
     }
 
     let narrative: DigestNarrative;

@@ -400,7 +400,6 @@ export interface AppAdvisorRendererToolSurfaces {
 }
 
 export interface AppAdvisorWindowAccessors extends AppAdvisorRendererToolSurfaces {
-  openAppAdvisorApprovalsSettings: (sender: WebContents) => Promise<void>;
   /** Opens a new workflow draft for one Bot in the main window (CAN-7371). */
   openAppAdvisorWorkflowDraft: (
     sender: WebContents,
@@ -1598,15 +1597,6 @@ export function registerAppAdvisorHandlers(
   /** The chat port's in-memory list of Bot scopes in a turn (CAN-9962). */
   listWorkingBotScopes?: () => string[] | undefined,
 ): void {
-  registerIpcHandler<[], void>(
-    IPC_CHANNELS.appAdvisorOpenApprovalsSettings,
-    (event) => {
-      if (event.senderFrame !== event.sender.mainFrame) {
-        throw new Error('Unexpected Orchestrator Settings request frame');
-      }
-      return accessors.openAppAdvisorApprovalsSettings(event.sender);
-    },
-  );
   registerIpcHandler<[AppAdvisorWorkflowDraftRequest], void>(
     IPC_CHANNELS.appAdvisorOpenWorkflowDraft,
     (event, request) => {

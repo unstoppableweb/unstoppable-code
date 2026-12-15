@@ -537,17 +537,21 @@ export interface PanelLayoutState {
    * user's, recording on the persisted descriptor that the group may be
    * reopened automatically once it gains content. Omit it for every user
    * action: an unflagged collapse is never undone.
+   *
+   * `animate: false` lays the grid out at once instead of sliding the panels
+   * (a chat switch restoring that chat's own layout).
    */
   collapseGroup(
     worktreeKey: string,
     groupId: string,
-    options?: { readonly auto?: boolean },
+    options?: { readonly auto?: boolean; readonly animate?: boolean },
   ): boolean;
   /**
    * Expands a collapsed group back to its pre-collapse size and constraints,
    * focuses it unless `focus` is `false`, and optionally activates one of its
    * tabs. Returns `false` (no mutation) when the layout/group is unknown or the
-   * group is not collapsed.
+   * group is not collapsed. `animate: false` skips the slide, as for
+   * `collapseGroup`.
    */
   expandGroup(
     worktreeKey: string,
@@ -555,6 +559,7 @@ export interface PanelLayoutState {
     options?: {
       readonly activatePanelId?: string;
       readonly focus?: boolean;
+      readonly animate?: boolean;
     },
   ): boolean;
   /**
@@ -3717,6 +3722,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           commitWork(worktreeKey, work);
           return true;
         },
+        { animate: options?.animate },
       ),
 
     expandGroup: (worktreeKey, groupId, options): boolean =>
@@ -3749,6 +3755,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           commitWork(worktreeKey, work);
           return true;
         },
+        { animate: options?.animate },
       ),
 
     ensureGroupExpanded: (worktreeKey, groupId, options): void => {

@@ -60,14 +60,14 @@ export const REMOTE_CONTROL_LABEL = 'Remote control';
 // it for prose. The one lowercased use is the collapsed-turn chip
 // (CollapsedTurnSummary), which matches its lowercase sibling chips. The Dart
 // mirrors below cannot import it and hard-code the word:
-//   - apps/mobile/lib/ui/features/home/views/widgets/home_navigation_drawer.dart
+//   - apps/mobile/lib/ui/core/orchestrator_name.dart (the phone's name for
+//     the agent when the person gave it none, CAN-10102)
 //   - apps/mobile/lib/ui/core/chat/view_models/tool_call_display.dart
 //   - apps/mobile/lib/ui/core/chat/view_models/turn_grouping.dart (lowercased
 //     chip label, like its siblings)
 //   - apps/mobile/lib/ui/features/stats/stats_aggregation.dart
-//   - apps/mobile/lib/device_link/orchestrator/catalog.dart
-//   - apps/mobile/lib/ui/features/device_link/computer_connect/orchestrator/controller.dart
-//   - apps/mobile/lib/ui/features/device_link/computer_connect/orchestrator/screen.dart
+//   - packages/mobile-core/crates/cc-domain/src/computers.rs
+//     (`orchestrator_name`, which also hard-codes the former "App Advisor")
 // A rename here must update them too. No test checks the mirror.
 export const ORCHESTRATOR_LABEL = 'Orchestrator';
 // The name this feature shipped under. Only for matching labels stored or sent
@@ -95,8 +95,76 @@ export function botTargetName(
   if (botId === null || botId === undefined || botId === '') {
     return ORCHESTRATOR_LABEL;
   }
-  if (botId === APP_ADVISOR_BOT_ID) return ORCHESTRATOR_LABEL;
+  if (botId === APP_ADVISOR_BOT_ID)
+    return orchestratorDisplayName(nameOf(APP_ADVISOR_BOT_ID));
   return nameOf(botId) ?? UNNAMED_BOT_LABEL;
+}
+
+/**
+ * The Orchestrator's display name (CAN-10062): the name the person gave it,
+ * else {@link ORCHESTRATOR_LABEL}. A stored Orchestrator label (current or
+ * former) is no custom name. The one place that maps the default Bot's
+ * stored name to what surfaces show.
+ */
+export function orchestratorDisplayName(
+  storedName: string | null | undefined,
+): string {
+  const name = storedName?.trim() ?? '';
+  return name === '' || isOrchestratorLabel(name) ? ORCHESTRATOR_LABEL : name;
+}
+
+/**
+ * How Bot names compare (CAN-10062): trimmed, inner whitespace collapsed,
+ * case-insensitive.
+ */
+export function botNameKey(name: string): string {
+  return name.trim().replace(/\s+/gu, ' ').toLowerCase();
+}
+
+/**
+ * Every name a Bot answers to, its display name first (CAN-10062). The
+ * Orchestrator always also answers to {@link ORCHESTRATOR_LABEL}, whatever
+ * the person named it. The one resolver every name lookup goes through.
+ */
+export function botNamesFor(bot: {
+  readonly botId: string;
+  readonly name: string;
+}): readonly string[] {
+  if (bot.botId !== APP_ADVISOR_BOT_ID) return [bot.name];
+  const display = orchestratorDisplayName(bot.name);
+  return display === ORCHESTRATOR_LABEL
+    ? [ORCHESTRATOR_LABEL]
+    : [display, ORCHESTRATOR_LABEL];
+}
+
+/**
+ * Whether `name` is taken for the Bot `botId` (CAN-10062): another live Bot
+ * answers to it ({@link botNamesFor}). A name the Bot already has is never a
+ * new clash, and the Orchestrator's own alias is always free to it, so a
+ * reset passes.
+ */
+export function botNameTaken(
+  name: string,
+  botId: string | undefined,
+  bots: readonly {
+    readonly botId: string;
+    readonly name: string;
+    readonly deletedAt?: string | null;
+  }[],
+): boolean {
+  const key = botNameKey(name);
+  const self = bots.find((bot) => bot.botId === botId);
+  if (
+    self !== undefined &&
+    botNamesFor(self).some((n) => botNameKey(n) === key)
+  )
+    return false;
+  return bots.some(
+    (bot) =>
+      bot.botId !== botId &&
+      (bot.deletedAt ?? null) === null &&
+      botNamesFor(bot).some((n) => botNameKey(n) === key),
+  );
 }
 
 /**

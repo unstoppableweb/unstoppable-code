@@ -390,10 +390,11 @@ export interface PullRequestBaseUpdateInput {
 /**
  * `github:update-pr-base-branch` after its validation: the current revision
  * through `core.pullRequest.get`, then a base-only `core.pullRequest.update`.
- * It returns the URL of the update it captured. Until GitHub is asked to
- * update, a canonical refusal (the revision read failing, the revision
- * moving, the record changing) keeps today's direct update, which needs
- * neither; once the update is sent, its host error is rethrown.
+ * It returns the URL of the update it captured. A refused revision read is
+ * the answer: its typed error is rethrown and nothing is written in process
+ * (CAN-9913). Until GitHub is asked to update, a refused update (the
+ * revision moving, the record changing) keeps today's direct update, which
+ * needs neither; once the update is sent, its host error is rethrown.
  */
 export async function updatePullRequestBaseForIpc(
   dispatcher: CorePullRequestDispatcher,
@@ -428,7 +429,7 @@ export async function updatePullRequestBaseForIpc(
   } catch (error) {
     if (refusedCaller(error)) throw error;
     if (isDaemonPullRequestOutage(error)) throw writeUnavailable();
-    return direct();
+    throw hostError(error);
   }
   const routed = await routedBaseUpdate(
     caller,
@@ -635,9 +636,11 @@ export interface PullRequestCloseInput {
  * right after the comment), refreshes and retries `core.pullRequest.close`
  * once with a fresh idempotency key.
  *
- * Unrepresentable checkouts and pre-send `core.pullRequest.get` gaps retain
- * the direct `closePrForRepo` fallback without duplicating an already-posted
- * comment. Once `core.pullRequest.close` is dispatched, it never falls back to
+ * Unrepresentable checkouts retain the direct `closePrForRepo` fallback. A
+ * refused `core.pullRequest.get` is the answer: its typed error is rethrown
+ * and nothing is closed in process (CAN-9913); after the comment is posted,
+ * the comment stays recorded so a resume does not repost it. Once
+ * `core.pullRequest.close` is dispatched, it never falls back to
  * `closePrForRepo` (pre-send daemon refusals already fall back inside
  * `routePullRequestLifecycleWritesToDaemon`).
  */
@@ -666,8 +669,7 @@ export async function closePullRequestForIpc(
   } catch (error) {
     if (refusedCaller(error)) throw error;
     if (isDaemonPullRequestOutage(error)) throw writeUnavailable();
-    await closeDirect(input.comment);
-    return;
+    throw hostError(error);
   }
 
   const commentKey = input.comment ? `${pullRequestId}\0${input.comment}` : '';
@@ -696,10 +698,9 @@ export async function closePullRequestForIpc(
       expectedRevision = (await readCurrent()).revision;
     } catch (error) {
       if (isDaemonPullRequestOutage(error)) throw writeUnavailable();
+      if (!refusedCaller(error)) throw hostError(error);
       clearComment();
-      if (refusedCaller(error)) throw error;
-      await closeDirect();
-      return;
+      throw error;
     }
   }
 

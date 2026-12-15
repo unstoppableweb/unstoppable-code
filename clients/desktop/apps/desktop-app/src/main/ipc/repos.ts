@@ -8,8 +8,6 @@ import {
   IPC_CHANNELS,
   type AddRemoteRepoRequest,
   type BrowseDirResponse,
-  type CanopyJsonReadRequest,
-  type CanopyJsonReadResponse,
   type GetRemoteUrlRequest,
   type GetRemoteUrlResponse,
   type InitLocalRepoRequest,
@@ -26,12 +24,10 @@ import {
   isGitRepo,
 } from '../lib/git';
 import { getDefaultReposDir } from '../lib/paths';
-import { validateCanopyJson } from '../lib/canopy-json';
 import {
   listDefaultRepositoriesInDaemon,
   probeCloneDestinationInDaemon,
   readDefaultCloneDirectoryInDaemon,
-  readRepositoryConfigInDaemon,
   resolveRepositorySelectionInDaemon,
 } from '../lib/daemon-local-repository-route';
 import { showOpenDialogForEvent } from '../lib/dialog-window';
@@ -300,24 +296,6 @@ export function registerRepoHandlers(runtime: {
       }
 
       await addRemoteAndSync(repoPath, remoteUrl);
-    },
-  );
-
-  registerIpcHandler(
-    IPC_CHANNELS.canopyJsonRead,
-    async (
-      _event,
-      request: CanopyJsonReadRequest,
-    ): Promise<CanopyJsonReadResponse> => {
-      const manifest = await readRepositoryConfigInDaemon(request.repoPath);
-      // The daemon validated it already; narrowing it again types the answer
-      // without trusting the wire.
-      return {
-        manifest:
-          manifest === null
-            ? null
-            : validateCanopyJson(manifest, request.repoPath),
-      };
     },
   );
 }

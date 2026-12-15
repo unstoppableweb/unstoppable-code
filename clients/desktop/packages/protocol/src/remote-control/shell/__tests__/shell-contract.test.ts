@@ -374,7 +374,6 @@ describe('portal protocol contract', () => {
         plugins: [],
         mcpServers: [],
       },
-      approvalsUpgradeNoticeDismissed: false,
     } satisfies RemoteControlAppAdvisorSettings;
     const legacySavePayload: RemoteControlAppAdvisorSettingsSavePayload = {
       archiveRetentionDays: 7,

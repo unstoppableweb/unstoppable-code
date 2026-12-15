@@ -38,7 +38,7 @@ export function scheduleTriggerStopMessage(stop: ScheduleTriggerStop): string {
 export const SCHEDULE_UNAPPROVED_WORKFLOW_MESSAGE =
   "This workflow's only trigger is Workflow, and its current version wasn't saved by a person. Save or approve it on its page before it runs on a schedule.";
 export const SCHEDULE_AUTOMATION_PACKAGE_WORKFLOW_MESSAGE =
-  "This schedule runs its workflow with a package installed with the automation, which a person's approval doesn't cover yet. Ask its publisher for a version with a Manual trigger, then reinstall it.";
+  "This schedule runs its workflow with a package installed with the schedule, which a person's approval doesn't cover yet. Ask its publisher for a version with a Manual trigger, then reinstall it.";
 export const SCHEDULE_UNREADABLE_PACKAGE_MESSAGE =
   "This workflow's package couldn't be verified. Reinstall it from the share link.";
 export const SCHEDULE_LIVE_SHARE_WORKFLOW_MESSAGE =

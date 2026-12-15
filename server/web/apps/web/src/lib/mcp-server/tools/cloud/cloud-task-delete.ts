@@ -638,7 +638,7 @@ async function runManaged(
       });
     }
     if ((await readLifecycle(context, target)) === lifecycle) {
-      return finish(input, target, context, claimToken);
+      return await finish(input, target, context, claimToken);
     }
 
     if (target.task.kind === 'worktree') {
@@ -680,7 +680,7 @@ async function runManaged(
         };
       }
     }
-    return finish(input, target, context, claimToken);
+    return await finish(input, target, context, claimToken);
   } catch (error) {
     if (error instanceof CloudWriteClaimLostError) {
       return { ok: false, error: inProgress(input.taskId) };

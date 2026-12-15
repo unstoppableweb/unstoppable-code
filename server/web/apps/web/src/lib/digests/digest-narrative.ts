@@ -373,7 +373,7 @@ export function buildDigestNarrativePrompt(
       // working in the organization, and those two are engineering idiom. Kept
       // in step with the deterministic narrative's headings below, or the two
       // generation paths would produce differently-shaped reports.
-      'Sections, in this order: Highlights, In progress, Automation, By the numbers. Do not return Completed prose in sections.',
+      'Sections, in this order: Highlights, In progress, Workflows, By the numbers. Do not return Completed prose in sections.',
       'Assign every completed item to exactly one completedTopics topic. Never omit, duplicate, or invent an item index.',
       "Use 3–8 topical headings when the inventory size supports it. Each topic must have 1–5 keyItemIndexes, all drawn from that topic's full itemIndexes assignment.",
       'Choose representative key items only; unkeyed assigned items will be counted by the renderer.',
@@ -389,7 +389,7 @@ export function buildDigestNarrativePrompt(
         ? [
             // Aggregate only: this body is served to members below the org's
             // usage-stats threshold and to anonymous share viewers.
-            'Add Team after Automation. Report team size only — never name individuals.',
+            'Add Team after Workflows. Report team size only — never name individuals.',
           ]
         : []),
       'Prefer 3–6 evidence-based bullets in Highlights. Omit unsupported claims, not whole required sections.',
@@ -675,7 +675,7 @@ export function generateDeterministicDigestNarrative(
       }),
     )}`,
     `## In progress\n\n${numberLine('Plans tracked', metrics.planCount)}`,
-    `## Automation\n\n${numberLine('Workflows used', metrics.pipelines.length)}`,
+    `## Workflows\n\n${numberLine('Workflows used', metrics.pipelines.length)}`,
     ...(input.subjectType === 'ORGANIZATION'
       ? [
           `## Team\n\n${numberLine('Contributors', metrics.contributors.length)}`,

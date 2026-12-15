@@ -303,6 +303,7 @@ export function parseCanopyAccountSnapshot(
 export const CANOPY_ACCOUNT_REFRESH_REPLACED_FIELDS = [
   'personalOrganizationId',
   'personalModelGateway',
+  'personalModelGateways',
   'personalModelGatewayEnforcementUnavailable',
   'personalModelGatewayConfig',
   'organizationModelGatewayConfigs',
@@ -315,6 +316,7 @@ export interface CanopyAccountRefreshSource {
   readonly capabilities: string[];
   readonly personalOrganizationId?: string | null;
   readonly personalModelGateway?: CanopyAccountResponse['personalModelGateway'];
+  readonly personalModelGateways?: CanopyAccountResponse['personalModelGateways'];
   readonly personalModelGatewayEnforcementUnavailable?: boolean;
   readonly personalModelGatewayConfig?: CanopyAccountResponse['personalModelGatewayConfig'];
   readonly organizationModelGatewayConfigs?: CanopyAccountResponse['organizationModelGatewayConfigs'];
@@ -336,6 +338,7 @@ export function canopyAccountRefreshFields(
   memorySearchOrganizationExternalIds?: string[];
   personalOrganizationId?: string;
   personalModelGateway?: CanopyAccountResponse['personalModelGateway'];
+  personalModelGateways?: CanopyAccountResponse['personalModelGateways'];
   personalModelGatewayEnforcementUnavailable?: boolean;
   personalModelGatewayConfig?: CanopyAccountResponse['personalModelGatewayConfig'];
   organizationModelGatewayConfigs?: CanopyAccountResponse['organizationModelGatewayConfigs'];

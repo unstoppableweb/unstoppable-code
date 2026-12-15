@@ -20,10 +20,14 @@ export const WORKER_AGENT_GRANTS = {
   auth: 'worker.agent.auth',
   read: 'worker.agent.read',
   usageRead: 'worker.agent.usage.read',
+  /** Settling the agent worker's host requests; the owner alone holds it. */
+  host: 'worker.agent.host',
 } as const;
 
 export const WORKER_AGENT_HELPER_KINDS = [
   'automation_if_command_generation',
+  'bot_avatar_generation',
+  'bot_share_fix',
   'branch_naming',
   'chat_archive_summary',
   'chat_handoff_summary',
@@ -140,8 +144,10 @@ export const WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS =
       domain: 'agent',
       // 2 (CAN-9804): the `slack_agent_routing` kind, which a version 1
       // reader rejects. 3 (CAN-9803): the `slack_relevance` kind, which a
-      // version 2 reader rejects.
-      version: 3,
+      // version 2 reader rejects. 4 (CAN-9946): the `bot_avatar_generation`
+      // kind, which a version 3 reader rejects. 5 (CAN-10030): the
+      // `bot_share_fix` kind, which a version 4 reader rejects.
+      version: 5,
       placement: 'target-selectable',
       idempotency: 'keyed',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],

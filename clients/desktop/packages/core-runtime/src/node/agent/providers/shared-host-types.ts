@@ -160,6 +160,11 @@ export interface ProviderApprovalSessionHandle {
   ): Promise<void>;
   /** Invalidates prompt work owned by a cancelled turn without ending the session. */
   invalidatePending?(): void;
+  /** The Bot mode refusal for one Claude-shaped call (CAN-10173), or null. */
+  botModeToolRefusal(
+    tool: string,
+    input: unknown,
+  ): Promise<string | null> | null;
   dispose(): void;
 }
 
@@ -425,6 +430,13 @@ export interface ProviderCanopyWorktreeSessionRoute {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
+  /**
+   * True only when the route serves a real chat tab's turns, so the Bot
+   * mode gate reads the Bots that started each turn (CAN-10162 C4). False
+   * for a route whose chat id is not a tab's own turn (a pipeline editor, a
+   * delegate runner). Required, so no registration leaves it to a default.
+   */
+  readonly chatTurn: boolean;
   readonly sdkSessionId: string;
   readonly authToken: string;
   readonly createdAt: number;
@@ -666,6 +678,14 @@ export interface ProviderApprovalSessionInput {
   policyProjectId?: string;
   worktreeId: string;
   chatId: string;
+  /**
+   * Required: true only when the session runs a real chat tab's turns
+   * (CAN-10162 C4). Only such a session's calls outside a Bot's project are
+   * decided by the Bots that started the turn; pipeline steps, workers,
+   * helpers and the pipeline editor pass false. A derived session (a
+   * delegate) copies its creator's value.
+   */
+  chatTurn: boolean;
   provider: AgentProviderType;
   workspaceRoot: string;
   mode: ApprovalMode;

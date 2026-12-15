@@ -10,8 +10,10 @@ import { z } from 'zod';
  *
  * Rules:
  * - An operation joins `LIVE_SHARE_VIEWER_OPERATIONS` in its own reviewed
- *   change. Only reads join; a viewer never sends, stops, approves, edits,
- *   runs or opens a terminal.
+ *   change. Reads join, and a viewer's own messages in a shared chat
+ *   (`core.liveShareComment.viewer.*`, CAN-10119), which are comments kept
+ *   apart from the transcript and never reach the agent. A viewer never
+ *   sends to the agent, stops, approves, edits, runs or opens a terminal.
  * - The host forwards each call to core with the relay's attestation and
  *   never with anything the viewer sent about itself.
  * - Additive only: a host that predates an operation answers
@@ -39,7 +41,11 @@ export const LIVE_SHARE_SESSION_EVENTS = {
   ended: 'liveShare.ended',
 } as const;
 
-/** The reads a viewer may call, with the version the host serves. */
+/**
+ * What a viewer may call, with the version the host serves. `liveShare.call`
+ * takes a query or one of the comment instructions; a host that predates
+ * an operation answers `liveShare.unknownOperation`.
+ */
 export const LIVE_SHARE_VIEWER_OPERATIONS = {
   queries: {
     'core.liveShareTranscript.chats.list': 1,
@@ -47,15 +53,28 @@ export const LIVE_SHARE_VIEWER_OPERATIONS = {
     'core.liveShareHost.files.roots': 1,
     'core.liveShareHost.files.directory': 1,
     'core.liveShareHost.files.read': 1,
+    'core.liveShareComment.viewer.list': 1,
+  },
+  /** A viewer's own comments only (CAN-10119). */
+  instructions: {
+    'core.liveShareComment.viewer.create': 1,
+    'core.liveShareComment.viewer.delete': 1,
   },
   streams: {
     'core.liveShareTranscript.events': 1,
     'core.liveShareHost.files.watch': 1,
+    'core.liveShareComment.viewer.events': 1,
   },
 } as const;
 
 export type LiveShareViewerQuery =
   keyof (typeof LIVE_SHARE_VIEWER_OPERATIONS)['queries'];
+export type LiveShareViewerInstruction =
+  keyof (typeof LIVE_SHARE_VIEWER_OPERATIONS)['instructions'];
+/** What `liveShare.call` serves. */
+export type LiveShareViewerCall =
+  | LiveShareViewerQuery
+  | LiveShareViewerInstruction;
 export type LiveShareViewerStream =
   keyof (typeof LIVE_SHARE_VIEWER_OPERATIONS)['streams'];
 
@@ -66,6 +85,27 @@ export function isLiveShareViewerQuery(
     LIVE_SHARE_VIEWER_OPERATIONS.queries,
     operation,
   );
+}
+
+export function isLiveShareViewerInstruction(
+  operation: string,
+): operation is LiveShareViewerInstruction {
+  return Object.prototype.hasOwnProperty.call(
+    LIVE_SHARE_VIEWER_OPERATIONS.instructions,
+    operation,
+  );
+}
+
+/** Whether `liveShare.call` serves this operation at this version. */
+export function isLiveShareViewerCall(
+  operation: string,
+  version: number,
+): operation is LiveShareViewerCall {
+  if (isLiveShareViewerQuery(operation))
+    return LIVE_SHARE_VIEWER_OPERATIONS.queries[operation] === version;
+  if (isLiveShareViewerInstruction(operation))
+    return LIVE_SHARE_VIEWER_OPERATIONS.instructions[operation] === version;
+  return false;
 }
 
 export function isLiveShareViewerStream(

@@ -12,18 +12,12 @@ import type {
   LocalMemoryConsolidationStatus,
   LocalMemoryDocument,
   LocalMemoryFileSummary,
-  LocalMemoryRebuildResult,
   LocalMemoryScopeRequest,
-  LocalMemorySnapshotRestoreResponse,
   LocalMemorySnapshotSummary,
   MemorySource,
   SearchHit,
 } from '@canopy/desktop-shared/types';
 import type { BoundaryClip } from '@canopy/memory-consolidation/boundary-truncation';
-import type {
-  LocalMemoryRestoreOptions,
-  ManualConsolidationOutcome,
-} from './manual-consolidation-trigger';
 import type { LocalMemoryWriteTarget } from '@canopy/memory-store/explorer';
 import { assertBotMemoryScopePathContained } from '@canopy/memory-store/memory-files';
 import {
@@ -152,27 +146,9 @@ export interface LocalMemoryStore {
     scope: LocalMemoryScopeRequest,
     route?: LocalMemoryConsolidationStatusRoute,
   ): Promise<LocalMemoryConsolidationStatus>;
-  /**
-   * A consolidation the user asked for, queued and recorded. Background
-   * runs go through the scheduler, which resolves the scope the same way.
-   */
-  consolidateNow(
-    scope: LocalMemoryScopeRequest,
-  ): Promise<ManualConsolidationOutcome>;
-  /** `precondition` runs under the scope's write lock before anything changes. */
-  rebuild(
-    scope: LocalMemoryScopeRequest,
-    precondition?: () => Promise<void>,
-  ): Promise<LocalMemoryRebuildResult>;
   listSnapshots(
     scope: LocalMemoryScopeRequest,
   ): Promise<LocalMemorySnapshotSummary[]>;
-  restoreSnapshot(
-    scope: LocalMemoryScopeRequest,
-    snapshotId: string,
-    precondition?: () => Promise<void>,
-    options?: LocalMemoryRestoreOptions,
-  ): Promise<LocalMemorySnapshotRestoreResponse>;
   /** Counts a use of each file now. */
   recordUsage(
     scope: LocalMemoryScopeRequest,
@@ -471,16 +447,6 @@ export const localMemoryStore: LocalMemoryStore = {
     }
     return readStatus(dir(scope));
   },
-  consolidateNow: async (scope) => {
-    const { runManualLocalMemoryConsolidation } =
-      await import('./manual-consolidation-trigger');
-    return runManualLocalMemoryConsolidation(scope);
-  },
-  rebuild: async (scope, precondition) => {
-    const { runManualLocalMemoryRebuild } =
-      await import('./manual-consolidation-trigger');
-    return runManualLocalMemoryRebuild(scope, precondition);
-  },
   listSnapshots: async (scope) => {
     if (scope.scope === 'bot') {
       const target = await resolveContainedBotScope(scope);
@@ -491,16 +457,6 @@ export const localMemoryStore: LocalMemoryStore = {
     const { listLocalMemorySnapshots } =
       await import('@canopy/memory-store/memory-snapshots');
     return listLocalMemorySnapshots(dir(scope));
-  },
-  restoreSnapshot: async (scope, snapshotId, precondition, options) => {
-    const { restoreManualLocalMemorySnapshot } =
-      await import('./manual-consolidation-trigger');
-    return restoreManualLocalMemorySnapshot(
-      scope,
-      snapshotId,
-      precondition,
-      options,
-    );
   },
   recordUsage: async (scope, fileKeys) => {
     if (scope.scope === 'bot') {

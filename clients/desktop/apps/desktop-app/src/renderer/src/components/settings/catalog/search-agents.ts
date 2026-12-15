@@ -262,7 +262,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     id: 'agents-orchestrator-access',
     label: `${ORCHESTRATOR_LABEL} access`,
     tabId: 'permissions',
-    keywords: `Allow project agents to use ${ORCHESTRATOR_LABEL} chats and create automations owners`,
+    keywords: `Allow project agents to use ${ORCHESTRATOR_LABEL} chats and create automations workflows schedules owners`,
     scrollTo: 'app-advisor-project-agent-access-mode',
   },
   {
@@ -378,7 +378,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Show suggestions',
     tabId: 'personalization',
     keywords:
-      'Suggestions suggest skills for repeated requests automation open suggestions',
+      'Suggestions suggest skills for repeated requests automation workflow open suggestions',
     scrollTo: 'settings-suggestions-toggle',
   },
   {

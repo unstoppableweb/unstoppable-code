@@ -96,7 +96,7 @@ export interface CustomizeSectionModel {
 export type CustomizeUpdateKind = 'skill' | 'automation' | 'collection';
 /** Under the Workflows tab's Installed list (CAN-4845). */
 export const WORKFLOW_INSTALLED_FOOTNOTE =
-  'Pipelines run when you start them or their trigger fires. Automations run on their schedule.';
+  'Pipelines run when you start them or their trigger fires. Scheduled workflows run on their schedule.';
 
 export interface CustomizeTabModelInput {
   readonly tab: MarketplaceCatalogTabId;

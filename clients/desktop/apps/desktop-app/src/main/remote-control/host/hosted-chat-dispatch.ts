@@ -288,6 +288,12 @@ type TabSettingsPatchCommand = Extract<
 function hostedTabPatch(
   patch: TabSettingsPatchCommand['patch'],
 ): ChatTabSettingsPatch | null {
+  if (
+    patch.modelConfig?.thinkingLevel === 'persistent' ||
+    patch.thinkingLevel === 'persistent'
+  ) {
+    return null;
+  }
   const next: ChatTabSettingsPatch = {};
   if (patch.modelSelectionMode === 'auto') next.modelSelectionMode = 'auto';
   const config = patch.modelConfig;
@@ -402,6 +408,8 @@ export function createHostedChatDispatcher(
         );
       }
       case 'chat.send_message': {
+        if (command.modelConfig?.thinkingLevel === 'persistent')
+          return refused(request, 'rejected', HOSTED_CHAT_COMMAND_REFUSAL);
         if (command.model !== undefined) {
           const refusal = await deps.modelRefusal(
             {

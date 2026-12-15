@@ -2053,75 +2053,77 @@ describe('createDaemonTerminalSettingsRoute (CAN-9905)', () => {
     },
   );
 
-  it('keeps non-routable callers (remote bridge, agent, foreign authority) in process without opening a daemon session', async () => {
-    const { route, session, query, instruction, onFallback } = makeRouteHarness(
-      { platform: 'darwin' },
-    );
-    const nonRoutableCallers: Partial<CanopyHandlerContext['caller']>[] = [
+  // CAN-9913 L7 S5 (Ruling 15:41 Q3 + R1): every caller main admits takes
+  // the one daemon route; main forwards non-window callers on its own session.
+  const NON_WINDOW_CALLERS: readonly [
+    string,
+    Partial<CanopyHandlerContext['caller']>,
+  ][] = [
+    [
+      'main renderer relay',
       {
-        principalId: 'remote-control:device-1',
-        clientInstanceId: 'remote-control:session-1',
+        principalId: 'local-desktop-renderer:main',
+        clientInstanceId: 'renderer-relay:main-1',
       },
+    ],
+    [
+      'Remote Control bridge',
+      {
+        principalId: 'remote-device:controller-1',
+        clientInstanceId: 'remote-bridge:4',
+      },
+    ],
+    [
+      'agent action',
+      { clientInstanceId: 'agent-action:advisor', interfaceKind: 'mcp' },
+    ],
+    [
+      'foreign authority',
       {
         principalId: 'local-desktop-user',
         clientInstanceId: 'electron-web-contents:1',
         authorityId: 'foreign-authority',
       },
+    ],
+    [
+      'wire agent',
       {
         principalId: 'agent:worker-1',
         clientInstanceId: 'agent:worker-1',
         interfaceKind: 'cli',
       },
-    ];
-    for (const callerOverrides of nonRoutableCallers) {
-      const inProcessGet = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
-      const inProcessUpdate = jest.fn(() =>
-        Promise.resolve(IN_PROCESS_SETTINGS),
-      );
-      const key = randomUUID();
+    ],
+    ['main feature', { clientInstanceId: 'desktop-main:terminal-service' }],
+  ];
+
+  it.each(NON_WINDOW_CALLERS)(
+    'sends a %s read and save to the daemon, never in process',
+    async (_label, callerOverrides) => {
+      const { route, session, query, instruction, onFallback } =
+        makeRouteHarness({ platform: 'darwin' });
+      const local = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+      const params = saveParams();
       await expect(
-        route.get(
-          {},
-          makeRouteContext(undefined, callerOverrides),
-          inProcessGet,
-        ),
-      ).resolves.toEqual(IN_PROCESS_SETTINGS);
+        route.get({}, makeRouteContext(undefined, callerOverrides), local),
+      ).resolves.toEqual(DAEMON_SETTINGS);
       await expect(
         route.update(
-          {
-            scope: {},
-            expectedRevision: 0,
-            disabledProfileIds: [],
-            presets: [],
-            _meta: { idempotencyKey: key },
-          },
-          makeRouteContext(key, callerOverrides),
-          inProcessUpdate,
+          params,
+          makeRouteContext(params._meta.idempotencyKey, callerOverrides),
+          local,
         ),
-      ).resolves.toEqual(IN_PROCESS_SETTINGS);
-      expect(inProcessGet).toHaveBeenCalledTimes(1);
-      expect(inProcessUpdate).toHaveBeenCalledTimes(1);
-    }
-    expect(session).not.toHaveBeenCalled();
-    expect(query).not.toHaveBeenCalled();
-    expect(instruction).not.toHaveBeenCalled();
-    expect(onFallback).not.toHaveBeenCalled();
-
-    // Main renderer relay caller is routable and reaches the daemon.
-    const relayGet = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
-    await expect(
-      route.get(
-        {},
-        makeRouteContext(undefined, {
-          principalId: 'local-desktop-renderer:main',
-          clientInstanceId: 'renderer-relay:main-1',
-        }),
-        relayGet,
-      ),
-    ).resolves.toEqual(DAEMON_SETTINGS);
-    expect(relayGet).not.toHaveBeenCalled();
-    expect(query).toHaveBeenCalledTimes(1);
-  });
+      ).resolves.toEqual(DAEMON_SETTINGS);
+      expect(session).toHaveBeenCalledTimes(2);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(instruction).toHaveBeenCalledWith(
+        'core.terminal.settings.update',
+        params,
+        expect.objectContaining({ metadata: params._meta }),
+      );
+      expect(local).not.toHaveBeenCalled();
+      expect(onFallback).not.toHaveBeenCalled();
+    },
+  );
 
   it('createCoreTerminalSettingsAdapter uses an injected store directly without daemon routing', async () => {
     const store = makeStore({ revision: 7, disabledProfileIds: ['zsh'] });
@@ -2296,39 +2298,64 @@ describe('createDaemonTerminalSettingsRoute (CAN-9905)', () => {
     expect(onFallback).not.toHaveBeenCalled();
   });
 
-  it('keeps unknown hosts and relay outages in process for both operations', async () => {
-    const relay = {
-      principalId: 'local-desktop-renderer:main',
-      clientInstanceId: 'renderer-relay:main-1',
-    };
-    for (const platform of [null, 'linux'] as const) {
+  it('keeps an unknown host in process for both operations, with no daemon contact', async () => {
+    const { route, session, onFallback } = makeRouteHarness({
+      platform: null,
+    });
+    const local = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+    const params = saveParams();
+    await expect(route.get({}, makeRouteContext(), local)).resolves.toEqual(
+      IN_PROCESS_SETTINGS,
+    );
+    await expect(
+      route.update(
+        params,
+        makeRouteContext(params._meta.idempotencyKey),
+        local,
+      ),
+    ).resolves.toEqual(IN_PROCESS_SETTINGS);
+    expect(session).not.toHaveBeenCalled();
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(local).toHaveBeenCalledTimes(2);
+  });
+
+  // CAN-9913 L7 S5: an outage refuses every caller typed, relay included.
+  it.each(NON_WINDOW_CALLERS)(
+    'refuses a %s read and save typed unavailable on an outage, with nothing in process',
+    async (_label, callerOverrides) => {
       for (const latched of [true, false]) {
         const { route, session, onFallback } = makeRouteHarness({
-          platform,
+          platform: 'linux',
           reachable: () => !latched,
           unreachableReason: () => 'host_unavailable',
         });
         session.mockRejectedValue(new Error('offline'));
         const local = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
-        const caller = platform === null ? {} : relay;
         const params = saveParams();
         await expect(
-          route.get({}, makeRouteContext(undefined, caller), local),
-        ).resolves.toEqual(IN_PROCESS_SETTINGS);
+          route.get({}, makeRouteContext(undefined, callerOverrides), local),
+        ).rejects.toMatchObject({
+          payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+        });
         await expect(
           route.update(
             params,
-            makeRouteContext(params._meta.idempotencyKey, caller),
+            makeRouteContext(params._meta.idempotencyKey, callerOverrides),
             local,
           ),
-        ).resolves.toEqual(IN_PROCESS_SETTINGS);
-        const attempts = platform !== null && !latched ? 2 : 0;
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            retry: { kind: 'same_idempotency_key' },
+          },
+        });
+        const attempts = latched ? 0 : 2;
         expect(session).toHaveBeenCalledTimes(attempts);
         expect(onFallback).toHaveBeenCalledTimes(attempts);
-        expect(local).toHaveBeenCalledTimes(2);
+        expect(local).not.toHaveBeenCalled();
       }
-    }
-  });
+    },
+  );
 
   it('checks preference ownership and held changes before the latch, then transports eligible refusals through IPC', async () => {
     const access = await import('../../canopy-runtime/electron-daemon-access');
@@ -3464,7 +3491,12 @@ describe('a terminal start sent before the daemon connection was lost (CAN-10135
   async function sent(
     daemon: ReturnType<typeof stallingDaemon>,
   ): Promise<void> {
-    for (let turn = 0; turn < 200 && daemon.received.length === 0; turn++)
+    // Wait in real time, not a count of event-loop turns: a local window shell
+    // sends its create only after a real stat of its cwd, which settles on
+    // libuv's threadpool and can outlast any fixed number of turns on a loaded
+    // runner (CAN-10235).
+    const deadline = performance.now() + 2_000;
+    while (daemon.received.length === 0 && performance.now() < deadline)
       await new Promise<void>((resolve) => setImmediate(resolve));
     expect(daemon.received).toEqual(['worker.terminal.create']);
   }

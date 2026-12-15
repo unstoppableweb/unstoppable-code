@@ -18,6 +18,10 @@ import type {
 import { BotsWriteRefusedError } from '@canopy/app-core';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
+import type {
+  BotTriggerChange,
+  BotTriggerSettings,
+} from '@canopy/protocol/bots/bot-triggers';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   BotArchiveProgressResultSchema,
@@ -125,6 +129,24 @@ export async function saveDesktopBotResumeAfterUsageLimits(
   if (saved.kind !== 'resumeAfterUsageLimits')
     throw new Error('Unexpected Bot settings reply.');
   return saved.resumeAfterUsageLimits;
+}
+
+/**
+ * CAN-10216: one change to a custom Bot's triggers through main's window
+ * route; resolves to every trigger as saved. A refusal rejects with
+ * `BotsWriteRefusedError`.
+ */
+export async function saveDesktopBotTriggerChange(
+  botId: string,
+  change: BotTriggerChange,
+): Promise<BotTriggerSettings> {
+  const bots = window.api?.bots;
+  if (!bots) throw new Error('Bot settings are not available here.');
+  const saved = await bots.saveSettings({ botId, kind: 'triggers', change });
+  if (saved.kind === 'refused') throw new BotsWriteRefusedError(saved.reason);
+  if (saved.kind !== 'triggers')
+    throw new Error('Unexpected Bot settings reply.');
+  return saved.triggers;
 }
 
 /**

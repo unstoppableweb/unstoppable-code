@@ -100,7 +100,7 @@ it.each([false, true])(
       organizationId: 7,
       ownerUserId: 1,
       OR: [
-        { containerType: { not: 'CLOUD_CHAT' } },
+        { containerType: { in: ['CODE_WORKTREE', 'COWORK_WORK_ENTRY'] } },
         {
           containerType: 'CLOUD_CHAT',
           ownerMembership: {
@@ -193,7 +193,7 @@ it('lists former-member notices by recipient, surface, organization and strict r
       where: {
         recipientUserId: 2,
         organization: { externalId: '00000000-0000-4000-8000-000000000001' },
-        containerType: { not: 'CLOUD_CHAT' },
+        containerType: { in: ['CODE_WORKTREE', 'COWORK_WORK_ENTRY'] },
         createdAt: { gte: new Date('2026-05-08T00:00:00Z') },
       },
       orderBy: [{ createdAt: 'desc' }, { externalId: 'desc' }],

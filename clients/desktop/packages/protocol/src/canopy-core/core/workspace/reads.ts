@@ -384,32 +384,44 @@ const referenceRepo = {
 export const CORE_WORKSPACE_BASELINE_FILE_INDEX_PAGE_FILES = 25_000;
 const hostPath = z.string().min(1).max(4_096);
 const pathName = z.string().max(4_096);
-/** One page of a Home baseline file index: every repo, this page's files. */
-export const CoreWorkspaceBaselineFileIndexGetResultSchema = z.strictObject({
-  repos: z
+const fileIndexRepo = z.strictObject({
+  repoId: id,
+  repoName: pathName,
+  absolutePath: hostPath,
+  rootKind: z.enum(['git-repo', 'workspace-root']),
+  files: z
     .array(
       z.strictObject({
-        repoId: id,
-        repoName: pathName,
+        relativePath: hostPath,
+        filename: pathName,
         absolutePath: hostPath,
-        rootKind: z.enum(['git-repo', 'workspace-root']),
-        files: z
-          .array(
-            z.strictObject({
-              relativePath: hostPath,
-              filename: pathName,
-              absolutePath: hostPath,
-              isIgnored: z.boolean(),
-            }),
-          )
-          .max(CORE_WORKSPACE_BASELINE_FILE_INDEX_PAGE_FILES),
+        isIgnored: z.boolean(),
       }),
     )
-    .max(256),
+    .max(CORE_WORKSPACE_BASELINE_FILE_INDEX_PAGE_FILES),
+});
+/** One page of a Home baseline file index: every repo, this page's files. */
+export const CoreWorkspaceBaselineFileIndexGetResultSchema = z.strictObject({
+  repos: z.array(fileIndexRepo).max(256),
   nextCursor: id.nullable(),
 });
 export type CoreWorkspaceBaselineFileIndexGetResult = z.output<
   typeof CoreWorkspaceBaselineFileIndexGetResultSchema
+>;
+/** One page of a Cowork folder's file index: its one root, this page's files. */
+export const CoreWorkspaceCoworkFileIndexGetResultSchema = z.strictObject({
+  repos: z
+    .array(
+      fileIndexRepo.extend({
+        repoId: z.literal('cowork'),
+        rootKind: z.literal('standalone'),
+      }),
+    )
+    .length(1),
+  nextCursor: id.nullable(),
+});
+export type CoreWorkspaceCoworkFileIndexGetResult = z.output<
+  typeof CoreWorkspaceCoworkFileIndexGetResultSchema
 >;
 export const CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
@@ -432,6 +444,15 @@ export const CORE_WORKSPACE_SETTINGS_QUERY_DEFINITIONS =
         cursor: id.optional(),
       }),
       result: CoreWorkspaceBaselineFileIndexGetResultSchema,
+    }),
+    // CAN-9912: the Cowork folder, one uncapped root walked as main walked
+    // it. The handler also needs the caller's `worker.filesystem.read`.
+    'core.workspace.coworkFileIndex.get': defineCanopyQuery({
+      ...referenceRepo,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS.read],
+      params: z.strictObject({ workspaceId: id, cursor: id.optional() }),
+      result: CoreWorkspaceCoworkFileIndexGetResultSchema,
     }),
   });
 export const CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS =

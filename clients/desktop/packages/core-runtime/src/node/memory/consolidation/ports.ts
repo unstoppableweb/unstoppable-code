@@ -114,6 +114,8 @@ export interface ConsolidationRunExecutionInput {
   readonly model: Extract<ConsolidationModelResolution, { status: 'ready' }>;
   readonly host: CoreMemoryConsolidationHostPort;
   readonly snapshotBeforeWrite?: boolean;
+  /** Background runs re-ask before the helper call and before commit (O6). */
+  readonly shouldContinue?: () => Promise<boolean>;
   readonly signal: AbortSignal;
 }
 

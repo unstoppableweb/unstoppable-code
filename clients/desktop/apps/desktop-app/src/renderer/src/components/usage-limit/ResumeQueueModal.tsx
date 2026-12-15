@@ -259,6 +259,8 @@ export function ResumeQueueModal(): JSX.Element | null {
     <DialogModal
       inset="flush"
       title="Resume queue"
+      // An agent action or a failed resume can open it while someone types.
+      initialFocus="dialog"
       onClose={() => {
         if (pendingRef.current !== 'navigation') close();
       }}

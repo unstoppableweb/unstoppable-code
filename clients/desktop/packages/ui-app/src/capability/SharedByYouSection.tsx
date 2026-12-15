@@ -347,7 +347,6 @@ function SharedByYouPublicLinkRow({
         {open && (
           <RemovePublicLinkConfirmDialog
             testIdPrefix="shared-by-you"
-            trapFocus
             restoreFocusRef={triggerRef}
             {...(audience.remainingAudience
               ? { remainingAudience: audience.remainingAudience }

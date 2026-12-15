@@ -193,6 +193,10 @@ export const CORE_CATALOG_SOURCE_CODES = {
     'core.catalog.pluginSourceRejected',
     'core.catalog.pluginUninstallPending',
     'core.catalog.pluginInstallFailed',
+    // CAN-9911 I3: core-daemon's alias hands the install to main, before any
+    // effect (no host yet) or for that request alone (skill, Codex, curated).
+    'core.catalog.pluginWrite.hostUnattached',
+    'core.catalog.pluginWrite.hostDeclined',
   ],
 } as const;
 

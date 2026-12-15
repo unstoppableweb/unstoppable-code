@@ -1,9 +1,11 @@
+import { LEDGER_E2E_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core/core/ledger/e2e-operations';
 import { prepareCanopySecureStorage } from '@canopy/desktop-shared/node/build-storage-startup';
 import { onInternalRootTrusteesAccepted } from '@canopy/core-platform/build-storage-startup';
 import {
   ELECTRON_MIGRATION_ROLE,
   createElectronMigrationLaunch,
 } from './migration-channel';
+import { noteSecurityPolicyLaunchHost } from './security-policy-block';
 import {
   createMigrationDeviceKeySource,
   REMOTE_CONTROL_DEVICE_ID_RECORD,
@@ -74,6 +76,7 @@ import {
   CORE_HOOK_CONFIG_INSTRUCTION_DEFINITIONS,
   CORE_HOOK_CONFIG_QUERY_DEFINITIONS,
   CORE_RUNTIME_CLAIM_OWNER_CODES,
+  CORE_SEARCH_INSTRUCTION_DEFINITIONS,
   CORE_SEARCH_QUERY_DEFINITIONS,
   CORE_RUNTIME_OWNER_INSTRUCTIONS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
@@ -97,6 +100,7 @@ import {
   WORKER_AGENT_PROVIDER_QUERY_DEFINITIONS,
   CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
   CORE_WORKSPACE_REPO_RULES_QUERIES,
+  CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import {
   getResolvedCanopyDataDir,
@@ -165,6 +169,7 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES &
     typeof ELECTRON_DAEMON_RUNTIME_READS_QUERIES &
     typeof CORE_WORKSPACE_REPO_RULES_QUERIES &
+    typeof CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS &
     ElectronDaemonMemoryToolsDefinitions['queries'] &
     typeof ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES;
   readonly instructions: ElectronDaemonBaseDefinitions['instructions'] &
@@ -185,8 +190,10 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof ELECTRON_DAEMON_MEMORY_CONSOLIDATION_RUN_INSTRUCTIONS &
     typeof ELECTRON_DAEMON_CHAT_LIFECYCLE_INSTRUCTIONS &
     typeof ELECTRON_DAEMON_CHAT_SCOPE_INSTRUCTIONS &
+    typeof CORE_SEARCH_INSTRUCTION_DEFINITIONS &
     typeof CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS &
-    typeof CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS;
+    typeof CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS &
+    typeof LEDGER_E2E_INSTRUCTION_DEFINITIONS;
   readonly streams: ElectronDaemonBaseStreams &
     typeof CORE_AGENT_SHARING_STREAM_DEFINITIONS &
     typeof CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS &
@@ -224,6 +231,8 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     // Repository rules reads, and the apply instruction that writes
     // workspace_repo_rules (CAN-9912).
     ...CORE_WORKSPACE_REPO_RULES_QUERIES,
+    // GitHub reference previews (CAN-9912).
+    ...CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS,
     ...ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS.queries,
     ...ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES,
   },
@@ -250,9 +259,14 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...ELECTRON_DAEMON_MEMORY_CONSOLIDATION_RUN_INSTRUCTIONS,
     ...ELECTRON_DAEMON_CHAT_LIFECYCLE_INSTRUCTIONS,
     ...ELECTRON_DAEMON_CHAT_SCOPE_INSTRUCTIONS,
+    // The chat search index refresh and delete (CAN-9199 B1).
+    ...CORE_SEARCH_INSTRUCTION_DEFINITIONS,
     ...CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
     // Default panel layout templates and per-worktree layout mode writes (CAN-9905).
     ...CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
+    // The Ledger E2E seeder's hand-back (CAN-9905 LG-3b2); only an E2E
+    // daemon serves it, and the protocol barrel does not carry it.
+    ...LEDGER_E2E_INSTRUCTION_DEFINITIONS,
   },
   streams: {
     ...ELECTRON_DAEMON_BASE_STREAMS,
@@ -439,31 +453,36 @@ function reportDaemonListenerError(error: unknown): void {
   reportContainedFailure('core_client.listener', error);
 }
 
-let linuxDiagnostics:
+let startDiagnostics:
   | ReturnType<typeof createDaemonStartDiagnostics>
   | undefined;
 
-/** Trusted main only; also records handoff failures before any spawn. */
-export function getLinuxDaemonStartDiagnostics(
+/**
+ * Trusted main only, on macOS and Linux; also records handoff failures before
+ * any spawn. Windows has no stderr capture (CAN-10181).
+ */
+export function getDaemonStartDiagnostics(
   directory?: string,
 ): ReturnType<typeof createDaemonStartDiagnostics> | undefined {
-  if (hostPlatformOperatingSystem() !== 'linux') return undefined;
-  if (!linuxDiagnostics) {
-    linuxDiagnostics = createDaemonStartDiagnostics({
+  const os = hostPlatformOperatingSystem();
+  if (os !== 'linux' && os !== 'darwin') return undefined;
+  if (!startDiagnostics) {
+    startDiagnostics = createDaemonStartDiagnostics({
+      os,
       directory: directory ?? app.getPath('logs'),
       appVersion: app.getVersion(),
       home: homedir(),
       warn: (facts): void =>
-        logMainProcessWarn('Linux background-service start diagnostics', facts),
+        logMainProcessWarn('Background-service start diagnostics', facts),
     });
     // Both before-quit and will-quit are cancellable.
-    app.once('quit', disposeLinuxDaemonStartDiagnostics);
+    app.once('quit', disposeDaemonStartDiagnostics);
   }
-  return linuxDiagnostics;
+  return startDiagnostics;
 }
 
-export function disposeLinuxDaemonStartDiagnostics(): void {
-  linuxDiagnostics?.dispose();
+export function disposeDaemonStartDiagnostics(): void {
+  startDiagnostics?.dispose();
 }
 
 /** The key file and public record Remote Control's store uses (electron-remote-control.ts). */
@@ -548,6 +567,15 @@ export async function createElectronDaemonHost(
     (app.isPackaged
       ? join(getBundledBinDir(), name)
       : resolve('dist/core-daemon', name));
+  // Tells a security policy's launch block from other failures, and names
+  // the daemon in Copy details for IT.
+  noteSecurityPolicyLaunchHost({
+    platform: os,
+    executable,
+    // The e2e build's staged daemon copy stands in for the bundled one.
+    bundled:
+      (app.isPackaged || __CANOPY_E2E__) && inputs.executable === undefined,
+  });
   /** The last refusal logged, so each read before a latch adds no line. */
   let loggedRefusal: string | undefined;
   /** CAN-7915: only the data root, `runtime/` and its files admit other accounts. */
@@ -742,10 +770,7 @@ export async function createElectronDaemonHost(
         }
       : { enabled: false },
   );
-  const diagnostics =
-    os === 'linux'
-      ? getLinuxDaemonStartDiagnostics(inputs.diagnosticsDirectory)
-      : undefined;
+  const diagnostics = getDaemonStartDiagnostics(inputs.diagnosticsDirectory);
   diagnostics?.endpoint({
     endpointSelection:
       address.kind === 'unix-socket' && address.alias ? 'alias' : 'direct',

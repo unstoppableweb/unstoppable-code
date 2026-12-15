@@ -36,7 +36,7 @@
 //   landing, only when the session user owns the state and the browser holds
 //   this state's nonce cookie;
 // - everything else (pre-validation failures, another user's state, untyped
-//   errors): the neutral landing on this host, `/account/integrations`.
+//   errors): the neutral landing on this host, `/account/git`.
 // A frontend origin is always re-checked (this endpoint's origin, or an exact
 // allowed client origin) and the return path re-normalized.
 //

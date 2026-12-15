@@ -8,6 +8,7 @@ import {
 } from './auto-archive-branches';
 import {
   withArchiveFailureTelemetry,
+  recordArchiveGitCaptureRefusal,
   setArchiveFailurePhase,
   type ArchiveTrigger,
   type ArchiveFailureTelemetryOptions,
@@ -4662,7 +4663,12 @@ async function prepareWorktreeArchiveContainer(options: {
         if (!refusal && !isArchivedGitCaptureRecoveryRequiredError(error))
           throw error;
         acknowledgeArchiveCaptureRefusal();
-        if (refusal)
+        if (refusal) {
+          // The message names the version of the Git the capture spawned.
+          recordArchiveGitCaptureRefusal({
+            message: refusal.message,
+            gitExecutable: refusal.gitExecutable,
+          });
           logMainProcessWarn(
             'Worktree archive Git capture refused; retaining files only',
             {
@@ -4671,6 +4677,7 @@ async function prepareWorktreeArchiveContainer(options: {
               ...refusal,
             },
           );
+        }
         gitCaptureError = error;
       }
     }

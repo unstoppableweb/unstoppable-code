@@ -56,6 +56,8 @@ export async function runDesktopCopilotPipelinePrompt(
         projectId: request.projectId ?? 'pipeline',
         worktreeId: request.executionId,
         chatId: sessionKey,
+        // A pipeline step: its step port decides it (CAN-10162 C4).
+        chatTurn: false,
         provider: 'copilot',
         workspaceRoot: request.cwd,
         // The preset is a ceiling below. Full Access still honors saved denies.

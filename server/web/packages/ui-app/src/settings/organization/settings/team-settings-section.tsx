@@ -12,6 +12,7 @@ import {
   TeamStatisticsVisibilitySection,
 } from '../team-usage-settings-section';
 import { TeamModelPolicySection } from '../team-model-policy-section';
+import { TeamBotModesSection } from '../team-bot-modes-section';
 import { MemberUsageDataCard } from '../MemberUsageDataCard';
 import { TeamModelGatewaySection } from '../team-model-gateway-section';
 import { OrganizationAiGatewaySection } from '../../ai-gateway/OrganizationAiGatewaySection';
@@ -158,6 +159,13 @@ export function TeamSettingsSection({
                 ) : (
                   <TeamModelGatewaySection detail={detail} />
                 )}
+
+                {/*
+                 * Bot modes (CAN-10158): how much members' Bots do on their
+                 * own here, a rule the org enforces on its members. Hidden
+                 * until the host rolls Bot modes out.
+                 */}
+                <TeamBotModesSection detail={detail} />
               </>
             )}
 

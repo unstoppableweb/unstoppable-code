@@ -166,9 +166,17 @@ const autoTopUpDisabledSchema = z.strictObject({
   billingUrl: billingUrlSchema,
 });
 
-const sharedContainerInviteSchema = z.strictObject({
-  containerTitle: z.string().trim().min(1).max(256),
+/**
+ * Live share (CAN-10166): someone invited the recipient's email address to
+ * watch a worktree or Cowork entry on their computer. Viewing is desktop
+ * only (CAN-10118, D23), so both variants link to the download page;
+ * `existingAccount` picks "sign in" or "create an account" copy.
+ */
+const liveShareInviteSchema = z.strictObject({
+  title: z.string().trim().min(1).max(256),
   ownerName: z.string().trim().min(1).max(256),
+  /** Shown beside the owner's chosen name, so the sender is identifiable. */
+  ownerEmail: z.string().trim().min(3).max(256),
   organizationName: z.string().trim().min(1).max(256).nullable(),
   existingAccount: z.boolean(),
 });
@@ -615,32 +623,34 @@ const autoTopUpDisabledDefinition: GenericTemplateDefinition<
   },
 };
 
-const sharedContainerInviteDefinition: GenericTemplateDefinition<
-  z.infer<typeof sharedContainerInviteSchema>
+/** Someone invited this email address to watch their work live. */
+const liveShareInviteDefinition: GenericTemplateDefinition<
+  z.infer<typeof liveShareInviteSchema>
 > = {
-  schema: sharedContainerInviteSchema,
+  schema: liveShareInviteSchema,
   buildView(data, context) {
     const brand = ellipsize(collapseHeaderText(context.brandDisplayName), 60);
-    const title = ellipsize(collapseHeaderText(data.containerTitle), 120);
+    const title = ellipsize(collapseHeaderText(data.title), 120);
     const owner = ellipsize(collapseHeaderText(data.ownerName), 80);
+    const ownerEmail = ellipsize(collapseHeaderText(data.ownerEmail), 120);
+    // The owner chooses their name and the share's title, so the subject and
+    // heading carry no title and always name the owner's account email.
     return {
-      subject: `${owner} shared ${title} with you`,
-      preview: `View the shared work in ${brand}.`,
-      heading: `${owner} shared work with you`,
+      subject: `${owner} (${ownerEmail}) shared their work with you`,
+      preview: 'You can view and comment.',
+      heading: `${owner} (${ownerEmail}) shared their work with you`,
       paragraphs: [
         data.organizationName
-          ? `${title} was shared from ${ellipsize(collapseHeaderText(data.organizationName), 80)}.`
-          : `${title} was shared with your email address.`,
+          ? `You can view and comment while it's open on their computer. Shared from ${ellipsize(collapseHeaderText(data.organizationName), 80)}.`
+          : "You can view and comment while it's open on their computer.",
         data.existingAccount
-          ? `Open ${brand} to view it.`
-          : `Create a ${brand} account with this email address to view it.`,
+          ? `Open the ${brand} desktop app and sign in with this email address to view it.`
+          : `Download the ${brand} desktop app and create an account with this email address to view it.`,
       ],
-      detailRows: [{ label: 'Shared item', value: title }],
-      ctaLabel: data.existingAccount
-        ? `Open in ${brand}`
-        : 'Create an account to view',
-      ctaHref: safeHttpUrl(context.publicBaseUrl),
-      footer: `This invitation was sent because ${owner} shared work with this email address.`,
+      detailRows: [{ label: 'Shared', value: title }],
+      ctaLabel: `Download ${brand}`,
+      ctaHref: safeAppPathUrl(context.publicBaseUrl, '/download'),
+      footer: `You're getting this because ${owner} shared their work with this email address.`,
     };
   },
 };
@@ -867,8 +877,8 @@ const sharedConnectionAdminNoticeDefinition: GenericTemplateDefinition<
       preview: `${personName}'s scheduled run tried ${toolName}, which it wasn't allowed to.`,
       heading: ellipsize(`A scheduled run was stopped in ${projectName}`, 120),
       paragraphs: [
-        `A scheduled run that ${personName} set up in ${projectName} tried ${toolName} on ${connectionName}, the organization's shared connection. Its automation wasn't allowed to make that change, so ${brandDisplayName} refused it.`,
-        `If the run should make this change, ${personName} can add ${toolName} to the automation's allowed write actions. Otherwise there's nothing to do.`,
+        `A scheduled run that ${personName} set up in ${projectName} tried ${toolName} on ${connectionName}, the organization's shared connection. Its workflow wasn't allowed to make that change, so ${brandDisplayName} refused it.`,
+        `If the run should make this change, ${personName} can add ${toolName} to the workflow's allowed write actions. Otherwise there's nothing to do.`,
       ],
       detailRows: [
         { label: 'Organization', value: organizationName },
@@ -993,11 +1003,11 @@ const sharedAutomationUpdateAvailableDefinition: GenericTemplateDefinition<Share
         sharedItemUpdateParts(data, context);
       const heading = `There's a new version of ${name}`;
       return {
-        subject: `Good news, your ${name} automation has an update`,
+        subject: `Good news, your ${name} workflow has an update`,
         preview: heading,
         heading,
         paragraphs: [
-          `${owner} just made some improvements to the ${name} automation. Take a look and switch to the new version whenever you're ready. Until then, your current version keeps running just like it does now.`,
+          `${owner} just made some improvements to the ${name} workflow. Take a look and switch to the new version whenever you're ready. Until then, your current version keeps running just like it does now.`,
         ],
         detailRows: [],
         ctaLabel: 'Check out the update',
@@ -1160,13 +1170,10 @@ export const GENERIC_TEMPLATE_DEFINITIONS: ReadonlyMap<
   ['top-up-failed', defineGenericTemplate(topUpFailedDefinition)],
   ['auto-top-up-disabled', defineGenericTemplate(autoTopUpDisabledDefinition)],
   [
-    'shared-container-invite',
-    defineGenericTemplate(sharedContainerInviteDefinition),
-  ],
-  [
     'shared-artifact-shared',
     defineGenericTemplate(sharedArtifactSharedDefinition),
   ],
+  ['live-share-invite', defineGenericTemplate(liveShareInviteDefinition)],
   [
     'external-agent-connected',
     defineGenericTemplate(externalAgentConnectedDefinition),

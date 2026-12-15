@@ -743,7 +743,7 @@ async function run(
                 ),
               };
         }
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -761,7 +761,7 @@ async function run(
       claimToken,
     );
     if (currentPlan.kind === 'invalid') {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -776,7 +776,7 @@ async function run(
       (savedPlan.metadata.route !== OPERATION ||
         savedPlan.metadata.kind !== kind)
     ) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -806,7 +806,7 @@ async function run(
                   ),
                 };
           }
-          return releasePending(
+          return await releasePending(
             context,
             operationKey,
             claimToken,
@@ -823,7 +823,7 @@ async function run(
                 savedPluginStep.derived.selections,
               ) ?? undefined);
         if (resolvedSelections === undefined) {
-          return releasePending(
+          return await releasePending(
             context,
             operationKey,
             claimToken,
@@ -845,7 +845,7 @@ async function run(
         target.remote,
       );
       if (!provider.ok) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -863,7 +863,7 @@ async function run(
       savedPlan,
     );
     if (envelopes === null) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -884,7 +884,7 @@ async function run(
       },
     );
     if (plan === null) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -896,7 +896,7 @@ async function run(
       plan.metadata.route !== OPERATION ||
       plan.metadata.kind !== kind
     ) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -932,7 +932,7 @@ async function run(
       expectedStepKeys.length !== planStepKeys.length ||
       expectedStepKeys.some((key) => plan.envelopes[key] === undefined)
     ) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,
@@ -955,7 +955,7 @@ async function run(
       );
       const field = STEP_FIELDS[stepKey];
       if (envelope === undefined || field === undefined) {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -970,7 +970,7 @@ async function run(
         stepKey,
       );
       if (progress.kind === 'invalid') {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -988,7 +988,7 @@ async function run(
         deadline,
       });
       if (result.kind === 'pending') {
-        return releasePending(
+        return await releasePending(
           context,
           operationKey,
           claimToken,
@@ -1026,7 +1026,7 @@ async function run(
     // Nothing was written, so say the computer needs an update. The receipt
     // keeps the refused steps, so a same-key retry answers the same.
     if (hostOutdated && !stepApplied) {
-      return releasePending(
+      return await releasePending(
         context,
         operationKey,
         claimToken,

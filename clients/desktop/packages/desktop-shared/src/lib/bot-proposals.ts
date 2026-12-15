@@ -5,6 +5,10 @@ import type {
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import type {
+  BotTriggerChange,
+  BotTriggerSettings,
+} from '@canopy/protocol/bots/bot-triggers';
+import type {
   BotProposalSavedPart,
   BotRecord,
 } from '@canopy/protocol/canopy-core/core';
@@ -489,6 +493,8 @@ export interface BotSettingsView {
   botModeIntroSeenAt: string | null;
   /** CAN-10174: whether the Bot continues on its own after a usage limit. */
   resumeAfterUsageLimits: boolean;
+  /** CAN-10216: what starts the Bot from Linear, GitHub or a webhook. */
+  triggers: BotTriggerSettings;
 }
 
 /** CAN-9953: the person's Always allow Bot changes, for every Bot. */
@@ -521,6 +527,8 @@ export type BotSettingsSaveRequest =
       kind: 'resumeAfterUsageLimits';
       resumeAfterUsageLimits: boolean;
     }
+  /** CAN-10216: one change to the Bot's triggers. */
+  | { botId: string; kind: 'triggers'; change: BotTriggerChange }
   /** CAN-9953: Settings' Always allow Bot changes, for every Bot. */
   | { kind: 'always_allow'; enabled: boolean };
 
@@ -538,6 +546,8 @@ export type BotSettingsSaveResponse =
   /** CAN-10161: `recorded` only when this save stored the first time. */
   | { kind: 'botModeIntroSeen'; botModeIntroSeenAt: string; recorded: boolean }
   | { kind: 'always_allow'; enabled: boolean }
+  /** CAN-10216: every trigger as saved. */
+  | { kind: 'triggers'; triggers: BotTriggerSettings }
   /**
    * CAN-9525: a retention, plugins or Work at once save refused because the settings file
    * couldn't be read (it may hold a share record). Nothing was written.

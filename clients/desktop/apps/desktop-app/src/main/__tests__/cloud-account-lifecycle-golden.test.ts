@@ -85,6 +85,12 @@ import {
   type DesktopCredentialRuntime,
 } from './helpers/credential-validate-harness';
 import { secretPaths } from './helpers/secret-evidence';
+import {
+  createOrgProjectCatalogService as createDaemonOrgProjectCatalog,
+  type OrgProjectCatalogDeps,
+  type OrgProjectCatalogService as DaemonOrgProjectCatalogService,
+} from '@canopy/core-runtime/node/org-projects/catalog-service';
+import type { OrgProjectCatalogService as MainOrgProjectCatalogService } from '../services/org-project-catalog-service';
 
 jest.setTimeout(30_000);
 
@@ -4490,5 +4496,339 @@ describe('shared plugins fail closed on a pre-send daemon outage (CAN-9913 7.11a
         expectNoMainCredential();
       },
     );
+  });
+});
+
+describe('org project catalog on core-daemon (CAN-9912 L6 A1)', () => {
+  type PortRequest = Parameters<
+    OrgProjectCatalogDeps['requests']['request']
+  >[0];
+  interface Answer {
+    readonly status: number;
+    readonly body: unknown;
+    readonly etag?: string;
+  }
+  interface DaemonHarness {
+    readonly service: DaemonOrgProjectCatalogService;
+    readonly root: string;
+    readonly requests: PortRequest[];
+    readonly events: unknown[];
+    answer(next: Answer): void;
+    switchAccount(next: string | null): void;
+  }
+  const ORG = { kind: 'organization', organizationId: 'org-1' } as const;
+  const PROJECT = {
+    id: 'p-1',
+    organizationId: 'org-1',
+    name: 'Project',
+    description: null,
+    kind: 'COWORK',
+    purpose: 'project',
+    visibility: 'organization',
+    memberOwned: false,
+    location: 'LOCAL',
+    repository: null,
+    state: 'ACTIVE',
+    revision: 1,
+    authorizationVersion: 1,
+    defaultListed: true,
+    preference: 'FOLLOW_DEFAULTS',
+    listed: true,
+    capabilities: { administer: false, use: true, manageCloud: false },
+    instance: null,
+  };
+  const tick = (ms = 0): Promise<void> =>
+    new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+
+  function daemonCatalog(
+    options: { readonly capabilities?: string[] } = {},
+  ): DaemonHarness {
+    const root = mkdtempSync(join(tmpdir(), 'org-catalog-'));
+    const requests: PortRequest[] = [];
+    const accountListeners = new Set<() => void>();
+    let accountId: string | null = 'acct-1';
+    let answer: Answer = {
+      status: 200,
+      body: { data: [PROJECT], nextCursor: null, revision: 'r1' },
+      etag: '"e1"',
+    };
+    const service = createDaemonOrgProjectCatalog({
+      root,
+      requests: {
+        current: () =>
+          Promise.resolve({
+            kind: 'ready' as const,
+            accountId,
+            credentialGeneration: 1,
+          }),
+        request: (input) => {
+          requests.push(input);
+          return Promise.resolve({
+            kind: 'response' as const,
+            credentialGeneration: 1,
+            accountId,
+            ...answer,
+          });
+        },
+        onAccountChanged: (listener): (() => void) => {
+          accountListeners.add(listener);
+          return (): void => {
+            accountListeners.delete(listener);
+          };
+        },
+      },
+      capabilities: () =>
+        Promise.resolve(options.capabilities ?? ['org-projects-v1']),
+      available: (): boolean => true,
+      currentContext: () => Promise.resolve(ORG),
+      subscribeContext: (): (() => void) => (): void => undefined,
+    });
+    const events: unknown[] = [];
+    service.subscribe((snapshot) => {
+      events.push(snapshot);
+    });
+    return {
+      service,
+      root,
+      requests,
+      events,
+      answer(next): void {
+        answer = next;
+      },
+      switchAccount(next): void {
+        accountId = next;
+        accountListeners.forEach((listener) => {
+          listener();
+        });
+      },
+    };
+  }
+
+  it('fetches through the request port under the daemon account and owns the disk cache', async () => {
+    const h = daemonCatalog();
+    await h.service.initialize();
+    const snapshot = await h.service.list(ORG);
+    expect(snapshot).toMatchObject({
+      revision: 'r1',
+      error: null,
+      stale: false,
+    });
+    expect(snapshot.projects.map((project) => project.id)).toEqual(['p-1']);
+    expect(h.requests).toHaveLength(1);
+    expect(h.requests[0]).toMatchObject({
+      path: '/api/v1/projects/catalog?context=org%3Aorg-1',
+      expectedAccountId: 'acct-1',
+      audience: { operation: 'core.orgProject.catalog.list' },
+    });
+    expect(readdirSync(join(h.root, 'acct-1'))).toEqual([
+      'organization-org-1.json',
+    ]);
+    expect(h.events).toHaveLength(1);
+    h.service.dispose();
+  });
+
+  it('keeps the projects and revision on a 304 for the same ETag and only refreshes fetchedAt', async () => {
+    const h = daemonCatalog();
+    await h.service.initialize();
+    await h.service.list(ORG);
+    h.answer({ status: 304, body: null, etag: '"e1"' });
+    const again = await h.service.refresh(ORG);
+    expect(h.requests[1]?.ifNoneMatch).toBe('"e1"');
+    expect(again).toMatchObject({ revision: 'r1', stale: false, error: null });
+    expect(again.projects).toHaveLength(1);
+    // Only the freshness stamp can change, as main's service did before the
+    // move: every broadcast carries the same revision and projects.
+    expect(h.events.length).toBeLessThanOrEqual(2);
+    for (const event of h.events)
+      expect(event).toMatchObject({
+        revision: 'r1',
+        projects: [{ id: 'p-1' }],
+      });
+    h.service.dispose();
+  });
+
+  it('purges the old account cache and tells mirrors to reset on an account switch', async () => {
+    const h = daemonCatalog();
+    await h.service.initialize();
+    await h.service.list(ORG);
+    h.switchAccount('acct-2');
+    await tick(20);
+    expect(h.events).toContain(null);
+    expect(readdirSync(h.root)).not.toContain('acct-1');
+    // The new account refetches under its own fence.
+    expect(h.requests[h.requests.length - 1]?.expectedAccountId).toBe('acct-2');
+    h.service.dispose();
+  });
+
+  it('maps 403 to access-changed and a missing capability to unavailable', async () => {
+    const h = daemonCatalog();
+    await h.service.initialize();
+    h.answer({ status: 403, body: null });
+    await expect(h.service.refresh(ORG)).resolves.toMatchObject({
+      error: 'access-changed',
+    });
+    const none = daemonCatalog({ capabilities: [] });
+    await none.service.initialize();
+    await expect(none.service.list(ORG)).resolves.toMatchObject({
+      error: 'unavailable',
+    });
+    expect(none.requests).toHaveLength(0);
+    h.service.dispose();
+    none.service.dispose();
+  });
+
+  it('refuses an organization id that would leave the catalog root, before any disk or network', async () => {
+    // Each harness root is a mkdtemp under tmpdir(), so three `..` reach it.
+    const outside = tmpdir();
+    const victimName = `org-catalog-victim-${process.pid}-${Date.now()}`;
+    const victim = join(outside, `${victimName}.json`);
+    writeFileSync(victim, '{"keep":true}\n');
+    const escapes = [
+      `x/../../../${victimName}`,
+      `x\\..\\..\\..\\${victimName}`,
+      '../../escape',
+    ];
+    try {
+      for (const capabilities of [[], ['org-projects-v1']]) {
+        const h = daemonCatalog({ capabilities });
+        await h.service.initialize();
+        for (const organizationId of escapes) {
+          const context = { kind: 'organization', organizationId } as const;
+          await expect(h.service.list(context)).resolves.toMatchObject({
+            error: 'unavailable',
+          });
+          await expect(h.service.refresh(context)).resolves.toMatchObject({
+            error: 'unavailable',
+          });
+          expect(h.service.peek(context)).toMatchObject({
+            error: 'unavailable',
+          });
+        }
+        expect(h.requests).toHaveLength(0);
+        expect(readdirSync(h.root)).toEqual([]);
+        h.service.dispose();
+      }
+      expect(readFileSync(victim, 'utf8')).toBe('{"keep":true}\n');
+      expect(
+        readdirSync(outside).filter((name) => name.startsWith(victimName)),
+      ).toEqual([`${victimName}.json`]);
+    } finally {
+      rmSync(victim, { force: true });
+    }
+  });
+
+  it('sends the install id main passed once with a preference, then refetches unconditionally', async () => {
+    const h = daemonCatalog();
+    await h.service.initialize();
+    h.service.setInstallId('install-1');
+    await h.service.list(ORG);
+    await h.service.setPreference(ORG, 'p-1', 'ADDED');
+    const put = h.requests.find((request) => request.method === 'PUT');
+    expect(put).toMatchObject({
+      path: '/api/v1/projects/p-1/preference',
+      body: { preference: 'ADDED', deviceId: 'install-1' },
+    });
+    const after = h.requests[h.requests.length - 1];
+    expect(after?.path).toContain('deviceId=install-1');
+    expect(after?.ifNoneMatch).toBeUndefined();
+    h.service.dispose();
+  });
+
+  it('main answers from the daemon only: mirror before listeners, reconcile in main, offline on outage', async () => {
+    const reconcile = jest.fn((): Promise<void> => Promise.resolve());
+    const pending: unknown[] = [];
+    let wake: (() => void) | null = null;
+    const emit = (item: unknown): void => {
+      pending.push(item);
+      wake?.();
+    };
+    async function* frames(): AsyncGenerator<{ kind: 'item'; item: unknown }> {
+      for (;;) {
+        if (pending.length === 0)
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+        yield { kind: 'item', item: pending.shift() };
+      }
+    }
+    const query = jest.fn();
+    const client = {
+      query,
+      instruction: jest.fn(),
+      openStream: jest.fn(() =>
+        Promise.resolve({ close: (): void => undefined, frames: frames() }),
+      ),
+    };
+    let service: MainOrgProjectCatalogService | null = null;
+    jest.isolateModules(() => {
+      jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonFilesContext: (): Promise<unknown> =>
+          Promise.resolve({ authorityId: 'a', canonicalDataRoot: '/x' }),
+        getElectronDaemonConnections: (): unknown => ({
+          get: (): Promise<unknown> =>
+            Promise.resolve({
+              client,
+              signal: new AbortController().signal,
+              lease: { register: (): (() => void) => (): void => undefined },
+            }),
+        }),
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): unknown => ({
+          isLatched: (): boolean => false,
+        }),
+      }));
+      jest.doMock('../lib/install-identity', () => ({
+        getInstallId: (): Promise<string> => Promise.resolve('install-1'),
+      }));
+      jest.doMock('../local-only/hosted-features', () => ({
+        organizationProjectsAvailable: (): boolean => true,
+      }));
+      jest.doMock('../services/org-project-private-memory-reconcile', () => ({
+        reconcileOrgProjectPrivateMemory: reconcile,
+      }));
+      const main: {
+        createOrgProjectCatalogService: () => MainOrgProjectCatalogService;
+      } = jest.requireActual('../services/org-project-catalog-service');
+      service = main.createOrgProjectCatalogService();
+    });
+    if (service === null) throw new Error('main catalog not created');
+    const catalog: MainOrgProjectCatalogService = service;
+    await catalog.initialize();
+    expect(client.openStream).toHaveBeenCalledWith(
+      'core.orgProject.catalog.events',
+      { installId: 'install-1' },
+      expect.anything(),
+    );
+    expect(catalog.peek(ORG)).toBeNull();
+    const seen: unknown[] = [];
+    catalog.subscribe(() => {
+      seen.push(catalog.peek(ORG)?.revision);
+    });
+    const snapshot = {
+      context: 'org:org-1',
+      revision: 'r9',
+      projects: [],
+      fetchedAt: '2026-12-14T00:00:00.000Z',
+      stale: false,
+      error: null,
+    };
+    await tick();
+    emit({ snapshot });
+    await tick();
+    expect(seen).toEqual(['r9']);
+    expect(reconcile).toHaveBeenCalledWith(snapshot);
+    query.mockRejectedValueOnce(new Error('daemon gone'));
+    await expect(catalog.list(ORG)).resolves.toMatchObject({
+      revision: 'r9',
+      stale: true,
+      error: 'offline',
+    });
+    emit({ snapshot: null });
+    await tick();
+    expect(catalog.peek(ORG)).toBeNull();
+    catalog.dispose();
   });
 });

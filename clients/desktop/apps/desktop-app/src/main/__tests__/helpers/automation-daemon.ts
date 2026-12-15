@@ -1,0 +1,220 @@
+import { flushDirectory } from '@canopy/core-platform/directory-flush';
+import {
+  CanopyOperationError,
+  createCanopyDispatcher,
+  type CanopyDispatcher,
+} from '@canopy/core-runtime';
+import { createAutomationStoreModule } from '@canopy/core-runtime/node/automation/module';
+import { createCoreAutomationRunListHandlers } from '@canopy/core-runtime/node/automation/run-list';
+import {
+  AUTOMATION_STORE_GRANT,
+  AUTOMATION_GRANTS,
+  AutomationStateResultSchema,
+  AutomationSettlementSchema,
+  AutomationCommitResultSchema,
+  CoreAutomationRunRecordSchema,
+  CoreAutomationRunListResultSchema,
+  CORE_AUTOMATION_RUN_QUERY_DEFINITIONS,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
+import { z } from 'zod';
+import { getDataDir } from '../../lib/paths';
+import type * as Store from '../../lib/daemon-automation-store-route';
+import type * as Runs from '../../lib/daemon-automation-run-route';
+
+// The in-process dispatcher always reaches the store; nothing throws this.
+export class AutomationStoreNotSent extends CanopyOperationError {}
+
+const caller: CanopyCallerDescriptor = {
+  principalId: 'local-desktop-user',
+  authorityId: 'desktop',
+  clientInstanceId: 'electron-main:automation-store',
+  interfaceKind: 'desktop',
+  grants: [AUTOMATION_STORE_GRANT, AUTOMATION_GRANTS.read],
+};
+/**
+ * CAN-8505: the store calls still running, shared by every module registry
+ * in the test file, so a teardown can wait for the archive writes under its
+ * data directory before removing it.
+ */
+export const AUTOMATION_DAEMON_CALLS = Symbol.for(
+  'canopy.test.automation-daemon.calls',
+);
+interface AutomationDaemonCalls {
+  /** Each store call still running, with the operation it sent. */
+  running: Map<Promise<unknown>, string>;
+  started: number;
+}
+function calls(): AutomationDaemonCalls {
+  const existing: unknown = Reflect.get(globalThis, AUTOMATION_DAEMON_CALLS);
+  if (existing) return existing as AutomationDaemonCalls;
+  const created: AutomationDaemonCalls = { running: new Map(), started: 0 };
+  Reflect.set(globalThis, AUTOMATION_DAEMON_CALLS, created);
+  return created;
+}
+function tracked<T>(operation: string, call: Promise<T>): Promise<T> {
+  const state = calls();
+  const settled = call.then(
+    () => undefined,
+    () => undefined,
+  );
+  state.started += 1;
+  state.running.set(settled, operation);
+  void settled.finally(() => state.running.delete(settled));
+  return call;
+}
+function trackedDispatcher(d: CanopyDispatcher): CanopyDispatcher {
+  const query = d.query.bind(d);
+  const instruction = d.instruction.bind(d);
+  return {
+    ...d,
+    query: (...args: Parameters<typeof query>) =>
+      tracked(args[0], query(...args)),
+    instruction: (...args: Parameters<typeof instruction>) =>
+      tracked(args[0], instruction(...args)),
+  };
+}
+
+const dispatchers = new Map<string, CanopyDispatcher>();
+function dispatcher(): CanopyDispatcher {
+  const root = getDataDir();
+  let d = dispatchers.get(root);
+  if (!d) {
+    // The daemon composes the store and the run history read as two modules.
+    const module = createAutomationStoreModule(
+      root,
+      flushDirectory,
+      process.platform === 'win32',
+    );
+    d = createCanopyDispatcher({
+      profile: 'core+worker',
+      definitions: {
+        ...module.definitions,
+        queries: {
+          ...module.definitions.queries,
+          ...CORE_AUTOMATION_RUN_QUERY_DEFINITIONS,
+        },
+      },
+      handlers: {
+        ...module.handlers,
+        queries: {
+          ...module.handlers.queries,
+          ...createCoreAutomationRunListHandlers({ dataRoot: root }),
+        },
+      },
+    });
+    d = trackedDispatcher(d);
+    dispatchers.set(root, d);
+  }
+  return d;
+}
+
+export const listAutomationRunsInDaemon: typeof Runs.listAutomationRunsInDaemon =
+  async (params) =>
+    CoreAutomationRunListResultSchema.parse(
+      await dispatcher().query('core.automation.run.list', params, { caller }),
+    );
+export const readAutomationState: typeof Store.readAutomationState = async () =>
+  AutomationStateResultSchema.parse(
+    await dispatcher().query('core.automation.state.get', {}, { caller }),
+  );
+export const commitAutomationState: typeof Store.commitAutomationState = async (
+  params,
+  edit,
+) =>
+  AutomationCommitResultSchema.parse(
+    await dispatcher().instruction(
+      edit ? `core.automation.${edit.kind}` : 'core.automation.state.commit',
+      edit ? { ...params, activityId: edit.activityId } : params,
+      {
+        caller,
+      },
+    ),
+  );
+export const migrateAutomationRuns: typeof Store.migrateAutomationRuns =
+  async () => {
+    await dispatcher().instruction(
+      'core.automation.run.migrate',
+      {},
+      { caller },
+    );
+  };
+async function find(
+  activityId: string,
+  kind: 'run' | 'pipeline',
+  id: string,
+): Promise<z.output<typeof CoreAutomationRunRecordSchema> | null> {
+  return z
+    .strictObject({ run: CoreAutomationRunRecordSchema.nullable() })
+    .parse(
+      await dispatcher().query(
+        'core.automation.run.find',
+        { activityId, by: { kind, id } },
+        { caller },
+      ),
+    ).run;
+}
+export const automationArchive: typeof Store.automationArchive = {
+  waitForPendingWrites: () => Promise.resolve(),
+  async appendRun(run) {
+    await dispatcher().instruction(
+      'core.automation.run.append',
+      JSON.parse(JSON.stringify({ run })),
+      { caller },
+    );
+  },
+  async deleteActivityArchive(activityId) {
+    await dispatcher().instruction(
+      'core.automation.run.delete',
+      { activityId },
+      { caller },
+    );
+  },
+  async pruneAll(retentionDays) {
+    await dispatcher().instruction(
+      'core.automation.run.prune',
+      { retentionDays },
+      { caller },
+    );
+  },
+  async settlement(activityId, startedAt) {
+    return AutomationSettlementSchema.parse(
+      await dispatcher().query(
+        'core.automation.run.settlement',
+        { activityId, startedAt },
+        { caller },
+      ),
+    );
+  },
+  findRun: (activityId, id) => find(activityId, 'run', id),
+  findRunByPipelineExecution: (activityId, id) =>
+    find(activityId, 'pipeline', id),
+};
+
+/**
+ * Stands in for core-daemon's clock (CAN-9910 A1): when a desktop attaches,
+ * the clock asks it for one due pass over its schedules; main's pass decides
+ * what is due. Tests drive later passes themselves.
+ */
+let servedPasses = 0;
+export const serveAutomationDuePasses: typeof Store.serveAutomationDuePasses = (
+  pass,
+) => {
+  // A stop (null) ends the ask of the registration before it.
+  const served = (servedPasses += 1);
+  if (!pass) return;
+  void readAutomationState()
+    .then(async ({ revision, state }) => {
+      const activityIds = (state?.activities ?? []).flatMap((row) =>
+        typeof row === 'object' &&
+        row !== null &&
+        'id' in row &&
+        typeof row.id === 'string'
+          ? [row.id]
+          : [],
+      );
+      if (activityIds.length > 0 && served === servedPasses)
+        await pass({ activityIds, revision });
+    })
+    .catch(() => undefined);
+};

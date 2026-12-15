@@ -34,11 +34,6 @@ interface RemovePublicLinkConfirmDialogProps {
   remainingAudience?: RemovePublicLinkRemainingAudience;
   /** A failed removal, shown in the body; the dialog stays open to retry. */
   errorMessage?: string | null;
-  /**
-   * Traps focus while open and returns it on close. Off for callers whose
-   * own dialog already holds the focus trap.
-   */
-  trapFocus?: boolean;
   /** Where focus returns on close when the trigger is gone. */
   restoreFocusRef?: RefObject<HTMLElement | null>;
 }
@@ -51,7 +46,6 @@ export function RemovePublicLinkConfirmDialog({
   ownerDocument,
   remainingAudience,
   errorMessage,
-  trapFocus = false,
   restoreFocusRef,
 }: RemovePublicLinkConfirmDialogProps): JSX.Element {
   const p = testIdPrefix;
@@ -64,7 +58,6 @@ export function RemovePublicLinkConfirmDialog({
       closeOnBackdrop={!busy}
       dataTestId={`${p}-remove-public-link-confirm`}
       ownerDocument={ownerDocument}
-      trapFocus={trapFocus}
       restoreFocusRef={restoreFocusRef}
     >
       <div className="flex flex-col px-6 py-4 gap-3">

@@ -403,7 +403,10 @@ export async function attachOrStartCanopyDaemon<T>(
                     active = false;
                   }
                 })()),
-              typed('Core pre-spawn step failed.'),
+              typed(
+                'Core pre-spawn step failed.',
+                canopyLaunchStepDetails('pre_spawn'),
+              ),
             );
           child = await deadline.run(
             (signal) =>

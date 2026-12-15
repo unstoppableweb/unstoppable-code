@@ -3,9 +3,10 @@ import type { JSX } from 'react';
 import { Button, DownloadIcon } from '@canopy/ui-shared';
 import { Folder, RefreshCw } from 'lucide-react';
 import {
-  BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL,
-  backgroundServiceDiagnostics,
+  BACKGROUND_SERVICE_IT_HELP_LABEL,
+  backgroundServiceCopyAction,
   backgroundServiceNoticeCopy,
+  backgroundServiceUnavailableCopy,
 } from '@canopy/ui-shared/lib';
 import { DesktopRestartAppAction } from '@/components/shared/DesktopRestartAppAction';
 import { BrandLogo } from '@/components/BrandLogo';
@@ -345,38 +346,66 @@ export function WindowsGitRequiredScreen({
   if (state.kind === 'service-unavailable') {
     const status = state.service?.status;
     const restart = status?.recovery === 'restart_app';
-    const copy = backgroundServiceNoticeCopy(
-      status?.retry ?? 'idle',
-      status?.recovery,
-      false,
-      status?.reason === 'endpoint_repair_required'
-        ? state.service?.repairCommand
-        : undefined,
-      false,
-      status?.reason === 'data_folder_shared',
-    );
+    // The same copy and copy action as the shared background service notice.
+    const copy = status
+      ? backgroundServiceUnavailableCopy(status, {
+          ...(state.service?.repairCommand !== undefined && {
+            repairCommand: state.service.repairCommand,
+          }),
+        })
+      : backgroundServiceNoticeCopy('idle');
+    const copyAction =
+      status &&
+      backgroundServiceCopyAction({
+        status,
+        place: 'this-computer',
+        ...(state.service?.itDetails !== undefined && {
+          itDetails: state.service.itDetails,
+        }),
+      });
+    const helpUrl =
+      status?.reason === 'security_policy_blocked'
+        ? state.service?.helpUrl
+        : undefined;
+    const openHelp = state.service?.onOpenHelp;
     return (
       <ScreenShell>
-        <ErrorBanner
-          className="w-full"
-          testId="git-gate-error"
-          errorSource="git-gate-error"
-          error={`${copy.title}. ${copy.message}`}
-          onRetry={restart ? undefined : onRecheck}
-          retrying={status?.retry === 'running'}
-          secondaryAction={
-            status && (
-              <CopyDetailsButton
-                details={backgroundServiceDiagnostics({
-                  status,
-                  place: 'this-computer',
-                })}
-                label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
-              />
-            )
-          }
-          primaryAction={restart ? <DesktopRestartAppAction /> : undefined}
-        />
+        <>
+          <ErrorBanner
+            className="w-full"
+            testId="git-gate-error"
+            errorSource="git-gate-error"
+            error={`${copy.title}. ${copy.message}`}
+            onRetry={restart ? undefined : onRecheck}
+            retrying={status?.retry === 'running'}
+            secondaryAction={
+              copyAction && (
+                <CopyDetailsButton
+                  details={copyAction.value}
+                  label={copyAction.label}
+                />
+              )
+            }
+            primaryAction={restart ? <DesktopRestartAppAction /> : undefined}
+          />
+          {helpUrl ? (
+            <TextLink
+              href={helpUrl}
+              variant="inline"
+              target="_blank"
+              rel="noreferrer"
+              data-testid="git-gate-security-policy-help"
+              {...(openHelp && {
+                onClick: (event): void => {
+                  event.preventDefault();
+                  openHelp(helpUrl);
+                },
+              })}
+            >
+              {BACKGROUND_SERVICE_IT_HELP_LABEL}
+            </TextLink>
+          ) : null}
+        </>
       </ScreenShell>
     );
   }

@@ -460,6 +460,8 @@ export type PairedComputerState =
        * missing is off for that computer.
        */
       capabilities: string[];
+      /** The held session negotiated the Persistent effort extension. */
+      codexPersistentEffort?: true;
     }
   | {
       status: 'needs-update';

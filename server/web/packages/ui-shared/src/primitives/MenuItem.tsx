@@ -76,7 +76,11 @@ export type MenuSurfaceShell =
   | 'menu'
   | 'content-menu'
   | 'picker'
-  /** The harness model picker's framed 23rem shell. */
+  /**
+   * The harness model picker's framed shell. Its width comes from
+   * `.canopy-picker-menu` and the picker's width variables, which the model
+   * picker sets.
+   */
   | 'model-picker'
   /** `model-picker` with the tinted selected row. */
   | 'model-picker-highlight'
@@ -94,9 +98,9 @@ const SURFACE_SHELL_CLASS_NAMES: Record<MenuSurfaceShell, string> = {
   'content-menu': ' canopy-floating-menu-content',
   picker: ' canopy-picker-menu',
   'model-picker':
-    ' canopy-picker-menu canopy-model-picker-shell relative flex flex-col w-92',
+    ' canopy-picker-menu canopy-model-picker-shell relative flex flex-col',
   'model-picker-highlight':
-    ' canopy-picker-menu canopy-model-picker-shell canopy-model-picker-highlight-selection relative flex flex-col w-92',
+    ' canopy-picker-menu canopy-model-picker-shell canopy-model-picker-highlight-selection relative flex flex-col',
   'model-browser': ' h-76 max-h-[calc(100dvh-16px)] w-92',
   bare: '',
 };
@@ -112,13 +116,21 @@ export interface MenuItemProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   /** Touch-sized overflow rows in the chat composer toolbar. */
   readonly presentation?: 'standard' | 'composer-overflow';
   tone?: MenuItemTone;
+  /**
+   * The row is where you are: it opens the page or window already shown, so
+   * it keeps a lasting fill, like a list's selected row. The caller exposes
+   * that state (`aria-current`, `aria-pressed`). A chosen option takes a
+   * checkmark instead (`role="menuitemradio"` with `aria-checked`), never
+   * this fill (interaction.md, Decisions, 2026-12-12). A `composer-overflow`
+   * row draws no fill; there it only raises a checked toggle's ink.
+   */
   selected?: boolean;
   /** The row's submenu is open; it keeps a hover surface while it is. */
   expanded?: boolean;
   /**
-   * A two-line row: a label with a subtitle beneath it. The fixed 32px height
-   * gives way to 6px of vertical padding, and the icon rail sits 12px from the
-   * text (the shared 8px plus 4) so a column of icons reads beside the copy.
+   * A two-line row: a label with its description beneath it. The fixed 32px
+   * height gives way to 8px of vertical padding; the icon sits the shared 8px
+   * from the text.
    */
   multiline?: boolean;
   /**
@@ -138,7 +150,7 @@ const ITEM_TONE_CLASS_NAMES: Record<MenuItemTone, string> = {
   tertiary: 'fg-tertiary enabled:hover:bg-subtle',
   accent:
     'bg-accent fg-emphasis enabled:hover:[background-image:linear-gradient(var(--bg-subtle),var(--bg-subtle))]',
-  info: 'fg-blue enabled:hover:bg-subtle',
+  info: 'fg-info enabled:hover:bg-subtle',
   // Half the `-subtle` tint (8% red): at the full 16% the hovered row was the
   // loudest thing in the menu.
   destructive: 'fg-destructive enabled:hover:bg-destructive-subtle/50',
@@ -309,17 +321,23 @@ export const MenuItem = forwardRef<HTMLButtonElement, MenuItemProps>(
       : selected
         ? 'bg-muted fg-primary enabled:hover:bg-muted'
         : `${ITEM_TONE_CLASS_NAMES[tone]}${expanded ? ' bg-subtle' : ''}`;
+    // Keyboard focus takes the row's hover fill, so a destructive row keeps
+    // its red tint whether it is pointed at or arrowed onto.
+    const focusClassName =
+      !alert && !selected && tone === 'destructive'
+        ? 'focus-visible:bg-destructive-subtle/50'
+        : 'focus-visible:bg-subtle';
     const presentationClassName =
       presentation === 'composer-overflow'
-        ? `flex min-h-11 w-full items-center gap-2.5 px-3 rounded-md text-left text-s transition-colors hover:bg-muted/60 focus-visible:bg-muted/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-40 ${selected ? 'fg-primary' : 'fg-secondary'}`
-        : `canopy-dropdown-menu-item outline-none ${geometryClassName} text-left ${textClassName} font-normal transition-colors focus-visible:bg-subtle disabled:cursor-not-allowed disabled:fg-disabled disabled:opacity-100 disabled:hover:bg-transparent ${surfaceClassName} ${status ? ITEM_STATUS_CLASS_NAMES[status] : ''} ${touchTarget === true ? 'min-h-11' : 'pointer-coarse:min-h-11'}`;
+        ? `flex min-h-11 w-full items-center gap-2.5 px-3 rounded-md text-left text-s transition-colors enabled:hover:bg-subtle focus-visible:bg-subtle focus:outline-none disabled:cursor-not-allowed disabled:fg-disabled ${selected ? 'fg-primary' : 'fg-secondary'}`
+        : `canopy-dropdown-menu-item outline-none ${geometryClassName} text-left ${textClassName} font-normal transition-colors ${focusClassName} disabled:cursor-not-allowed disabled:fg-disabled disabled:opacity-100 disabled:hover:bg-transparent ${surfaceClassName} ${status ? ITEM_STATUS_CLASS_NAMES[status] : ''} ${touchTarget === true ? 'min-h-11' : 'pointer-coarse:min-h-11'}`;
     return (
       <button
         ref={ref}
         type={type}
         role={role}
-        // Keyboard focus paints the row like hover (`focus-visible:bg-subtle`)
-        // rather than drawing the accent ring around it.
+        // Keyboard focus paints the row like hover (`focusClassName`) rather
+        // than drawing the accent ring around it.
         className={`${presentationClassName} ${className}`}
         {...props}
       >
@@ -338,6 +356,7 @@ type MenuControlProps = Extract<
   {
     presentation:
       | 'workspace-layout-option'
+      | 'icon-toggle'
       | 'model-billing-option'
       | 'model-harness-tab'
       | 'model-picker-experimental';
@@ -466,7 +485,7 @@ const ITEM_ICON_TONE_CLASS_NAMES: Record<MenuItemIconTone, string> = {
   tertiary: 'fg-tertiary',
   accent: 'fg-accent',
   success: 'fg-success',
-  info: 'fg-blue',
+  info: 'fg-info',
   destructive: 'fg-destructive',
 };
 
@@ -500,14 +519,20 @@ function MenuItemIconSlot({
   );
 }
 
-export type MenuItemTrailingTone = 'tertiary' | 'destructive';
+export type MenuItemTrailingTone = 'tertiary' | 'quaternary' | 'destructive';
 
 const ITEM_TRAILING_TONE_CLASS_NAMES: Record<MenuItemTrailingTone, string> = {
   tertiary: 'fg-tertiary',
+  quaternary: 'fg-quaternary',
   destructive: 'fg-destructive',
 };
 
 export interface MenuItemTrailingProps extends HTMLAttributes<HTMLSpanElement> {
+  /**
+   * `tertiary` (default) for a status or current value; `quaternary` for a
+   * count or shortcut glyphs (colors.md, CAN-9722); `destructive` for an
+   * alert.
+   */
   tone?: MenuItemTrailingTone;
 }
 

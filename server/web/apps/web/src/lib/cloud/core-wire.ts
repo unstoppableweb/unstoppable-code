@@ -25,6 +25,10 @@ import type {
 // ---------------------------------------------------------------------------
 
 import { z } from 'zod';
+import {
+  redactToolCallInput,
+  redactToolCallInputText,
+} from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import { isCanonicalGitHubId } from '@/lib/github/cloud-connection-contracts';
 import {
   AGENT_TASK_HARNESSES,
@@ -52,6 +56,10 @@ import {
   type RemoteControlChatMessageAttachment,
 } from '@canopy/protocol/remote-control/shell';
 import { cloudWatcherFiredFromContext } from '@/lib/cloud/cloud-hidden-context';
+import {
+  maskCoreAgentTaskRow,
+  maskCoreTaskUserMessage,
+} from '@/lib/cloud/core-row-masking';
 import { agentSentFromCoreSender } from '@/lib/cloud/cloud-agent-sender';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import type {
@@ -2064,6 +2072,11 @@ const agentTaskSchema = z.object({
   completedAt: nullableTextSchema,
 });
 
+/** A task row's text with credentials masked (CAN-9881); null when empty. */
+function maskedTaskText(value: string | null | undefined): string | null {
+  return value ? redactToolCallInputText(value) : null;
+}
+
 /** The value when it is one of `values`, else undefined. Cast-free narrowing. */
 function oneOf<T extends string>(
   values: readonly T[],
@@ -2094,9 +2107,13 @@ export function parseCoreAgentTask(
       kind: oneOf(AGENT_TASK_KINDS, raw.kind ?? null) ?? 'unknown',
       harness: oneOf(AGENT_TASK_HARNESSES, raw.harness ?? null) ?? 'unknown',
       native: readAgentTaskNativeIds(raw.native),
-      title: raw.title || null,
-      description: raw.description || null,
-      prompt: raw.prompt?.slice(0, AGENT_TASK_PROMPT_MAX_CHARS) || null,
+      // Core's copy of the spawn call's arguments, masked as the call's input
+      // is (CAN-9881), before the clamp so it cannot cut a token short.
+      title: maskedTaskText(raw.title),
+      description: maskedTaskText(raw.description),
+      prompt:
+        maskedTaskText(raw.prompt)?.slice(0, AGENT_TASK_PROMPT_MAX_CHARS) ||
+        null,
       subagentType: raw.subagentType || null,
       model: raw.model
         ? {
@@ -2132,8 +2149,17 @@ export function parseCoreAgentTask(
   };
 }
 
-/** A task row in its parsed JSON form; moved to the shared protocol (CAN-5976). */
-export const parseCloudAgentTaskDto = parseAgentTaskRow;
+/**
+ * A task row in its parsed JSON form (the parser moved to the shared
+ * protocol, CAN-5976), with its title, description and prompt masked as
+ * {@link parseCoreAgentTask} masks Core's (CAN-9901).
+ */
+export function parseCloudAgentTaskDto(
+  value: unknown,
+): CloudAgentTask | undefined {
+  const row = parseAgentTaskRow(value);
+  return row === undefined ? undefined : maskCoreAgentTaskRow(row);
+}
 
 const startFrameSchema = z.object({
   turnId: z.string().nullish().catch(null),
@@ -2568,9 +2594,14 @@ function codexCollabOf(
   record: Record<string, unknown>,
 ): CloudCodexCollab {
   const senderThreadId = codexText(record.senderThreadId);
+  // Masked here, the one constructor, since the fold merges a result's
+  // prompt into the spawn card as well as the call's (CAN-9881).
   const prompt =
     typeof record.prompt === 'string' && record.prompt.length > 0
-      ? record.prompt.slice(0, AGENT_TASK_PROMPT_MAX_CHARS)
+      ? redactToolCallInputText(record.prompt).slice(
+          0,
+          AGENT_TASK_PROMPT_MAX_CHARS,
+        )
       : undefined;
   const model = codexText(record.model);
   const reasoningEffort = codexText(record.reasoningEffort);
@@ -2602,10 +2633,11 @@ function readCodexCollab(
   toolName: string | undefined,
   value: unknown,
 ): CloudCodexCollab | undefined {
-  const record = spawnArgs(value);
-  if (record === undefined) return undefined;
+  // The name first: an input is text now, and parsing every tool's is waste.
   const tool = codexCollabTool(toolName);
   if (toolName !== undefined && tool === undefined) return undefined;
+  const record = spawnArgs(value);
+  if (record === undefined) return undefined;
   if (tool === 'spawnAgent') return codexCollabOf(tool, record);
   if (!Array.isArray(record.receiverThreadIds)) return undefined;
   if (
@@ -2752,16 +2784,23 @@ export function agentTaskTurnIdentity(
   );
 }
 
+/**
+ * Every cloud tool call the web reads is built here, so this is where its
+ * input is masked (CAN-9881), with desktop's rule (CAN-9834): the stored
+ * transcript, the live reply and the subagent rows all read `input`, and the
+ * spawn fields are read from the masked text, never from raw `args`.
+ */
 function toToolCall(raw: z.infer<typeof toolFrameSchema>): CloudCoreToolCall {
   const toolName = toolNameOf(raw) ?? 'tool';
-  const agentSpawn = readAgentSpawn(toolName, raw.args);
-  const codexCollab = readCodexCollab(toolNameOf(raw), raw.args);
+  const input = redactToolCallInput(toolValueText(raw.args));
+  const agentSpawn = readAgentSpawn(toolName, input);
+  const codexCollab = readCodexCollab(toolNameOf(raw), input);
   return {
     ...(raw.toolCallId ? { toolCallId: raw.toolCallId } : {}),
     // An unnamed tool still renders; the shared card falls back to this label
     // rather than dropping a call the model actually made.
     toolName,
-    input: toolValueText(raw.args),
+    input,
     ...(raw.sourceKey ? { sourceKey: raw.sourceKey } : {}),
     ...(raw.taskId ? { taskId: raw.taskId } : {}),
     ...(agentSpawn ? { agentSpawn } : {}),
@@ -3114,6 +3153,8 @@ export function parseCoreMessage(
       : undefined;
   const agentSent =
     raw.role === 'USER' ? agentSentFromCoreSender(raw.sender) : undefined;
+  // A subagent's USER text is the parent agent's (CAN-9901).
+  const masked = maskCoreTaskUserMessage(raw, { inTask: false });
   return {
     ok: true,
     value: {
@@ -3124,9 +3165,9 @@ export function parseCoreMessage(
         : { clientRequestId: raw.clientRequestId }),
       sequence: raw.seq,
       role: raw.role,
-      text: flattenContent(raw.content),
-      ...(raw.contentBlocks !== undefined
-        ? { contentBlocks: raw.contentBlocks }
+      text: flattenContent(masked.content),
+      ...(masked.contentBlocks !== undefined
+        ? { contentBlocks: masked.contentBlocks }
         : {}),
       ...(attachments === undefined ? {} : { attachments }),
       ...(watcherFired === undefined ? {} : { watcherFired }),

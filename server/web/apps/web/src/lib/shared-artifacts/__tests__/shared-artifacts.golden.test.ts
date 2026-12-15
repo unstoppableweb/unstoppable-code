@@ -95,6 +95,23 @@ jest.mock('@/lib/object-storage/transfer-token', () => {
 jest.mock('@/lib/brand', () => ({
   ...jest.requireActual('@/lib/brand'),
   requireBrandForRequest: async () => ({ id: 'canopy' }),
+  getBrandForCurrentRequest: async () =>
+    jest.requireActual('@/lib/brand').resolveBrandById('canopy'),
+}));
+// The link preview card's tree and headers, captured instead of rasterized
+// (next/og needs ESM dynamic import, which this suite runs without).
+const mockCards: { element: unknown; headers: Record<string, string> }[] = [];
+jest.mock('next/og', () => ({
+  ImageResponse: class extends Response {
+    constructor(
+      element: unknown,
+      options: { headers?: Record<string, string> } = {},
+    ) {
+      const headers = { 'content-type': 'image/png', ...options.headers };
+      super('png', { headers });
+      mockCards.push({ element, headers });
+    }
+  },
 }));
 // The real sender and event builder run; only the transport is replaced.
 jest.mock('@/lib/email/email-transport-composition', () => ({
@@ -203,7 +220,9 @@ import {
 import { callWebCoreOperation } from '@/lib/web-core/in-process';
 import { WebCoreError } from '@/lib/web-core/operations';
 import {
+  handleSharedArtifactCard,
   handleSharedArtifactContent,
+  handleSharedArtifactGenericCard,
   handleSharedArtifactOperation,
   handleSharedArtifactPoster,
   handleSharedArtifactReport,
@@ -214,6 +233,9 @@ import {
   resolveSharedArtifactReadViewer,
 } from '@/lib/shared-artifacts/reads';
 import {
+  sharedArtifactCardArtifactLimiter,
+  sharedArtifactCardIpLimiter,
+  sharedArtifactCardRenderPodLimiter,
   sharedArtifactContentReadIpLimiter,
   sharedArtifactContentReadPodLimiter,
   sharedArtifactContentReadViewerLimiter,
@@ -245,11 +267,11 @@ import {
   isSharedArtifactPublicationDisabled,
   isSharedArtifactPublicLinksDisabled,
 } from '@/lib/shared-artifacts/config';
-import {
-  isSharedContainerGcDisabled,
-  isSharedContainerPublicationDisabled,
-} from '@/lib/shared-containers/publication-config';
+import { isSharedContainerGcDisabled } from '@/lib/shared-containers/publication-config';
 import { fetchSharedArtifactContent } from '@/lib/canopy-client/web-shared-artifacts-client';
+import { resolveWebPdfPreviewAssets } from '@/components/remote-control/pdf-preview-assets';
+import { NextRequest } from 'next/server';
+import { proxy } from '@/proxy';
 import {
   createSharedArtifactDataKey,
   deleteSharedArtifactObject,
@@ -257,6 +279,8 @@ import {
   sharedArtifactObjectKey,
   writeSharedArtifactObject,
 } from '@/lib/shared-artifacts/storage';
+import { resolveBrandById } from '@/lib/brand';
+import { buildSharedArtifactPageMetadata } from '@/lib/shared-artifacts/link-preview';
 import { fakePrisma } from './fake-store';
 import { accountUser } from './shared-artifacts-accounts';
 /* eslint-enable import/first */
@@ -289,9 +313,12 @@ function seed(): void {
   sharedArtifactContentReadPodLimiter.reset();
   sharedArtifactContentReadViewerLimiter.reset();
   sharedArtifactContentReadIpLimiter.reset();
+  sharedArtifactCardRenderPodLimiter.reset();
   sharedArtifactUploadBudget.reset();
   sharedArtifactReadBudget.reset();
   for (const limiter of [
+    sharedArtifactCardArtifactLimiter,
+    sharedArtifactCardIpLimiter,
     sharedArtifactPublicReadArtifactLimiter,
     sharedArtifactPublicReadIpLimiter,
     sharedArtifactReportArtifactLimiter,
@@ -1895,6 +1922,29 @@ describe('viewer frame shells (CAN-8411)', () => {
   });
 });
 
+describe('signed-out PDF viewing', () => {
+  // A public PDF opens for a signed-out viewer, whose requests carry no
+  // session. PDF.js fetches its worker, fonts, cmaps and wasm from these
+  // same-origin paths, so the proxy must serve them without a sign-in bounce.
+  it('serves the PDF.js assets to a request without a session', async () => {
+    const assets = resolveWebPdfPreviewAssets('5.7.284');
+    for (const path of [
+      assets.workerSrc,
+      `${assets.assetBaseUrl}standard_fonts/FoxitSans.pfb`,
+      `${assets.assetBaseUrl}cmaps/Adobe-Japan1-UCS2.bcmap`,
+    ]) {
+      const response = await proxy(
+        new NextRequest(`https://canopy.example.com${path}`),
+      );
+      expect({
+        path,
+        location: response.headers.get('location'),
+        next: response.headers.get('x-middleware-next'),
+      }).toEqual({ path, location: null, next: '1' });
+    }
+  });
+});
+
 describe('markdown artifact images (CAN-8411)', () => {
   // Markdown images load in the app page, so a request to any Canopy host
   // would carry the viewer's cookies. Only https images off Canopy's sites
@@ -1957,10 +2007,6 @@ describe('kill switches (CAN-8014)', () => {
       [
         'CANOPY_SHARED_ARTIFACT_PUBLIC_LINKS_DISABLED',
         isSharedArtifactPublicLinksDisabled,
-      ],
-      [
-        'CANOPY_SHARED_CONTAINER_PUBLICATION_DISABLED',
-        isSharedContainerPublicationDisabled,
       ],
       ['CANOPY_SHARED_CONTAINER_GC_DISABLED', isSharedContainerGcDisabled],
     ] as const;
@@ -3067,6 +3113,149 @@ describeOnEveryBackend('organization setting and purge', () => {
     expect((await content(artifact.id)).status).toBe(200);
   });
 
+  // CAN-10152: the organization's Bot modes ride the same config row, route
+  // and Owner/Admin gate. The store runs transactions one after another, so a
+  // "concurrent" second admin is modelled by the state production's
+  // serialization retry leaves: the second write is checked against the
+  // first's committed value.
+  it('stores Bot modes for Owners and Admins only, refuses unknown ids and a default above the maximum', async () => {
+    const orgId = uuidFor('o', ORG);
+    const params = { params: Promise.resolve({ orgId }) };
+    const configRoute = () =>
+      jest.requireActual<
+        typeof import('@/app/api/account/organizations/[orgId]/config/route')
+      >('@/app/api/account/organizations/[orgId]/config/route');
+    const { orgBotModePolicyFromConfig } = jest.requireActual<
+      typeof import('@canopy/protocol/bots')
+    >('@canopy/protocol/bots');
+    const read = async (userId: number) => {
+      const response = await configRoute().GET(
+        new Request('https://example.com/x', {
+          headers: { 'x-test-session': String(userId) },
+        }),
+        params,
+      );
+      expect(response.status).toBe(200);
+      return orgBotModePolicyFromConfig(await response.json());
+    };
+    const save = async (userId: number, body: unknown) => {
+      const response = await configRoute().PATCH(
+        new Request('https://example.com/x', {
+          method: 'PATCH',
+          headers: {
+            'x-test-session': String(userId),
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        }),
+        params,
+      );
+      return { status: response.status, text: await response.text() };
+    };
+    const stored = () =>
+      fakeStore.t.organizationConfig.find((c) => c.organizationId === ORG);
+
+    // Nothing set: a member reads both as not set.
+    expect(await read(CAROL)).toEqual({ defaultMode: null, maxMode: null });
+
+    // A member can't write either value, known or not; nothing is stored.
+    expect((await save(CAROL, { botMaxMode: 'asks-first' })).status).toBe(403);
+    expect((await save(CAROL, { botDefaultMode: 'nope' })).status).toBe(403);
+    expect(stored()?.botMaxMode ?? null).toBeNull();
+
+    // An unknown id or a non-string is refused with a fixed message that
+    // never echoes the input.
+    for (const botDefaultMode of ['autopilot-plus<b>', 7]) {
+      const refused = await save(DAVE, { botDefaultMode });
+      expect(refused.status).toBe(400);
+      expect(JSON.parse(refused.text)).toEqual({
+        error: 'Choose one of the Bot modes.',
+      });
+    }
+    expect(stored()?.botDefaultMode ?? null).toBeNull();
+
+    // An Admin sets the default; a second save that lowers the maximum below
+    // that stored default is refused and changes nothing.
+    expect((await save(DAVE, { botDefaultMode: 'autopilot' })).status).toBe(
+      200,
+    );
+    const above = await save(DAVE, { botMaxMode: 'asks-first' });
+    expect(above.status).toBe(400);
+    expect(JSON.parse(above.text).error).toBe(
+      "The default Bot mode can't be higher than the highest mode members can use. Choose a lower default or a higher maximum.",
+    );
+    expect(await read(CAROL)).toEqual({
+      defaultMode: 'autopilot',
+      maxMode: null,
+    });
+
+    // Both in one save, default above maximum: refused.
+    expect(
+      (
+        await save(DAVE, {
+          botDefaultMode: 'autopilot',
+          botMaxMode: 'read-only',
+        })
+      ).status,
+    ).toBe(400);
+
+    // Both in one save, valid together; the response carries them and a
+    // member reads them back.
+    const both = await save(DAVE, {
+      botDefaultMode: 'asks-first',
+      botMaxMode: 'decides-small-things',
+    });
+    expect(both.status).toBe(200);
+    expect(orgBotModePolicyFromConfig(JSON.parse(both.text))).toEqual({
+      defaultMode: 'asks-first',
+      maxMode: 'decides-small-things',
+    });
+    expect(await read(CAROL)).toEqual({
+      defaultMode: 'asks-first',
+      maxMode: 'decides-small-things',
+    });
+
+    // An older client's save that doesn't send the fields leaves them alone.
+    expect(
+      (await save(DAVE, { allowPublicArtifactSharing: true })).status,
+    ).toBe(200);
+    expect(await read(CAROL)).toEqual({
+      defaultMode: 'asks-first',
+      maxMode: 'decides-small-things',
+    });
+
+    // Validated at read time: a garbled default reads as not set and a
+    // garbled maximum as the lowest mode, never as autopilot. An unrelated
+    // save still succeeds, and `null` clears a value.
+    Object.assign(stored() ?? {}, {
+      botDefaultMode: 'garbled',
+      botMaxMode: 'garbled',
+    });
+    expect(await read(CAROL)).toEqual({
+      defaultMode: null,
+      maxMode: 'read-only',
+    });
+    // The garbled maximum caps like the lowest mode.
+    expect((await save(DAVE, { botDefaultMode: 'asks-first' })).status).toBe(
+      400,
+    );
+    expect(
+      (await save(DAVE, { allowPublicArtifactSharing: false })).status,
+    ).toBe(200);
+    // Nothing read through validation is written back unasked.
+    expect([stored()?.botDefaultMode, stored()?.botMaxMode]).toEqual([
+      'garbled',
+      'garbled',
+    ]);
+    expect((await save(DAVE, { botMaxMode: null })).status).toBe(200);
+    expect((await save(DAVE, { botDefaultMode: null })).status).toBe(200);
+    expect([stored()?.botDefaultMode, stored()?.botMaxMode]).toEqual([
+      null,
+      null,
+    ]);
+    expect(await read(CAROL)).toEqual({ defaultMode: null, maxMode: null });
+  });
+
   it('purges the artifacts a deleted organization governs and queues their objects', async () => {
     const team = await publish(ALICE, TEAM_AUDIENCE);
     const org = await publish(BOB, ORG_AUDIENCE);
@@ -3970,6 +4159,139 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     expect(
       (await poster(artifact.id, { 'x-test-session': String(ALICE) })).status,
     ).toBe(404);
+  });
+
+  it('names only a public artifact in its unfurl, and draws its card signed out from the poster', async () => {
+    const brand = resolveBrandById('canopy');
+    if (brand === null) throw new Error('no canopy brand');
+    const origin = new URL('https://example.com');
+    const card = async (id: string, headers: Record<string, string> = {}) => {
+      mockCards.length = 0;
+      const response = await handleSharedArtifactCard(
+        new Request(`https://example.com/api/v1/shared-artifacts/${id}/card`, {
+          headers,
+        }),
+        id,
+      );
+      await Promise.all(mockAfter.splice(0));
+      return { response, drawn: JSON.stringify(mockCards[0]?.element ?? null) };
+    };
+    const metadataFor = async (id: string, userId: number | null) =>
+      buildSharedArtifactPageMetadata({
+        brand,
+        origin,
+        artifact: await readSharedArtifactForPage(
+          userId === null
+            ? null
+            : await resolveSharedArtifactReadViewer(accountUser(userId)),
+          id,
+        ),
+      });
+
+    // A team artifact: its teammate's tab names it, but no unfurl tag does,
+    // and they match a missing artifact's; its card is 404 even with the
+    // teammate's cookies, so the card never shows more than a public link.
+    const team = await publishWithPoster(TEAM_AUDIENCE);
+    const teammate = await metadataFor(team.id, BOB);
+    const missing = await metadataFor(uuidFor('u', 998), null);
+    expect(teammate.title).toEqual({ absolute: 'Report · Canopy' });
+    for (const field of ['openGraph', 'twitter', 'description'] as const)
+      expect(teammate[field]).toEqual(missing[field]);
+    expect(JSON.stringify(teammate.openGraph)).not.toContain('Report');
+    expect(JSON.stringify(teammate.openGraph)).not.toContain(team.id);
+    expect(
+      (await card(team.id, { 'x-test-session': String(BOB) })).response.status,
+    ).toBe(404);
+
+    // Public: the unfurl names it, links its own card, and the card draws
+    // the decrypted poster. Reading it is never a view.
+    const mine = await publishWithPoster(PRIVATE);
+    ok(
+      await call(ALICE, 'core.sharedArtifact.setPublic', {
+        artifactId: mine.id,
+        public: true,
+      }),
+    );
+    const open = await metadataFor(mine.id, null);
+    const og = JSON.stringify(open.openGraph);
+    expect(og).toContain('"title":"Report · Canopy"');
+    expect(og).toContain(`/api/v1/shared-artifacts/${mine.id}/card?v=`);
+    expect(open.robots).toEqual({ index: false, follow: false });
+    const views = artifactRow(mine.id).viewCount;
+    const drawn = await card(mine.id, { 'x-test-ip': '203.0.113.20' });
+    expect(drawn.response.status).toBe(200);
+    expect(drawn.response.headers.get('content-type')).toBe('image/png');
+    expect(drawn.response.headers.get('cache-control')).toBe(
+      'public, max-age=300',
+    );
+    expect(drawn.drawn).toContain(
+      `data:image/png;base64,${POSTER.toString('base64')}`,
+    );
+    expect(artifactRow(mine.id).viewCount).toBe(views);
+
+    // At the pod's read cap the poster isn't read: the text card, uncached,
+    // so the next fetch can draw it whole.
+    const held = Array.from({ length: 32 }, () =>
+      sharedArtifactContentReadPodLimiter.acquire('pod'),
+    );
+    const busy = await card(mine.id, { 'x-test-ip': '203.0.113.21' });
+    held.forEach((release) => release?.());
+    expect(busy.response.status).toBe(200);
+    expect(busy.response.headers.get('cache-control')).toBe('no-store');
+    expect(busy.drawn).toContain('Report');
+    expect(busy.drawn).not.toContain('data:image/png');
+
+    // A WebP poster isn't decoded: the card is the text card, not an error.
+    const second = await stageWithPoster(
+      Buffer.from('<!doctype html><p>Second</p>'),
+      webp(),
+      {
+        target: { type: 'revision', artifactId: mine.id },
+        mediaType: 'image/webp',
+      },
+    );
+    ok(
+      await call(ALICE, 'core.sharedArtifact.commit', {
+        uploadId: second.upload.id,
+        mode: { type: 'revise' },
+      }),
+    );
+    const text = await card(mine.id, { 'x-test-ip': '203.0.113.20' });
+    expect(text.response.status).toBe(200);
+    expect(text.drawn).toContain('Report');
+    expect(text.drawn).not.toContain('data:image/webp');
+
+    // The link turned off: back to generic tags and a 404 card, even for
+    // the owner's own cookies.
+    ok(
+      await call(ALICE, 'core.sharedArtifact.setPublic', {
+        artifactId: mine.id,
+        public: false,
+      }),
+    );
+    expect(
+      JSON.stringify((await metadataFor(mine.id, ALICE)).openGraph),
+    ).not.toContain('Report');
+    expect(
+      (await card(mine.id, { 'x-test-session': String(ALICE) })).response
+        .status,
+    ).toBe(404);
+    expect((await card('not-a-uuid')).response.status).toBe(404);
+
+    // The generic card names no artifact and is drawn at most once per
+    // brand, then served from memory.
+    mockCards.length = 0;
+    for (let i = 0; i < 2; i += 1) {
+      const generic = await handleSharedArtifactGenericCard(
+        new Request('https://example.com/api/v1/shared-artifacts/card'),
+      );
+      expect(generic.status).toBe(200);
+      expect(generic.headers.get('content-type')).toBe('image/png');
+      expect(generic.headers.get('cache-control')).toBe('public, max-age=3600');
+    }
+    expect(mockCards.length).toBeLessThanOrEqual(1);
+    for (const drawn of mockCards)
+      expect(JSON.stringify(drawn.element)).not.toContain('Report');
   });
 
   it('publishes without a poster whose bytes never arrived, and discards its upload', async () => {

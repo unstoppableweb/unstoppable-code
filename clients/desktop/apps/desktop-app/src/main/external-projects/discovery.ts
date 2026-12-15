@@ -32,9 +32,12 @@ import {
   type NormalizeDeps,
 } from './normalize';
 import { findNestedRepositories } from './nested-repositories';
-import { collectExcludedRoots, safeRealpath } from './excluded-roots';
+import {
+  collectExcludedRoots,
+  collectOwnOpenCodeSessionIds,
+  safeRealpath,
+} from './excluded-roots';
 import { discoverOpenCodeProjects } from './opencode-discovery';
-import { collectOwnOpenCodeSessionIds } from './own-opencode-sessions';
 import {
   resolveClaudeDesktopCoworkSessionsDir,
   resolveClaudeDesktopDataDir,

@@ -528,6 +528,12 @@ export const WorkerFilesystemLinkResolveErrorSchema =
 export const WORKER_FILESYSTEM_GRANTS = {
   read: 'worker.filesystem.read',
   write: 'worker.filesystem.write',
+  /**
+   * Lets a session name the paired Remote Control device a routed save or
+   * create was sent for (CAN-9912). Only the launching desktop's proven peer
+   * holds it; a request naming a device without it is refused.
+   */
+  bridgeOrigin: 'worker.filesystem.bridgeOrigin',
 } as const;
 
 export const WORKER_FILESYSTEM_WATCH_SUBJECTS = ['tree', 'gitHead'] as const;

@@ -11,8 +11,10 @@ import {
   TurnFooterStatusLineContext,
 } from './ChatToolStepGroup';
 import { ChatCopyAction } from './chat/ChatCopyAction';
+import { liveThinkingActivity } from './chat/live-tool-activity';
 import { PlanCopyAction, type PlanCopyState } from './chat/PlanCopyAction';
 import type { TurnCompletionStatus } from './chat/turn-completion-status';
+import { useTurnTextDrawing } from './streaming-text';
 import { Tooltip } from '../primitives/Tooltip';
 import {
   completionStampTooltip,
@@ -605,6 +607,9 @@ export function TurnTimer({
   // row keeps only its stamp and actions.
 
   const resolvedWorkingLabel = workingLabel ?? 'Working…';
+  // A finished turn's reply may still be typing in: its row waits, empty and
+  // at its own height, so Copy and the time never show under half a reply.
+  const textDrawing = useTurnTextDrawing();
   const paused = isTurnTimerPaused({
     finishedAt,
     pausedAt,
@@ -690,30 +695,29 @@ export function TurnTimer({
   // The running turn's live line in the transcript says what it is doing,
   // so this row never does: it only holds the turn's actions, in place.
 
-  if (state !== 'completed') {
+  if (state !== 'completed' || textDrawing) {
     // Clean chat look, running or paused: the row is the live line's slot,
     // the same height with or without it. The line brings its own inset. A
     // paused turn is not working, so it holds no default line; a host that
-    // passes its own line decides what a paused turn shows.
+    // passes its own line decides what a paused turn shows. A finished turn
+    // whose reply is still being drawn holds the same empty slot.
     return (
       <TurnFooterRow
         hostTurnGap={hostTurnGap}
         data-testid="turn-timer"
         data-state={state}
+        data-text-drawing={state === 'completed' ? '' : undefined}
       >
         {/* The row is a flex row: the slot must be able to shrink, or a
             long line (a command) runs past the turn instead of truncating. */}
         <div className="min-w-0 flex-1">
-          {liveLine !== undefined ? (
+          {state === 'completed' ? null : liveLine !== undefined ? (
             liveLine
           ) : state !== 'live' ? null : (
             <ChatToolStepGroup
               summary=""
               inset={inset}
-              live={{
-                label: workingLabel ?? 'Thinking',
-                icon: null,
-              }}
+              live={liveThinkingActivity(workingLabel)}
             />
           )}
         </div>
